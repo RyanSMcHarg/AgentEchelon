@@ -1,7 +1,7 @@
 /**
  * THE ARCHIVE KEEPS ITS OWN COPY OF EVERY DELIVERED DOCUMENT (SPEC-EVALUATION FR22).
  *
- * A delivered document is uploaded to the attachments bucket under `generated-docs/`, a key family the
+ * A delivered document is uploaded to the attachments bucket under `generated-docs/<classification>/`, a key family the
  * conversation owns, whose lifecycle rule expires it and whose write scope is the processor's. The
  * archive is the system of record for what a turn produced and for every evaluation input (tenet D7),
  * so it does not borrow that object: archival copies the bytes into the archive bucket under
@@ -21,6 +21,7 @@
  * the evaluator reads as "not assessed". It never fails the archival batch: a message that archives
  * without its document is a recoverable gap, and a batch that throws re-delivers every message in it.
  */
+import { isConversationDeliverable } from '../lib/conversation-files.js';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { fetchAttachmentBytes } from '../lib/attachment-bytes.js';
 import {
@@ -39,8 +40,9 @@ export interface S3SendClient {
  * reference unchanged when the copy was not made.
  *
  * Only a document generated for THIS conversation is copied: the key must sit under
- * `generated-docs/<conversationId>/`, the family the processor writes, for the conversation the message
- * was archived from. A reference naming another conversation's file is refused rather than copied.
+ * `generated-docs/<classification>/<conversationId>/` (`conversation-files.ts`), the family the processor writes, for the
+ * conversation the message was archived from and the classification it was archived at. A reference naming another
+ * conversation's or another classification's file is refused rather than copied.
  */
 /**
  * THE DOCUMENTS THIS CONTAINER HAS ALREADY COPIED, by archive key. The key is content-addressed, so a second copy
@@ -66,7 +68,7 @@ export async function archiveDeliveredDocument(args: {
   const { s3, attachmentsBucket, archiveBucket, channelArn, classification, reference } = args;
   if (!attachmentsBucket || !archiveBucket) return reference;
   const conversationId = (channelArn || '').split('/').pop() || '';
-  if (!conversationId || !reference.fileKey.startsWith(`generated-docs/${conversationId}/`)) {
+  if (!conversationId || !classification || !isConversationDeliverable(reference.fileKey, classification, conversationId)) {
     console.warn('[delivered-document-archive] the reference names a file outside this conversation\'s documents; not copied', {
       fileKey: reference.fileKey,
     });

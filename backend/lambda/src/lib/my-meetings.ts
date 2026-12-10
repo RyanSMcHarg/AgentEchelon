@@ -47,7 +47,8 @@ export interface MeetingRoom { meetingArn: string; roomArn: string }
 /**
  * WHICH ROOM EACH OF THE PERSON'S MEETING CONVERSATIONS BELONGS TO, running or ended, from the server-written link on its
  * row (`meetingOf`, written when the meeting conversation is opened), so the app files a meeting's conversation under its
- * room by an answer no member can write. Only where the person is a member of both: the meeting conversation and its room.
+ * room by an answer no member can write. Only where the person is a member of both: the meeting conversation and its room. The
+ * route then keeps a pair only where the caller reaches both now, a member and cleared (`listReach`, `meeting-api.ts`).
  */
 export function meetingRoomsOf(memberships: readonly Membership[], rows: ReadonlyMap<string, ChannelContext | null>): MeetingRoom[] {
   const member = new Set(memberships.map((m) => m.channelArn));

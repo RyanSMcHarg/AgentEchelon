@@ -26,7 +26,7 @@
  */
 import { DecryptCommand, EncryptCommand } from '@aws-sdk/client-kms';
 import { DeleteCommand, GetCommand, PutCommand, QueryCommand, ScanCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import type { RuntimeConnector } from '../../../lib/config/connectors.js';
+import type { RuntimeConnector } from '../../../lib/config/connectors';
 
 type Sender = { send(command: unknown): Promise<any> };
 type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: URLSearchParams; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
@@ -91,11 +91,73 @@ async function open(item: GrantItem, deps: GrantDeps): Promise<GrantTokens> {
   return JSON.parse(Buffer.from(r.Plaintext as Uint8Array).toString('utf8')) as GrantTokens;
 }
 
+/** The KMS and parse failures that no retry changes: a ciphertext of another key or context, a corrupt one, or tokens that do not parse. */
+const PERMANENT_OPEN_FAILURES = new Set(['InvalidCiphertextException', 'IncorrectKeyException', 'SyntaxError', 'TypeError']);
+
+/**
+ * Whether a grant can never be opened: its decryption fails in a way no retry changes. A failure that may pass (KMS throttled, the
+ * key disabled, the network) is not this, so a grant still able to act is never taken for one that cannot.
+ */
+async function undecryptable(item: GrantItem, deps: GrantDeps): Promise<boolean> {
+  if (typeof item.ciphertext !== 'string' || !item.ciphertext) return true;
+  try {
+    await open(item, deps);
+    return false;
+  } catch (err) {
+    return PERMANENT_OPEN_FAILURES.has((err as { name?: string })?.name ?? '');
+  }
+}
+
+/**
+ * A PERSON'S GRANT, OPENED TO ACT FOR THEM: the one reader a deployment builds for it (the meeting scheduler, for the declared owner)
+ * calls this, and its role may decrypt only under that person's encryption context and read only that person's row. Null when no
+ * active grant is held.
+ */
+export async function openGrant(personId: string, connectorId: string, deps: Pick<GrantDeps, 'doc' | 'kms' | 'table' | 'keyArn'>): Promise<GrantTokens | null> {
+  const item = await readGrant(personId, connectorId, deps);
+  if (!item || item.status !== 'active') return null;
+  return open(item, deps as GrantDeps);
+}
+
+// ── STARTING ───────────────────────────────────────────────────────────────────────────────────
+
+/** The connectors a person may start a grant of here: declared, taking grants, and with a vendor authorize URL. */
+export function startableGrants(connectors: readonly RuntimeConnector[]): RuntimeConnector[] {
+  return connectors.filter((c) => c.grants?.authorizeUrl);
+}
+
+const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43,128}$/;
+const CLIENT_STATE = /^[A-Za-z0-9_-]{16,128}$/;
+
+/**
+ * The vendor's authorization request for a person's grant: the connector's own OAuth client and declared scopes, a redirect URI the
+ * connector declares, the client's PKCE challenge (S256) and its state, which the client checks on the vendor's return. Nothing in
+ * the request names the person: the code is exchanged on their own session (`linkGrant`).
+ */
+export function grantAuthorizeUrl(connector: RuntimeConnector, input: { codeChallenge: string; state: string; redirectUri: string }, clientId: string): string {
+  const g = connector.grants;
+  if (!g?.authorizeUrl) throw new GrantRefused('unknown-connector', 'that connector\'s grant is not started here');
+  if (!g.redirectUris.includes(input.redirectUri)) throw new GrantRefused('redirect-not-declared', 'the redirect URI is not one the connector declares');
+  if (!PKCE_CHALLENGE.test(input.codeChallenge) || !CLIENT_STATE.test(input.state)) throw new GrantRefused('vendor-refused', 'a grant is started with an S256 challenge and a state');
+  const url = new URL(g.authorizeUrl);
+  for (const [k, v] of Object.entries({
+    ...(g.authorizeParams ?? {}),
+    response_type: 'code',
+    client_id: clientId,
+    redirect_uri: input.redirectUri,
+    scope: g.scopes.join(' '),
+    code_challenge: input.codeChallenge,
+    code_challenge_method: 'S256',
+    state: input.state,
+  })) url.searchParams.set(k, v);
+  return url.toString();
+}
+
 // ── LINKING ────────────────────────────────────────────────────────────────────────────────────
 
 /** A grant the vendor would not issue, or a request this deployment refuses before asking it. */
 export class GrantRefused extends Error {
-  constructor(readonly code: 'unknown-connector' | 'redirect-not-declared' | 'vendor-refused' | 'vendor-unavailable', detail: string) {
+  constructor(readonly code: 'unknown-connector' | 'redirect-not-declared' | 'vendor-refused' | 'vendor-unavailable' | 'earlier-not-revoked', detail: string) {
     super(`${code}: ${detail}`);
     this.name = 'GrantRefused';
   }
@@ -103,7 +165,11 @@ export class GrantRefused extends Error {
 
 /**
  * Exchange an authorization code (with its PKCE verifier) for the person's tokens, and store them sealed.
- * The redirect URI must be one the connector declares. Replaces the person's earlier grant for it.
+ * The redirect URI must be one the connector declares. Replaces the person's earlier grant for it, which is revoked at the vendor
+ * before the code is exchanged: where it cannot be, nothing is exchanged and the earlier grant stays recorded `revoke-failed` for
+ * the sweep, offboarding and the alert, so a person never holds a vendor token this deployment does not record. An earlier grant
+ * that can never be decrypted is the exception: it cannot be revoked through here, so its row is deleted with a security log naming
+ * it for an operator to revoke by hand, and the link goes on.
  */
 export async function linkGrant(
   personId: string,
@@ -114,6 +180,22 @@ export async function linkGrant(
   const connector = grantConnector(deps.connectors, connectorId);
   if (!connector?.grants) throw new GrantRefused('unknown-connector', 'no declared connector takes a grant by that id');
   if (!connector.grants.redirectUris.includes(input.redirectUri)) throw new GrantRefused('redirect-not-declared', 'the redirect URI is not one the connector declares');
+  // A GRANT THIS REPLACES IS REVOKED AT THE VENDOR FIRST, before a new token exists, so a person never holds two live grants for one
+  // connector, and a revocation that fails leaves the earlier grant recorded rather than overwritten. The order is the vendors': at
+  // Google a revocation ends every token of the person's grant to the client, so a revocation after the exchange would end the token
+  // just issued. An exchange that then fails leaves the person with no grant, and they link again.
+  const earlier = await readGrant(personId, connector.id, deps);
+  if (earlier && (await revokeGrant(earlier, deps)) === 'failed') {
+    // AN EARLIER GRANT THAT CAN NEVER BE OPENED can never be revoked through this deployment and can no longer act for the person:
+    // its row is deleted and an operator is told to revoke it at the vendor by hand, so the person can link again.
+    if (!(await undecryptable(earlier, deps))) {
+      throw new GrantRefused('earlier-not-revoked', 'the earlier grant could not be revoked at the vendor; it is retried, and the link can be asked again');
+    }
+    await deps.doc.send(new DeleteCommand({ TableName: deps.table, Key: { personId: earlier.personId, connectorId: earlier.connectorId } }));
+    console.error('[connector-grants][SecurityEvent] an earlier grant cannot be decrypted, so it cannot be revoked here; its row is deleted, revoke it at the vendor by hand', {
+      connectorId: earlier.connectorId, personId: earlier.personId,
+    });
+  }
   const client = await deps.oauthClient(connector.id);
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
@@ -142,9 +224,6 @@ export async function linkGrant(
     accessToken: answer.access_token,
     ...(typeof answer.refresh_token === 'string' && answer.refresh_token ? { refreshToken: answer.refresh_token } : {}),
   };
-  // A grant this replaces is revoked at the vendor first, so a person never holds two live grants for one connector.
-  const earlier = await readGrant(personId, connector.id, deps);
-  if (earlier) await revokeGrant(earlier, deps);
   const item: GrantItem = {
     personId,
     connectorId: connector.id,

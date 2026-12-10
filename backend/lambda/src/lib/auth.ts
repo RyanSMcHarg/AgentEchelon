@@ -25,7 +25,7 @@ import {
   holderTokenOf,
   isGuestIssuer,
   type TrustedIssuer,
-} from '../../../lib/config/issuers.js';
+} from '../../../lib/config/issuers';
 import { responder, DEV_ORIGIN } from './http-response.js';
 
 // `CLASSIFICATION_ORDER` IS DELETED, and with it the `Classification` type derived from it.
@@ -262,7 +262,8 @@ export function signedAsPerson(event: APIGatewayProxyEvent): boolean {
  */
 export interface CallerAdmission {
   /**
-   * A guest: the guest issuer's visitor. One handler admits one: path B's registration (`guest-upgrade.ts`).
+   * A guest: the guest issuer's visitor. Two handlers admit one: path B's registration (`guest-upgrade.ts`), and a
+   * rating (`user-feedback.ts`), whose conversation check then holds the guest to their own conversation.
    * The edge allows a guest token on `GUEST_ROUTES` alone, and every handler that does not ask resolves
    * nobody for a guest: the second layer behind the edge (tenet D3).
    */
@@ -286,8 +287,8 @@ export async function callerPerson(event: APIGatewayProxyEvent, admit: CallerAdm
 }
 
 /** The caller's person id (their AppInstanceUser id), or null. */
-export async function callerPersonId(event: APIGatewayProxyEvent): Promise<string | null> {
-  return (await callerPerson(event))?.personId ?? null;
+export async function callerPersonId(event: APIGatewayProxyEvent, admit: CallerAdmission = {}): Promise<string | null> {
+  return (await callerPerson(event, admit))?.personId ?? null;
 }
 
 /**
@@ -538,6 +539,21 @@ async function iamPrincipalClaims(event: APIGatewayProxyEvent): Promise<Authoriz
   // THE CLEARANCE IS READ FROM THE DEPLOYMENT'S REGISTRY, loaded here where it is read, so every admin route resolves its
   // caller whatever its handler loads first. The load is cached, so a handler that loaded it already pays nothing.
   await loadProfileRegistry();
+  // A TEAM CONSOLE SESSION IS NOT AN ADMINISTRATOR. Its route is a team route (`trustedIamAdminPrincipal`), its handler binds it to
+  // the assistant its team owns (`requireOwnedAssistant`), and its claims carry no admin group, `admin: false`, and the clearance the
+  // exchange vended the session at (the `@<clearance>` of its session name), never the administrators' clearance.
+  if (trustedIamAdminPrincipal(event) === 'team') {
+    const userArn = (event.requestContext?.identity as { userArn?: string | null } | undefined)?.userArn;
+    const personId = await callerPersonId(event);
+    return {
+      personId,
+      actor: personId || iamPrincipal(event) || 'iam-principal',
+      email: null,
+      clearance: consoleSessionOf(userArn)?.clearance ?? undefined,
+      groups: [],
+      admin: false,
+    };
+  }
   const groups = [...ADMIN_GROUPS];
   // THE PERSON, NOT THE ROLE. A console session names the person the exchange vended it for, and every
   // admin route is IAM-authorized, so this is the actor an audit line must name. The principal ARN is
@@ -585,23 +601,14 @@ export function callerIsAdmin(event: APIGatewayProxyEvent): boolean {
 }
 
 /**
- * Reading conversation ARCHIVE content — the conversation/message reads and the complete raw
- * event log — is a **separable** authorization from base admin, so a deployer can build a role
- * that is admin for other functions yet is DENIED archive access.
+ * Reading conversation ARCHIVE content (the conversation and message reads, and the complete raw event log) is its own
+ * authorization, separable from base admin, so a deployment can hold a role that administers yet never reads the archive.
  *
- * INTERIM (this seam): a distinct, configurable Cognito group `ARCHIVE_VIEW_GROUP_NAMES`,
- * defaulting to the admin groups so current admins keep access; narrow it to deny a role.
- * The IAM-ENFORCEABLE version (a credential-exchange `view-archive` capability, like redact/
- * delete) is the tracked follow-up — this group gate is the placeholder for that action, NOT
- * the final control. The rule it is a placeholder for: a privileged admin action gates on an
- * IAM-enforceable capability, never on group membership alone.
+ * THE GATEWAY IS THE CONTROL, and the only one: every admin route is AWS_IAM, each archive read has a resource no other
+ * capability names (`view-messages`, vended for one conversation; the raw event log on its own path), so a signed principal
+ * reaching it was granted it, and the handler admits a trusted administrator's signed call alone. A Cognito group is never
+ * enough on its own: a call carrying groups but no trusted IAM identity is refused.
  */
-const ARCHIVE_VIEW_GROUPS = new Set<string>(
-  (process.env.ARCHIVE_VIEW_GROUP_NAMES || process.env.ADMIN_GROUP_NAMES || 'admins')
-    .split(',')
-    .map((g) => g.trim())
-    .filter(Boolean),
-);
 
 /**
  * `see-user-identity` - MAY THIS CALLER BE TOLD WHO A PERSON IS, rather than only that a person acted.
@@ -663,12 +670,7 @@ export function callerCanSeeUserIdentity(event: APIGatewayProxyEvent): boolean {
 }
 
 export function callerCanReadArchive(event: APIGatewayProxyEvent): boolean {
-  // The archive routes are AWS_IAM, so the gateway already proved the
-  // signed principal holds this archive capability (its `execute-api:Invoke`
-  // on the specific resource). The group gate is the fallback for a call
-  // with no trusted IAM identity.
-  if (isTrustedIamAdminCall(event)) return true;
-  return edgeGroups(event).some((g) => ARCHIVE_VIEW_GROUPS.has(g));
+  return isTrustedIamAdminCall(event);
 }
 
 /**

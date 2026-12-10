@@ -30,6 +30,7 @@ import { eventNaturalKey } from '../../lambda/src/lib/event-natural-key';
 import { welcomeWorkflowErrors } from '../../lambda/src/lib/profile-lifecycle';
 import { welcomeIntoOpenedConversation } from '../../lambda/src/lib/typed-conversation-notice';
 import { EVENT_FIELDS } from '../../lambda/src/lib/variables';
+import { routerSource } from '../helpers/router-source';
 
 const mockLambdaSend = jest.fn();
 jest.mock('@aws-sdk/client-lambda', () => ({
@@ -84,7 +85,7 @@ describe('validation (ADR-061 decisions 1 and 3)', () => {
     const errs = eventWorkflowErrors('joined', atWelcome);
     expect(errs).toEqual(expect.arrayContaining([
       expect.stringMatching(/greet\.send\.to is joined, which only person-joined carries/),
-      expect.stringMatching(/greet\.send\.mention\.name binds event:person, which only conversation-opened, person-joined, invitation-sent, invitation-unredeemed, task-reopened, subject-changed carry/),
+      expect.stringMatching(/greet\.send\.mention\.name binds event:person, which only conversation-opened, person-joined, invitation-sent, invitation-unredeemed, task-reopened, subject-changed, registered, visit-became-person carry/),
     ]));
   });
 
@@ -176,15 +177,15 @@ describe('the welcome a run replaces is replaced whole (ADR-061 decisions 3 and 
   });
 
   it('the router\'s send carries the notify directive for that email, its subject the template\'s own', () => {
-    const router = read('router-agent-handler.ts');
-    const send = router.slice(router.indexOf('async function sayWorkflowSend('), router.indexOf('async function sendLanguages('));
+    const router = routerSource();
+    const send = router.slice(router.indexOf('async function sayWorkflowSend('), router.indexOf('async function dispatchVoiceSend('));
     // A task step's send names its own kind (ADR-063 decision C2); every other send's kind is the event's rule.
-    expect(send).toMatch(/const kind = args\.emailKind && \(args\.to\.length \|\| args\.emailRoom\) \? args\.emailKind : workflowSendEmailKind\(args\.event, args\.to\);/);
+    expect(send).toMatch(/const kind = joinEmail \? 'conversation' as const : args\.emailKind && \(args\.to\.length \|\| emailRoom\) \? args\.emailKind : workflowSendEmailKind\(args\.event, args\.to\);/);
     expect(send).toMatch(/rendered\.sections\['email\.subject'\]/);
     // One person is a target; a message to several or to the room carries no target list, and its mentions address the email.
-    expect(send).toMatch(/notifyDirective\(\{ \.\.\.\(subject \? \{ subject \} : \{\}\), \.\.\.\(args\.emailRoom \|\| args\.to\.length > 1 \? \{\} : \{ targets: args\.to, kind \}\), conversationId: conversationKey\(args\.channelArn\),/);
+    expect(send).toMatch(/notifyDirective\(\{ \.\.\.\(subject \? \{ subject \} : \{\}\), \.\.\.\(emailRoom \|\| args\.to\.length > 1 \? \{\} : \{ targets: args\.to, kind \}\), conversationId: conversationKey\(args\.channelArn\),/);
     // A meeting's email carries its own link and the template's `email.body`, never the chat line's relative link.
-    expect(send).toMatch(/\.\.\.\(args\.emailLink \? \{ link: args\.emailLink, \.\.\.\(rendered\.ok && rendered\.sections\['email\.body'\]/);
+    expect(send).toMatch(/const body = rendered\.ok && rendered\.sections\['email\.body'\]\?\.trim\(\) \? \{ body: rendered\.sections\['email\.body'\]\.trim\(\) \} : \{\};[\s\S]*\.\.\.\(args\.emailLink \? \{ link: args\.emailLink, \.\.\.body \} : \{\}\)/);
   });
 
   it('a creation sends no separate welcome to a person whose run welcomed them, and still welcomes the rest', async () => {
@@ -199,7 +200,7 @@ describe('the welcome a run replaces is replaced whole (ADR-061 decisions 3 and 
 });
 
 describe('where it is named, and verified (ADR-061 decision 1)', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('person-joined is verified before anything runs: the classification, the owning assistant, its declared workflow, then the live roster', () => {
     const fn = router.slice(router.indexOf('export async function handlePersonJoined('), router.indexOf('export async function handleConversationOpened('));
@@ -213,7 +214,7 @@ describe('where it is named, and verified (ADR-061 decision 1)', () => {
   });
 
   it('a hand-back after a person-joined agent step recomputes its run key with the person', () => {
-    const fn = router.slice(router.indexOf('export async function handleEventContinuation('), router.indexOf('async function sayWorkflowSend('));
+    const fn = router.slice(router.indexOf('export async function handleEventContinuation('), router.indexOf('function handleIntentContinuation('));
     expect(fn).toMatch(/const naturalKey = runNaturalKey\(wf\.on, channelArn, \{\s*eventPerson: person\(req\.eventPerson\), invitationId: str\(req\.invitationId\), alarm,/);
     expect(fn).toMatch(/const runKey = eventRunKey\(wf\.on, naturalKey, assistant\.profile\.name\);/);
   });
@@ -247,7 +248,7 @@ describe('naming the event through the router (ADR-061 decision 1)', () => {
   beforeEach(async () => {
     mockLambdaSend.mockReset();
     const { routerArnEnvName } = await import('../../lambda/src/lib/router-arn');
-    process.env[routerArnEnvName('premium')] = ROUTER;
+    process.env[routerArnEnvName('premium', 'workflows')] = ROUTER;
   });
   const answer = (body: unknown) => mockLambdaSend.mockResolvedValueOnce({ Payload: Buffer.from(JSON.stringify(body)) });
 

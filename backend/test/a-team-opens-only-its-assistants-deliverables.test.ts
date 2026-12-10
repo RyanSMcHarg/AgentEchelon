@@ -81,7 +81,7 @@ describe('a team member opening a deliverable', () => {
     expect(res.statusCode).toBe(200);
     const assume = mockStsSend.mock.calls[0][0].input;
     expect(assume.RoleArn).toBe('arn:aws:iam::111:role/team-attachments');
-    expect(JSON.parse(assume.Policy).Statement[0].Resource).toEqual(['arn:aws:s3:::attach/generated-docs/conv-1/*']);
+    expect(JSON.parse(assume.Policy).Statement[0].Resource).toEqual(['arn:aws:s3:::attach/generated-docs/standard/conv-1/*']);
     expect(assume.Tags).toEqual(expect.arrayContaining([{ Key: 'assistant', Value: 'hr' }, { Key: 'classification', Value: 'standard' }]));
     // Asked of the Amazon Chime SDK as the assistant's own identity.
     expect(mockMessagingSend.mock.calls[0][0].input).toEqual({ ChannelArn: CHANNEL, AppInstanceUserArn: BOT, ChimeBearer: BOT });

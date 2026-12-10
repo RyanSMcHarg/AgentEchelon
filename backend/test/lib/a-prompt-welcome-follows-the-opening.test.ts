@@ -8,6 +8,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 import { selectOpening } from '../../lambda/src/lib/welcome-orientation';
 import { eventWorkflowErrors, welcomePlan, welcomeWorkflowOf, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
 import { eventWorkflowTemplateErrors, classificationServedBy } from '../../lambda/src/lib/profile-lifecycle';
@@ -261,7 +262,7 @@ describe('the turn meters and reads who is here itself, after the opening (FR2)'
 
 describe('where the router and processor run it', () => {
   const src = (f: string) => fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', f), 'utf8');
-  const router = src('router-agent-handler.ts');
+  const router = routerSource();
   const processor = src('assistant-async-processor.ts');
 
   /** The source between two markers, so an await added anywhere on the welcome's path is seen. */
@@ -349,7 +350,7 @@ describe('a welcome reads the enrollment only when an experiment can serve it (F
   });
 
   it('with no live experiment the welcome reads only the active version; with one, the enrollment beside it', () => {
-    const router = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('async function servedWelcomeVersion('), router.indexOf('/**\n * THE ASSISTANT\'S OWN WELCOME FIRST'));
     expect(fn).toMatch(/&& enrollmentMayApply\(classification\) !== false;\n\s+if \(!mayEnroll\) return \{ version: await resolveActiveProfile\(profileName, \{ ssm: ssmClient, ssmRoot: SSM_ROOT \}\) \};/);
     // The enrollment read starts only after that return, and is awaited together with the profile read.

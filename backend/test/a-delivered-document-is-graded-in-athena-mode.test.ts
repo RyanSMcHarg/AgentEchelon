@@ -49,11 +49,12 @@ import {
 } from '../lambda/src/lib/delivered-document';
 import { __testing as athenaQuery } from '../lambda/src/analytics-query';
 import { forgetCopiedDocuments } from '../lambda/src/analytics-aurora/delivered-document-archive';
+import { processorSource } from './helpers/processor-source';
 
 const CHANNEL = 'arn:aws:chime:us-east-1:1:app-instance/a/channel/ch-1';
 const DOCUMENT = '# Q3 churn report\n\nChurn fell to 2.1 percent, driven by the annual plan.';
 const SHA = documentSha256(DOCUMENT);
-const FILE_KEY = 'generated-docs/ch-1/report-2026.md';
+const FILE_KEY = 'generated-docs/standard/ch-1/report-2026.md';
 const ARCHIVE_KEY = `delivered-documents/standard/ch-1/${SHA}`;
 
 const FULL_REFERENCE = {
@@ -132,7 +133,7 @@ describe('the turn carries the reference inline when there is no out-of-band sto
   });
 
   it('is put on the inline Metadata only without the out-of-band store, and is shed before what a person sees', () => {
-    const core = fs.readFileSync(path.join(__dirname, '..', 'lambda', 'src', 'lib', 'async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     expect(core).toContain('...(!messageAnalyticsEnabled() && params.deliveredDocument && attachment');
     expect(core).toContain('{ deliveredDocument: inlineDeliveredDocument(params.deliveredDocument) }');
     const order = core.slice(core.indexOf('const METADATA_SHED_ORDER'), core.indexOf('export function safeMetadataString'));

@@ -40,6 +40,7 @@ import {
   type EventWorkflow,
 } from '../../lambda/src/lib/event-workflow';
 import { AGENT_STEP_OPS_ROOM } from '../helpers/agent-step-ops-room';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/test';
 const arn = (id: string) => `${APP}/user/${id}`;
@@ -214,7 +215,7 @@ describe('fromRole: a role confers the template and the brief its holders get', 
 
 describe('an agent step and its fallback address a role', () => {
   it('the router hands the step the holdings it read, and the processor keeps only members now', () => {
-    const router = src('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/\.\.\.\(ctx\.roles \? \{ roles: stepRoles\(_def, ctx\) \} : \{\}\)/);
     const processor = src('lambda/src/assistant-async-processor.ts');
     expect(processor).toMatch(/\(Array\.isArray\(arns\) \? arns : \[\]\)\.filter\(\(a\) => people\.has\(a\)\)/);
@@ -223,8 +224,8 @@ describe('an agent step and its fallback address a role', () => {
   });
 
   it('a run continued past an agent step reads the holdings again', () => {
-    const router = src('lambda/src/router-agent-handler.ts');
-    const fn = router.slice(router.indexOf('export async function handleEventContinuation('), router.indexOf('async function sayWorkflowSend('));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('export async function handleEventContinuation('), router.indexOf('\n}\n', router.indexOf('export async function handleEventContinuation(')));
     expect(fn).toMatch(/participantRolesForRun\(str\(req\.workflow\), wf, base/);
   });
 });
@@ -256,7 +257,7 @@ describe('a role\'s list of names is joined in its readers\' language', () => {
   });
 
   it('the router reads the order a send\'s template is chosen in, and the processor its resolver\'s', () => {
-    expect(src('lambda/src/router-agent-handler.ts')).toMatch(/listLanguage: async \(to\) => \{\s*const langs = await sendLanguages\(ctx\.channelArn, \[\.\.\.to\]\);/);
+    expect(routerSource()).toMatch(/listLanguage: async \(to\) => \{\s*const langs = await sendLanguages\(ctx\.channelArn, \[\.\.\.to\]\);/);
     expect(src('lambda/src/assistant-async-processor.ts')).toMatch(/languages\['person:preferredLanguage'\] \?\? languages\['signal:userLanguage'\]/);
   });
 });
@@ -278,7 +279,7 @@ describe('a person: condition at person-joined and invitation-sent', () => {
   });
 
   it('the router reads that person\'s onboarded flag and clearance, under the grants the join uses', () => {
-    const router = src('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/const eventSettlesPerson = \(ctx\.event === 'person-joined' \|\| isInvitationEvent\(ctx\.event\)\) && !!ctx\.eventPerson;/);
     expect(router).toMatch(/onboardingStatus\(personId\)/);
     expect(router).toMatch(/resolveUserClearance\(personArn\)/);

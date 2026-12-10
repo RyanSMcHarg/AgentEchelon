@@ -1,3 +1,4 @@
+import { routerSource } from '../helpers/router-source';
 /**
  * Unit tests for the shared live-drift flow (lambda/src/lib/live-drift-flow.ts).
  *
@@ -90,8 +91,26 @@ jest.mock('../../lambda/src/lib/battle-state', () => ({
     return !rows.some((r) => r.botArn === '__complete__');
   },
 }));
+// THE ROUTER OPENS A MOVED SUBJECT'S CONVERSATION THROUGH THE SPLIT'S `router-move` ALIAS: the split's creation is stood in for by
+// the same mock, fed the request the router sends, so each assertion reads what the conversation is opened with.
+const mockSplitInvoke = jest.fn();
+process.env.CONVERSATION_SPLIT_FUNCTION_NAME = 'ae-split';
+jest.mock('@aws-sdk/client-lambda', () => ({
+  InvocationType: { RequestResponse: 'RequestResponse' },
+  InvokeCommand: class { constructor(public input: { Payload: Uint8Array; Qualifier?: string; FunctionName: string }) {} },
+  LambdaClient: class {
+    send = async (cmd: { input: { Payload: Uint8Array; Qualifier?: string; FunctionName: string } }) => {
+      mockSplitInvoke(cmd.input);
+      const { aeMove } = JSON.parse(Buffer.from(cmd.input.Payload).toString('utf8'));
+      const { senderArn, memberArns, ...rest } = aeMove;
+      const created = await mockCreateConversationFromDrift({ ...rest, userArn: senderArn, ...(memberArns ? { additionalMemberArns: memberArns } : {}) });
+      return { Payload: Buffer.from(JSON.stringify(created)) };
+    };
+  },
+}));
 jest.mock('../../lambda/src/lib/channel-creation', () => ({
-  createConversationFromDrift: (...a: unknown[]) => mockCreateConversationFromDrift(...a),
+  sanitizeTitle: (t: string) => t,
+  topicMovedLink: (title: string, arn: string) => ({ content: `${title} ${arn}`, metadata: {} }),
 }));
 // The reply to an open offer is the classifier model's reading (`readDriftOfferAnswer`), stood in for
 // here: `affirmative` reads as `move`, `negative` and `ambiguous` as `keep`, and `unread` as no reading.
@@ -549,8 +568,10 @@ describe('confirm path creates a channel at the type classification', () => {
 
     expect(mockCreateConversationFromDrift).toHaveBeenCalledTimes(1);
     // The spawned channel carries the PARENT conversation's classification, never one read off a type.
+    // Asked of the classification's split through the router's own alias, which creates it at the parent's classification.
+    expect(mockSplitInvoke).toHaveBeenCalledWith(expect.objectContaining({ FunctionName: 'ae-split', Qualifier: 'router-move' }));
     expect(mockCreateConversationFromDrift).toHaveBeenCalledWith(
-      expect.objectContaining({ modelTier: 'premium', typeKey: 'support', additionalMemberArns: ['arn:p2'] }),
+      expect.objectContaining({ parentChannelArn: CHANNEL, typeKey: 'support', additionalMemberArns: ['arn:p2'] }),
     );
     // The drift event id rides the durable offer, so the acceptance is recorded on it.
     expect(mockRecordDriftOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'evt-1', outcome: 'accepted' }));
@@ -644,7 +665,7 @@ describe('confirm path creates a channel at the type classification', () => {
     await flow.runLiveDriftFlow({ ...baseInput, openOffer: offer });
 
     expect(offer).toHaveBeenCalledTimes(1);
-    const router = require('fs').readFileSync(require('path').resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/openOffer: subjectOffer,/);
   });
 

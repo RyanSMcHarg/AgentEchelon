@@ -58,19 +58,19 @@ import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
 import { meetingSettingsOf } from '../../lib/config/conversation-types';
 import { userArnFor } from './lib/person-arn.js';
 import type { MeetingConversationAnswer, MeetingConversationRequest } from './typed-conversation-from-event.js';
-import { loadProfileRegistry } from '../../lib/profile-registry';
+import { defaultProfileRegistry, loadProfileRegistry } from '../../lib/profile-registry';
 import { callerReachesConversation, conversationChannelArn, listReach, refusalAnswer, type ConversationAccess } from './lib/conversation-access.js';
 import { ListChannelMembershipsForAppInstanceUserCommand } from '@aws-sdk/client-chime-sdk-messaging';
 import { meetingCandidates, meetingRoomsOf, meetingRunsFor, type Membership } from './lib/my-meetings.js';
-import { callerPersonId } from './lib/auth.js';
+import { callerHolderToken, callerPersonId } from './lib/auth.js';
 import { readChannelClassificationTag } from './lib/channel-classification.js';
-import { chimeMessagingClient } from './lib/chime/clients.js';
+import { chimeMessagingClient, serviceAdminArn } from './lib/chime/clients.js';
 import { CLOCK_TOLERANCE_MS, recordClientFailures, recordsFromReport } from './lib/meeting-client-events.js';
 import { fileMeetingEvents } from './lib/meeting-event-archive.js';
 import { originsFrom, requestOrigin, responder, DEV_ORIGIN } from './lib/http-response.js';
 import { isArchived, roomMemberMayEnter } from './lib/meeting-admission.js';
 import { ringSecondsLeft, ringSecondsOf } from './lib/meeting-ring.js';
-import { isHostOrModerator, isRecordedHost, mayStartMeeting, meetingHostsFor, recordedHostIds, type MeetingHost, type ModeratorReader } from './lib/meeting-host.js';
+import { isHostOrModerator, isRecordedHost, mayStartMeeting, meetingHostsFor, recordedHostIds, type HostPolicy, type MeetingHost, type ModeratorReader } from './lib/meeting-host.js';
 import {
   readChannelContext,
   readChannelContexts,
@@ -86,10 +86,12 @@ import {
 
 import { joinsMuted, mutingReadsRoomMembership } from './lib/meeting-invites.js';
 import { chargeTranscriptChars, meetingRecordedAttendee, recordMeetingAttendee, recordMeetingFact, type MeetingEndReason } from './lib/channel-context-client.js';
+import type { StoredMeetingSummary } from './lib/meeting-summary-turn.js';
 import { conversationIdOf } from './lib/dashboard-keys.js';
-import { meetingRecordingByDefault, meetingTranscriptionEnabled, readReportedSegments } from './lib/meeting-transcript.js';
+import { meetingRecordingByDefault, meetingTranscriptionEnabled, readReportedSegments, type TranscriptSegment } from './lib/meeting-transcript.js';
+import type { PostTranscriptAnswer, PostTranscriptRequest } from './meeting-transcriber-function.js';
 import {
-  keepSegments, recordingNow, setTranscription, transcribingNow, transcriptCostOf, transcriptShareOf, transcriptWindow, writeTranscript,
+  recordingNow, setTranscription, transcribingNow, transcriptCostOf, transcriptShareOf, transcriptWindow,
 } from './lib/meeting-transcription.js';
 import { stopMediaCapture } from './lib/meeting-media-capture.js';
 import { publishMeetingLifecycle, type LifecycleBus } from './lib/meeting-lifecycle-publish.js';
@@ -161,6 +163,51 @@ async function askCreator(classification: string, request: MeetingConversationRe
     console.error(`${LOG} the creator could not be asked`, { op: request.aeMeeting, err: (err as Error).name });
     return { ok: false, code: 'FAILED' };
   }
+}
+
+/** The classification's transcriber function, by its fixed name (`MeetingsStack`), or '' where none is configured. */
+const transcriberFunctionOf = (classification: string): string => {
+  const pattern = process.env.TRANSCRIBER_NAME_PATTERN || '';
+  return pattern && classification ? pattern.replace('{classification}', classification) : '';
+};
+
+/** Ask the classification's transcriber to post verified lines into a transcript conversation; true once they are posted. */
+async function askTranscriber(classification: string, request: PostTranscriptRequest): Promise<boolean> {
+  const name = transcriberFunctionOf(classification);
+  if (!name) return false;
+  try {
+    const res = await lambda.send(new InvokeCommand({ FunctionName: name, Payload: Buffer.from(JSON.stringify(request)) }));
+    if (res.FunctionError || !res.Payload) {
+      console.warn(`${LOG} the transcriber failed`, { functionError: res.FunctionError ?? 'no payload' });
+      return false;
+    }
+    return (JSON.parse(Buffer.from(res.Payload).toString('utf8')) as PostTranscriptAnswer)?.ok === true;
+  } catch (err) {
+    console.warn(`${LOG} the transcriber could not be asked`, { err: (err as Error).name });
+    return false;
+  }
+}
+
+/**
+ * A MEETING'S VERIFIED LINES, POSTED INTO ITS TRANSCRIPT CONVERSATION (DESIGN-ASSISTANT-MEETINGS C.9.1): the conversation the
+ * meeting conversation's row names, or the one the classification's creator opens for it (`aeMeeting: 'transcript'`). A post
+ * that fails asks the creator once more, which opens or finds the conversation and keeps its members the meeting's, then
+ * posts again; the request token of each turn makes the second post the first one where it had landed. Nothing is written
+ * anywhere else.
+ */
+async function postTranscriptLines(
+  classification: string, meetingArn: string, named: string | undefined, meetingId: string, segments: TranscriptSegment[],
+): Promise<boolean> {
+  const open = async (): Promise<string | null> => {
+    const opened = await askCreator(classification, { aeMeeting: 'transcript', meetingChannelArn: meetingArn });
+    if (!opened.ok) console.warn(`${LOG} the transcript conversation could not be opened`, { code: opened.code });
+    return opened.ok ? opened.channelArn : null;
+  };
+  let transcriptArn = named || await open();
+  if (!transcriptArn) return false;
+  if (await askTranscriber(classification, { channelArn: transcriptArn, meetingId, segments })) return true;
+  transcriptArn = await open();
+  return !!transcriptArn && askTranscriber(classification, { channelArn: transcriptArn, meetingId, segments });
 }
 
 /**
@@ -510,6 +557,8 @@ async function recordCreated(record: ActiveMeeting, channelArn: string, startedV
 /** Who starts a meeting, by which path, how long its ring sounds, and the meeting already found running, if any. */
 interface StartBy {
   by: string; via: 'person' | 'workflow'; ringSeconds: number;
+  /** Who never hosts here (`hostPolicyFor`): at a shared classification, a starter from outside the deployment. */
+  policy?: HostPolicy;
   /** Whether the person is a member of the meeting's room now: asked only of a start from a meeting's own conversation. */
   inRoom?: () => Promise<boolean>;
 }
@@ -522,7 +571,23 @@ interface Hosting { hosts?: MeetingHost[]; hostVia?: 'role' | 'starter' | 'moder
  * A workflow's start with no host role held is hosted by the parent conversation's moderators the creator read (`roomModeratorIds`).
  */
 function hostingFor(roomRow: ChannelContext | null | undefined, start: StartBy, roomModeratorIds: readonly string[] = []): Hosting {
-  return { ...meetingHostsFor(roomRow, start, roomModeratorIds), mayCreate: start.via === 'workflow' || mayStartMeeting(roomRow, start.by) };
+  const policy = start.policy ?? {};
+  return { ...meetingHostsFor(roomRow, start, roomModeratorIds, policy), mayCreate: start.via === 'workflow' || mayStartMeeting(roomRow, start.by, policy) };
+}
+
+/**
+ * WHO NEVER HOSTS A MEETING HERE (`HostPolicy`, `meeting-host.ts`). At a shared classification, whose conversations hold people
+ * from outside the deployment, a person starts and hosts a meeting only when the session they called with is one of its own
+ * people's (their vended classification is a member one), and a moderator a workflow's start would make a host is not trusted
+ * as one: a moderator there may be the customer whose own conversation it is. At any other classification nobody is excluded.
+ */
+function hostPolicyFor(classification: string, callerId: string, callerToken: () => string | undefined): HostPolicy {
+  let shared = false;
+  try { shared = defaultProfileRegistry.audienceOf(classification) === 'shared'; } catch { shared = true; }
+  if (!shared) return {};
+  let callerOwn = false;
+  try { const token = callerToken(); callerOwn = !!token && defaultProfileRegistry.audienceOf(token) === 'members'; } catch { callerOwn = false; }
+  return { outside: (personId) => personId !== callerId || !callerOwn };
 }
 
 /**
@@ -753,8 +818,8 @@ async function reportEvents(
 const MY_MEETINGS_MAX_PAGES = 20;
 
 /**
- * THE MEETINGS THE CALLER CAN JOIN NOW (`POST /meetings/mine`, `lib/my-meetings.ts`): their conversations, listed bearing
- * the caller so only their own memberships answer; those conversations' rows and their meetings' rows, read in batches;
+ * THE MEETINGS THE CALLER CAN JOIN NOW (`POST /meetings/mine`, `lib/my-meetings.ts`): their conversations, the memberships of the
+ * caller the edge verified, listed bearing the service admin, never the caller (tenet D1); those conversations' rows and their meetings' rows, read in batches;
  * each meeting kept only where the caller reaches the conversation that admits them (a member now, cleared for it now)
  * and the service says it still runs. It creates nothing. A read that cannot be completed answers 503, never a shorter list.
  *
@@ -771,7 +836,7 @@ async function myMeetings(event: APIGatewayProxyEvent, personId: string): Promis
     do {
       pages += 1;
       const res = await (messaging as unknown as { send(c: unknown): Promise<{ ChannelMemberships?: Array<{ ChannelSummary?: { ChannelArn?: string; Name?: string } }>; NextToken?: string }> })
-        .send(new ListChannelMembershipsForAppInstanceUserCommand({ AppInstanceUserArn: personArn, ChimeBearer: personArn, MaxResults: 50, NextToken: nextToken }));
+        .send(new ListChannelMembershipsForAppInstanceUserCommand({ AppInstanceUserArn: personArn, ChimeBearer: serviceAdminArn(), MaxResults: 50, NextToken: nextToken }));
       for (const m of res.ChannelMemberships ?? []) {
         if (m.ChannelSummary?.ChannelArn) memberships.push({ channelArn: m.ChannelSummary.ChannelArn, ...(m.ChannelSummary.Name ? { name: m.ChannelSummary.Name } : {}) });
       }
@@ -789,7 +854,8 @@ async function myMeetings(event: APIGatewayProxyEvent, personId: string): Promis
     const missing = candidates.flatMap((c) => [c.meetingArn, c.roomArn]).filter((arn) => !rows.has(arn));
     if (missing.length) for (const [arn, row] of await readChannelContexts(missing, fields)) rows.set(arn, row);
     // THE MEETING CONVERSATION ITSELF ADMITS THE CALLER, checked as every route checks it: a member now, cleared now.
-    const reach = await listReach(event, { client: messaging as never }).reaches(candidates.map((c) => c.meetingArn));
+    const reader = listReach(event, { client: messaging as never });
+    const reach = await reader.reaches(candidates.map((c) => c.meetingArn));
     const reached = candidates.filter((c) => {
       const r = reach.get(c.meetingArn);
       // A REACH THAT COULD NOT BE READ IS NOT A REFUSAL: the answer is 503, never a list short of a meeting that runs.
@@ -811,7 +877,13 @@ async function myMeetings(event: APIGatewayProxyEvent, personId: string): Promis
       });
     });
     out.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
-    const rooms = meetingRoomsOf(memberships, rows).map((r) => ({ conversationId: idOf(r.meetingArn), roomConversationId: idOf(r.roomArn) }));
+    // A ROOM IS FILED ONLY WHERE THE CALLER REACHES BOTH CONVERSATIONS NOW, a member and cleared, as every route checks it: membership
+    // alone lists nothing of a conversation the caller is no longer cleared for. A reach that cannot be read files nothing.
+    const pairs = meetingRoomsOf(memberships, rows);
+    const pairReach = await reader.reaches(pairs.flatMap((r) => [r.meetingArn, r.roomArn]));
+    const rooms = pairs
+      .filter((r) => pairReach.get(r.meetingArn)?.ok && pairReach.get(r.roomArn)?.ok)
+      .map((r) => ({ conversationId: idOf(r.meetingArn), roomConversationId: idOf(r.roomArn) }));
     return { status: 200, body: { meetings: out, rooms, ...(nextToken ? { partial: true } : {}) } };
   } catch (err) {
     console.warn(`${LOG} the caller's meetings could not be read`, { err: (err as Error).name });
@@ -1026,8 +1098,10 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
         const charged = await chargeTranscriptChars(meetingArn, meetingId, personId, transcriptCostOf(read.segments), transcriptShareOf(createdAt, window.untilMs));
         if (charged === 'failed') return answer(refusal(503, 'UNAVAILABLE', 'The transcript could not be kept just now; try again'));
         if (charged === 'over') return answer(refusal(429, 'TRANSCRIPT_SHARE_SPENT', 'Your share of this meeting\'s transcript is full'));
-        const kept = await keepSegments({ classification: running?.classification ?? classification, conversationId: idOf(meetingArn), meetingId }, read.segments);
-        return answer({ status: 202, body: { kept, skipped: read.skipped } });
+        // POSTED INTO THE MEETING'S TRANSCRIPT CONVERSATION by the classification's transcriber, attributed to the caller.
+        const posted = await postTranscriptLines(running?.classification ?? classification, meetingArn, rowNow?.transcriptConversation, meetingId, read.segments);
+        if (!posted) return answer(refusal(503, 'UNAVAILABLE', 'The transcript could not be kept just now; try again'));
+        return answer({ status: 202, body: { kept: read.segments.length, skipped: read.skipped } });
       }
       case 'status': {
         // WHETHER THE CONVERSATION'S MEETING RUNS, read once on load and on reconnect, so a person who arrives late sees it,
@@ -1039,7 +1113,7 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
           // conversation, that its meeting has ended.
           const roomRow = home.isMeeting ? (home.row?.meetingOf ? await readChannelContext(home.roomArn, { consistent: true }) : home.row) : home.row;
           return answer({ status: 200, body: {
-            running: false, ...room, mayStart: mayStartMeeting(roomRow, personId) && await inRoom(),
+            running: false, ...room, mayStart: mayStartMeeting(roomRow, personId, hostPolicyFor(classification, personId, () => callerHolderToken(event))) && await inRoom(),
             ...(home.isMeeting && home.row?.lastMeeting ? { ended: true } : {}),
           } });
         }
@@ -1090,6 +1164,7 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
         // conversation, opened for the person starting it, or the one running or starting, which they enter.
         const started = await startInHome(home, classification, {
           by: personId, via: 'person', ringSeconds: ringSecondsOf(undefined), forUserArn: userArnFor(appInstanceArn(), personId), inRoom,
+          policy: hostPolicyFor(classification, personId, () => callerHolderToken(event)),
         }, (held) => (held.opened ? Promise.resolve(null) : enterMeeting(held.meetingArn)));
         if ('answer' in started) return answer(started.answer);
         if ('refused' in started) return answer(refusal(REFUSAL_STATUS[started.refused], started.refused, 'The meeting could not be started'));
@@ -1161,36 +1236,6 @@ async function endFromRun(event: RunEndRequest): Promise<RunEndResult> {
   });
 }
 
-/** What the router asks once a meeting has ended: write its transcript, where it was transcribed. */
-export interface RunTranscriptRequest {
-  op: 'transcript';
-  channelArn: string;
-  meetingId: string;
-}
-
-/** The transcript's key, or none where the meeting was never transcribed or nobody was heard. */
-export type RunTranscriptResult =
-  | { ok: true; key?: string }
-  | { ok: false; code: 'INVALID_CONVERSATION' | 'CLASSIFICATION_UNREADABLE' | 'OTHER_CLASSIFICATION' | 'NOT_THIS_MEETING' | 'STILL_RUNNING' | 'NOT_CONFIGURED' | 'UNAVAILABLE' | 'INTERNAL' };
-
-/**
- * A MEETING THAT HAS ENDED IS WRITTEN UP (`writeTranscript`): only the conversation's last meeting, only once the
- * conversation no longer holds it running, and only where it was transcribed at some point. The classification is the one
- * the meeting was recorded under, read from the conversation's immutable tag, so the key carries the conversation's own.
- */
-async function transcriptFromRun(event: RunTranscriptRequest): Promise<RunTranscriptResult> {
-  return inRunConversation(event, () => typeof event.meetingId === 'string' && !!event.meetingId, 'the transcript could not be written', async ({ app, own, channelArn }) => {
-    const row = await readChannelContext(channelArn, { consistent: true });
-    if (row?.lastMeeting?.meetingId !== event.meetingId) return { ok: false, code: 'NOT_THIS_MEETING' };
-    if (row.activeMeeting?.meetingId === event.meetingId) return { ok: false, code: 'STILL_RUNNING' };
-    // A TRANSCRIPT IS KEPT ONLY FOR A MEETING THAT WAS RECORDED at some point; captions alone keep nothing.
-    if (row.lastMeeting.transcription?.everRecorded !== true) return { ok: true };
-    // The key carries the conversation's own classification, which the gate found to be this run entry's.
-    const key = await writeTranscript(app, { classification: own, conversationId: idOf(channelArn), meetingId: event.meetingId });
-    return key ? { ok: true, key } : { ok: true };
-  });
-}
-
 /**
  * THE CLASSIFICATION THIS RUN ENTRY SERVES (`MEETING_RUN_CLASSIFICATION`), set by its stack. Each classification has its own
  * run entry, which only that classification's router may invoke, and an entry acts only in a conversation of its own
@@ -1243,14 +1288,46 @@ async function inRunConversation<R>(
   }
 }
 
-/** The run entry: a workflow run's start, the console's end, or an ended meeting's transcript. */
-export function runHandler(event: RunTranscriptRequest): Promise<RunTranscriptResult>;
+/**
+ * THE ROUTER'S RECORD OF A MEETING THE SERVICE ENDED (`op: 'release'`): the conversation's record of it released, only while it
+ * still names it, with the service's end time; where a reader already released it, that time is replaced by the service's own.
+ * The conversation's record is written here, by the meetings function, never by the router (`ROUTER_NEVER_WRITES`).
+ */
+export interface RunReleaseRequest { op: 'release'; channelArn: string; meetingId: string; endedAt: string }
+export type RunReleaseResult = { ok: true; released: 'released' | 'superseded' } | { ok: false; code: RunGateCode | 'RELEASE_FAILED' };
+
+/** A MEETING'S SUMMARY, stored on the meeting conversation's last meeting while that meeting is still its last (`op: 'record-summary'`). */
+export interface RunSummaryRequest { op: 'record-summary'; channelArn: string; meetingId: string; summary: StoredMeetingSummary }
+export type RunSummaryResult = { ok: true } | { ok: false; code: RunGateCode | 'NOT_LAST' };
+
+async function releaseFromRun(event: RunReleaseRequest): Promise<RunReleaseResult> {
+  const valid = () => typeof event.meetingId === 'string' && !!event.meetingId && typeof event.endedAt === 'string' && !Number.isNaN(Date.parse(event.endedAt));
+  return inRunConversation(event, valid, "a meeting's release failed", async ({ channelArn }) => {
+    const released = await releaseActiveMeeting(channelArn, event.meetingId, event.endedAt);
+    if (released === 'failed') return { ok: false as const, code: 'RELEASE_FAILED' as const };
+    if (released === 'superseded') await recordMeetingFact(channelArn, event.meetingId, { endedAt: event.endedAt });
+    return { ok: true as const, released };
+  });
+}
+
+async function summaryFromRun(event: RunSummaryRequest): Promise<RunSummaryResult> {
+  const valid = () => typeof event.meetingId === 'string' && !!event.meetingId && !!event.summary && typeof event.summary === 'object' && typeof event.summary.summary === 'string';
+  return inRunConversation(event, valid, "a meeting's summary could not be stored", async ({ channelArn }) => (
+    (await recordMeetingFact(channelArn, event.meetingId, { summary: event.summary })) ? { ok: true as const } : { ok: false as const, code: 'NOT_LAST' as const }
+  ));
+}
+
+/** The run entry: a workflow run's start, the console's end, and the router's record of a meeting that ended and of its summary. */
 export function runHandler(event: RunEndRequest): Promise<RunEndResult>;
+export function runHandler(event: RunReleaseRequest): Promise<RunReleaseResult>;
+export function runHandler(event: RunSummaryRequest): Promise<RunSummaryResult>;
 export function runHandler(event: RunStartRequest): Promise<RunStartResult>;
-export async function runHandler(event: RunStartRequest | RunEndRequest | RunTranscriptRequest): Promise<RunStartResult | RunEndResult | RunTranscriptResult> {
+export async function runHandler(event: RunStartRequest | RunEndRequest | RunReleaseRequest | RunSummaryRequest): Promise<RunStartResult | RunEndResult | RunReleaseResult | RunSummaryResult> {
   await loadProfileRegistry();
-  if ((event as RunTranscriptRequest | undefined)?.op === 'transcript') return transcriptFromRun(event as RunTranscriptRequest);
-  if ((event as RunEndRequest | undefined)?.op === 'end') return endFromRun(event as RunEndRequest);
+  const op = (event as { op?: unknown } | undefined)?.op;
+  if (op === 'end') return endFromRun(event as RunEndRequest);
+  if (op === 'release') return releaseFromRun(event as RunReleaseRequest);
+  if (op === 'record-summary') return summaryFromRun(event as RunSummaryRequest);
   return startFromRun(event as RunStartRequest);
 }
 
@@ -1265,6 +1342,8 @@ async function startFromRun(event: RunStartRequest): Promise<RunStartResult> {
     // The meeting's own conversation, opened for nobody: the run's room hears the ring and is told, and its members join from it.
     const started = await startInHome(await meetingHomeOf(channelArn), own, {
       by: event.startedBy, via: 'workflow', ringSeconds: ringSecondsOf(event.ringSeconds),
+      // NO CALLER: at a shared classification its room's host role holders host it, and no moderator is trusted as a host.
+      policy: hostPolicyFor(own, '', () => undefined),
     });
     if ('refused' in started) return { ok: false, code: started.refused };
     await started.recorded;

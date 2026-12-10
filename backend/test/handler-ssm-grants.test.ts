@@ -30,6 +30,12 @@ const NOT_READ_BY_HANDLER: Record<string, string> = {
     + 'the admin manage-profiles API, never by the handler at runtime.',
   'router-arn': 'Published FOR the admin console to deep-link this classification\'s router. The handler '
     + 'is that router; it has no reason to look up its own ARN.',
+  'router-workflows-arn': 'Published FOR the callers in other stacks that hand the router of this classification its workflow '
+    + 'work (the processor, the meeting scheduler, the event relay, a connector ingress, the schedule re-target in the deploy). '
+    + 'The handler is in the same stack and receives the name of the workflows function in its environment '
+    + '(`ROUTER_WORKFLOWS_FUNCTION`, DESIGN-ROUTER-DECOMPOSITION section 5).',
+  'router-notices-arn': 'Published FOR the callers in other stacks that say a notice through the router of this classification'
+    + ' (DESIGN-ROUTER-DECOMPOSITION section 4.2). The handler says no notice through another function.',
   'assistant-system-prompt': 'Read by the ASYNC PROCESSOR when building the system prompt, not by the '
     + 'handler, which never composes a prompt.',
   'task-service-arn': 'Published FOR the admin plane, which is a different stack and cannot hold a '

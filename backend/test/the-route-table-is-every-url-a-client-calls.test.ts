@@ -19,7 +19,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { synthesizeApp, SYNTH_CAPABILITIES, SYNTH_GUEST_ISSUERS, SYNTH_GUEST_PROFILES, SYNTH_LINK_ISSUERS } from '../lib/docs/api-contract';
+import { extractVariant, synthesizeApp, SYNTH_CALL_CARRIER, SYNTH_CAPABILITIES, SYNTH_CONNECTORS, SYNTH_GUEST_ISSUERS, SYNTH_GUEST_PROFILES, SYNTH_LINK_ISSUERS, SYNTH_WEBHOOK_CONNECTORS } from '../lib/docs/api-contract';
 import { adminApiPath } from '../lib/constructs/admin-role-grants';
 import { ADMIN_API_MOUNTS, ADMIN_CAPABILITIES, vendRoutePath, type AdminApiResource } from '../lib/config/admin-capabilities';
 
@@ -49,10 +49,16 @@ const SERVED_FOR_OTHERS: Record<string, string> = {
     'the analytics handler\'s scored flows (view-analytics); no console view reads it',
   'admin GET /query/analytics/model-effectiveness':
     'the analytics handler\'s model effectiveness read (view-analytics); no console view reads it',
-  'person POST /connectors/{connectorId}/grant':
-    'a person linking a vendor account to a connector (K3): the linking screen is NOT BUILT, so a host client calls it',
-  'person DELETE /connectors/{connectorId}/grant':
-    'a person revoking their own connector grant (K3): the linking screen is NOT BUILT, so a host client calls it',
+  'person POST /surface/{classification}/people/{personId}/conversations/{conversationId}/press':
+    'a card pressed on a client surface (Slack), moved as the person: called by the connector\'s press function (backend/lambda/src/lib/client-surface/surface-press.ts) on the person\'s pinned session, never by a client of this app',
+  'pages GET /connectors/{connectorId}/link/offer':
+    'a vendor link offer started from a Slack app home: opened in the presser\'s browser from the private message the person vend sends (backend/lambda/src/lib/connectors/person-vend.ts), never by a client of this app',
+  'pages GET /connectors/{connectorId}/link/signed-in':
+    'Sign in with Slack\'s redirect target for a link started from a Slack app home, which proves the presser signed in, in the browser that opened the offer: opened by Slack\'s sign-in, never by a client of this app',
+  'pages GET /connectors/{connectorId}/link/return':
+    'the vendor\'s redirect target for a link started from a Slack app home: opened by the vendor\'s sign-in (`link.surfaceRedirectUri`), never by a client of this app',
+  'person POST /surface/{classification}/people/{personId}/vendor-links/{linkId}':
+    'a pending vendor link confirmed or discarded from Slack: called by the person vend on a session of its vendor-link role (backend/lambda/src/connector-person-vend.ts), never by a client of this app',
 };
 
 function listFiles(dir: string, out: string[] = []): string[] {
@@ -116,7 +122,7 @@ function names(client: string, route: string): boolean {
 }
 
 describe('the route table is every URL a client calls', () => {
-  let routes: { api: 'person' | 'admin'; key: string; path: string }[];
+  let routes: { api: 'person' | 'admin' | 'pages'; key: string; path: string; auth: string }[];
   const { calls, unreadable } = clientCalls();
 
   beforeAll(() => {
@@ -124,22 +130,39 @@ describe('the route table is every URL a client calls', () => {
       id: 'client-routes',
       // With the guest issuer, so its two entry points (which the widget calls) are in the table, and the
       // invitation-link issuer, so a link invitation's redemption (which the landing page calls) is too. The guest
-      // issuer is declared beside the outside classifications it needs.
-      context: { analyticsMode: 'aurora', sleepMode: true, capabilities: [...SYNTH_CAPABILITIES], issuers: [...SYNTH_GUEST_ISSUERS, ...SYNTH_LINK_ISSUERS.slice(1)], profiles: [...SYNTH_GUEST_PROFILES] },
+      // issuer is declared beside the outside classifications it needs. With a twilio connector carrying a classification's calls,
+      // so a host's control of a phone participant (`call-legs`, `call-leg-mute`), which the chat app's call view calls, is too.
+      // With a slack connector, so the link-token steps the chat app's Slack link page calls are served too.
+      context: {
+        analyticsMode: 'aurora', sleepMode: true, capabilities: [...SYNTH_CAPABILITIES], issuers: [...SYNTH_GUEST_ISSUERS, ...SYNTH_LINK_ISSUERS.slice(1)], profiles: [...SYNTH_GUEST_PROFILES],
+        connectors: [...SYNTH_CONNECTORS, SYNTH_CALL_CARRIER, SYNTH_WEBHOOK_CONNECTORS[0]],
+      },
     });
     const read = (stack: string, api: 'person' | 'admin') => Object.values(
       ((app.templates[stack] as { Resources?: Record<string, { Type: string; Properties?: Record<string, unknown> }> }).Resources) ?? {},
     ).filter((r) => r.Type === 'AWS::ApiGatewayV2::Route').map((r) => {
       const key = String(r.Properties!.RouteKey);
-      return { api, key, path: key.split(' ')[1] };
+      return { api, key, path: key.split(' ')[1], auth: String(r.Properties!.AuthorizationType ?? 'NONE') };
     });
-    routes = [...read('AgentEchelonPersonApi', 'person'), ...read('AgentEchelonAdminApi', 'admin')];
+    // THE PERSON PAGES are a REST API's methods, read by the same extraction the API reference uses.
+    const pages = extractVariant({ AgentEchelonPersonApi: app.templates.AgentEchelonPersonApi as never }).routes
+      .filter((r) => r.apiName.endsWith('-person-pages'))
+      .map((r) => ({ api: 'pages' as const, key: `${r.method} ${r.path}`, path: r.path, auth: r.authorizationType }));
+    routes = [...read('AgentEchelonPersonApi', 'person'), ...read('AgentEchelonAdminApi', 'admin'), ...pages];
   }, SYNTH_TIMEOUT_MS);
 
   it('reads the client calls (a scan over nothing passes vacuously)', () => {
     expect(calls.filter((c) => c.api === 'person').length).toBeGreaterThan(10);
     expect(calls.filter((c) => c.api === 'admin').length).toBeGreaterThan(20);
     expect(new Set(calls.map((c) => c.file.split('/')[0])).size).toBe(2);
+  });
+
+  it('serves a host\'s control of a phone participant on PersonApi, authorized as every other conversation action is', () => {
+    const archive = routes.find((r) => r.api === 'person' && r.key === 'POST /conversations/archive');
+    expect(archive?.auth).toMatch(/^(CUSTOM|AWS_IAM|JWT)$/);
+    for (const key of ['POST /conversations/call-legs', 'POST /conversations/call-leg-mute']) {
+      expect({ key, auth: routes.find((r) => r.api === 'person' && r.key === key)?.auth }).toEqual({ key, auth: archive!.auth });
+    }
   });
 
   it('writes every client path as a literal, so each one can be checked', () => {

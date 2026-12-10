@@ -26,6 +26,8 @@ import { buildAnalyticsMetadata, processRunOf } from '../../lambda/src/lib/analy
 import { contentHash12 } from '../../lambda/src/lib/canonical-json';
 import { advisorBriefProcess, advisorBriefProcessManifest, advisorBriefWorkflowIsCurrent, advisorIntentWorkflows, ACCOUNT_BRIEF_PROCESS } from '../../../demo/portable-assistants/advisor-processes';
 import { opsIncidentProcessManifest } from '../../../demo/portable-assistants/ops-assistant-manifest';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const eventWorkflows = {
   'ops-room': { on: 'conversation-opened', types: ['ops'], initial: 'done', states: { done: { disposition: 'success' } } },
@@ -87,27 +89,29 @@ describe('a run of a linked request-started workflow starts the process (P2)', (
 
 describe('the router starts or joins the process for an intent\'s run, and the id rides the run (P2, P8)', () => {
   const src = (p: string) => readFileSync(resolve(__dirname, '../../lambda/src', p), 'utf8');
-  const router = src('router-agent-handler.ts');
+  const router = routerSource();
   const between = (from: string, to: string) => router.slice(router.indexOf(from), router.indexOf(to, router.indexOf(from)));
 
   it('only where the version links the intent\'s workflow, joining the asking run\'s process, else the conversation\'s, else starting its own', () => {
     const fn = between('async function intentRunProcessFor(', '/** A run\'s process as its run-end fact records it');
-    expect(fn).toMatch(/who\.version\?\.eventWorkflows\?\.\[intent\] \|\| !processOfWorkflow\(who\.version\?\.processes, intent\)/);
-    expect(fn).toMatch(/const asking = runProcessOf\(askedBy\?\.process\) \?\? await conversationProcessOf\(ctx\.channelArn\);/);
+    expect(fn).toMatch(/who\.version\?\.eventWorkflows\?\.\[intent\] \|\| !anyProcessServes\(who\.version\?\.processes, intent\)/);
+    expect(fn).toMatch(/const recorded = runProcessOf\(askedBy\?\.process\) \?\? await conversationProcessOf\(ctx\.channelArn\);/);
+    // A WORKFLOW ITS VERSION ONLY JOINS takes a recorded process that serves it, and never one that does not.
+    expect(fn).toMatch(/const asking = recorded && \(linked \|\| versionProcessServes\(who\.version\?\.processes, recorded\.name, intent\)\) \? recorded : undefined;/);
     expect(fn).toMatch(/runProcessFor\(asking \? \{ \.\.\.ctx, process: asking \} : ctx, who, intent, runKey\)/);
     // THE CONVERSATION'S PROCESS is read from the platform's own record in that conversation, checked for shape.
     expect(fn).toMatch(/readRunWait\(\{ waitId: CONVERSATION_PROCESS_WAIT_ID, channelArn \}\)/);
     expect(fn).toMatch(/return runProcessOf\(held\?\.process\);/);
   });
 
-  it('a conversation a process opened records that process once, before its opening run starts, only where a workflow opened it', () => {
+  it('a conversation a process opened records that process once, before its opening run starts, only where a workflow or an event\'s opener opened it', () => {
     const opened = between('export async function handleConversationOpened(', 'async function noticeSelection(');
-    expect(opened).toMatch(/const inherited = openedBy === 'workflow' \? runProcessOf\(req\.process\) : undefined;/);
+    expect(opened).toMatch(/const inherited = openedBy === 'workflow' \|\| openedBy === 'event' \? runProcessOf\(req\.process\) : undefined;/);
     expect(opened).toContain('if (inherited) await recordConversationProcess(channelArn, inherited);');
     expect(opened.indexOf('recordConversationProcess(')).toBeLessThan(opened.indexOf('runWorkflowFor('));
     // WRITTEN ONCE, through the task service's write-once record, and without the team: each run names its own.
     const rec = between('async function recordConversationProcess(', '/** A run\'s process as its run-end fact records it');
-    expect(rec).toMatch(/const \{ ownerTeam: _team, \.\.\.named \} = proc;/);
+    expect(rec).toMatch(/const \{ ownerTeam: _team, received: _received, reopen: _reopen, \.\.\.named \} = proc;/);
     expect(rec).toMatch(/holdRunWait\(\{ waitId: CONVERSATION_PROCESS_WAIT_ID, channelArn, continuation: \{ process: named \} \}\)/);
   });
 
@@ -128,8 +132,8 @@ describe('the router starts or joins the process for an intent\'s run, and the i
   });
 
   it('a task\'s turns carry the run\'s process on their out-of-band record only', () => {
-    const core = src('lib/async-processor-core.ts');
-    expect(core).toMatch(/task\.workflowRun\?\.process && messageAnalyticsEnabled\(\) \? \{ processRun: processRunOf\(/);
+    const core = processorSource();
+    expect(core).toMatch(/const run = taskContext\?\.task\.workflowRun;[\s\S]{0,700}run\?\.process && messageAnalyticsEnabled\(\) \? \{ processRun: processRunOf\(run\.process\) \}/);
     const meta = buildAnalyticsMetadata({ processRun: processRunOf({ id: 'a1b2c3d4e5f6', name: 'briefs', edition: '0123456789ab', ownerTeam: 'advisory' }) } as never);
     expect((meta as { processRun?: unknown }).processRun).toEqual({ processId: 'a1b2c3d4e5f6', process: 'briefs', processEdition: '0123456789ab', ownerTeam: 'advisory' });
     // NEVER ON THE MESSAGE'S METADATA: the frontend set does not name it.

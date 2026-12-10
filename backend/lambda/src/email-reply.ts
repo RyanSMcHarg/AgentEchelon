@@ -1,5 +1,5 @@
 /**
- * A REPLY BY EMAIL, POSTED AS THE PERSON WHO SENT IT (M-8, B10).
+ * A REPLY BY EMAIL, POSTED INTO ITS CONVERSATION ATTRIBUTED TO THE PERSON WHO SENT IT (M-8, B10).
  *
  * SES receives mail for the reply subdomain through a receipt rule in the account's active rule set
  * (`notification-stack.ts`): the rule stores the message in the inbound bucket, then invokes this
@@ -7,20 +7,23 @@
  * a valid `reply` token in the recipient address, DMARC passing with alignment to the From domain, and a
  * From that is the address the person's issuer holds for them now. Anything else posts nothing.
  *
- * ── AS THE PERSON, ON THE PERSON'S OWN PATH ──────────────────────────────────────────────────────
+ * ── ATTRIBUTED TO THE PERSON, POSTED BY THE RELAY (tenet D1) ─────────────────────────────────────────
  *
- * An accepted reply is sent with `ChimeBearer` = the person's AppInstanceUser, on a session on the
- * `restricted` classification role, assumed with
- * the `person` and `classification` session tags its trust policy requires, so the role pins the bearer
- * to that person (`…/user/${aws:PrincipalTag/person}`), and a session policy narrowed to the one
- * conversation the token names and to `SendChannelMessage`. It is never posted as a service identity or
- * as an assistant. Three layers decide where it can land:
- *  - this function: the person's current clearance reaches the conversation's classification, read from its
- *    immutable tag (`lib/email-clearance.ts`), or nothing is posted and the refusal is counted by reason;
- *  - IAM: the pinned bearer, and a session policy of the one channel while it carries the classification
- *    that check read;
- *  - the Amazon Chime SDK: the person must still be a member of the conversation, or the send is refused.
- * The message then passes through the channel flow like any message the person types.
+ * An accepted reply is posted by the conversation's classification's relay (the transcriber, `lib/relayed-message.ts`), with
+ * `relayed: { speaker: <personId>, via: 'email' }` in its metadata, the way a text or a call's line is. This function holds no
+ * credential that can bear a person, and its own role sends nothing: each reply is posted on a session of the reply poster of the
+ * conversation's classification alone (`RELAY_POSTER_ROLES`, one role per classification, `notification-stack.ts`), whose session
+ * policy names the one conversation the verified token names. The person is the one the verified reply token names, never anyone
+ * the From header names. Five layers decide where it lands:
+ *  - this function: the person's current clearance reaches the conversation's classification, read from its immutable tag
+ *    (`lib/email-clearance.ts`), or nothing is posted and the refusal is counted by reason;
+ *  - this function: the person is a member of the conversation now, read bearing the relay (`relayMembership`), or nothing is
+ *    posted (`Refused_not-a-member`); a conversation whose type carries no relay posts nothing (`Refused_relay-absent`);
+ *  - IAM, the role: the session's role sends only into a conversation tagged with its own classification, bearing that
+ *    classification's relay alone, so a reply can never cross into another classification whatever this code decides;
+ *  - IAM, the session: the session policy names the token's one conversation, so the post can land nowhere else;
+ *  - the Amazon Chime SDK: the relay must be a member of the conversation, which only a type declaring `relays` makes it.
+ * The chat app shows the message under the person's name with a "via email" mark, only from the relay with the marker.
  *
  * ── THE CONTRACT ─────────────────────────────────────────────────────────────────────────────────
  *
@@ -29,10 +32,10 @@
  * per outcome) and logged by reason, with no address in the log. The stored message is deleted once read.
  */
 import { createHash } from 'crypto';
+import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts';
 import { S3Client, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
-import { STSClient, AssumeRoleCommand } from '@aws-sdk/client-sts';
 import { chimeMessagingClient } from './lib/chime/clients.js';
-import { sendChannelMessage } from './lib/chime/send.js';
+import { postRelayed, relayArnFor, relayMembership, type RelayMembership } from './lib/relayed-message.js';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { presentBoundedToken } from './lib/tokens.js';
@@ -40,8 +43,9 @@ import { decideReply, replyTextOf, type ReceivedMail, type ReplyDecision } from 
 import { defaultDirectory, type Directory } from './lib/membership-source.js';
 import { personClearedForConversation } from './lib/email-clearance.js';
 import type { TagReader } from './lib/channel-classification.js';
-import { personIdFromArn, userArnFor, appInstanceArnOf } from './lib/person-arn.js';
+import { appInstanceArnOf, personIdFromArn } from './lib/person-arn.js';
 import { emitEmfMetric } from './lib/emf-metrics.js';
+import { oneActSessionPolicy } from './lib/session-policy.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 
 type Sender = { send(command: unknown): Promise<any> };
@@ -70,14 +74,15 @@ export interface EmailReplyDeps {
   tokensTable: string;
   inboundBucket: string;
   inboundPrefix: string;
-  restrictedRoleArn: string;
   doc: Sender;
   s3: Sender;
   directory: Directory;
   /** Reads the conversation's tags as this function's own role, for its classification. */
   tags: TagReader;
-  /** Post the reply as the person, into a conversation of `classification`. Returns the message id. */
-  postAsPerson(args: { personArn: string; channelArn: string; classification: string; text: string; idempotencyKey: string }): Promise<string | undefined>;
+  /** Whether the person is a member of the conversation now, read bearing the classification's relay. */
+  membership(args: { personArn: string; channelArn: string; classification: string }): Promise<RelayMembership>;
+  /** Post the reply by the classification's relay, attributed to the person. Returns the message id. */
+  postRelayed(args: { personArn: string; channelArn: string; classification: string; text: string; idempotencyKey: string }): Promise<string | undefined>;
   now(): number;
 }
 
@@ -148,15 +153,21 @@ export async function handleReceived(mail: ReceivedMail, deps: EmailReplyDeps): 
     countReplyOutcome(`Refused_${decision.reason}`);
   } else {
     try {
-      // One post per received message, whatever SES retries: the key is the message's own id.
-      const idempotencyKey = createHash('sha256').update(mail.messageId).digest('hex').slice(0, 64);
-      await deps.postAsPerson({
-        personArn: decision.personArn, channelArn: decision.channelArn, classification: decision.classification, text: decision.text, idempotencyKey,
-      });
-      console.log('[email-reply] posted as the person', { channelArn: decision.channelArn, personId: personIdFromArn(decision.personArn) });
-      countReplyOutcome('Posted');
+      // The person the token names must be a member now: membership is read bearing the relay, never assumed from the token.
+      const membership = await deps.membership({ personArn: decision.personArn, channelArn: decision.channelArn, classification: decision.classification });
+      if (membership !== 'member') {
+        console.log('[email-reply] refused; nothing was posted', { reason: membership });
+        countReplyOutcome(`Refused_${membership}`);
+      } else {
+        // One post per received message, whatever SES retries: the key is the message's own id.
+        const idempotencyKey = createHash('sha256').update(mail.messageId).digest('hex').slice(0, 64);
+        await deps.postRelayed({
+          personArn: decision.personArn, channelArn: decision.channelArn, classification: decision.classification, text: decision.text, idempotencyKey,
+        });
+        console.log('[email-reply] posted by the relay, attributed to the person', { channelArn: decision.channelArn, personId: personIdFromArn(decision.personArn) });
+        countReplyOutcome('Posted');
+      }
     } catch (err) {
-      // A person no longer in the conversation is refused by the Amazon Chime SDK here.
       console.warn('[email-reply] the reply was accepted and could not be posted', { err: (err as Error)?.name || String(err) });
       countReplyOutcome('PostFailed');
     }
@@ -171,51 +182,49 @@ export async function handleReceived(mail: ReceivedMail, deps: EmailReplyDeps): 
 }
 
 /**
- * THE PERSON'S OWN SESSION, NARROWED TO ONE CONVERSATION: the restricted classification role, its `person` tag
- * pinning the bearer, and a session policy allowing `SendChannelMessage` on the person and on the channel
- * while the channel carries the classification the clearance check decided on. Amazon Chime SDK authorizes a
- * channel message against the channel and the bearer separately, so the tag condition sits on the channel's
- * statement alone, the shape every classification role takes (`classificationChannelScopedAllow`).
+ * THE SESSION A REPLY IS POSTED ON: the reply poster role of the conversation's classification alone, from `RELAY_POSTER_ROLES`, with a
+ * session policy that names the token's one conversation and that classification's relay. A classification with no poster role
+ * posts nothing. The session's credentials live for this one reply.
  */
-export function pinnedPoster(restrictedRoleArn: string, sts: Sender = new STSClient({ region: REGION })) {
-  return async (args: { personArn: string; channelArn: string; classification: string; text: string; idempotencyKey: string }): Promise<string | undefined> => {
-    const personId = personIdFromArn(args.personArn);
-    const app = appInstanceArnOf(args.personArn);
-    if (!personId || !app || appInstanceArnOf(args.channelArn) !== app) throw new Error('the reply names no person and conversation of one app instance');
-    if (!args.classification) throw new Error('the reply names no classification for its conversation');
-    const assumed = await sts.send(new AssumeRoleCommand({
-      RoleArn: restrictedRoleArn,
-      RoleSessionName: `reply-${personId}`.slice(0, 64),
+export type RelaySession = (a: { classification: string; channelArn: string; personArn: string }) => Promise<Sender>;
+
+/** The session policy of one reply: the membership read and the send, on the one conversation, bearing its classification's relay. */
+export function replySessionPolicy(appInstanceArn: string, a: { classification: string; channelArn: string }): string {
+  return JSON.stringify(oneActSessionPolicy(['chime:SendChannelMessage', 'chime:DescribeChannelMembership'], [a.channelArn, relayArnFor(appInstanceArn, a.classification)]));
+}
+
+export function assumedRelaySession(
+  env: NodeJS.ProcessEnv = process.env,
+  sts: { send(command: AssumeRoleCommand): Promise<{ Credentials?: { AccessKeyId?: string; SecretAccessKey?: string; SessionToken?: string } }> } = new STSClient({ region: REGION }),
+): RelaySession {
+  let roles: Record<string, string> = {};
+  try { roles = JSON.parse(env.RELAY_POSTER_ROLES || '{}'); } catch { roles = {}; }
+  return async (a) => {
+    const roleArn = roles[a.classification];
+    const app = appInstanceArnOf(a.channelArn);
+    if (!roleArn || !app) throw Object.assign(new Error('no reply poster for this classification'), { name: 'RelayPosterAbsent' });
+    const out = await sts.send(new AssumeRoleCommand({
+      RoleArn: roleArn,
+      RoleSessionName: `email-reply-${personIdFromArn(a.personArn) ?? 'person'}`.replace(/[^\w+=,.@-]/g, '').slice(0, 64),
+      Policy: replySessionPolicy(app, a),
       DurationSeconds: 900,
-      Policy: JSON.stringify({
-        Version: '2012-10-17',
-        Statement: [
-          {
-            Sid: 'OneConversationReply', Effect: 'Allow', Action: ['chime:SendChannelMessage'], Resource: [args.channelArn],
-            Condition: { StringEquals: { 'aws:ResourceTag/classification': args.classification } },
-          },
-          { Sid: 'AsThePerson', Effect: 'Allow', Action: ['chime:SendChannelMessage'], Resource: [userArnFor(app, personId)] },
-        ],
-      }),
-      Tags: [
-        { Key: 'person', Value: personId },
-        { Key: 'classification', Value: 'restricted' },
-      ],
     }));
-    const c = assumed?.Credentials;
-    if (!c?.AccessKeyId || !c.SecretAccessKey) throw new Error('no session was vended for the person');
-    // The person's own session: the client is built on the vended credentials, never on this function's role.
-    const chime = chimeMessagingClient({
+    const c = out.Credentials;
+    if (!c?.AccessKeyId || !c.SecretAccessKey || !c.SessionToken) throw Object.assign(new Error('no session'), { name: 'RelayPosterAbsent' });
+    return chimeMessagingClient({
       region: REGION,
       credentials: { accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, sessionToken: c.SessionToken },
-    });
-    const r = await sendChannelMessage(chime, {
-      ChannelArn: args.channelArn,
-      ChimeBearer: args.personArn,
-      Content: args.text,
-      ClientRequestToken: args.idempotencyKey,
-    });
-    return r?.MessageId;
+    }) as unknown as Sender;
+  };
+}
+
+/** The deployed relay: the membership read and the post, both bearing the conversation's classification's relay, on its session. */
+export function relayPoster(session: RelaySession = assumedRelaySession()): Pick<EmailReplyDeps, 'membership' | 'postRelayed'> {
+  return {
+    membership: async (a) => relayMembership(await session(a), { channelArn: a.channelArn, classification: a.classification, memberArn: a.personArn }),
+    postRelayed: async (a) => postRelayed(await session(a), {
+      channelArn: a.channelArn, classification: a.classification, memberArn: a.personArn, via: 'email', text: a.text, requestToken: `email-${a.idempotencyKey}`.slice(0, 64),
+    }),
   };
 }
 
@@ -227,12 +236,11 @@ function defaultDeps(): EmailReplyDeps {
     tokensTable: process.env.TOKENS_TABLE || '',
     inboundBucket: process.env.INBOUND_BUCKET || '',
     inboundPrefix: process.env.INBOUND_PREFIX || '',
-    restrictedRoleArn: process.env.RESTRICTED_ROLE_ARN || '',
     doc: DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION })),
     s3: new S3Client({ region: REGION }),
     directory: defaultDirectory(),
     tags: chimeMessagingClient({ region: REGION }),
-    postAsPerson: pinnedPoster(process.env.RESTRICTED_ROLE_ARN || ''),
+    ...relayPoster(),
     now: () => Date.now(),
   };
   return defaults;

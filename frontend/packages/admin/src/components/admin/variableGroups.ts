@@ -26,7 +26,6 @@ const ORIGIN_SOURCES: ReadonlySet<string> = new Set([
   'conversation:priorMessage',
   'conversation:parentRef',
   'conversation:eventSummary',
-  'conversation:visitSummary',
 ]);
 
 export interface VariableRow {

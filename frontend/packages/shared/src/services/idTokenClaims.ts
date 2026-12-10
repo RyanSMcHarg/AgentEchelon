@@ -43,13 +43,18 @@ export function idTokenDisplayClaims(idToken: string | null | undefined): IdToke
   };
 }
 
+/** Seconds since the epoch at which the token expires, or null when it is missing or its `exp` cannot be read. */
+export function idTokenExpiry(idToken: string | null | undefined): number | null {
+  const payload = decodePayload(idToken);
+  return payload && typeof payload.exp === 'number' ? payload.exp : null;
+}
+
 /**
  * True when the token has expired or expires within `windowMs`. A missing or unreadable `exp` counts
  * as expired, which forces a refresh rather than trusting a token whose life is unknown.
  */
 export function idTokenExpiresWithin(idToken: string | null | undefined, windowMs: number): boolean {
-  const payload = decodePayload(idToken);
-  const exp = payload && typeof payload.exp === 'number' ? payload.exp : 0;
+  const exp = idTokenExpiry(idToken);
   if (!exp) return true;
   return exp * 1000 <= Date.now() + windowMs;
 }

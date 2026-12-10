@@ -10,6 +10,10 @@
 
 ---
 
+## Problem
+
+Multi-assistant conversations rely on three separate entry paths (single mention, `@all` broadcast, and `/battle`) that converge on the same worker yet diverge into separate turn-scheduling logic. That split hard-codes peer turn-taking to two participants and two rounds, making new collaborative patterns require bespoke orchestration code instead of configuration. This design unifies peer multi-assistant coordination into one configurable turn engine on top of the existing governed worker path.
+
 ## 1. What the engine unifies
 
 Three entry points let assistants speak together, and none of them composes. They converge on the same handler and then diverge into three sets of turn logic.

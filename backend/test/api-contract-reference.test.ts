@@ -55,6 +55,10 @@ const SYNTH_TIMEOUT_MS = 600_000;
 
 const PERSON_API = 'agent-echelon-person-api';
 const ADMIN_API = 'agent-echelon-admin-api';
+/** The person pages (`PersonPagesApi`), a REST API behind AWS WAF, stood up only where a page is declared. */
+const PAGES_API = 'agent-echelon-person-pages';
+/** The vendors' webhook ingress (DESIGN-TELEPHONY; integrated edition PLAN, Phase 3), stood up only where a twilio, slack or zoom connector is declared. */
+const INGRESS_API = 'agent-echelon-ingress';
 
 describe('the API contract reference', () => {
   it('the committed file matches what the stacks render', () => {
@@ -77,7 +81,9 @@ describe('the API contract reference', () => {
     // assertion below would pass over nothing - the "green having checked nothing" shape.
     const { routes, surfaces } = contract();
     expect(routes.length).toBeGreaterThan(50);
-    expect(surfaces.map((s) => s.apiName).sort()).toEqual([ADMIN_API, PERSON_API]);
+    expect(surfaces.map((s) => s.apiName).sort()).toEqual([ADMIN_API, INGRESS_API, PERSON_API, PAGES_API].sort());
+    // THE PAGES' PER-ADDRESS LIMIT is read off the web ACL on their stage, and no HTTP API has one.
+    expect(surfaces.filter((s) => s.perAddress).map((s) => [s.apiName, s.perAddress])).toEqual([[PAGES_API, 150]]);
     expect(routes.filter((r) => r.apiName === PERSON_API).length).toBeGreaterThan(10);
     expect(routes.filter((r) => r.apiName === ADMIN_API).length).toBeGreaterThan(50);
   }, SYNTH_TIMEOUT_MS);
@@ -120,9 +126,11 @@ describe('no route is missing from the reference', () => {
     .filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'));
   const text = (f: string): string => fs.readFileSync(path.join(LIB, f), 'utf8');
 
-  it('declares no REST API anywhere, so the two HTTP APIs are the whole surface', () => {
-    expect(sources().filter((f) => /new\s+apigateway\.(RestApi|LambdaRestApi|SpecRestApi)\s*\(/.test(text(f)))).toEqual([]);
-  });
+  it('declares one REST API, the person pages\', whose methods the extraction reads, so the HTTP APIs and it are the whole surface', () => {
+    // AWS WAF attaches to a REST API stage and never to an HTTP API, so the pages that need a per-address limit are the one REST API.
+    expect(sources().filter((f) => /new\s+apigateway\.(RestApi|LambdaRestApi|SpecRestApi)\s*\(/.test(text(f)))).toEqual(['constructs/person-pages-api.ts']);
+    expect(contract().routes.filter((r) => r.apiName === PAGES_API).length).toBe(3);
+  }, SYNTH_TIMEOUT_MS);
 
   it('finds at least as many routes as there are route declarations in the sources', () => {
     // The weaker, independent count. It cannot be exact - one declaration inside a loop serves several
@@ -143,7 +151,7 @@ describe('no route is missing from the reference', () => {
  * contract rather than with a diff of a markdown table.
  */
 describe('the contract the reference publishes', () => {
-  it('serves without an authorizer only the paused-deployment banner, the email preference page, the invitation landing page, and guest start, refresh and link redemption with their issuers', () => {
+  it('serves without an authorizer only the paused-deployment banner, the email preference page, the invitation landing page, the account a claim link asks for, and guest start, refresh, warm-up and link redemption with their issuers', () => {
     // An unauthenticated route is a decision somebody must take deliberately, so the set is pinned by
     // name rather than asserted empty. `GET /deployment/state` answers whether an Aurora cluster is
     // asleep, which the SPA has to render BEFORE a caller can hold a credential - the one question
@@ -155,21 +163,38 @@ describe('the contract the reference publishes', () => {
     // credential, read by a role that reaches only that token's kind and the person's preferences item. The
     // invitation landing page (M-5) reads an invitation by the token in its body and consumes nothing; a
     // `link` invitation's redemption exists only with an invitation-link issuer, behind the same controls as
-    // guest start (L16), and is the exchange's.
+    // guest start (L16), and is the exchange's. A claim link's account (`POST /upgrade/claim/account`) is asked for by a person approved
+    // from the widget who has no account to sign in with: the claim token in the body is the credential, it consumes nothing, each claim
+    // asks a bounded number of times, and its role creates a person only in a pool that declares password sign-in.
     const open = contract().routes
       .filter((r) => r.authorizationType === 'NONE')
       .map((r) => `${r.apiName} ${r.method} ${r.path}`)
       .sort();
-    // No vendor has a route: a subscribing connector (one of `SYNTH_CONNECTORS`) receives its vendor's
-    // events through the vendor's EventBridge partner event source (K5), so it adds nothing here.
+    // A subscribing connector (one of `SYNTH_CONNECTORS`) receives its vendor's events through the vendor's EventBridge partner
+    // event source (K5), so it adds nothing here. A twilio connector's webhooks are the one vendor's routes: each is refused unless
+    // Twilio's signature over the request verifies against the connector's own token (SPEC-TELEPHONY, `IngressApi`).
+    // A slack connector's routes queue the signed bytes for the person vend, the one holder of its signing secret, after cheap
+    // refusals; a zoom connector's route verifies Zoom's signature before it reads the body (integrated edition PLAN, Phase 3).
+    // A vendor link started from a Slack app home, beside a connector declaring its surface redirect, starts and returns with no session:
+    // its single-use offer and states are the credentials, Sign in with Slack proves the presser in the browser that opened the offer, which a
+    // binding cookie holds to the vendor's return, and nothing is linked until the person confirms in Slack (Phase 4b step 1). Those three
+    // are person pages, on their own REST API behind AWS WAF's per-address limit, never on PersonApi's shared route throttle.
     expect(open).toEqual([
+      `${PAGES_API} GET /connectors/{connectorId}/link/offer`,
+      `${PAGES_API} GET /connectors/{connectorId}/link/return`,
+      `${PAGES_API} GET /connectors/{connectorId}/link/signed-in`,
+      ...['sms', 'status', 'transcription', 'voice', 'voicemail'].map((hook) => `${INGRESS_API} POST /twilio/twilio/${hook}`),
+      ...['commands', 'events', 'interactions'].map((kind) => `${INGRESS_API} POST /slack/slack/${kind}`),
+      `${INGRESS_API} POST /zoom/zoom/events`,
       `${PERSON_API} GET /deployment/state`,
       `${PERSON_API} GET /email/preferences`,
       `${PERSON_API} POST /email/preferences`,
       `${PERSON_API} POST /guest/refresh`,
       `${PERSON_API} POST /guest/start`,
+      `${PERSON_API} POST /guest/warm`,
       `${PERSON_API} POST /invitations/peek`,
       `${PERSON_API} POST /invitations/redeem`,
+      `${PERSON_API} POST /upgrade/claim/account`,
     ].sort());
   }, SYNTH_TIMEOUT_MS);
 
@@ -206,11 +231,14 @@ describe('the contract the reference publishes', () => {
         }
       }
     }
+    // A stack prop derived from a context key is varied by that key: the linking connectors are the `connectors` that link, and
+    // `athena+no-link` declares connectors none of which does.
+    const DERIVED_FROM: Record<string, string> = { linkingConnectors: 'connectors' };
     const synthesized = new Set(SYNTH_VARIANTS.flatMap((v) => Object.keys(v.context)));
-    const ungated = [...gatingFlags].filter((f) => !synthesized.has(f)).sort();
+    const ungated = [...gatingFlags].filter((f) => !synthesized.has(DERIVED_FROM[f] ?? f)).sort();
     expect(ungated).toEqual([]);
-    // And the scan is working rather than matching nothing: the flag it finds today is known.
-    expect([...gatingFlags].sort()).toEqual(['sleepMode']);
+    // And the scan is working rather than matching nothing: the flags it finds today are known.
+    expect([...gatingFlags].sort()).toEqual(['linkingConnectors', 'sleepMode']);
   });
 
   it('sends every handler payload format 1.0, the event shape the handlers read', () => {
@@ -276,10 +304,10 @@ describe('the contract the reference publishes', () => {
     // decides an issuer's reach from its registry entry, so no route is available only where one is declared.
     expect(routes.filter((r) => r.availability === '`issuers` declares a second issuer')).toEqual([]);
     // THE GUEST ISSUER'S ROUTES are the one exception, and not a second path to a feature: its two entry
-    // points (an anonymous visitor holds no token to present) and path B's registration and claim, which a
+    // points (an anonymous visitor holds no token to present), the frame's warm-up, and path B's registration, its claim, and the account its claim link asks for, which a
     // visitor reaches only from a visit. They exist exactly when the guest issuer does.
     expect(routes.filter((r) => r.availability === '`issuers` declares a guest issuer').map((r) => `${r.method} ${r.path}`).sort())
-      .toEqual(['POST /guest/refresh', 'POST /guest/register', 'POST /guest/start', 'POST /upgrade/claim']);
+      .toEqual(['POST /guest/refresh', 'POST /guest/register', 'POST /guest/start', 'POST /guest/warm', 'POST /upgrade/claim', 'POST /upgrade/claim/account']);
     // So is a link invitation's redemption (M-10): it exists exactly when an invitation-link issuer does.
     expect(routes.filter((r) => r.availability === '`issuers` declares an invitation-link issuer').map((r) => `${r.method} ${r.path}`))
       .toEqual(['POST /invitations/redeem']);

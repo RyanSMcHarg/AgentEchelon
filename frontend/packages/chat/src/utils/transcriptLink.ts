@@ -1,29 +1,28 @@
 /**
- * A MEETING TRANSCRIPT'S LINK (`?transcript=<key>`), as the platform's ended card carries it (SPEC-ASSISTANT-MEETINGS FR28):
- * the key of the transcript in its meeting conversation's transcript family, `transcripts/<classification>/<conversationId>/
- * <meetingId>.md` (`backend/lambda/src/lib/meeting-transcript.ts`). The shape test is all this decides: following the link
- * asks the attachment download path, which signs it only for a member of that conversation cleared for its classification.
+ * A MEETING RECORDING'S LINK (`?recording=<key>`, SPEC-ASSISTANT-MEETINGS FR70), as the platform's ended card carries it: the
+ * composited audio and video file in its meeting conversation's recording family, `recordings/<classification>/<conversationId>/
+ * <meetingId>/<part>/media/composited-video/<id>.mp4` (`backend/lambda/src/lib/meeting-recording.ts`), which the browser plays in
+ * its tab. The shape test is all this decides: following the link asks the attachment download path, which signs it only for
+ * a host of the meeting cleared for its classification.
  *
- * A MEETING RECORDING'S LINK (`?recording=<key>`, SPEC-ASSISTANT-MEETINGS FR70) is opened the same way: the composited audio
- * and video file in its meeting conversation's recording family, `recordings/<classification>/<conversationId>/<meetingId>/
- * <part>/media/composited-video/<id>.mp4` (`backend/lambda/src/lib/meeting-recording.ts`), which the browser plays in its tab.
+ * A meeting's transcript is its transcript conversation (DESIGN-ASSISTANT-MEETINGS C.9.1), linked as any conversation is
+ * (`?conversation=<id>`), so no transcript key is a link here.
  */
 
-const TRANSCRIPT_KEY = /^transcripts\/[a-z0-9-]{1,64}\/([A-Za-z0-9_-]{1,128})\/[A-Za-z0-9-]{1,64}\.md$/;
 const RECORDING_KEY = /^recordings\/[a-z0-9-]{1,64}\/([A-Za-z0-9_-]{1,128})\/[A-Za-z0-9-]{1,64}\/[A-Za-z0-9-]{1,64}\/media\/composited-video\/[A-Za-z0-9-]{1,64}\.mp4$/;
 
-/** The transcript or recording a link names, with the conversation it belongs to; null for any other href. */
+/** The recording a link names, with the conversation it belongs to; null for any other href. */
 export function transcriptLinkTarget(href: string | undefined): { key: string; conversationId: string } | null {
-  const match = /^\?(transcript|recording)=([^&#]*)$/.exec(href ?? '');
+  const match = /^\?recording=([^&#]*)$/.exec(href ?? '');
   if (!match) return null;
   let key: string;
-  try { key = decodeURIComponent(match[2]); } catch { return null; }
-  const parts = (match[1] === 'transcript' ? TRANSCRIPT_KEY : RECORDING_KEY).exec(key);
+  try { key = decodeURIComponent(match[1]); } catch { return null; }
+  const parts = RECORDING_KEY.exec(key);
   return parts ? { key, conversationId: parts[1] } : null;
 }
 
 /**
- * Open the transcript in a new tab through a signed address. Resolves false where it could not be signed, or where the
+ * Open the recording in a new tab through a signed address. Resolves false where it could not be signed, or where the
  * browser would not open a tab.
  *
  * THE TAB OPENS INSIDE THE CLICK, before the address is signed: a browser lets a page open a tab only while the click is

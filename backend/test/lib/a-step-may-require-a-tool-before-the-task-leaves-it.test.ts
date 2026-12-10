@@ -16,6 +16,7 @@ import * as path from 'path';
 import { validateTaskStateMachine, type TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
 import { claimStateAction, requiredToolsNotRun, type Task } from '../../lambda/src/lib/task-tracking';
 import { handleAdvanceTaskStateTool } from '../../lambda/src/lib/task-tools';
+import { processorSource } from '../helpers/processor-source';
 
 const lookup: TaskStateMachine = {
   initial: 'searching',
@@ -77,8 +78,12 @@ describe('validation holds requiresTool to what the step offers', () => {
     expect(() => validateTaskStateMachine('lookup', lookup)).not.toThrow();
   });
   it('the loop records a required tool\'s success, and a version omitting it is refused at validate and activate', () => {
-    const core = fs.readFileSync(path.join(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
-    expect(core).toMatch(/required\?\.includes\(toolUse\.name[\s\S]{0,120}await recordToolRun\(taskContext\.task, stepState/);
+    const core = processorSource();
+    // One recorder for every required tool, the delegate tool's dispatch included (`recordRequiredToolRun`).
+    expect(core).toMatch(/required\?\.includes\(tool\)\) return;\s*await record\(taskContext\.task, stepState, tool\)/);
+    expect(core).toContain('machinesOfTask(taskContext.task, taskContext.machines)');
+    expect(core).toMatch(/if \(!payload\.error && !payload\.unavailable\) await recordRequiredToolRun\(taskContext, toolUse\.name/);
+    expect(core).toMatch(/await recordRequiredToolRun\(taskContext, DELEGATE_SUBTASKS_TOOL_NAME\)/);
     const lc = fs.readFileSync(path.join(__dirname, '../../lambda/src/lib/profile-lifecycle.ts'), 'utf8');
     // Validate reads the structured refusals once (`requiredToolErrorDetails`) and activate the flat list.
     expect(lc.match(/await requiredToolError(s|Details)\(body, ssm, ssmRoot, profileName\)/g)?.length).toBe(3);

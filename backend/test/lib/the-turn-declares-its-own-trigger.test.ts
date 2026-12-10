@@ -13,13 +13,14 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from '../helpers/processor-source';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const read = (rel: string): string => fs.readFileSync(path.resolve(ROOT, rel), 'utf8');
 
 describe('the declared trigger survives to the archive', () => {
   it('rides the placeholder update, which the turn already performs', () => {
-    const core = read('lambda/src/lib/async-processor-core.ts');
+    const core = processorSource();
     // It is in `fullAnalytics` already, but only the frontend-kept fields are inlined once the
     // out-of-band store is on - so inline is where it has to be said again, explicitly.
     const meta = core.slice(core.indexOf('const messageMetadata'));

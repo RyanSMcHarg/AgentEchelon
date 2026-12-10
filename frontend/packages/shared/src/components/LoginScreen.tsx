@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { trackEvent } from '../services/eventTrackingService';
-import { issuerDisplayName, type RedirectFailure, type SignInIssuer } from '../services/redirectSignIn';
+import { issuerDisplayName, providerDisplayName, type RedirectFailure, type SignInIssuer } from '../services/redirectSignIn';
+import { ClaimAccountError, type ClaimAccountOutcome } from '../services/claimAccount';
 import './LoginScreen.css';
 
 interface LoginScreenProps {
@@ -25,10 +26,15 @@ interface LoginScreenProps {
   /** The redirect issuers to offer above the password form, each by its localized display name. */
   signInIssuers?: readonly SignInIssuer[];
   /** Start a redirect sign-in (authorization code with PKCE) at one of them. */
-  onSignInWithIssuer?: (issuerId: string) => Promise<void> | void;
+  onSignInWithIssuer?: (issuerId: string, provider?: string) => Promise<void> | void;
   /** Why the last redirect sign-in did not finish. Replaces the form with its message and a way back. */
   redirectError?: RedirectFailure | null;
   onDismissRedirectError?: () => void;
+  /**
+   * OPENED FROM A CLAIM LINK by a person who may have no account yet: the screen says their conversation is waiting, and offers a
+   * one-time password emailed to the address in the form, beside the provider buttons. Absent: the ordinary sign-in.
+   */
+  onRequestOneTimePassword?: (email: string) => Promise<ClaimAccountOutcome>;
 }
 
 export function LoginScreen({
@@ -44,6 +50,7 @@ export function LoginScreen({
   onSignInWithIssuer,
   redirectError,
   onDismissRedirectError,
+  onRequestOneTimePassword,
 }: LoginScreenProps) {
   const { t, i18n } = useTranslation();
   // The issuer whose sign-in is being opened, so its button says so and the others wait.
@@ -57,6 +64,30 @@ export function LoginScreen({
   const [confirmPassword, setConfirmPassword] = useState('');
   // MFA one-time-code form state.
   const [mfaCode, setMfaCode] = useState('');
+  // A claim link's one-time password: what the deployment answered, for the address it was sent to.
+  const [oneTime, setOneTime] = useState<{ outcome: ClaimAccountOutcome; email: string } | null>(null);
+  const [requestingOneTime, setRequestingOneTime] = useState(false);
+
+  const handleOneTimePassword = async () => {
+    setError('');
+    setOneTime(null);
+    const address = email.trim();
+    if (!address) {
+      setError(t('auth.claim.emailFirst'));
+      return;
+    }
+    setRequestingOneTime(true);
+    try {
+      const outcome = await onRequestOneTimePassword!(address);
+      setOneTime({ outcome, email: address });
+      setPassword('');
+    } catch (err) {
+      const code = err instanceof ClaimAccountError ? err.code : 'UNAVAILABLE';
+      setError(t(`auth.claim.errors.${code}`, { defaultValue: t('auth.claim.errors.REFUSED') }));
+    } finally {
+      setRequestingOneTime(false);
+    }
+  };
 
   const handleMfa = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,40 +150,46 @@ export function LoginScreen({
     } catch (err) {
       const reason = err instanceof Error ? err.name || err.message.slice(0, 80) : 'unknown';
       trackEvent('signin_failed', { reason });
-      setError(err instanceof Error ? err.message : t('auth.login.failureFallback'));
+      // A refused email and password reads the same whether the account exists or not (`InvalidCredentialsError`).
+      if (err instanceof Error && err.name === 'InvalidCredentialsError') setError(t('auth.login.invalidCredentials'));
+      else setError(err instanceof Error ? err.message : t('auth.login.failureFallback'));
     } finally {
       setIsLoggingIn(false);
     }
   };
 
-  const handleIssuer = async (issuerId: string) => {
+  const handleIssuer = async (issuerId: string, provider?: string) => {
     setError('');
-    setRedirectingTo(issuerId);
+    setRedirectingTo(provider ? `${issuerId}:${provider}` : issuerId);
     try {
-      await onSignInWithIssuer?.(issuerId);
+      await onSignInWithIssuer?.(issuerId, provider);
     } finally {
       // Reached only when the tab did not leave: the provider shows why through redirectError.
       setRedirectingTo(null);
     }
   };
 
-  const providers = signInIssuers.length > 0 && onSignInWithIssuer ? (
+  // A BUTTON PER WAY A PERSON SIGNED UP: an issuer, or, for another pool that declares its providers, each provider by name, so a
+  // person picks LinkedIn rather than a pool they have never heard of. That pool's password accounts use the email form below.
+  const buttons = signInIssuers.flatMap((issuer) => (issuer.providers?.length
+    ? issuer.providers.map((p) => ({ key: `${issuer.id}:${p.name}`, issuerId: issuer.id, provider: p.name, name: providerDisplayName(p, i18n.language) }))
+    : [{ key: issuer.id, issuerId: issuer.id, provider: undefined as string | undefined, name: issuerDisplayName(issuer, i18n.language) }]));
+  const providerNames = signInIssuers.flatMap((issuer) => (issuer.providers ?? []).map((p) => providerDisplayName(p, i18n.language)));
+  const providers = buttons.length > 0 && onSignInWithIssuer ? (
     <div className="login-providers" role="group" aria-label={t('auth.redirect.providersLabel')}>
-      {signInIssuers.map((issuer) => {
-        const name = issuerDisplayName(issuer, i18n.language);
-        return (
-          <button
-            key={issuer.id}
-            type="button"
-            className="btn btn-secondary btn-lg login-provider"
-            onClick={() => void handleIssuer(issuer.id)}
-            disabled={isLoggingIn || redirectingTo !== null}
-            data-issuer={issuer.id}
-          >
-            {redirectingTo === issuer.id ? t('auth.redirect.redirecting', { name }) : t('auth.redirect.continueWith', { name })}
-          </button>
-        );
-      })}
+      {buttons.map((b) => (
+        <button
+          key={b.key}
+          type="button"
+          className="btn btn-secondary btn-lg login-provider"
+          onClick={() => void handleIssuer(b.issuerId, b.provider)}
+          disabled={isLoggingIn || redirectingTo !== null}
+          data-issuer={b.issuerId}
+          {...(b.provider ? { 'data-provider': b.provider } : {})}
+        >
+          {redirectingTo === b.key ? t('auth.redirect.redirecting', { name: b.name }) : t('auth.redirect.continueWith', { name: b.name })}
+        </button>
+      ))}
       <div className="login-divider"><span>{t('auth.redirect.orPassword')}</span></div>
     </div>
   ) : null;
@@ -252,6 +289,9 @@ export function LoginScreen({
         </form>
         ) : (
         <>
+        {onRequestOneTimePassword && !redirectError && !passwordChallenge && !mfaChallenge && (
+          <p className="login-claim-intro" data-testid="claim-intro">{t('auth.claim.intro')}</p>
+        )}
         {providers}
         <form onSubmit={handleSubmit} className="login-form">
           <div className="form-group">
@@ -283,10 +323,25 @@ export function LoginScreen({
           </div>
 
           {error && <div className="error-message">{error}</div>}
+          {error && providerNames.length > 0 && <div className="login-hint">{t('auth.redirect.usedProvider', { names: providerNames.join(', ') })}</div>}
 
           <button type="submit" className="btn btn-primary btn-lg login-submit" disabled={isLoggingIn}>
             {isLoggingIn ? t('auth.login.signingIn') : t('auth.login.signInButton')}
           </button>
+
+          {oneTime && (
+            <div className="login-hint" role="status" data-testid="one-time-sent">
+              {oneTime.outcome === 'created' ? t('auth.claim.sent', { email: oneTime.email }) : t('auth.claim.exists', { email: oneTime.email })}
+            </div>
+          )}
+
+          {onRequestOneTimePassword && !oneTime && (
+            <div className="login-forgot-link">
+              <button type="button" onClick={() => void handleOneTimePassword()} className="link-button" disabled={isLoggingIn || requestingOneTime} data-testid="one-time-password">
+                {requestingOneTime ? t('auth.claim.sending') : t('auth.claim.request')}
+              </button>
+            </div>
+          )}
 
           {onForgotPassword && (
             <div className="login-forgot-link">

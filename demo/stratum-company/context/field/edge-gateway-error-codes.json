@@ -1,0 +1,14 @@
+{
+  "document": "Stratum Edge Gateway error-code table",
+  "revision": "R7",
+  "fictional": "Stratum Technologies and the Edge Gateway are fictional; no real product is described.",
+  "codes": [
+    { "code": "E101", "meaning": "Uplink lost on port U1", "models": ["EG-400", "EG-600"], "firstStep": "4.3", "thenStep": "4.1" },
+    { "code": "E104", "meaning": "Uplink negotiating at reduced speed", "models": ["EG-400", "EG-600"], "firstStep": "4.3" },
+    { "code": "E210", "meaning": "Input voltage below the nameplate rating", "models": ["EG-400", "EG-600"], "firstStep": "5.2", "hazardous": true },
+    { "code": "E215", "meaning": "Power supply over temperature", "models": ["EG-400", "EG-600"], "firstStep": "4.1", "thenStep": "5.2", "hazardous": true },
+    { "code": "E330", "meaning": "Firmware image failed verification", "models": ["EG-400", "EG-600"], "firstStep": "6.4" },
+    { "code": "E412", "meaning": "Cellular modem not registered", "models": ["EG-600"], "firstStep": "7.1" },
+    { "code": "E500", "meaning": "Internal fault", "models": ["EG-400", "EG-600"], "firstStep": "9.0" }
+  ]
+}

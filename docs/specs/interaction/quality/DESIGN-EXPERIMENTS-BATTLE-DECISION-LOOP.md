@@ -14,6 +14,10 @@
 
 ---
 
+## Problem
+
+Teams running A/B experiments and side-by-side battles often struggle to turn raw metrics and human picks into a defensible promotion decision because objectives are implicit, conversation-level correlation inflates per-message statistics, and promotion is disconnected from version governance. Without one rigorous decision loop, teams either ship regressions on noisy samples or stall waiting for certainty. This design unifies written objectives, battle briefings, conversation-level statistics, audit trails, and hash-verified promotion into one governed lifecycle.
+
 ## 0. Summary
 
 Experiments and battles are **one feature by design**, not two. A battle is the hands-on, human-feedback mode of an A/B experiment: `battleEnabled` is a field on the experiment record, the combatants **are** the experiment's two variants, and picks flow back as a per-variant `battle_wins` column ([SPEC-BATTLE](./SPEC-BATTLE.md), Overview and FR8). The product surface and the personas are that spec's; this document is the mechanics.

@@ -89,6 +89,8 @@ export interface ScopeInput {
   currentChannelArn: string;
   /** Bearer for the MEMBERSHIP read. The classification's bot is a member of every conversation it serves. */
   bearerArn: string;
+  /** The service admin's exact ARN (`serviceAdminArn`), which re-asks the search when the assistant is over its membership limit. */
+  fallbackBearerArn?: string;
   client: ChimeSDKMessagingClient;
 }
 
@@ -174,17 +176,16 @@ export async function resolveScopedChannelArns(input: ScopeInput): Promise<strin
   // The middle pair is the control: switching the bearer is behavior-preserving, and the first line
   // is the AND doing its work.
   //
-  // THE LIMIT, AND WHY A HUMAN BACKS IT UP. Only the BEARER is limit-checked, and the assistant is
-  // the principal that grows fastest: one membership per conversation of its classification, where a
-  // person grows only as fast as they are invited. It was at 388 against a refusal measured at 1038 on
-  // this deployment. So the assistant asks first and, IF AND ONLY IF the service refuses it for the
-  // membership limit, a human asks the same question instead.
+  // THE LIMIT, AND WHY THE SERVICE ADMIN BACKS IT UP. Only the BEARER is limit-checked, and the assistant
+  // is the principal that grows fastest: one membership per conversation of its classification. It was at
+  // 388 against a refusal measured at 1038 on this deployment. So the assistant asks first and, IF AND ONLY
+  // IF the service refuses it for the membership limit, the service admin asks the same question instead.
   //
   // THIS IS NOT THE FALLBACK THAT WAS REJECTED, and the difference is the whole of why it is safe. The
   // rejected one intersected each member's own channel list, which could not carry the assistant term,
   // so it answered a WIDER question on exactly the heaviest accounts - less safe than the path it
   // backed up. Changing the BEARER changes only who asks: `values` still carries the assistant, so the
-  // filter is identical and the answer is identical. Measured above, line for line: human bearer with
+  // filter is identical and the answer is identical. Measured above, line for line: a second bearer with
   // [human, bot] returned the same 265 as bot bearer with [human, bot].
   //
   // ONLY THE LIMIT ERROR FALLS BACK. Anything else is a property of the REQUEST and would fail the same
@@ -223,37 +224,34 @@ export async function resolveScopedChannelArns(input: ScopeInput): Promise<strin
   } catch (err) {
     const e = err as Error;
     if (isOverLimit(e)) {
-      // The assistant is too heavy to bear its own search. Ask a human the SAME question: the filter
-      // is unchanged, so this narrows nothing and widens nothing, and only the bearer is limit-checked.
+      // The assistant is too heavy to bear its own search. The service admin asks the SAME question, by its exact ARN
+      // and never any person's (tenet D1): the filter is unchanged, so this narrows nothing and widens nothing, and
+      // only the bearer is limit-checked. An app-instance admin searches every channel, so it answers what the
+      // assistant would have.
+      const admin = input.fallbackBearerArn ?? '';
       console.warn(
         '[scoped-channels] the serving assistant is over the channel membership limit; re-asking the '
-        + 'identical filter as a human member.',
+        + 'identical filter bearing the service admin.',
         { bearer: input.bearerArn, humans: humans.length, channel: input.currentChannelArn },
       );
-      const refused: string[] = [];
-      for (const human of humans) {
-        try {
-          return await searchAs(human);
-        } catch (retryErr) {
-          const re = retryErr as Error;
-          // Only the limit is worth asking somebody else about; it is a property of that PERSON.
-          if (isOverLimit(re)) { refused.push(human.split('/').pop() || human); continue; }
-          console.warn(
-            `[scoped-channels] fallback search failed; suggesting nothing (fail closed): ${re.name}: ${re.message}`,
-            { bearer: human, channel: input.currentChannelArn },
-          );
-          return [];
-        }
+      if (!admin) {
+        console.error('[scoped-channels] THE SERVING ASSISTANT IS OVER THE CHANNEL MEMBERSHIP LIMIT and no service admin is '
+          + 'wired to re-ask; suggesting nothing (fail closed).', { bearer: input.bearerArn, channel: input.currentChannelArn });
+        return [];
       }
-      // THE ASSISTANT AND EVERY HUMAN ARE OVER THE LIMIT. Worth an error rather than a warning: the
-      // assistant being over it takes drift out everywhere at once, and it arrives as silence.
-      console.error(
-        '[scoped-channels] THE SERVING ASSISTANT IS OVER THE CHANNEL MEMBERSHIP LIMIT and so is every '
-        + 'human member, so this conversation can scope nothing. While the assistant stays over it, '
-        + 'every conversation it serves depends on a human under it. Suggesting nothing (fail closed).',
-        { bearer: input.bearerArn, refused, channel: input.currentChannelArn },
-      );
-      return [];
+      try {
+        return await searchAs(admin);
+      } catch (retryErr) {
+        // THE ASSISTANT IS OVER THE LIMIT and the service admin's re-ask failed too. Worth an error rather than a
+        // warning: the assistant being over it takes drift out everywhere at once, and it arrives as silence.
+        const re = retryErr as Error;
+        console.error(
+          '[scoped-channels] THE SERVING ASSISTANT IS OVER THE CHANNEL MEMBERSHIP LIMIT and the service admin re-ask '
+          + `failed (${re.name}: ${re.message}); suggesting nothing (fail closed).`,
+          { bearer: input.bearerArn, channel: input.currentChannelArn },
+        );
+        return [];
+      }
     }
     // Log the MESSAGE, not just the name. Three DIFFERENT causes have surfaced here as
     // BadRequestException, and the message is what distinguished them each time; `err.name` alone

@@ -166,6 +166,8 @@ describe('what the flow spends on a message nobody addressed', () => {
     process.env.BASIC_ROUTER_ARN = ROUTER_BASIC;
     process.env.STANDARD_ROUTER_ARN = 'arn:aws:lambda:us-east-1:111122223333:function:router-standard';
     process.env.PREMIUM_ROUTER_ARN = ROUTER_PREMIUM;
+    // A notice is said by the router's notices function (DESIGN-ROUTER-DECOMPOSITION section 4), found by its own name.
+    process.env.PREMIUM_ROUTER_NOTICES_ARN = `${ROUTER_PREMIUM}-notices`;
     // The ASSIGNMENT record's shape: the flow resolves the live occupant of the primary role through it.
 
     mockSsmSend.mockImplementation((cmd: { __type?: string; input: { Name: string; Path?: string } }) => {
@@ -208,6 +210,7 @@ describe('what the flow spends on a message nobody addressed', () => {
   });
 
   afterEach(() => {
+    delete process.env.PREMIUM_ROUTER_NOTICES_ARN;
     warn.mockRestore();
     error.mockRestore();
     log.mockRestore();

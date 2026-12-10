@@ -22,7 +22,12 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import * as cdk from 'aws-cdk-lib';
-import { SHARED_SSM, SSM_ROOT, roomPrimaryReadStatements, EVERY_CLASSIFICATION } from '../stacks/agent-classification-common';
+import { SHARED_SSM, SSM_ROOT, roomPrimaryReadStatements, EVERY_CLASSIFICATION, RES_PREFIX } from '../stacks/agent-classification-common';
+
+/** The SCIM receiver's store (ADR-070 decision 0), by its fixed name, so every directory reader in any stack is granted exactly it. */
+export const scimDirectoryTableName = (): string => `${RES_PREFIX}-scim-directory`;
+/** Whether the registry declares an issuer whose directory is the SCIM receiver's store. */
+export const scimDirectoryDeclared = (scope: Construct): boolean => issuersOf(scope).entries.some((e) => e.directory === 'scim');
 import { sesSenderIdentityArns } from '../ses-identity';
 import { grantIssuerRegistry, issuersOf } from './trusted-issuers';
 import { contactCopiesDeclared, grantContactCopyRead } from './contact-copy';
@@ -63,14 +68,13 @@ export function grantDirectoryRead(fn: lambda.Function, access: DirectoryAccess)
   const tableArn = access.identities?.tableArn ?? ssm.StringParameter.valueForStringParameter(fn, SHARED_SSM.identitiesArn);
   // EVERY POOL THE REGISTRY TRUSTS (C1): the directory asks each issuer's own pool, so the reads reach
   // each Cognito entry's pool, this deployment's own resolved from `self`.
-  const registryPools = issuersOf(fn).entries.filter((e) => e.kind === 'cognito-pool' || e.kind === 'cognito-federated')
-    .map((e) => (e.pool === 'self' ? '' : e.pool || ''));
+  const registryPools = deploymentPools(fn, '');
   const others = [...new Set([...(access.additionalPoolIds || []), ...registryPools].filter((id) => id && id !== access.userPoolId))];
   fn.addEnvironment('IDENTITIES_TABLE', tableName);
   fn.addEnvironment('APP_INSTANCE_ARN', access.appInstanceArn);
   fn.addEnvironment('USER_POOL_ID', access.userPoolId);
   // The registry the directory keys a pool's subjects by (each pool's registry id, lib/config/issuers.ts).
-  grantIssuerRegistry(fn, access.userPoolId);
+  grantIssuerRegistry(fn);
   const statements = [
     new iam.PolicyStatement({
       actions: ['dynamodb:GetItem', 'dynamodb:Query'],
@@ -90,6 +94,14 @@ export function grantDirectoryRead(fn: lambda.Function, access: DirectoryAccess)
       ),
     })] : []),
   ];
+  // A SCIM ISSUER'S PEOPLE AND GROUPS (ADR-070 decision 0): read, never written, from the receiver's store, where one is declared.
+  if (scimDirectoryDeclared(fn)) {
+    fn.addEnvironment('SCIM_TABLE', scimDirectoryTableName());
+    statements.push(new iam.PolicyStatement({
+      actions: ['dynamodb:GetItem', 'dynamodb:Query'],
+      resources: [`arn:aws:dynamodb:${stack.region}:${stack.account}:table/${scimDirectoryTableName()}`],
+    }));
+  }
   // A FUNCTION THAT NAMES OR REACHES PEOPLE reads the contact copies of a `claims`-directory issuer (C5).
   if (access.poolReads.includes('cognito-idp:AdminGetUser') && contactCopiesDeclared(fn)) grantContactCopyRead(fn);
   if (access.managed && fn.role) {
@@ -238,4 +250,11 @@ function grantEmailConsent(fn: lambda.Function, consent: EmailConsentAccess): vo
     }
   }
   fn.role!.addManagedPolicy(new iam.ManagedPolicy(fn, 'EmailConsent', { statements }));
+}
+
+/** The Cognito pools this deployment reads people from: its own (`selfPoolId`) and each pool its issuers trust. */
+export function deploymentPools(scope: Construct, selfPoolId: string): string[] {
+  return [...new Set(issuersOf(scope).entries.filter((e) => e.kind === 'cognito-pool' || e.kind === 'cognito-federated')
+    .map((e) => (e.pool === 'self' ? selfPoolId : e.pool || ''))
+    .concat(selfPoolId ? [selfPoolId] : []))].filter(Boolean);
 }

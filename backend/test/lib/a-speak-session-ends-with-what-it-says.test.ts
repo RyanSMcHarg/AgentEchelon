@@ -10,8 +10,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { adoptAssistantSession, currentAssistantSession, keepingTheTurnsSession, releaseAssistantSession, sessionClient, type AssistantSession } from '../../lambda/src/lib/assistant-session';
+import { routerSource } from '../helpers/router-source';
 
-const router = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const fnOf = (name: string): string => {
   const start = router.search(new RegExp(`\\n(export )?(async )?function ${name}[(<]`));
   expect(start).toBeGreaterThan(-1);
@@ -59,10 +60,12 @@ describe('every speak outside a turn goes through the scoped helper', () => {
   it('the router adopts a speak session in two places only: the helper, and the turn\'s own route', () => {
     const calls = [...router.matchAll(/speakAsRoutedAssistant\(/g)].map((m) => m.index!);
     expect(calls).toHaveLength(2);
+    // The router's files are read in sequence, so which of the two comes first is not fixed.
     const helper = router.indexOf('async function speakingAs<T>(');
-    expect(calls[0]).toBeGreaterThan(helper);
-    expect(calls[0]).toBeLessThan(helper + fnOf('speakingAs').length);
-    expect(router.slice(calls[1], calls[1] + 200)).toContain('`${SPEAK_ROUTE_PREFIX}router-${randomUUID()}`');
+    const inHelper = calls.filter((at) => at > helper && at < helper + fnOf('speakingAs').length);
+    expect(inHelper).toHaveLength(1);
+    const route = calls.find((at) => at !== inHelper[0])!;
+    expect(router.slice(route, route + 200)).toContain('`${SPEAK_ROUTE_PREFIX}router-${randomUUID()}`');
   });
 
   it.each(['sayMeetingCard', 'sayWorkflowSendOutcome', 'sayNotice', 'startMeetingStep', 'dispatchTaskPickup', 'dispatchRebuttalRound', 'clearDuelMarkers'])(

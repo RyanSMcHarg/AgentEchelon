@@ -48,12 +48,30 @@ export interface FrontendDistributionProps {
    */
   framedDocumentPolicy?: string;
   /**
+   * A FRAMED DOCUMENT THAT SERVES MEETINGS (the widget where the deployment declares `meetings`): its `Permissions-Policy`
+   * allows the camera, the microphone, screen capture and full screen for its own origin, which the framing page must also
+   * delegate (the loader's `allow` attribute). Every other powerful feature stays denied. Unset, a framed document denies
+   * them all.
+   */
+  framedDocumentMeetings?: boolean;
+  /**
+   * A STANDALONE APP SOME DECLARED ORIGINS MAY FRAME (the chat app inside a contact center's agent workspace): its policy is
+   * `frame-ancestors 'self'` and these origins, in place of `X-Frame-Options: DENY`, and nothing else about the app changes.
+   * Empty or absent, the app denies every frame.
+   */
+  appFrameAncestors?: readonly string[];
+  /**
    * Documents on this distribution that read a credential from their URL fragment and are never framed
    * (the widget's invitation landing page, M-5): each path is served with its own Content-Security-Policy,
    * `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`, so no page can frame its button and no
    * request it makes names the page it came from.
    */
   tokenDocuments?: Array<{ path: string; contentSecurityPolicy: string }>;
+}
+
+/** A standalone app's policy where declared origins may frame it: itself and those origins, and no other. */
+export function appFramingPolicy(ancestors: readonly string[]): string {
+  return `frame-ancestors 'self' ${ancestors.join(' ')}`;
 }
 
 /**
@@ -116,7 +134,9 @@ export class FrontendDistribution extends Construct {
         // document says who may frame it in its own policy instead.
         ...(props.framedDocumentPolicy
           ? { contentSecurityPolicy: { contentSecurityPolicy: props.framedDocumentPolicy, override: true } }
-          : { frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true } }),
+          : props.appFrameAncestors?.length
+            ? { contentSecurityPolicy: { contentSecurityPolicy: appFramingPolicy(props.appFrameAncestors), override: true } }
+            : { frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true } }),
         referrerPolicy: {
           referrerPolicy: cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
           override: true,
@@ -132,9 +152,11 @@ export class FrontendDistribution extends Construct {
             // connect-src origins, so it is left as a deployer hardening step
             // rather than a default that could brick the SPA on first load.
             header: 'Permissions-Policy',
-            value: props.framedDocumentPolicy
+            value: props.framedDocumentPolicy && !props.framedDocumentMeetings
               ? 'accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()'
-              : 'accelerometer=(), camera=(self), display-capture=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(self), payment=(), usb=()',
+              : props.framedDocumentPolicy
+                ? 'accelerometer=(), camera=(self), display-capture=(self), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(self), payment=(), usb=()'
+                : 'accelerometer=(), camera=(self), display-capture=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(self), payment=(), usb=()',
             override: true,
           },
         ],

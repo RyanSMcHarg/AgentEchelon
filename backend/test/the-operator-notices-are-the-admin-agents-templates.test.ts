@@ -17,7 +17,8 @@ import {
 import { adminNotice, type AlertDetail } from '../lambda/src/lib/admin-notice';
 import { renderAlarm } from '../lambda/src/alarm-to-admin-channel';
 import { describe as describeRun, runWords } from '../lambda/src/clean-copy-batch';
-import { postAlert, wordedNotice } from '../lambda/src/admin-alert-poster';
+import { wordedNotice } from '../lambda/src/lib/admin-notice-wording';
+import { deliverAsTheRule } from './helpers/admin-notice-delivery';
 import { adminServicesStacks } from './helpers/synth';
 
 const mockSend = jest.fn();
@@ -102,8 +103,8 @@ const MEMBER = 'arn:aws:chime:us-east-1:111122223333:app-instance/i/user/u1';
 describe('each operator notice says word for word what its emitter said', () => {
   it('ships one template per notice, each a message with a chat line and an email subject', () => {
     expect([...shippedAdminNotices().keys()].sort()).toEqual([
-      'activated-past-golden-gate', 'assistant-error', 'clean-copy-run', 'cloudwatch-alarm', 'connector-grant-unrevoked', 'guest-unavailable',
-      'recorded-clearance-mismatch', 'turn-not-started', 'uncleared-membership',
+      'activated-past-golden-gate', 'assistant-error', 'clean-copy-run', 'cloudwatch-alarm', 'connector-grant-unrevoked', 'guest-unavailable', 'idp-answer-unclear', 'idp-link-conflict', 'meeting-cancelled-by-customer', 'meeting-no-show', 'meeting-reminder', 'meeting-requested', 'meeting-withdrawn-by-customer',
+      'recorded-clearance-mismatch', 'registration-awaiting-approval', 'registration-notices-coalesced', 'required-fan-out-undeclared', 'surface-member-unidentified', 'surface-original-remains', 'telephony-call-limit', 'turn-not-started', 'uncleared-membership',
     ]);
     for (const { template } of shippedAdminNotices().values()) {
       expect(template.kind).toBe('message');
@@ -235,24 +236,28 @@ describe('a notice is said from the admin assistant\'s own template, then the sh
     mockSend.mockResolvedValue({});
     const event = { source: 'ae.alert', 'detail-type': 'connector_grant_unrevoked', detail: { instance: 'agent-echelon', notice: adminNotice(words, 'connector_grant_unrevoked') } } as unknown as EventBridgeEvent<string, AlertDetail>;
     const log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
-    expect(await postAlert(event, async () => own('Revoke {{connector}} for {{person}} by hand, please.'))).toEqual({ posted: true });
+    expect(await deliverAsTheRule(event, async () => own('Revoke {{connector}} for {{person}} by hand, please.'))).toEqual({ posted: true });
     log.mockRestore();
     expect(decodeURIComponent(mockSend.mock.calls[0][0].input.Content)).toBe('Revoke salesforce for u1 by hand, please.');
   });
 });
 
-describe('the poster reads the admin assistant\'s family and no other, at synth', () => {
+describe('the admin notice run reads the admin assistant\'s family and no other, at synth', () => {
   const t = Template.fromStack(adminServicesStacks({}).adminServices);
   const statements = Object.values(t.findResources('AWS::IAM::Policy'))
-    .filter((p: any) => JSON.stringify(p.Properties.Roles).includes('AdminAlertPosterFunction'))
+    .filter((p: any) => JSON.stringify(p.Properties.Roles).includes('AdminNoticeRunFunction'))
     .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
   const s3 = statements.filter((s: any) => JSON.stringify(s.Action).includes('s3:'));
   const ssm = statements.filter((s: any) => JSON.stringify(s.Action).includes('ssm:'));
 
-  it('reads bodies only under templates/admin/_assistants/admin-agent/, and writes none', () => {
-    expect(s3).toHaveLength(1);
-    expect(s3[0].Action).toBe('s3:GetObject');
-    expect(JSON.stringify(s3[0].Resource)).toContain('/templates/admin/_assistants/admin-agent/*');
+  it('reads bodies only under the admin assistant\'s templates and its own version bodies, and writes none', () => {
+    // Its notice templates, and its active version's bodies for an operational notice's own workflow (DESIGN-EVENT-TARGETS 13.8).
+    expect(s3).toHaveLength(2);
+    for (const s of s3) expect(s.Action).toBe('s3:GetObject');
+    expect(s3.map((s: any) => JSON.stringify(s.Resource)).sort()).toEqual([
+      expect.stringContaining('/profiles/admin-agent/*'),
+      expect.stringContaining('/templates/admin/_assistants/admin-agent/*'),
+    ]);
     expect(JSON.stringify(statements)).not.toMatch(/s3:(PutObject|DeleteObject|ListBucket)/);
   });
 

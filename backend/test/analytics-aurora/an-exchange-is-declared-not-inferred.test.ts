@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * AN EXCHANGE IS DECLARED BY THE TURN, NOT RECONSTRUCTED FROM EVIDENCE.
  *
@@ -22,7 +23,7 @@
  * ── WHAT EACH PROXY COST ────────────────────────────────────────────────────────────────────────
  *
  * The marker lives in content, so a reply the PROCESSOR posts itself carries none: the broadcast
- * answer (`async-processor-core.ts:3570`) is a real reply to a real message and could never pair.
+ * answer (`async-processor-core.ts:845`) is a real reply to a real message and could never pair.
  * The bounds are inference about intent. The lookback makes a missed pairing permanent. Measured on
  * the deployment 2026-09-10: 62 unpaired bot rows carrying ordinary turn intents (`general`,
  * `financial_metric`) and 48 that were marked and still did not pair.
@@ -35,7 +36,7 @@ const path = require('path') as typeof import('path');
 const read = (rel: string) => fs.readFileSync(path.resolve(__dirname, '../..', rel), 'utf8');
 
 const archival = read('lambda/src/analytics-aurora/kinesis-archival.ts');
-const core = read('lambda/src/lib/async-processor-core.ts');
+const core = processorSource();
 
 /**
  * Compare SQL by its tokens rather than by its indentation.

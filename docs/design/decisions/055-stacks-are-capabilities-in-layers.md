@@ -6,7 +6,7 @@ status: >-
   (`backend/lib/config/capabilities.ts`), refuses an unknown, not-built or unmet capability at synth, and refuses
   the four retired switches. A core stack names an optional capability's resources only at that capability's
   declared attach points, and core code reads an absent attach point as off, with no call and no warning. The
-  `Meetings` stack and `IngressApi` are NOT BUILT. Verified by: `backend/test/deploy-matrix/` (every
+  `Meetings` stack is NOT BUILT, and `IngressApi` is built, not deployed (the `twilio` connector's routes, in `Connectors`). Verified by: `backend/test/deploy-matrix/` (every
   configuration synthesizes, and its stack-set, component-rule, SSM-edge and additivity checks pass) and
   `backend/test/the-core-names-no-undeclared-capability.test.ts`.
 date: 2026-10-17
@@ -73,7 +73,7 @@ A strict per-stack layer rule, in which every stack depends only on stacks in it
 
 An API stack takes handler references from the capability stacks it fronts, so a route exists exactly when its capability is declared.
 
-**3. The admin backend is two stacks, omitted together.** `AdminServices` (Interaction) holds every admin handler, the admin credential exchange and its roles, the admin conversations and the admin alert channel. `AdminApi` (Communication) is the IAM-authorized API in front of it. No other stack reads either. Core stacks that raise an operator alert put an `ae.alert` event on the account's default EventBridge bus, and `AdminServices` adds the rule that posts it into the admin channel, so a core stack never depends on the admin capability.
+**3. The admin backend is two stacks, omitted together.** `AdminServices` (Interaction) holds every admin handler, the admin credential exchange and its roles, the admin conversations and the admin alert channel. `AdminApi` (Communication) is the IAM-authorized API in front of it. No other stack reads either. Core stacks that raise an operator alert put an `ae.alert` event on the admin notice bus (`<instance>-admin-notices`, made by the Identity stack), and `AdminServices` adds the rule that posts it into the admin channel, so a core stack never depends on the admin capability.
 
 **4. One declared capability list replaces the switches.** `capabilities` in `deploy.config.json` lists what the deployment stands up, for example `["widget", "chat", "admin", "battle", "experiments", "meetings", "notifications", "connectors", "operations"]`.
 

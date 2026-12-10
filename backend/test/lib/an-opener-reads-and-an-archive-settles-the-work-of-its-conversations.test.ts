@@ -45,6 +45,7 @@ import { TASK_ARCHIVE_ENDING, settlementOutcome } from '../../lambda/src/lib/wor
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const I = 'arn:aws:chime:us-east-1:1:app-instance/i';
 let seq = 0;
@@ -130,7 +131,7 @@ describe('the opener reads its open incidents in one query', () => {
 
   it('a child counts as open only while the team holds a wait on it with no end, or the wait cannot be read', () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { waitHoldsChildOpen } = require('../../lambda/src/router-agent-handler');
+    const { waitHoldsChildOpen } = require('../../lambda/src/lib/router/watch-events');
     expect(waitHoldsChildOpen({})).toBe(true);
     expect(waitHoldsChildOpen({ ended: '2026-11-14T00:00:00.000Z' })).toBe(false);
     // A child no run waits on (one opened before the team waited, or under another wait id) does not fill the room's cap.
@@ -143,7 +144,7 @@ describe('the opener reads its open incidents in one query', () => {
   });
 
   it('the router counts the incidents its team conversation opened by their tasks, and by the conversations whose end is not recorded', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('async function openIncidents('), router.indexOf('async function tellIncident('));
     expect(fn).toContain("openTasksOpenedFrom(channelArn, 'incident_ownership')");
     // A CONVERSATION WHOSE RUN OPENED NO INCIDENT TASK still counts, until its end is recorded under the team's wait for it.
@@ -198,8 +199,8 @@ describe('archiving a conversation settles its open workflow tasks', () => {
   });
 
   it('the router asks for the settlement when the conversation is archived, and deletes the deadlines by name only where it could not', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
-    const fn = router.slice(router.indexOf('export async function handleDeadlineCancel('), router.indexOf('/** How many people\'s `person-joined` runs'));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('export async function handleDeadlineCancel('), router.indexOf('\n}\n', router.indexOf('export async function handleDeadlineCancel(')));
     expect(fn).toContain('const settled = await (deps.settle ?? settleArchivedTasks)(cancel.channelArn)');
     // A SETTLEMENT THAT FAILED THROWS once the deadlines are deleted, so the archive is tried again.
     expect(fn.indexOf('if (unsettled.length) throw')).toBeGreaterThan(fn.indexOf('workflowTasksOf(cancel.channelArn)'));

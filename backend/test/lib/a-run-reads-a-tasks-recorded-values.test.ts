@@ -13,6 +13,7 @@ import { continueAfter, eventWorkflowErrors, type EventRunContext, type EventRun
 import {
   recordedRunValues, withRecordedRunValues, taskSourceLookup, typedRunValue, validateTaskStateMachine, DEFAULT_TASK_STATE_MACHINES, type TaskStateMachine,
 } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const QUOTE: TaskStateMachine = {
   initial: 'asking',
@@ -104,7 +105,7 @@ describe('the run reads them', () => {
   });
 
   it('the router merges the values at settlement, and schedules a wait and a deadline from them', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     // The task's own run takes what it recorded; the run that asked for the work is handed only its own values (WT118).
     expect(router).toMatch(/own && ownOutcome && !own\.holdsEnd \? continueRunOn\(own, ownOutcome, withRecordedRunValues\(own\.values, task, settledMachine\)/);
     expect(router).toMatch(/asker && askerOutcome \? continueRunOn\(asker, askerOutcome, \{ \.\.\.\(asker\.values \?\? \{\}\) \}/);

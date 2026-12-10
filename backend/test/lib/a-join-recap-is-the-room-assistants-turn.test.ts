@@ -229,7 +229,7 @@ describe('the share asks for the recap and writes none', () => {
    */
   async function shareWithBob(owned: boolean) {
     const { routerArnEnvName } = await import('../../lambda/src/lib/router-arn.js');
-    process.env[routerArnEnvName('premium')] = ROUTER;
+    process.env[routerArnEnvName('premium', 'turns')] = ROUTER;
     process.env.APP_INSTANCE_ARN = 'arn:aws:chime:us-east-1:111122223333:app-instance/abc';
     process.env.USER_POOL_ID = 'pool';
     // The deployment's registry rows, read at runtime by the handler: the shipped catalog.
@@ -293,10 +293,10 @@ describe('the share asks for the recap and writes none', () => {
     expect(res.statusCode).toBe(200);
     // `person-joined` is named once the membership exists; with no workflow declared, it owns nobody.
     expect(joined).toHaveBeenCalledWith('premium', CHANNEL, [JOINER]);
-    // The confirmation the chat client words its message from, counted as the caller on the share's own role.
+    // The confirmation the chat client words its message from, counted bearing the room's assistant on the share's own role.
     expect(JSON.parse(res.body).isNowMultiUser).toBe(false);
     const list = mockChimeSend.mock.calls.map((c) => c[0] as any).find((c) => c.__type === 'ListMemberships');
-    expect(list?.input.ChimeBearer).toMatch(/\/user\/alice$/);
+    expect(list?.input.ChimeBearer).toBe(BOT);
 
     // Ordering: membership, then the announcement, then the event, then the recap request.
     const add = order.indexOf('role:CreateMembership');

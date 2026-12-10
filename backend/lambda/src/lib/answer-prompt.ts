@@ -28,6 +28,11 @@ export interface AnswerContext {
   senderDisplayName?: string;
   /** Greet the person by name on this turn: their first message, and no event run greeted them already. */
   greet: boolean;
+  /**
+   * The turn is a step a workflow of this assistant's own version assigned it (an event step), so it is told the work is
+   * assigned rather than judged against the offer list (`intentAnswerPrompt`, `ASSIGNED_STEP`).
+   */
+  assignedStep?: boolean;
   /** The reply-preference keys this person chose (registry values, `lib/config/reply-preferences.ts`). */
   replyPreferences?: Record<string, string>;
   preferenceTurn?: Parameters<typeof preferenceTurnDirective>[0];
@@ -58,7 +63,7 @@ export function composeAnswerPrompt(input: AnswerPromptInput): ComposedAnswerPro
   let systemPrompt = buildSystemPrompt(input.persona + personaAddendumBlock(input.addendum), input.hostSections);
   const cacheablePrefixLength = systemPrompt.length;
   const c = input.context;
-  systemPrompt += intentAnswerPrompt(input.intent, input.pack);
+  systemPrompt += intentAnswerPrompt(input.intent, input.pack, { assigned: !!c.assignedStep });
   if (c.greet) systemPrompt += firstTurnGreetingDirective(c.senderDisplayName);
   systemPrompt += userIdentityDirective(c.senderDisplayName);
   systemPrompt += replyPreferencesDirective(c.replyPreferences);

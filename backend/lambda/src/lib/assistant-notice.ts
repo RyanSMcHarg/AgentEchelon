@@ -103,6 +103,18 @@ export function noticeMetadata(
         }) : {}),
       };
     }
+    case 'meetingReminder': {
+      // THE PERSON WHO ASKED IS EMAILED THE REMINDER, at their address on record, in the template's `email.*` words.
+      const conversationId = (at.channelArn || '').split('/channel/')[1] || '';
+      const rendered = renderMessageTemplate(at.template ?? shippedMessageTemplate(noticeTemplateName(kind)), vars, { sections: ['email.subject', 'email.body'], refusedValue: 'empty' });
+      if (!vars.notifyPerson || !rendered.ok) return {};
+      return notifyDirective({
+        subject: rendered.sections['email.subject'] || undefined,
+        targets: [vars.notifyPerson],
+        ...(conversationId ? { conversationId } : {}),
+        ...(rendered.sections['email.body'] ? { body: rendered.sections['email.body'] } : {}),
+      });
+    }
     default:
       return {};
   }

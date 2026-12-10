@@ -57,3 +57,37 @@ describe('renderMarkdown', () => {
     expect(c.querySelectorAll('ul li')).toHaveLength(2);
   });
 });
+
+describe('renderMarkdown, code and tables', () => {
+  it('renders a fenced code block without parsing it, and scrollable from the keyboard', () => {
+    const c = html('before\n```js\nconst a = **b**;\n```\nafter');
+    const pre = c.querySelector('pre');
+    expect(pre?.textContent).toBe('const a = **b**;');
+    expect(pre?.getAttribute('tabindex')).toBe('0');
+    expect(c.querySelector('strong')).toBeNull();
+    expect(c.textContent).toContain('after');
+  });
+
+  it('renders a table with header cells and inline formatting', () => {
+    const c = html('| Name | Value |\n| --- | :--: |\n| **a** | 1 |\n| b | 2 |');
+    expect([...c.querySelectorAll('th')].map((t) => t.textContent)).toEqual(['Name', 'Value']);
+    expect(c.querySelectorAll('tbody tr')).toHaveLength(2);
+    expect(c.querySelector('td strong')?.textContent).toBe('a');
+  });
+
+  it('keeps a line with a pipe that is not a table as prose', () => {
+    const c = html('use a | b to pipe');
+    expect(c.querySelector('table')).toBeNull();
+    expect(c.textContent).toContain('use a | b to pipe');
+  });
+
+  it('renders a block quote', () => {
+    expect(html('> quoted line').querySelector('blockquote')?.textContent).toBe('quoted line');
+  });
+
+  it('never renders raw HTML from a message', () => {
+    const c = html('<script>alert(1)</script>\n\n| a |\n| --- |\n| <img src=x onerror=y> |');
+    expect(c.querySelector('script')).toBeNull();
+    expect(c.querySelector('img')).toBeNull();
+  });
+});

@@ -23,6 +23,8 @@ import { stripComments } from './helpers/strip-comments';
 import { isDeliverableDocument, solicitsInput } from '../lambda/src/lib/async-processor-core';
 import * as taskTracking from '../lambda/src/lib/task-tracking';
 import { shouldMarkTaskCompleted } from '../lambda/src/lib/task-tracking';
+import { routerSource } from './helpers/router-source';
+import { processorSource } from './helpers/processor-source';
 
 /**
  * The live reply that forced the decision, verbatim shape: a heading, a table, "I have all the data
@@ -269,12 +271,13 @@ describe('every task-state writer is a DECLARATION (the exclusivity test §8 nev
     // nobody, so there is no person whose answer could be annexed; on a fallback it advances nothing; and
     // a first step with two ways on is a choice the runtime does not make. Its premise is asserted below.
     //
-    //   assistant-async-processor.ts +1    a state's declared automatic move (`auto`, ADR-067 decision 2, G39)
+    //   lib/declared-move.ts x1            a state's declared automatic move (`auto`, ADR-067 decision 2, G39)
     //
     // THE ARGUMENT. The edge is one the machine declares on the state (`auto`), never one the runtime chose, and the
     // validator admits `auto` only on a state the assistant works: one that awaits nobody and does not rest, so there
     // is no person whose answer could be annexed. It is taken once per entry, after a turn of that state answered (an
-    // observed fact about the platform's own work), and not on a duel side. Its premise is asserted below.
+    // observed fact about the platform's own work), and not on a duel side. One function takes it for the turn that
+    // answered in place and for the turn whose answer a fan-out posted (its settle). Its premise is asserted below.
     const SRC = path.join(__dirname, '../lambda/src');
     const counts: Record<string, number> = {};
     const walk = (dir: string): void => {
@@ -361,18 +364,27 @@ describe('every task-state writer is a DECLARATION (the exclusivity test §8 nev
     // A DRIFT OFFER'S WRITTEN ANSWER IS THE CARD'S ROUTE, NOT A NEW WRITER (WT89): the router relays the person's reply, read by
     // the classifier model, through the task service's `advanceAsAssignee`, which takes it only for the assignee along a choice
     // the state declares. So the router names no state of its own.
-    const router = stripComments(fs.readFileSync(path.join(SRC, 'router-agent-handler.ts'), 'utf8'));
-    const answering = router.slice(router.indexOf('async function answerSubjectOffer('), router.indexOf('async function openChildConversation('));
+    const router = stripComments(routerSource());
+    const answering = router.slice(router.indexOf('async function answerSubjectOffer('), router.indexOf('\n}\n', router.indexOf('async function answerSubjectOffer(')));
     expect(answering).toMatch(/await advanceAsAssignee\(\{/);
     expect(answering).not.toMatch(/advanceTaskStateTo\(/);
+
+    // AN ANSWERED MEETING REQUEST (DESIGN-MEETING-REQUESTS decision 2) IS THE OWNER'S DECISION, made in the console: the router moves
+    // the customer's task to the state the deployment declares for that answer (`meetingRequests.taskStates`), and only along a
+    // transition the task's own machine declares from where it stands. The premise is asserted here, beside the count.
+    const answers = stripComments(fs.readFileSync(path.join(SRC, 'lib', 'router', 'meeting-answers.ts'), 'utf8'));
+    expect(answers).toMatch(/if \(!state\?\.transitions\?\.includes\(toState\)\) continue;/);
+    expect(answers.indexOf('state?.transitions?.includes(toState)')).toBeLessThan(answers.indexOf('advanceTaskStateTo({'));
 
     // What is left is the DECLARED set, unchanged.
     expect(counts).toEqual({
       'lib/task-tools.ts': 2,
-      'assistant-async-processor.ts': 3,
+      'assistant-async-processor.ts': 2,
+      'lib/declared-move.ts': 1,
       'lib/queue-drain-task.ts': 4,
       'lib/async-processor-core.ts': 1,
       'lib/state-actions.ts': 1,
+      'lib/router/meeting-answers.ts': 1,
     });
   });
 });
@@ -381,9 +393,7 @@ describe('the attachment bytes declare their encoding', () => {
   it('generateAndUploadDocument uploads text/markdown with charset=utf-8', () => {
     // The fixture's own em-dashes rendered as mojibake in the live report because the upload said
     // 'text/markdown' with no charset and the viewer fell back to windows-1252.
-    const coreSrc = fs.readFileSync(
-      path.join(__dirname, '../lambda/src/lib/async-processor-core.ts'), 'utf8',
-    );
+    const coreSrc = processorSource();
     // A code file carries its own type (`fileForAnswer`, also with a charset); the Markdown default keeps one.
     expect(coreSrc).toMatch(/ContentType: file\?\.contentType \|\| 'text\/markdown; charset=utf-8'/);
     expect(coreSrc).not.toMatch(/ContentType: 'text\/markdown',/);

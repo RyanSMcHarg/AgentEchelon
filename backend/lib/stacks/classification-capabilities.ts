@@ -69,8 +69,9 @@ export function attachExperiments(scope: Construct, a: AssistantAttachPoints): v
   }
   // THE ROUTER scans for the active experiment of a turn (`experiment-manager.ts`) and records an enrollment,
   // so the verb reaches this table and no other.
+  // The turn function serves an arm; the workflows function serves a task's arm and an agent step's (DESIGN-ROUTER-DECOMPOSITION 4).
   new iam.Policy(scope, 'ExperimentsOnTheRouter', {
-    roles: [a.handlerRole],
+    roles: [a.handlerRole, a.workflowsRole],
     statements: [new iam.PolicyStatement({
       actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem', 'dynamodb:Query', 'dynamodb:Scan'],
       resources: [experimentsArn, ...(a.handlerExperimentsIndex ? [`${experimentsArn}/index/*`] : [])],

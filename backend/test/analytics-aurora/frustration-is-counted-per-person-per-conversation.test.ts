@@ -16,6 +16,7 @@ jest.mock('../../lambda/src/analytics-aurora/db-client', () => ({
 process.env.ADMIN_IAM_ENFORCEMENT = 'true';
 
 import { handler, FRUSTRATION_COLUMNS } from '../../lambda/src/analytics-aurora/analytics-query';
+import { routerSource } from '../helpers/router-source';
 
 const SUB = '11111111-2222-3333-4444-555555555555';
 const teamPost = (assistant: string, body: Record<string, unknown>): APIGatewayProxyEvent => ({
@@ -67,7 +68,7 @@ describe('the frustration reading', () => {
   });
 
   it('a stop records who stopped and how much on its acknowledgment, written by the assistant', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/botMessageMetadata\(spoke\.attribution, \{ stopped: \{ personId, cancelled \} \}\)/);
   });
 });

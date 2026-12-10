@@ -11,10 +11,11 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { EventBridgeClient } from '@aws-sdk/client-eventbridge';
-import { eventAgeRefusal, handleWatchEvent, watchBindingOf } from '../../lambda/src/router-agent-handler';
+import { eventAgeRefusal, handleWatchEvent, watchBindingOf } from '../../lambda/src/lib/router/watch-events';
 import { eventNaturalKey } from '../../lambda/src/lib/event-natural-key';
 import { EVENT_TRIGGER_WINDOW_MINUTES, eventTriggerWindow, watchRuleName, watchRuleTags, watchTargetInput } from '../../lambda/src/lib/event-triggers';
 import { DEV_EVENT_POLICY, eventPolicyErrors, eventPolicyOf } from '../../lambda/src/lib/event-policy';
+import { routerSource } from '../helpers/router-source';
 
 const ROOT = path.join(__dirname, '..', '..');
 const read = (f: string) => fs.readFileSync(path.join(ROOT, f), 'utf8');
@@ -48,13 +49,13 @@ describe('the router verifies the event before anything runs', () => {
   });
 
   it('checks the rule, the event type, both records, the room, the workflow, the policy and the age, in that order, before the run', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
-    const fn = router.slice(router.indexOf('export async function handleWatchEvent('), router.indexOf('export async function handleDeadlineCancel('));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('export async function handleWatchEvent('), router.indexOf('\n}\n', router.indexOf('export async function handleWatchEvent(')));
     const order = [
-      'TRIGGER_RULE_ID.test(rule)', '(deps.binding ?? watchBindingOf)(rule, source)', 'source !== binding.source', 'refId(r.key)',
+      'TRIGGER_RULE_ID.test(rule)', '(deps.binding ?? watchBindingOf)(rule, source)', 'source !== binding.source', 'trustedConnectorFact(r, source, detailType, deps.confirms)', 'refId(r.key)',
       '(deps.watchOf ?? refWatchOf)(refWatchKey(STATIC_CLASSIFICATION, binding.kind, key!), { strict: true })', '(deps.watches ?? conversationWatchesRef)(channelArn, binding.kind, key!, binding.type, watch)',
       "roomRefusal(roomTags, 'room')", 'eventWorkflowOwner(', 'workflowFor(served?.version.eventWorkflows, binding.workflow)',
-      'wf.types?.includes(binding.type)', 'eventTypeAllowed(policy, source, detailType)', 'eventAgeRefusal(str(r.at), policy.maxEventAgeSeconds)', 'runWorkflowFor(',
+      'wf.types?.includes(binding.type)', 'eventTypeAllowed(policy, source, detailType)', 'eventAgeRefusal(at, policy.maxEventAgeSeconds)', 'runWorkflowFor(',
     ].map((t) => fn.indexOf(t));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -63,7 +64,7 @@ describe('the router verifies the event before anything runs', () => {
   });
 
   it('reads a rule\'s binding only from its own classification\'s watch rules, and compares the classification tag', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('export async function watchBindingOf('), router.indexOf('export async function conversationWatchesRef('));
     expect(fn).toContain('process.env.WATCH_RULE_ARN_PREFIX');
     expect(fn).toContain('tags[WATCH_TAG.classification] !== STATIC_CLASSIFICATION');
@@ -127,7 +128,7 @@ describe('one run per rule, key and window, and a continuation checks again', ()
   // A RUN ITS RULE STARTED FINISHES: the rule and the watch are read before a run starts; its
   // continuation does not read them again, so detaching a trigger stops new runs and an open one still reaches its end.
   it('lets a run its rule started finish, reading the rule and the watch only before it starts', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('export async function handleEventContinuation('));
     const body = fn.slice(0, fn.indexOf('\n}\n'));
     expect(body).not.toMatch(/watchBindingOf\(|conversationWatchesRef\(|EVENT_RULE_TAG_PREFIX/);

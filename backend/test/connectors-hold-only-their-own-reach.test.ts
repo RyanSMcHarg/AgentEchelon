@@ -159,9 +159,24 @@ describe('the connector runtime\'s reach', () => {
   });
 
   it('grants offboarding the revoker\'s invoke, and nothing else', () => {
-    const imported = Object.entries(roles).filter(([k]) => !own.includes(k)).flatMap(([, s]) => s);
+    // THE IMPORTED ROLE: one this stack names but does not build, so it is no `AWS::IAM::Role` of the template.
+    const built = new Set(Object.entries(t.toJSON().Resources as Record<string, { Type: string }>).filter(([, r]) => r.Type === 'AWS::IAM::Role').map(([id]) => id));
+    const importedRoles = Object.keys(roles).filter((k) => !built.has(k));
+    expect(importedRoles).toHaveLength(1);
+    const imported = roles[importedRoles[0]];
     expect(imported.flatMap(actions)).toEqual(['lambda:InvokeFunction']);
     expect(JSON.stringify(imported[0].Resource)).toMatch(/ConnectorGrantRevoker/);
+  });
+
+  it('every other role the stack builds is the alarm notifier, which says a dead-lettered delivery to the admins and nothing else', () => {
+    const others = Object.keys(roles).filter((k) => !own.includes(k) && (t.toJSON().Resources as Record<string, { Type: string }>)[k]?.Type === 'AWS::IAM::Role');
+    expect(others.length).toBeGreaterThan(0);
+    for (const id of others) {
+      expect(id).toMatch(/ToAdminChannelFunction/);
+      const puts = roles[id].filter((s) => actions(s).includes('events:PutEvents'));
+      expect(puts.map((s) => s.Condition?.StringEquals?.['events:source'])).toEqual([['ae.alert']]);
+      expect(roles[id].flatMap(actions).filter((a) => a !== 'events:PutEvents' && !a.startsWith('logs:'))).toEqual([]);
+    }
   });
 
   it('names the revoker so offboarding, in a stack deployed first, can invoke it', () => {
@@ -218,7 +233,10 @@ describe('the vendor event rules', () => {
 
   it('serves no route to a vendor: the only routes are a person\'s own grant routes, on PersonApi', () => {
     expect(stack.routes.map((r) => `${r.api} ${r.method} ${r.path}`).sort())
-      .toEqual(['person DELETE /connectors/{connectorId}/grant', 'person POST /connectors/{connectorId}/grant']);
+      .toEqual([
+        'person DELETE /connectors/{connectorId}/grant', 'person GET /connectors/grants',
+        'person POST /connectors/{connectorId}/grant', 'person POST /connectors/{connectorId}/grant/start',
+      ]);
     expect(Object.keys(t.findResources('AWS::ApiGatewayV2::Api'))).toEqual([]);
     expect(stack.routes.some((r) => r.auth === 'none')).toBe(false);
   });
@@ -256,7 +274,7 @@ describe('the connector registry refuses what it cannot build', () => {
   });
 
   it('refuses a vendor not built, an unknown vendor, and an entry with subscribes and no vendor', () => {
-    expect(errs([{ id: 'phone', vendor: 'twilio' }])).toMatch(/vendor "twilio" cannot be declared: the Twilio connector is NOT BUILT/);
+    expect(errs([{ id: 'desk', vendor: 'servicenow' }])).toMatch(/vendor "servicenow" cannot be declared: the ServiceNow connector is NOT BUILT/);
     expect(errs([{ id: 'x', vendor: 'acme' }])).toMatch(/vendor "acme" is not a connector vendor/);
     expect(errs([{ id: 'x', subscribes: ['incident.trigger'] }])).toMatch(/declares no vendor/);
   });
@@ -308,5 +326,16 @@ describe('the connector registry refuses what it cannot build', () => {
     expect(rt.grants).toEqual(expect.objectContaining({ tokenUrl: 'https://acme.my.salesforce.com/services/oauth2/token', revokeUrl: 'https://acme.my.salesforce.com/services/oauth2/revoke', revokeAuth: 'token-only' }));
     expect(connectorRegistry([pd()], ctx, ['connectors']).runtime()[0].eventSource).toBe(PD_SOURCE);
     expect(() => connectorRegistry([{ id: 'x', vendor: 'acme' }], ctx, ['connectors'])).toThrow(/connectors cannot be synthesized/);
+  });
+});
+
+describe('the event receiver is told of the connectors it receives for, and no other', () => {
+  it('its CONNECTORS names each subscribing connector, never one that only grants, so its environment stays inside Lambda\'s 4 KB', () => {
+    const { t } = build();
+    const fns = Object.entries(t.toJSON().Resources as Record<string, { Type: string; Properties: any }>)
+      .filter(([id, r]) => r.Type === 'AWS::Lambda::Function' && id.startsWith('ConnectorEventReceiver'));
+    expect(fns).toHaveLength(1);
+    const told = JSON.parse(fns[0][1].Properties.Environment.Variables.CONNECTORS) as Array<{ id: string }>;
+    expect(told.map((c) => c.id).sort()).toEqual(['crm', 'pagerduty']);
   });
 });

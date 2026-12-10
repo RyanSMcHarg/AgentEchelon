@@ -18,6 +18,7 @@ import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-tem
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst';
 const ROOM = `${APP}/channel/conv-ops-1`;
@@ -60,7 +61,7 @@ describe('the call offer runs only where meetings are declared', () => {
     expect(assignedTemplateFor(assigned, false)).toBe('incident-owner-task-no-call');
     expect(assignedTemplateFor({ template: 'only' }, false)).toBe('only');
     expect(assignedTemplateFor(undefined, false)).toBeUndefined();
-    expect(read('router-agent-handler.ts')).toMatch(/template: assignedTemplateFor\(def\.assigned, !!process\.env\.MEETING_RUN_FUNCTION\) \?\? 'workflow-task-assigned'/);
+    expect(routerSource()).toMatch(/template: assignedTemplateFor\(def\.assigned, !!process\.env\.MEETING_RUN_FUNCTION\) \?\? 'workflow-task-assigned'/);
     const none = renderMessageTemplate(shippedMessageTemplate('incident-owner-task-no-call')!, { label: 'X' });
     expect(none.ok && none.sections.chat).toMatch(/own the incident for X/);
     expect(none.ok && none.sections.chat).not.toMatch(/call|meeting/i);
@@ -82,7 +83,7 @@ describe('the account-teams card goes to the run\'s lead alone', () => {
   });
 
   it('the router hands the asked turn the person the request is for, and nothing else names its addressee', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const ask = router.slice(router.indexOf('async function askAnother('), router.indexOf('async function openWorkflowTaskStep('));
     expect(ask).toMatch(/\.\.\.\(args\.requesterArn \? \{ for: args\.requesterArn \} : \{\}\),/);
     const step = router.slice(router.indexOf('async function openWorkflowTaskStep('));
@@ -122,11 +123,11 @@ describe('the account-teams card goes to the run\'s lead alone', () => {
 
   it('DENY: a deployment without meetings asks its router for no meeting place on any turn', () => {
     const proc = read('assistant-async-processor.ts');
-    expect(proc).toContain('const MEETINGS_ATTACHED = !!process.env.TRANSCRIPT_BUCKET;');
+    expect(proc).toContain("const MEETINGS_ATTACHED = process.env.MEETINGS_DECLARED === 'true';");
     const helper = proc.slice(proc.indexOf('const meetingInvitesFor = async'), proc.indexOf('meetingPlaceOf(event.channelArn)'));
     expect(helper).toContain('if (!MEETINGS_ATTACHED || !personArn');
     const stack = readFileSync(resolve(__dirname, '../../lib/stacks/assistant-profile-stack.ts'), 'utf8');
-    expect(stack).toMatch(/if \(props\.capabilities\?\.includes\('meetings'\) && props\.attachmentsBucketArn\) \{\s*processorEnv\.TRANSCRIPT_BUCKET/);
+    expect(stack).toMatch(/if \(props\.capabilities\?\.includes\('meetings'\)\) \{\s*processorEnv\.MEETINGS_DECLARED = 'true';/);
   });
 
   it('the lead\'s task and the ask say the conversation\'s assistant offers the card', () => {

@@ -9,12 +9,12 @@ import { render, screen, fireEvent, within } from '@testing-library/react';
 import '@ae/shared/i18n';
 
 const mockMeeting = vi.fn();
-vi.mock('../../providers/MeetingProvider', () => ({ useMeeting: () => mockMeeting() }));
+vi.mock('@ae/shared/meeting/providers/MeetingProvider.tsx', () => ({ useMeeting: () => mockMeeting() }));
 const mockConversations = vi.fn();
 vi.mock('../../providers/ConversationProvider.chime', () => ({ useConversations: () => mockConversations() }));
 vi.mock('../../services/chimeService', () => ({ chimeService: { getUserArn: () => 'arn:app/user/me' } }));
 const mockSignals = vi.fn();
-vi.mock('../../providers/meetingSignals', () => ({ useMeetingSignals: () => mockSignals() }));
+vi.mock('@ae/shared/meeting/providers/meetingSignals.tsx', () => ({ useMeetingSignals: () => mockSignals() }));
 const mockAddress = vi.fn();
 vi.mock('../../utils/composerRequests', () => ({ requestComposerAddress: (r: unknown) => mockAddress(r) }));
 

@@ -12,7 +12,8 @@
  * ── THE EXTRACTION, AND WHY IT IS A SYNTHESIS ────────────────────────────────────────────────────
  *
  * The routes are read from the SYNTHESIZED CloudFormation templates (`AWS::ApiGatewayV2::Api`,
- * `Route`, `Integration`, `Authorizer` and `Stage`), not from the TypeScript that declares them. A regex
+ * `Route`, `Integration`, `Authorizer` and `Stage`, and for the person pages' REST API its `Resource`, `Method` and `Stage` and the
+ * AWS WAF web ACL on that stage), not from the TypeScript that declares them. A regex
  * over the route tables would be cheaper and would be wrong in the ways that matter most to a reader:
  *
  *   - Several routes are declared in a loop, so a source scan counts one route where four are served.
@@ -88,13 +89,15 @@ export const SYNTH_SECOND_ISSUERS = [
  */
 export const SYNTH_GUEST_ISSUERS = [
   SYNTH_SECOND_ISSUERS[0],
-  { id: 'guest', kind: 'guest', clearance: { fixed: ['guest'], classifications: ['guest'] }, guest: { registration: { approval: 'admin' } } },
+  { id: 'guest', kind: 'guest', clearance: { fixed: ['guest'], classifications: ['guest'] }, guest: { registration: { approval: 'admin', phoneVerification: { endUserMessaging: { from: `phone-${'0'.repeat(32)}`, text: true }, destinations: ['+1'] } } } },
   // Path B's target: a customers' pool reaching the outside customer classification alone.
-  { id: 'customers', kind: 'cognito-pool', pool: 'us-east-1_Customers', audience: 'customers-client', clearance: { fixed: ['customer'], classifications: ['customer'] } },
+  { id: 'customers', kind: 'cognito-pool', pool: 'us-east-1_Customers', audience: 'customers-client', clearance: { fixed: ['customer'], classifications: ['customer'] }, outsidePeople: true },
 ];
 
 /** The console's registration routes, which the guest issuer adds only when it declares approval `admin`. */
 const REGISTRATION_APPROVAL_PATH = '/users/guest/registrations';
+/** The registered number's verification routes, which the guest issuer adds only when it declares `phoneVerification`. */
+const PHONE_VERIFICATION_PATH = '/upgrade/phone/';
 
 /** The classifications the guest variant declares: the shipped member ones and the two outside ones the guest issuer needs. */
 export const SYNTH_GUEST_PROFILES = ['basic', 'standard', 'premium', 'guest', 'customer'] as const;
@@ -127,22 +130,72 @@ export const SYNTH_CAPABILITIES: readonly string[] = CAPABILITIES.filter((c) => 
  * The connectors a synthesis declares when it declares the `connectors` capability and names none
  * (`connectors` in `deploy.config.json`, `lib/config/connectors.ts`): the capability is refused without one.
  * One of each shape: a connector that subscribes to vendor events (an EventBridge rule on its partner
- * event bus, and no route: no vendor calls an HTTP API) and one that takes per-person grants (the grant
- * routes on `PersonApi`). A synthesis that names its own connectors gets exactly those.
+ * event bus, and no route: no vendor calls an HTTP API) and links a person's own account (the link routes on
+ * `PersonApi`), and one that takes per-person grants (the grant routes on `PersonApi`). A synthesis that names its own connectors gets exactly those.
  */
 export const SYNTH_CONNECTORS: readonly Record<string, unknown>[] = [
   {
     id: 'pagerduty', vendor: 'pagerduty', subscribes: ['incident.trigger', 'incident.resolve'], classification: 'standard',
     eventSource: 'aws.partner/pagerduty.com/example-agent-echelon',
+    // ITS SURFACE REDIRECT serves a link started from a Slack app home, only where a slack connector is declared beside it.
+    link: { redirectUri: 'http://localhost:5173/connectors/link', surfaceRedirectUri: 'https://person-api.example.com/connectors/pagerduty/link/return' },
   },
   { id: 'salesforce', vendor: 'salesforce', grants: { redirectUris: ['http://localhost:5173/connectors/callback'] } },
 ];
 
-/** A variant's context with `SYNTH_CONNECTORS` filled in when it declares `connectors` and names none. */
+/**
+ * A TWILIO CONNECTOR CARRYING ONE CLASSIFICATION'S CALLS (DESIGN-TELEPHONY): a host's control of a phone participant
+ * (`/conversations/call-legs`, `/conversations/call-leg-mute`) is served only where one is declared.
+ */
+export const SYNTH_CALL_CARRIER: Record<string, unknown> = {
+  id: 'twilio', vendor: 'twilio', telephony: { accountSid: `AC${'0'.repeat(32)}`, numbers: ['+15005550006'], classification: 'standard' },
+};
+
+/**
+ * A SLACK AND A ZOOM CONNECTOR (integrated edition PLAN, Phase 3): each adds its unauthenticated, signature-checked webhook routes to
+ * IngressApi, which no other variant declares.
+ */
+export const SYNTH_WEBHOOK_CONNECTORS: readonly Record<string, unknown>[] = [
+  { id: 'slack', vendor: 'slack', slack: { classification: 'standard', teamIds: ['T0EXAMPLE'], appIds: ['A0EXAMPLE'] } },
+  { id: 'zoom', vendor: 'zoom', zoom: { classification: 'standard', accountIds: ['ExampleAcct1'] } },
+];
+
+/** The context feed a variant declaring `context-feeds` is given when it names none: one table, one rule. */
+export const SYNTH_CONTEXT_FEEDS: readonly Record<string, unknown>[] = [{
+  id: 'posts', label: 'Posts', table: 'example-posts',
+  streamArn: 'arn:aws:dynamodb:us-east-1:111111111111:table/example-posts/stream/2026-01-01T00:00:00.000',
+  fields: { id: 'slug', title: 'title', body: 'content' },
+  rules: [{ classification: 'standard', where: { status: ['published'] } }],
+}];
+
+/**
+ * THE OWNER'S CALENDAR AND THE MEETING REQUESTS a variant declaring `meeting-requests` is given when it names none: a
+ * google-calendar connector beside whatever connectors the variant declares, and the declaration that names it.
+ */
+export const SYNTH_CALENDAR_CONNECTOR: Record<string, unknown> = {
+  id: 'calendar', vendor: 'google-calendar', grants: { redirectUris: ['http://localhost:5173/connectors/grant'] },
+};
+export const SYNTH_MEETING_REQUESTS: Record<string, unknown> = {
+  owner: 'example-owner', connector: 'calendar', timeZone: 'America/Los_Angeles', hours: { start: '09:00', end: '17:00' },
+};
+
+/**
+ * A variant's context with `SYNTH_CONNECTORS` filled in when it declares `connectors` and names none, and `SYNTH_CONTEXT_FEEDS`
+ * when it declares `context-feeds` and names none, and `SYNTH_MEETING_REQUESTS` (with a google-calendar connector) when it
+ * declares `meeting-requests` and names none: each capability refuses an empty declaration.
+ */
 export function withDefaultConnectors(context: Record<string, unknown>): Record<string, unknown> {
   const caps = context.capabilities;
-  const declares = Array.isArray(caps) ? caps.includes('connectors') : typeof caps === 'string' && caps.split(',').map((s) => s.trim()).includes('connectors');
-  return declares && context.connectors === undefined ? { ...context, connectors: SYNTH_CONNECTORS } : context;
+  const has = (name: string) => (Array.isArray(caps) ? caps.includes(name) : typeof caps === 'string' && caps.split(',').map((s) => s.trim()).includes(name));
+  const connectors = has('connectors') && context.connectors === undefined ? SYNTH_CONNECTORS : (context.connectors as readonly Record<string, unknown>[] | undefined);
+  const meetings = has('meeting-requests') && context.meetingRequests === undefined;
+  const withCalendar = meetings && connectors && !connectors.some((c) => c.vendor === 'google-calendar') ? [...connectors, SYNTH_CALENDAR_CONNECTOR] : connectors;
+  return {
+    ...context,
+    ...(withCalendar !== undefined ? { connectors: withCalendar } : {}),
+    ...(meetings ? { meetingRequests: SYNTH_MEETING_REQUESTS } : {}),
+    ...(has('context-feeds') && context.contextFeeds === undefined ? { contextFeeds: SYNTH_CONTEXT_FEEDS } : {}),
+  };
 }
 
 /**
@@ -164,6 +217,13 @@ export const SYNTH_VARIANTS: readonly SynthVariant[] = [
   // A guest issuer is declared beside the outside classifications it needs (`profiles`, guest and customer).
   { id: 'athena+guest', context: { analyticsMode: 'athena', capabilities: [...SYNTH_CAPABILITIES], issuers: SYNTH_GUEST_ISSUERS, profiles: [...SYNTH_GUEST_PROFILES] } },
   { id: 'athena+invitation-link', context: { analyticsMode: 'athena', capabilities: [...SYNTH_CAPABILITIES], issuers: SYNTH_LINK_ISSUERS } },
+  // A connector that carries calls adds the host's call controls, which no other variant declares.
+  { id: 'athena+calls', context: { analyticsMode: 'athena', capabilities: [...SYNTH_CAPABILITIES], connectors: [...SYNTH_CONNECTORS, SYNTH_CALL_CARRIER] } },
+  // A slack connector, and a zoom connector, each adds its webhook routes to IngressApi, which no other variant declares.
+  { id: 'athena+slack', context: { analyticsMode: 'athena', capabilities: [...SYNTH_CAPABILITIES], connectors: [...SYNTH_CONNECTORS, SYNTH_WEBHOOK_CONNECTORS[0]] } },
+  { id: 'athena+zoom', context: { analyticsMode: 'athena', capabilities: [...SYNTH_CAPABILITIES], connectors: [...SYNTH_CONNECTORS, SYNTH_WEBHOOK_CONNECTORS[1]] } },
+  // Connectors none of which links a person's account: the vendor-account link routes exist only where one does (tenet D10).
+  { id: 'athena+no-link', context: { analyticsMode: 'athena', capabilities: [...SYNTH_CAPABILITIES], connectors: SYNTH_CONNECTORS.filter((c) => !c.link) } },
   // `sleepMode` is the only flag in the app that gates routes, and it is Aurora-only (the app
   // refuses the combination with Athena). Without this variant the inventory silently omits three
   // routes, one of them unauthenticated, which is precisely the kind of row a reader checks a security
@@ -204,6 +264,8 @@ export interface SurfaceRecord {
   throttleBurst: number | null;
   /** The origins the API's CORS configuration allows, sorted. The gateway answers every preflight. */
   corsOrigins: string[];
+  /** Requests one address may make in five minutes, by the AWS WAF web ACL on the stage; absent or null where the API has none. */
+  perAddress?: number | null;
 }
 
 /** One route, with the variants it appears in and the authorizer each of them serves. */
@@ -438,8 +500,78 @@ export function extractVariant(templates: Templates): ExtractedVariant {
     }
 
     surfaces.push(...apis.values());
+    const pages = extractRestApis(stack, resources);
+    routes.push(...pages.routes);
+    surfaces.push(...pages.surfaces);
   }
 
+  return { routes, surfaces };
+}
+
+/**
+ * THE REST APIS (`PersonPagesApi`): each method a route, its path read up its resource chain, its throttle the stage's, and the API's
+ * per-address limit the rate rule of the AWS WAF web ACL associated with its stage.
+ */
+function extractRestApis(stack: string, resources: NonNullable<Template['Resources']>): ExtractedVariant {
+  const routes: RouteRecord[] = [];
+  const surfaces: SurfaceRecord[] = [];
+  const of = (type: string) => Object.entries(resources).filter(([, r]) => r.Type === type);
+  const parentOf = (v: unknown): string | null => {
+    if (isRef(v)) return v.Ref;
+    return null;
+  };
+  const pathOf = (resourceId: string): string => {
+    const parts: string[] = [];
+    for (let id: string | null = resourceId; id && resources[id]?.Type === 'AWS::ApiGateway::Resource';) {
+      const props = resources[id].Properties as { PathPart?: string; ParentId?: unknown };
+      parts.unshift(String(props.PathPart ?? ''));
+      id = parentOf(props.ParentId);
+    }
+    return `/${parts.join('/')}`;
+  };
+  const aclLimit = (stageId: string): number | null => {
+    for (const [, assoc] of of('AWS::WAFv2::WebACLAssociation')) {
+      const props = assoc.Properties as { ResourceArn?: unknown; WebACLArn?: unknown };
+      if (!JSON.stringify(props.ResourceArn ?? '').includes(`"${stageId}"`)) continue;
+      const acl = /"Fn::GetAtt":\["([A-Za-z0-9]+)","Arn"\]/.exec(JSON.stringify(props.WebACLArn ?? ''))?.[1];
+      const rules = ((acl ? resources[acl]?.Properties : undefined) as { Rules?: Array<{ Statement?: { RateBasedStatement?: { Limit?: number; AggregateKeyType?: string } } }> } | undefined)?.Rules ?? [];
+      const rate = rules.map((r) => r.Statement?.RateBasedStatement).find((s) => s?.AggregateKeyType === 'IP');
+      if (rate?.Limit) return rate.Limit;
+    }
+    return null;
+  };
+  for (const [apiId, api] of of('AWS::ApiGateway::RestApi')) {
+    const stageEntry = of('AWS::ApiGateway::Stage').find(([, s]) => isRef((s.Properties as { RestApiId?: unknown }).RestApiId) && ((s.Properties as { RestApiId: { Ref: string } }).RestApiId.Ref === apiId));
+    const stageProps = (stageEntry?.[1].Properties ?? {}) as { StageName?: string; MethodSettings?: Array<{ HttpMethod?: string; ResourcePath?: string } & Throttle> };
+    const all = stageProps.MethodSettings?.find((m) => m.HttpMethod === '*' && m.ResourcePath === '/*');
+    const surface: SurfaceRecord = {
+      stack,
+      apiName: String((api.Properties as { Name?: string }).Name ?? constructId(apiId)),
+      stage: stageProps.StageName ?? '(none)',
+      throttleRate: all?.ThrottlingRateLimit ?? null,
+      throttleBurst: all?.ThrottlingBurstLimit ?? null,
+      corsOrigins: [],
+      perAddress: stageEntry ? aclLimit(stageEntry[0]) : null,
+    };
+    surfaces.push(surface);
+    for (const [, method] of of('AWS::ApiGateway::Method')) {
+      const props = method.Properties as { RestApiId?: unknown; ResourceId?: unknown; HttpMethod?: string; AuthorizationType?: string; OperationName?: string; Integration?: { Type?: string } };
+      if (!isRef(props.RestApiId) || props.RestApiId.Ref !== apiId || props.HttpMethod === 'OPTIONS') continue;
+      routes.push({
+        stack,
+        apiName: surface.apiName,
+        method: String(props.HttpMethod),
+        path: isRef(props.ResourceId) ? pathOf(props.ResourceId.Ref) : '/',
+        authorizationType: props.AuthorizationType ?? 'NONE',
+        authorizerCacheSeconds: null,
+        throttleRate: surface.throttleRate,
+        throttleBurst: surface.throttleBurst,
+        integration: props.OperationName ?? String(props.Integration?.Type ?? '(none)'),
+        // A Lambda proxy integration of a REST API sends the same `APIGatewayProxyEvent` as payload format 1.0.
+        payloadFormat: props.Integration?.Type === 'AWS_PROXY' ? '1.0' : '(none)',
+      });
+    }
+  }
   return { routes, surfaces };
 }
 
@@ -475,12 +607,21 @@ function availabilityOf(presentIn: string[]): string {
   const guest = variantsWhere(declaresGuest);
   const link = variantsWhere(declaresLink);
   const sleep = variantsWhere((v) => v.context.sleepMode === true);
+  const calls = variantsWhere((v) => Array.isArray(v.context.connectors) && (v.context.connectors as Array<{ telephony?: unknown }>).some((c) => !!c.telephony));
+  const ofVendor = (vendor: string) => variantsWhere((v) => Array.isArray(v.context.connectors) && (v.context.connectors as Array<{ vendor?: unknown }>).some((c) => c.vendor === vendor));
+  // A VARIANT THAT NAMES NO CONNECTORS declares the default ones (`SYNTH_CONNECTORS`), where it declares the capability.
+  const declared = (v: SynthVariant) => ((withDefaultConnectors(v.context).connectors ?? []) as Array<{ vendor?: unknown; link?: unknown }>);
+  const linking = variantsWhere((v) => declared(v).some((c) => !!c.link || c.vendor === 'slack'));
   if (sameSet(presentIn, athena)) return 'Athena analytics mode';
   if (sameSet(presentIn, aurora)) return 'Aurora analytics mode';
   if (sameSet(presentIn, secondIssuer)) return '`issuers` declares a second issuer';
   if (sameSet(presentIn, guest)) return '`issuers` declares a guest issuer';
   if (sameSet(presentIn, link)) return '`issuers` declares an invitation-link issuer';
   if (sameSet(presentIn, sleep)) return '`sleepMode` set (Aurora mode only)';
+  if (sameSet(presentIn, calls)) return '`connectors` declares a twilio connector carrying calls';
+  if (sameSet(presentIn, ofVendor('slack'))) return '`connectors` declares a slack connector';
+  if (sameSet(presentIn, ofVendor('zoom'))) return '`connectors` declares a zoom connector';
+  if (sameSet(presentIn, linking)) return '`connectors` declares a connector that links a person\'s account';
   return presentIn.join(', ');
 }
 
@@ -521,6 +662,11 @@ export function buildContract(perVariant: Map<string, ExtractedVariant>): ApiCon
     // A ROUTE A GUEST ISSUER'S SETTING ADDS, which the one guest variant declares, so it reads as the setting.
     const path = (v as { path?: unknown }).path;
     if (typeof path === 'string' && path.startsWith(REGISTRATION_APPROVAL_PATH)) v.availability = '`issuers` declares a guest issuer with `guest.registration.approval: "admin"`';
+    if (typeof path === 'string' && path.startsWith(PHONE_VERIFICATION_PATH)) {
+      v.availability = path === `${PHONE_VERIFICATION_PATH}text`
+        ? '`issuers` declares a guest issuer with `guest.registration.phoneVerification.endUserMessaging.text`'
+        : '`issuers` declares a guest issuer with `guest.registration.phoneVerification`';
+    }
     return v;
   };
 
@@ -577,7 +723,7 @@ export function renderApiContract(contract: ApiContract): string {
   lines.push('# API contract reference');
   lines.push('');
   lines.push('Do not edit by hand. Generated by synthesizing the CDK app in `backend/bin/backend.ts` and');
-  lines.push('reading every `AWS::ApiGatewayV2::Route` out of the resulting CloudFormation templates.');
+  lines.push('reading every `AWS::ApiGatewayV2::Route` and `AWS::ApiGateway::Method` out of the resulting CloudFormation templates.');
   lines.push('Regenerate with:');
   lines.push('');
   lines.push('```');
@@ -601,7 +747,7 @@ export function renderApiContract(contract: ApiContract): string {
   lines.push('| | |');
   lines.push('|---|---|');
   lines.push(`| Routes | ${routes.length} |`);
-  lines.push(`| HTTP APIs | ${surfaces.length} |`);
+  lines.push(`| APIs | ${surfaces.length} |`);
   for (const authorizationType of [...new Set(routes.map((r) => r.authorizationType))].sort()) {
     const n = routes.filter((r) => r.authorizationType === authorizationType).length;
     lines.push(`| ...authorized \`${authorizationType}\` by default | ${n} |`);
@@ -630,13 +776,15 @@ export function renderApiContract(contract: ApiContract): string {
   lines.push('');
   lines.push('## APIs');
   lines.push('');
-  lines.push('One row per HTTP API. The stage throttle is shared by every caller of a route that has no');
-  lines.push('throttle of its own, so it bounds the deployment rather than the person.');
+  lines.push('One row per API. The stage throttle is shared by every caller of a route that has no');
+  lines.push('throttle of its own, so it bounds the deployment rather than the person. `Per address` is the');
+  lines.push('AWS WAF rate rule on the stage, which refuses one address past its count in five minutes before the');
+  lines.push('stage throttle is reached; an HTTP API takes no AWS WAF, so only the REST API of the person pages has one.');
   lines.push('');
-  lines.push('| API | Stack | Stage | Stage throttle | CORS origins | Served in |');
-  lines.push('|---|---|---|---|---|---|');
+  lines.push('| API | Stack | Stage | Stage throttle | Per address | CORS origins | Served in |');
+  lines.push('|---|---|---|---|---|---|---|');
   for (const s of surfaces) {
-    lines.push(`| ${s.apiName} | \`${s.stack}\` | \`${s.stage}\` | ${throttleCell(s)} | ${corsCell(s)} | ${s.availability} |`);
+    lines.push(`| ${s.apiName} | \`${s.stack}\` | \`${s.stage}\` | ${throttleCell(s)} | ${s.perAddress ? `${s.perAddress} per 5 min (AWS WAF)` : 'none'} | ${corsCell(s)} | ${s.availability} |`);
   }
   lines.push('');
   lines.push('## Routes');
@@ -678,7 +826,8 @@ export function renderApiContract(contract: ApiContract): string {
   lines.push('## What this reference does not carry');
   lines.push('');
   lines.push('- **Base URLs.** Each API\'s invoke URL is minted at deploy time and published as a stack output');
-  lines.push('  (`PersonApiUrl`, `AdminApiUrl`). Resolve them from the deployed stacks, never by composing an id.');
+  lines.push('  (`PersonApiUrl`, `AdminApiUrl`, and `PersonPagesUrl` where a page is declared). Resolve them from the deployed');
+  lines.push('  stacks, never by composing an id.');
   lines.push('- **Request and response bodies.** No route declares a request model, so nothing in the template');
   lines.push('  describes a body. The guide documents the shapes that were read from the handlers, and says');
   lines.push('  which ones were not.');

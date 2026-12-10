@@ -8,7 +8,8 @@
  * (`say-through-router.ts`, `battle-marker-clear.ts`) resolve it here too.
  *
  * BY NAME, AT CALL TIME (`resolveRouterArn`). A shared function carries `ROUTER_ARN_PARAM_ROOT` and reads
- * the named classification's own `/assistant/{classification}/router-arn` parameter, so no shared stack
+ * the named classification's own `/assistant/{classification}/router-arn` parameter (`router-workflows-arn` and
+ * `router-notices-arn` for its other two functions, `routerArnParamSegment`), so no shared stack
  * takes a deploy-time value from the classification stacks: it may deploy before them, and a
  * classification added or removed changes nothing in it. A variable named by `routerArnEnvName` still
  * wins where one is set (`routerArnForClassification`), and no stack sets one any more.
@@ -48,12 +49,50 @@ import { defaultProfileRegistry, type ProfileRegistry } from '../../../lib/profi
 import { classificationEnvName } from './classification-env.js';
 
 /**
- * The environment variable carrying one classification's router ARN (`classificationEnvName`, suffix
- * `ROUTER_ARN`). Shared by the stacks that set the variable and this module that reads it, so the two
- * cannot drift.
+ * THE ROUTER IS THREE FUNCTIONS PER CLASSIFICATION (DESIGN-ROUTER-DECOMPOSITION section 4): turns (`AgentHandler`, the one
+ * Amazon Lex fulfills into), workflows (every workflow run) and notices (a line said without a turn). Every lookup names
+ * the one it invokes, and each caller is granted that one alone.
  */
-export function routerArnEnvName(classification: string): string {
-  return classificationEnvName(classification, 'ROUTER_ARN');
+export type RouterFunction = 'turns' | 'workflows' | 'notices';
+
+/** The router function each entry kind is served by. A kind not named here is no router's. */
+export const ROUTER_FUNCTION_OF_KIND: Readonly<Record<string, RouterFunction>> = {
+  aeTurn: 'turns', aeTaskPickup: 'turns', aeRebuttal: 'turns', aeClearMarkers: 'turns', aeMeetingPlace: 'turns',
+  aeEvent: 'workflows', aeEventContinue: 'workflows', aeTask: 'workflows', aeRuleEvent: 'workflows', aeWatchEvent: 'workflows',
+  aeAlarm: 'workflows', aeDeadline: 'workflows', aeDeadlineCancel: 'workflows', aeMeeting: 'workflows',
+  aeMeetingSummary: 'workflows', aeMeetingAnswer: 'workflows', aeCall: 'workflows',
+  aeTurnWelcome: 'workflows', aeTurnIntent: 'workflows', aeTurnPerson: 'workflows', aeTurnStage: 'workflows',
+  aeTurnSubject: 'workflows', aeTurnOfferMove: 'workflows',
+  aeNotice: 'notices',
+};
+
+/** The suffix each function's environment name and parameter carry: the turn function keeps the router's own. */
+const SUFFIX: Record<RouterFunction, { env: string; param: string }> = {
+  turns: { env: 'ROUTER_ARN', param: 'router-arn' },
+  workflows: { env: 'ROUTER_WORKFLOWS_ARN', param: 'router-workflows-arn' },
+  notices: { env: 'ROUTER_NOTICES_ARN', param: 'router-notices-arn' },
+};
+
+/**
+ * The environment variable carrying one classification's router function's ARN (`classificationEnvName`, suffix
+ * `ROUTER_ARN` for turns, `ROUTER_WORKFLOWS_ARN` and `ROUTER_NOTICES_ARN`). Shared by the stacks that set the variable
+ * and this module that reads it, so the two cannot drift.
+ */
+export function routerArnEnvName(classification: string, fn: RouterFunction): string {
+  return classificationEnvName(classification, SUFFIX[fn].env);
+}
+
+/** The last segment of a router function's parameter (`/{instance}/assistant/{classification}/<segment>`). */
+export function routerArnParamSegment(fn: RouterFunction): string {
+  return SUFFIX[fn].param;
+}
+
+/**
+ * ONE FUNCTION'S PARAMETER FROM THE TURN FUNCTION'S, for a per-classification function that carries its own router's
+ * parameter name (`ROUTER_ARN_PARAM`): the three sit side by side under the classification's key.
+ */
+export function routerArnParamFor(turnsParam: string, fn: RouterFunction): string {
+  return turnsParam.replace(/\/router-arn$/, `/${SUFFIX[fn].param}`);
 }
 
 const reported = new Set<string>();
@@ -88,13 +127,14 @@ function conversationalClassification(classification: string, registry: ProfileR
  */
 export function routerArnForClassification(
   classification: string,
+  fn: RouterFunction,
   registry: ProfileRegistry = defaultProfileRegistry,
 ): string | undefined {
   const declared = conversationalClassification(classification, registry);
   if (!declared) return undefined;
-  const arn = (process.env[routerArnEnvName(declared)] || '').trim();
+  const arn = (process.env[routerArnEnvName(declared, fn)] || '').trim();
   if (!arn) {
-    reportUnresolved(declared, `${routerArnEnvName(declared)} is not set`);
+    reportUnresolved(declared, `${routerArnEnvName(declared, fn)} is not set`);
     return undefined;
   }
   return arn;
@@ -114,25 +154,27 @@ let ssm: SSMClient | null = null;
 
 export async function resolveRouterArn(
   classification: string,
+  fn: RouterFunction,
   registry: ProfileRegistry = defaultProfileRegistry,
 ): Promise<string | undefined> {
   const declared = conversationalClassification(classification, registry);
   if (!declared) return undefined;
-  const fromEnv = (process.env[routerArnEnvName(declared)] || '').trim();
+  const fromEnv = (process.env[routerArnEnvName(declared, fn)] || '').trim();
   if (fromEnv) return fromEnv;
   const root = (process.env.ROUTER_ARN_PARAM_ROOT || '').trim();
   if (!root) {
-    reportUnresolved(declared, `${routerArnEnvName(declared)} is not set`);
+    reportUnresolved(declared, `${routerArnEnvName(declared, fn)} is not set`);
     return undefined;
   }
-  const cached = routerArnByName.get(declared);
+  const key = `${declared}\u0000${fn}`;
+  const cached = routerArnByName.get(key);
   if (cached) return cached;
-  const name = `${root}/${declared}/router-arn`;
+  const name = `${root}/${declared}/${SUFFIX[fn].param}`;
   try {
     ssm = ssm ?? new SSMClient({});
     const arn = ((await ssm.send(new GetParameterCommand({ Name: name }))).Parameter?.Value || '').trim();
     if (arn) {
-      routerArnByName.set(declared, arn);
+      routerArnByName.set(key, arn);
       return arn;
     }
     reportUnresolved(declared, `${name} is empty`);

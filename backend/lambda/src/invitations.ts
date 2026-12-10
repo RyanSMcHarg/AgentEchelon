@@ -60,14 +60,14 @@
  */
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import { DescribeChannelCommand } from '@aws-sdk/client-chime-sdk-messaging';
+import { DescribeChannelCommand, DescribeChannelMembershipCommand } from '@aws-sdk/client-chime-sdk-messaging';
 import { personModeratesChannel } from './lib/channel-moderator.js';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { SSMClient } from '@aws-sdk/client-ssm';
 import { randomUUID } from 'crypto';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
-import { invitationPolicyOf, type RedemptionMode } from '../../lib/config/conversation-types.js';
-import { PARTICIPANT_ROLE_NAME, invitableRoleOf, participantRoleOf } from '../../lib/config/participant-roles.js';
+import { invitationPolicyOf, type RedemptionMode } from '../../lib/config/conversation-types';
+import { PARTICIPANT_ROLE_NAME, invitableRoleOf, participantRoleOf } from '../../lib/config/participant-roles';
 import { isRoleHeldElsewhere, moderationOrigin, parseHoldings, recordHolding, removeHolding } from './lib/participant-roles.js';
 import { callerHolderToken, callerPerson } from './lib/auth.js';
 import { callerReachesConversation, conversationChannelArn, refusalAnswer } from './lib/conversation-access.js';
@@ -202,15 +202,19 @@ class Refused extends Error {
 }
 
 /**
- * The conversation, as the CALLER can see it: `DescribeChannel` bearing the caller, so a conversation they
- * are not a member of is refused by Amazon Chime SDK, not by this code alone. Its classification and archived
+ * The conversation, for a CALLER WHO IS A MEMBER: the caller's membership (`DescribeChannelMembership`) and then the
+ * conversation (`DescribeChannel`), both read bearing the service admin, never the caller (tenet D1), so a conversation
+ * they are not a member of is refused by Amazon Chime SDK, not by this code alone. Its classification and archived
  * state from its immutable tags; its type from the server-side context row.
  */
 async function conversationFacts(channelArn: string, callerArn: string, d: InvitationsDeps): Promise<ConversationFacts> {
   const messaging = messagingOf(d);
+  const bearer = await bearerOf(d)();
+  if (!bearer) throw new Error('the service admin could not be read');
   let name = '';
   try {
-    const described = await messaging.send(new DescribeChannelCommand({ ChannelArn: channelArn, ChimeBearer: callerArn }));
+    await messaging.send(new DescribeChannelMembershipCommand({ ChannelArn: channelArn, MemberArn: callerArn, ChimeBearer: bearer }));
+    const described = await messaging.send(new DescribeChannelCommand({ ChannelArn: channelArn, ChimeBearer: bearer }));
     name = String(described?.Channel?.Name || '');
   } catch (err) {
     const n = nameOf(err);
@@ -293,6 +297,15 @@ export async function createInvitation(event: any, d: InvitationsDeps = {}): Pro
     return refuse(400, 'INVITATION_INVALID', `reason is one line on why the person is invited, at most ${REASON_MAX} characters`);
   }
 
+  // THE CALLER REACHES THE CONVERSATION BEFORE ANYTHING OF IT IS READ OR ANSWERED: a member now, cleared now, read live as the list
+  // and revoke routes read it (`memberScope`), so whether it is archived, its type's invitation policy and its modes are told only to
+  // a caller who reaches it. The token's claim below only narrows: a person downgraded at the console keeps that claim for the
+  // token's life, and an invitation they mint in that time would add somebody else at a classification they no longer hold.
+  const access = await callerReachesConversation(event, channelArn, { appInstanceArn: e.appInstanceArn, client: messagingOf(d), ...(d.clearance ? { directory: d.clearance } : {}) });
+  if (!access.ok) {
+    const { statusCode, body: refusal } = refusalAnswer(access);
+    return refuse(statusCode, refusal.code, refusal.error);
+  }
   let facts: ConversationFacts;
   try {
     facts = await conversationFacts(channelArn, callerArn, d);
@@ -312,14 +325,6 @@ export async function createInvitation(event: any, d: InvitationsDeps = {}): Pro
   const holder = callerHolderToken(event);
   if (!holder || !profiles.grantsFor(holder).includes(facts.classification)) {
     return refuse(403, 'NOT_CLEARED', 'your clearance does not reach this conversation');
-  }
-  // CLEARANCE IS READ LIVE BEFORE ANYTHING IS MINTED, as the list and revoke routes read it (`memberScope`). The
-  // token's claim above only narrows: a person downgraded at the console keeps that claim for the token's life,
-  // and an invitation they mint in that time adds somebody else at a classification they no longer hold.
-  const access = await callerReachesConversation(event, channelArn, { appInstanceArn: e.appInstanceArn, client: messagingOf(d), ...(d.clearance ? { directory: d.clearance } : {}) });
-  if (!access.ok) {
-    const { statusCode, body: refusal } = refusalAnswer(access);
-    return refuse(statusCode, refusal.code, refusal.error);
   }
   // THE ROLE, BEFORE ANYTHING IS MINTED (DESIGN-CONVERSATION-TYPES section 6.1).
   let roleConfersModerator = false;

@@ -22,8 +22,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { turnAssistantProfile, type TurnAssistantProfile } from '../lambda/src/lib/turn-assistant';
 import { defaultProfileRegistry } from '../lib/profile-registry';
+import { routerSource } from './helpers/router-source';
 
-const ROUTER = fs.readFileSync(path.join(__dirname, '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+const ROUTER = routerSource();
 
 const resolve = (over: Partial<Parameters<typeof turnAssistantProfile>[0]> = {}): TurnAssistantProfile => turnAssistantProfile({
   classification: 'premium',

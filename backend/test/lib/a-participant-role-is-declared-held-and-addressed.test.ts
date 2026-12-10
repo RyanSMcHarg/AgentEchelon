@@ -43,6 +43,7 @@ import {
 import { buildSourceTable, sourceLookup, whenErrors, whenHolds } from '../../lambda/src/lib/variables';
 import { createInvitation, revokeForMember, type InvitationsDeps } from '../../lambda/src/invitations';
 import { edgeContext } from '../helpers/edge-context';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/test';
 const arn = (id: string) => `${APP}/user/${id}`;
@@ -67,7 +68,7 @@ beforeAll(() => { (CONVERSATION_TYPES as Record<string, ConversationTypeConfig>)
 afterAll(() => { delete (CONVERSATION_TYPES as Record<string, ConversationTypeConfig>)['test-review']; });
 
 describe('the declarations (DESIGN-CONVERSATION-TYPES section 6.1)', () => {
-  const ctx = { membershipGroups: { ops: 'premium', 'ops-on-call': 'premium', 'ops-secondary': 'premium', 'account-management': 'premium', 'account-team-lead': 'premium' }, outside: ['guest', 'customer'] };
+  const ctx = { membershipGroups: { ops: 'premium', 'ops-on-call': 'premium', 'ops-secondary': 'premium', 'account-management': 'premium', 'account-team-lead': 'premium', 'support-on-duty': 'shared', 'help-center': 'support', 'help-center-on-duty': 'support', 'fs-help-center-on-duty': 'field' }, outside: ['guest', 'customer'] };
   const errorsOf = (types: Record<string, ConversationTypeConfig>) => participantRoleDeclarationErrors(types, ctx).join('\n');
   const withRoles = (base: string, participants: ConversationTypeConfig['participants']) => ({ [base]: { ...CONVERSATION_TYPES[base], participants } });
 
@@ -271,8 +272,9 @@ describe('the variables and the workflow (ADR-060, ADR-061 decisions 2, 3 and 6)
 });
 
 describe('the router reads the holdings from the context row alone', () => {
-  const router = read('router-agent-handler.ts');
-  const fn = router.slice(router.indexOf('async function participantRolesForRun('), router.indexOf('interface RouterGateHeld'));
+  const router = routerSource();
+  const fnAt = router.indexOf('async function participantRolesForRun(');
+  const fn = router.slice(fnAt, router.indexOf('\n}\n', fnAt));
 
   it('from getChannelContext, over the live roster, and never from channel Metadata', () => {
     expect(fn).toMatch(/getChannelContext\(ctx\.channelArn/);
@@ -349,12 +351,12 @@ describe('an invitation records a participant role (DESIGN-CONVERSATION-TYPES se
         const name = cmd.constructor.name;
         const i = cmd.input;
         if (name === 'DescribeChannelCommand') {
-          if (!members.has(i.ChimeBearer)) throw Object.assign(new Error('no'), { name: 'ForbiddenException' });
+          if (![ADMIN, process.env.SERVICE_ADMIN_ARN].includes(i.ChimeBearer)) throw Object.assign(new Error('no'), { name: 'ForbiddenException' });
           return { Channel: { ChannelArn: CH, Name: 'Design review' } };
         }
-        // A person's own membership, looked up as them (`lib/conversation-access.ts`).
+        // A person's membership, looked up bearing the service admin (`lib/conversation-access.ts`).
         if (name === 'DescribeChannelMembershipCommand') {
-          if (i.MemberArn !== i.ChimeBearer || !members.has(i.MemberArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
+          if (![ADMIN, process.env.SERVICE_ADMIN_ARN].includes(i.ChimeBearer) || !members.has(i.MemberArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
           return { ChannelMembership: {} };
         }
         if (name === 'ListTagsForResourceCommand') return { Tags: [{ Key: 'classification', Value: 'standard' }] };

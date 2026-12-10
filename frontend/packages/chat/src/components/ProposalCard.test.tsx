@@ -94,3 +94,103 @@ describe('the confirmation card', () => {
     expect(proposalFromMetadata({})).toBeUndefined();
   });
 });
+
+describe('a request for a person', () => {
+  const asked = { id: 'handle-p', op: 'request_person', expiresAt: NOW / 1000 + 3600 };
+
+  it('is decided first, and the applied answer then sends /person', async () => {
+    const user = userEvent.setup();
+    const order: string[] = [];
+    const onRequestPerson = vi.fn(async () => { order.push('sent'); });
+    const decide = vi.fn(async () => { order.push('recorded'); return { applied: true, op: 'request_person' }; });
+    render(<ProposalCard proposal={asked} decide={decide} onRequestPerson={onRequestPerson} now={() => NOW} />);
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(order).toEqual(['recorded', 'sent']);
+    expect(decide).toHaveBeenCalledWith('handle-p', 'apply');
+    expect(await screen.findByRole('status')).toHaveTextContent('A person is asked for.');
+    expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+  });
+
+  it.each([
+    ['PROPOSAL_DECIDED', 'This proposal was already answered.'],
+    ['PROPOSAL_EXPIRED', 'This proposal has expired.'],
+    ['NOT_ADDRESSEE', 'This proposal is for someone else.'],
+  ])('DENY: a proposal the server refuses (%s) sends no /person, and says the refusal', async (code, line) => {
+    const user = userEvent.setup();
+    const onRequestPerson = vi.fn();
+    const decide = vi.fn().mockRejectedValue(new ProposalError(code, 'refused'));
+    render(<ProposalCard proposal={asked} decide={decide} onRequestPerson={onRequestPerson} now={() => NOW} />);
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(onRequestPerson).not.toHaveBeenCalled();
+    expect(await screen.findByRole('status')).toHaveTextContent(line);
+    expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+  });
+
+  it('when /person could not be sent, stays open, and the retry sends it without deciding again', async () => {
+    const user = userEvent.setup();
+    const decide = vi.fn().mockResolvedValue({ applied: true, op: 'request_person' });
+    const onRequestPerson = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined);
+    render(<ProposalCard proposal={asked} decide={decide} onRequestPerson={onRequestPerson} now={() => NOW} />);
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('Your request could not be sent. Try again.');
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('A person is asked for.');
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(onRequestPerson).toHaveBeenCalledTimes(2);
+  });
+
+  it('declines without sending anything', async () => {
+    const user = userEvent.setup();
+    const onRequestPerson = vi.fn();
+    const decide = vi.fn().mockResolvedValue({ declined: true, op: 'request_person' });
+    render(<ProposalCard proposal={asked} decide={decide} onRequestPerson={onRequestPerson} now={() => NOW} />);
+    await user.click(screen.getByRole('button', { name: 'Decline' }));
+    expect(onRequestPerson).not.toHaveBeenCalled();
+    expect(decide).toHaveBeenCalledWith('handle-p', 'decline', undefined);
+  });
+});
+
+describe('a call an assistant proposed (SPEC-TELEPHONY FR9)', () => {
+  const proposed = { id: 'handle-c', op: 'request_call', expiresAt: NOW / 1000 + 3600, callee: 'customer-1' };
+
+  it('is decided first, and the applied answer then sends the person\'s own message for the member', async () => {
+    const user = userEvent.setup();
+    const order: string[] = [];
+    const onRequestCall = vi.fn(async () => { order.push('sent'); });
+    const decide = vi.fn(async () => { order.push('recorded'); return { applied: true, op: 'request_call' }; });
+    render(<ProposalCard proposal={proposed} decide={decide} onRequestCall={onRequestCall} now={() => NOW} />);
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(onRequestCall).toHaveBeenCalledWith('customer-1');
+    expect(order).toEqual(['recorded', 'sent']);
+    expect(await screen.findByRole('status')).toHaveTextContent('The call is asked for.');
+  });
+
+  it('DENY: a proposal already answered places no second call, and says so', async () => {
+    const user = userEvent.setup();
+    const onRequestCall = vi.fn();
+    const decide = vi.fn().mockRejectedValue(new ProposalError('PROPOSAL_DECIDED', 'decided'));
+    render(<ProposalCard proposal={proposed} decide={decide} onRequestCall={onRequestCall} now={() => NOW} />);
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(onRequestCall).not.toHaveBeenCalled();
+    expect(await screen.findByRole('status')).toHaveTextContent('This proposal was already answered.');
+    expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+  });
+
+  it('DENY: a member no longer here is called by nobody, and the card settles', async () => {
+    const user = userEvent.setup();
+    const decide = vi.fn().mockResolvedValue({ applied: true, op: 'request_call' });
+    render(<ProposalCard proposal={proposed} decide={decide} onRequestCall={() => Promise.reject(new ProposalError('CALLEE_GONE', 'gone'))} now={() => NOW} />);
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('The person this call was for is no longer in this conversation.');
+    expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+  });
+
+  it('declining asks for no call', async () => {
+    const user = userEvent.setup();
+    const onRequestCall = vi.fn();
+    const decide = vi.fn().mockResolvedValue({ declined: true, op: 'request_call' });
+    render(<ProposalCard proposal={proposed} decide={decide} onRequestCall={onRequestCall} now={() => NOW} />);
+    await user.click(screen.getByRole('button', { name: 'Decline' }));
+    expect(onRequestCall).not.toHaveBeenCalled();
+  });
+});

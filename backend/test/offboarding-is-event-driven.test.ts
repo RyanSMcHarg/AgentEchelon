@@ -116,7 +116,8 @@ describe('the offboarding rule', () => {
 });
 
 describe('the grants a person\'s records hold for offboarding', () => {
-  const policies = (t: Template) => Object.values(t.findResources('AWS::IAM::Policy')) as any[];
+  // Inline and managed: a stack grants the imported role through one managed policy of its own (`importedRoleGrantedByManagedPolicy`).
+  const policies = (t: Template) => [...Object.values(t.findResources('AWS::IAM::Policy')), ...Object.values(t.findResources('AWS::IAM::ManagedPolicy'))] as any[];
   const imported = (t: Template) => policies(t).filter((p) => JSON.stringify(p.Properties.Roles).includes('OffboardingRole'));
 
   it('Conversations: each table holds exactly what erasing and exporting a person needs there', () => {
@@ -137,15 +138,22 @@ describe('the grants a person\'s records hold for offboarding', () => {
     // A conversation's context row: read, and rewritten in the member identity lookup and the intake only.
     expect(actionsOn('ChannelContextTable', true)).toEqual(['dynamodb:GetItem', 'dynamodb:Scan']);
     const contextWrite = on('ChannelContextTable').filter((s: any) => [].concat(s.Action).includes('dynamodb:UpdateItem' as never));
-    expect(contextWrite).toHaveLength(1);
-    expect([].concat(contextWrite[0].Action)).toEqual(['dynamodb:UpdateItem']);
-    expect(contextWrite[0].Condition).toEqual({ 'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['channelArn', 'memberIdentities', 'onboardingIntake'] } });
+    expect(contextWrite).toHaveLength(2);
+    for (const w of contextWrite) expect([].concat(w.Action)).toEqual(['dynamodb:UpdateItem']);
+    expect(contextWrite.map((w: any) => w.Condition)).toEqual([
+      { 'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['channelArn', 'memberIdentities', 'onboardingIntake'] } },
+      // THE PERSON'S SLACK ACCOUNT ID on a Slack watch: removed, and the watch marked ended, by those attributes alone.
+      { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['watch#slack#*'] }, 'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['channelArn', 'user', 'ended'] } },
+    ]);
+    // A PRIVATE THREAD'S INDEX ROW, by its key family alone.
+    const contextDelete = on('ChannelContextTable').filter((s: any) => [].concat(s.Action).includes('dynamodb:DeleteItem' as never));
+    expect(contextDelete.map((d: any) => [[].concat(d.Action), d.Condition])).toEqual([[['dynamodb:DeleteItem'], { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['surface-dm#*'] } }]]);
     // The person's own tokens, those kinds only, found by a scan.
     const tokenDelete = on('TokensTable').filter((s: any) => [].concat(s.Action).includes('dynamodb:DeleteItem' as never));
     expect(tokenDelete).toHaveLength(1);
     expect(tokenDelete[0].Condition).toEqual({ 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['reply#*', 'unsubscribe#*', 'claim#*', 'invitation#*'] } });
     expect(actionsOn('TokensTable', true)).toEqual(['dynamodb:Scan']);
-    // NOTHING ELSE THAT WRITES: no put anywhere, and the one update is the context row's.
+    // NOTHING ELSE THAT WRITES: no put anywhere, and the updates are the context row's and a Slack watch's.
     expect(statements.some((s: any) => [].concat(s.Action).some((a: string) => /PutItem|BatchWrite/.test(a)))).toBe(false);
     expect(statements.filter((s: any) => [].concat(s.Action).includes('dynamodb:UpdateItem' as never))).toEqual(contextWrite);
   });

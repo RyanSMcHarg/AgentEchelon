@@ -15,18 +15,18 @@ import en from '@ae/shared/locales/en.json';
 import { setClassificationsForTest } from '@ae/shared/config/classifications.ts';
 import { SAMPLE_CLASSIFICATIONS } from '@ae/shared/config/sampleClassifications.ts';
 import MeetingRoom from './MeetingRoom';
-import type { MeetingContextValue } from '../../providers/MeetingProvider';
-import type { CaptionLine } from '../../services/meetingTranscription';
+import type { MeetingContextValue } from '@ae/shared/meeting/providers/MeetingProvider.tsx';
+import type { CaptionLine } from '@ae/shared/meeting/services/meetingTranscription.ts';
 
 const mockEnabled = vi.fn();
-vi.mock('../../services/meetingService', () => ({
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({
   isMeetingEnabled: () => mockEnabled(),
   meetingService: {},
 }));
 
 const mockMeeting = vi.fn();
 let mockCaptions: CaptionLine[] = [];
-vi.mock('../../providers/MeetingProvider', () => ({
+vi.mock('@ae/shared/meeting/providers/MeetingProvider.tsx', () => ({
   useMeeting: () => mockMeeting(),
   useMeetingCaptions: () => mockCaptions,
 }));
@@ -37,16 +37,16 @@ vi.mock('../../hooks/useConversationMeeting', () => ({ useConversationMeeting: (
 // THE MEETING'S SIGNALS: only the request to speak, which the microphone sends while the service holds it.
 const mockRequestToSpeak = vi.fn();
 let mockSignalsPending = false;
-vi.mock('../../providers/meetingSignals', () => ({ useMeetingSignals: () => ({ requestToSpeak: mockRequestToSpeak, speakRequestPending: mockSignalsPending, hostMuted: new Set(), poorSignal: new Set() }) }));
+vi.mock('@ae/shared/meeting/providers/meetingSignals.tsx', () => ({ useMeetingSignals: () => ({ requestToSpeak: mockRequestToSpeak, speakRequestPending: mockSignalsPending, hostMuted: new Set(), poorSignal: new Set() }) }));
 let mockElsewhere = false;
-vi.mock('../../services/meetingPresence', () => ({
+vi.mock('@ae/shared/meeting/services/meetingPresence.ts', () => ({
   watchMeetingPresenceAs: (_ids: readonly string[], on: (here: boolean) => void) => { if (mockElsewhere) on(true); return () => undefined; },
 }));
 // THE DEVICE CHECK: jsdom has no camera or microphone, so its one permission request would settle at once. A test that
 // sets `mockAccess` holds the check where it says (`pending` until the browser answers), and the rest see the real hook.
 let mockAccess: 'pending' | 'granted' | 'denied' | undefined;
-vi.mock('../../hooks/useMeetingDevices', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../../hooks/useMeetingDevices')>();
+vi.mock('@ae/shared/meeting/hooks/useMeetingDevices.ts', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@ae/shared/meeting/hooks/useMeetingDevices.ts')>();
   return {
     ...real,
     useMeetingDevices: (opts?: Parameters<typeof real.useMeetingDevices>[0]) => {
@@ -160,8 +160,9 @@ describe('an error code becomes a sentence, never a code', () => {
     // The access check's codes, answered through a shared helper rather than spelled in the handler.
     const accessCodes = ['INVALID_CONVERSATION', 'NOT_CLEARED', 'UNAVAILABLE', 'NOT_A_PERSON_SESSION'];
     // Codes the room never shows: the analytics report's (the app sends its own attendee and JSON), a route the app does
-    // not call, the creator's internal answer, which the handler turns into one of its own, and the admin console's end.
-    const neverShown = new Set(['INVALID_ATTENDEE', 'NOT_YOUR_ATTENDEE', 'INVALID_BODY', 'NOT_FOUND', 'FAILED', 'NOT_RUNNING']);
+    // not call, the creator's internal answer, which the handler turns into one of its own, the admin console's end, and the
+    // router's record of a summary on a meeting that is no longer the conversation's last.
+    const neverShown = new Set(['INVALID_ATTENDEE', 'NOT_YOUR_ATTENDEE', 'INVALID_BODY', 'NOT_FOUND', 'FAILED', 'NOT_RUNNING', 'NOT_LAST']);
     const handlerCodes = [...new Set([...answered, ...refusals, ...accessCodes])].filter((c) => !neverShown.has(c));
     // The discovery reads the file it means to: the codes a start can be refused with are among them.
     expect(handlerCodes).toEqual(expect.arrayContaining(['MEETING_STARTING', 'CONVERSATION_NOT_OPENED', 'NOT_ADMITTED', 'MEETING_RACE']));
@@ -617,7 +618,7 @@ describe('everyone in the meeting, in either layout', () => {
 
 // THE MEETING'S TRANSCRIPTION (FR28): what everyone in it sees and hears, and who may turn it on or off.
 const mockAnnounce = vi.fn();
-vi.mock('../../services/meetingTranscription', () => ({ announce: (...a: unknown[]) => mockAnnounce(...a) }));
+vi.mock('@ae/shared/meeting/services/meetingTranscription.ts', () => ({ announce: (...a: unknown[]) => mockAnnounce(...a) }));
 
 describe('a transcribed meeting', () => {
   beforeEach(() => { mockEnabled.mockReturnValue(true); mockHere.mockReturnValue(runningHere()); mockAnnounce.mockReset(); });

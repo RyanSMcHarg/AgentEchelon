@@ -3,7 +3,7 @@
  *
  * The admin listing (`manage-profiles` GET) and a team's roster (`manage-assistants` team GET) both offer
  * create targets, and a create checks the same things (`createErrors`): the classification is one of the
- * deployment's own conversational classifications (an `outside` one takes no runtime assistant), and the role
+ * deployment's own conversational classifications (an `outside` or a `shared` one takes no runtime assistant), and the role
  * is one DEPLOYED on it. A role is deployed exactly when the registry row its classification's stack publishes
  * names it (`rolesFor`), because that stack builds the role's reach from the same declaration; the acting role
  * trusts no other. A target offered here that the create then refuses is a control that cannot work, so the
@@ -22,7 +22,7 @@ export interface RosterTarget {
 export function takesRuntimeAssistants(classification: string): boolean {
   return profiles.isConversational(classification)
     && profiles.resolveClassification(classification) === classification
-    && profiles.audienceOf(classification) !== 'outside';
+    && profiles.audienceOf(classification) === 'members';
 }
 
 /**

@@ -90,6 +90,21 @@ async function withNestedStacks(cfn, stacks) {
   return out;
 }
 
+/**
+ * A ROLE'S ARN BY ITS NAME, AS IAM HOLDS IT: a role created under a path (the alert raiser path, a vended role's path) carries
+ * that path after `role/`, so an ARN built as `role/<name>` names nothing and a simulation of it is refused for the wrong
+ * reason. Asks IAM once per name.
+ */
+const roleArns = new Map();
+async function roleArnNamed(iam, name) {
+  if (!name) return null;
+  if (!roleArns.has(name)) {
+    const { GetRoleCommand } = require('@aws-sdk/client-iam');
+    roleArns.set(name, (await iam.send(new GetRoleCommand({ RoleName: name }))).Role.Arn);
+  }
+  return roleArns.get(name);
+}
+
 module.exports = {
   instanceStacksAmong,
   classificationStacksAmong,
@@ -97,5 +112,6 @@ module.exports = {
   listStackNames,
   listStackResources,
   physicalIdsIn,
+  roleArnNamed,
   withNestedStacks,
 };

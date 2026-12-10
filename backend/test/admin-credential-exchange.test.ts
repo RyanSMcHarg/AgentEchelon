@@ -1,4 +1,5 @@
 import { edgeContext } from './helpers/edge-context';
+import { defaultProfileRegistry as profiles } from '../lib/profile-registry';
 /**
  * Unit tests for the admin credential exchange (lambda/src/admin-credential-exchange.ts), which exists
  * with the `admin` capability and issues every credential the admin console holds.
@@ -274,7 +275,7 @@ describe('S3 attachment vend — attachment-read (execute nothing but s3:GetObje
   const CHANNEL = `${APP}/channel/room-1`;
   const BUCKET = 'arn:aws:s3:::my-attach-bucket';
 
-  it('attachment-read vends s3:GetObject scoped to generated-docs/<channelId>/*, admin-plane, no Chime', async () => {
+  it('attachment-read vends s3:GetObject scoped to one channel deliverables at any classification, admin-plane, no Chime', async () => {
     const { handler } = loadHandler();
     const res = await handler(adminVend('attachment-read', { channelArn: CHANNEL }));
     expect(res.statusCode).toBe(200);
@@ -290,8 +291,9 @@ describe('S3 attachment vend — attachment-read (execute nothing but s3:GetObje
     const policy = JSON.parse(input.Policy);
     const stmt = policy.Statement.find((s: { Sid: string }) => s.Sid === 'AttachmentGet');
     expect(stmt.Action).toEqual(['s3:GetObject']);
-    // Confined to THIS channel's DELIVERABLES prefix — not the whole bucket, not user uploads.
-    expect(stmt.Resource).toEqual([`${BUCKET}/generated-docs/room-1/*`]);
+    // Confined to THIS channel's DELIVERABLES prefix, at its conversation segment under each classification: not the whole
+    // bucket, not user uploads, and never a wildcard that a deeper segment (a person's id) could match.
+    expect(stmt.Resource).toEqual(profiles.classificationValues().map((c) => `${BUCKET}/generated-docs/${c}/room-1/*`));
     expect(JSON.stringify(policy)).not.toContain('/attachments/');
     // An S3 vend provisions no Chime identity.
     expect(mockChimeSend).not.toHaveBeenCalled();
@@ -302,14 +304,28 @@ describe('S3 attachment vend — attachment-read (execute nothing but s3:GetObje
     expect(out.region).toBe('us-east-1');
   });
 
-  it('attachment-read-uploads scopes to the USER-UPLOAD prefix (attachments/<channelId>/*)', async () => {
+  it('attachment-read-uploads scopes to one channel USER-UPLOAD prefix at any classification', async () => {
     const { handler } = loadHandler();
     const res = await handler(adminVend('attachment-read-uploads', { channelArn: CHANNEL }));
     expect(res.statusCode).toBe(200);
     const policy = JSON.parse(mockStsSend.mock.calls[0][0].input.Policy);
     const stmt = policy.Statement.find((s: { Sid: string }) => s.Sid === 'AttachmentGet');
-    expect(stmt.Resource).toEqual([`${BUCKET}/attachments/room-1/*`]);
+    expect(stmt.Resource).toEqual(profiles.classificationValues().map((c) => `${BUCKET}/attachments/${c}/room-1/*`));
     expect(JSON.stringify(policy)).not.toContain('/generated-docs/');
+  });
+
+  it('DENY: an id names only a conversation segment, so a person\'s id never reaches that person\'s uploads across conversations', async () => {
+    const { handler } = loadHandler();
+    const res = await handler(adminVend('attachment-read-uploads', { channelArn: `${APP}/channel/person-jordan` }));
+    expect(res.statusCode).toBe(200);
+    const stmt = JSON.parse(mockStsSend.mock.calls[0][0].input.Policy).Statement.find((s: { Sid: string }) => s.Sid === 'AttachmentGet');
+    expect(stmt.Resource.length).toBeGreaterThan(0);
+    for (const r of stmt.Resource as string[]) {
+      // No wildcard before the id: it sits in the conversation segment, right after a declared classification.
+      const [before] = r.split('/person-jordan/');
+      expect(before).not.toContain('*');
+      expect(profiles.classificationValues()).toContain(before.split('/').pop());
+    }
   });
 
 

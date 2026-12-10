@@ -12,6 +12,10 @@ Status for workflows and tasks lives in [SPEC-WORKFLOWS-AND-TASKS](./SPEC-WORKFL
 
 ---
 
+## Problem
+
+Multi-turn requests fail predictably when assistants reconstruct progress from raw chat transcripts on every turn: they repeat answered questions, lose track of blockers, and leave operators with no reliable way to distinguish stalled work from active work. To support both human and assistant steps reliably across broadcast, private, and battle deliveries, multi-turn work needs explicit, durable state transitions rather than prompt conventions. This design defines the task state machines and transition rules that anchor workflow execution and measurement.
+
 Sections 1 to 13 keep the numbers source files cite (a comment citing `SPEC-TASK-STATE-TRANSITIONS §3` resolves, through the spec's section index, to section 3 here). Who may reach a task at all, the task service, and the queue's own machines are [DESIGN-TASK-ACCESS-AND-QUEUE-PROCESSING](./DESIGN-TASK-ACCESS-AND-QUEUE-PROCESSING.md); resume across conversations is [CROSS-CHANNEL-TASKS](./CROSS-CHANNEL-TASKS.md).
 
 ## Delivery shapes a task serves
@@ -302,7 +306,7 @@ flowchart TD
 - **The phrase list (`isDocumentRequest`) answers only for an intent with no form**, and retires when every intent declares one. It and the `no-file-claim` check are English-only meaning tests (tenet D11).
 - **File generation requires an attachments bucket.** Without one, a delivering state advances as declared and never attaches.
 - **Below 400 characters the content posts as chat**, so a one-sentence answer is not buried behind a click; the machine advances identically.
-- **The file** is Markdown (`text/markdown; charset=utf-8`), except a single-block code answer from a `fileType: 'code'` intent (`text/plain; charset=utf-8`). The attachment record carries the bare media type; the file is named for its task (`report-*`, `extract-*`, `code-*`, `design-*`, else `document-*`) plus a timestamp, under `generated-docs/<channelId>/`. The declared charset prevents a viewer decoding UTF-8 as windows-1252. **The format is a platform decision**: a machine cannot ask for PDF or XLSX (FR24).
+- **The file** is Markdown (`text/markdown; charset=utf-8`), except a single-block code answer from a `fileType: 'code'` intent (`text/plain; charset=utf-8`). The attachment record carries the bare media type; the file is named for its task (`report-*`, `extract-*`, `code-*`, `design-*`, else `document-*`) plus a timestamp, under `generated-docs/<classification>/<channelId>/`. The declared charset prevents a viewer decoding UTF-8 as windows-1252. **The format is a platform decision**: a machine cannot ask for PDF or XLSX (FR24).
 - **A state's `prompt` must not promise a file.** An assistant told to announce a saved file announces one on a turn that posted inline. State the conditional, or say nothing about files. The runtime does not infer delivery from what the answer looks like, which is why the shadow detector of section 8 is never a writer.
 
 ## 11. Defaults an author has to know, because nothing asks

@@ -61,17 +61,10 @@ export interface QueueHealthRow extends Record<string, unknown> {
 }
 
 /**
- * Read the window.
- *
- * NULL IS NOT ZERO, and the distinction is load-bearing on exactly one row. A metric with no
- * datapoints has never been emitted, which for `LockTakeover` is the HEALTHY state and for
- * `MessageQueued` means the mechanism has not run at all. Rendering both as `0` would let "queueing
- * is switched off" read as "queueing is working perfectly".
+ * The window a console date range names, and the one period that spans it. Shared by every CloudWatch-read panel
+ * (`channel-health.ts` too), so a date means the same span on each.
  */
-export async function getQueueHealth(params: {
-  startDate?: string;
-  endDate?: string;
-}): Promise<QueueHealthRow[]> {
+export function metricWindowOf(params: { startDate?: string; endDate?: string }): { start: Date; end: Date; period: number } {
   // THE WHOLE OF THE LAST DAY, NOT UP TO ITS MIDNIGHT (code review, 2026-09-04).
   //
   // The console sends a date, not an instant - `2026-09-04` - and `new Date()` reads that as midnight
@@ -89,17 +82,31 @@ export async function getQueueHealth(params: {
   const start = params.startDate
     ? new Date(params.startDate)
     : new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
+  // ONE PERIOD OVER THE WHOLE WINDOW, so the statistic describes the window rather than the busiest minute in it. A MULTIPLE OF
+  // 60, which CloudWatch requires for any period over a minute: GetMetricData answers InvalidParameterValue rather than rounding.
+  const period = Math.max(60, Math.round((end.getTime() - start.getTime()) / 1000 / 60) * 60);
+  return { start, end, period };
+}
 
+/**
+ * Read the window.
+ *
+ * NULL IS NOT ZERO, and the distinction is load-bearing on exactly one row. A metric with no
+ * datapoints has never been emitted, which for `LockTakeover` is the HEALTHY state and for
+ * `MessageQueued` means the mechanism has not run at all. Rendering both as `0` would let "queueing
+ * is switched off" read as "queueing is working perfectly".
+ */
+export async function getQueueHealth(params: {
+  startDate?: string;
+  endDate?: string;
+}): Promise<QueueHealthRow[]> {
+  const { start, end, period } = metricWindowOf(params);
   const queries: MetricDataQuery[] = SERIES.map((s) => ({
     Id: s.id,
     MetricStat: {
       Metric: { Namespace: NAMESPACE, MetricName: s.metric },
-      // ONE PERIOD OVER THE WHOLE WINDOW, so the statistic describes the window rather than the
-      // busiest minute in it. A p95 computed per-minute and then averaged is not a p95 of anything.
-      // A MULTIPLE OF 60, which CloudWatch requires for any period over a minute: an arbitrary
-      // window length is not one, and GetMetricData answers InvalidParameterValue rather than
-      // rounding for you.
-      Period: Math.max(60, Math.round((end.getTime() - start.getTime()) / 1000 / 60) * 60),
+      // The window's one period (`metricWindowOf`): a p95 computed per-minute and then averaged is not a p95 of anything.
+      Period: period,
       Stat: s.stat,
     },
     ReturnData: true,

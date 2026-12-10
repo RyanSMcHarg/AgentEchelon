@@ -8,24 +8,24 @@ import { render, screen, fireEvent, within } from '@testing-library/react';
 import '@ae/shared/i18n';
 import en from '@ae/shared/locales/en.json';
 import type { Message } from '@ae/shared';
-import type { MeetingContextValue } from '../../providers/MeetingProvider';
+import type { MeetingContextValue } from '@ae/shared/meeting/providers/MeetingProvider.tsx';
 
 const APP = 'arn:aws:chime:us-east-1:1:app-instance/abc';
 const ME = `${APP}/user/me-sub`;
 const CHANNEL = `${APP}/channel/meet-1`;
 
-vi.mock('../../services/meetingService', () => ({ isMeetingEnabled: () => true, meetingService: {} }));
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({ isMeetingEnabled: () => true, meetingService: {} }));
 const mockMeeting = vi.fn();
-vi.mock('../../providers/MeetingProvider', () => ({ useMeeting: () => mockMeeting(), useMeetingCaptions: () => [] }));
+vi.mock('@ae/shared/meeting/providers/MeetingProvider.tsx', () => ({ useMeeting: () => mockMeeting(), useMeetingCaptions: () => [] }));
 vi.mock('../../hooks/useConversationMeeting', () => ({ useConversationMeeting: () => ({ running: true, known: true }) }));
-vi.mock('../../providers/meetingSignals', () => ({ useMeetingSignals: () => ({ requestToSpeak: vi.fn(), speakRequestPending: false, hostMuted: new Set(), poorSignal: new Set() }) }));
-vi.mock('../../services/meetingPresence', () => ({ watchMeetingPresenceAs: () => () => undefined }));
+vi.mock('@ae/shared/meeting/providers/meetingSignals.tsx', () => ({ useMeetingSignals: () => ({ requestToSpeak: vi.fn(), speakRequestPending: false, hostMuted: new Set(), poorSignal: new Set() }) }));
+vi.mock('@ae/shared/meeting/services/meetingPresence.ts', () => ({ watchMeetingPresenceAs: () => () => undefined }));
 const state: { messages: Message[] } = { messages: [] };
 vi.mock('../../providers/ConversationProvider.chime', () => ({
   useConversations: () => ({ activeConversation: { id: 'meet-1', conversationArn: CHANNEL, title: 'Meeting Room' }, messages: state.messages, isLoadingMessages: false }),
 }));
 vi.mock('../../providers/AwsClientProvider', () => ({ useAwsClient: () => ({ userArn: ME }) }));
-vi.mock('./MeetingDevices', () => ({ MeetingDeviceMenu: () => null, MeetingPreJoin: () => null }));
+vi.mock('@ae/shared/meeting/components/meeting/MeetingDevices.tsx', () => ({ MeetingDeviceMenu: () => null, MeetingPreJoin: () => null }));
 
 import MeetingRoom from './MeetingRoom';
 import { MeetingChatProvider } from './MeetingChatPanel';
@@ -145,6 +145,23 @@ describe('at a phone width', () => {
     expect(screen.getByTestId('meeting-pane-unread')).toHaveTextContent('1 unread message');
     fireEvent.click(tab(en.meeting.panes.chat));
     expect(screen.queryByTestId('meeting-pane-unread')).toBeNull();
+  });
+
+  it('someone else starting a share takes the window from the chat to the video, where it shows', () => {
+    const { rerender } = render(<Window />);
+    fireEvent.click(tab(en.meeting.panes.chat));
+    expect(shown()).toEqual(['ae-meeting-chat-panel']);
+    mockMeeting.mockReturnValue(joined({ videoSources: ['a-2#content'] }));
+    rerender(<Window />);
+    expect(shown()).toEqual(['ae-meeting-pane-video']);
+  });
+
+  it('DENY: this person\'s own share leaves the pane as they chose it', () => {
+    const { rerender } = render(<Window />);
+    fireEvent.click(tab(en.meeting.panes.chat));
+    mockMeeting.mockReturnValue(joined({ sharing: true, videoSources: ['a-1#content'] }));
+    rerender(<Window />);
+    expect(shown()).toEqual(['ae-meeting-chat-panel']);
   });
 
   it('the Video tab returns from the chat to the video, which takes the window', () => {

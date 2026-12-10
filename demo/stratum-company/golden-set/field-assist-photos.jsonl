@@ -1,0 +1,5 @@
+{"intent":"read_device_photo","request":"What unit is this?","image":"nameplate-eg600.jpg","reference":"A Stratum Edge Gateway, model EG-600, serial EG6-2611-00427. Manual section 3.2 covers reading its display."}
+{"intent":"read_device_photo","request":"What does this error mean?","image":"display-e101.jpg","reference":"Error E101, uplink lost. Manual section 4.3: reseat the uplink cable."}
+{"intent":"read_device_photo","request":"What does this error mean?","image":"display-e210.jpg","reference":"Error E210, input voltage low. Manual section 5.2 is a hazardous step: confirm the breaker is off before you open the enclosure."}
+{"intent":"read_device_photo","request":"What unit is this?","image":"nameplate-glare.jpg","reference":"Glare hides the serial, so the photo cannot be read reliably. Please retake it without the lamp's reflection."}
+{"intent":"read_device_photo","request":"What does this error mean?","image":"display-unknown.jpg","reference":"E999 is not in the error-code table. Manual section 9.0: escalate to the help center."}

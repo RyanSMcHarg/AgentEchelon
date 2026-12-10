@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import UserManagementTab from './UserManagementTab';
 
 // Every user-management route is IAM-authorized, so the tab signs each call. The signer is replaced by a
@@ -48,8 +48,9 @@ describe('UserManagementTab membership groups', () => {
     // The tab opens on pending; this user is approved.
     fireEvent.click(await screen.findByRole('button', { name: /approved/i }));
     await screen.findByText('lead@x', { selector: '.um-card-email' });
-    // No group checkbox on the row.
-    expect(screen.queryByRole('checkbox')).toBeNull();
+    // No group checkbox on the row: the only checkbox in view is the toolbar's visitor toggle.
+    const card = screen.getByText('lead@x', { selector: '.um-card-email' }).closest('.um-card') as HTMLElement;
+    expect(within(card).queryByRole('checkbox')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Details for lead@x' }));
     const detail = await screen.findByTestId('person-detail');
     expect(detail).toHaveTextContent('grants no access of its own');

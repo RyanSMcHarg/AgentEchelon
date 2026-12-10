@@ -9,11 +9,19 @@ import { MessagingAppInstance } from 'cdk-amazon-chime-resources';
 import { MESSAGE_RETENTION_DAYS } from '../config/conversation-types';
 import { dataRemovalPolicy } from '../config/environment';
 import { Construct } from 'constructs';
-import { SSM_ROOT, RES_PREFIX, ANALYTICS_PREFIX, createProcessEventBus } from './agent-classification-common';
+import { SSM_ROOT, RES_PREFIX, ANALYTICS_PREFIX, createOwnEventBus, createProcessEventBus } from './agent-classification-common';
+import { locationBridgeRole } from './location-tracking-stack';
+
 import { assistantProvisioner } from '../constructs/assistant-provisioner';
 
 export interface MessagingStackProps extends cdk.StackProps {
   appInstanceName: string;
+  /** Who may put on each own event bus, by its key (`eventBusPublishers`, `parseEventBusPublishers`). Absent: nobody. */
+  eventBusPublishers?: Readonly<Record<string, readonly string[]>>;
+  /** The own buses an opener of a declared classification names (`ownBusesInUse`); absent or empty, none is created. */
+  ownBuses?: readonly string[];
+  /** The own bus the location bridge puts on (`locationTracking.bus`): its role is created here and named a publisher there. */
+  locationBridgeBus?: string;
 }
 
 /** SSM key for the service app-instance admin ARN (admin-console moderation). */
@@ -245,6 +253,15 @@ export class MessagingStack extends cdk.Stack {
     // AdminServices stacks deploy after, so its policy stands before any router may put on it or any rule is written there. Every
     // stack names it by its fixed name (`processEventBusName`), so nothing crosses as a token.
     createProcessEventBus(this);
+    // THE DEPLOYMENT'S OWN EVENT BUSES (`ownEventBuses`), held here for the same reason: each stands, with its policy, before
+    // any classification's opener rule listens on it or the trigger service writes a watch rule there.
+    // Only the buses a declared opener names (`ownBusesInUse`): a deployment whose types open nothing from one has none.
+    // THE LOCATION BRIDGE'S ROLE, created here so the bus policy can name it: EventBridge refuses a policy naming a role that does
+    // not exist yet. The tracking stack adopts it by name (`location-tracking-stack.ts`).
+    const bridgeRole = props.locationBridgeBus ? locationBridgeRole(this) : undefined;
+    for (const key of props.ownBuses ?? []) {
+      createOwnEventBus(this, key, [...(props.eventBusPublishers?.[key] ?? []), ...(bridgeRole && key === props.locationBridgeBus ? [bridgeRole.roleArn] : [])]);
+    }
 
     // Output the App Instance ARN
     new cdk.CfnOutput(this, 'AppInstanceArnOutput', {

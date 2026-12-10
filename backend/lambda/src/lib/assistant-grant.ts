@@ -90,6 +90,11 @@ export interface GrantDefinition {
   };
   tools?: string[];
   contextSources?: string[];
+  /**
+   * The version's fan-outs, by intent: the leaf model and leaf tools each declares, which bound the leaf session the vend
+   * narrows from this assistant's (`fan-out-leaf-session.ts`). Never widens the turn session.
+   */
+  delegation?: Record<string, { leafModelKey?: string; leafTools?: string[] }>;
 }
 
 /** What a running experiment variant adds for this turn, recorded by the router in the routing record. */
@@ -197,6 +202,20 @@ export function grantDefinitionOf(value: unknown): GrantDefinition | undefined {
   if (v.models && typeof v.models === 'object') out.models = v.models as GrantDefinition['models'];
   if (Array.isArray(v.tools)) out.tools = v.tools.filter((t): t is string => typeof t === 'string');
   if (Array.isArray(v.contextSources)) out.contextSources = v.contextSources.filter((t): t is string => typeof t === 'string');
+  // A STORED DEFINITION WHOSE FAN-OUTS ARE A BODY carries their reach inline (`delegationReach`), the same leaf model and tools
+  // per intent, written with the block by the profile writer; an inline block is read as itself.
+  const declared = v.delegation !== undefined ? v.delegation : v.delegationReach;
+  if (declared && typeof declared === 'object' && !Array.isArray(declared)) {
+    const d: NonNullable<GrantDefinition['delegation']> = {};
+    for (const [intent, raw] of Object.entries(declared as Record<string, unknown>)) {
+      const b = (raw && typeof raw === 'object' ? raw : {}) as { leafModelKey?: unknown; leafTools?: unknown };
+      d[intent] = {
+        ...(typeof b.leafModelKey === 'string' ? { leafModelKey: b.leafModelKey } : {}),
+        ...(Array.isArray(b.leafTools) ? { leafTools: b.leafTools.filter((t): t is string => typeof t === 'string') } : {}),
+      };
+    }
+    out.delegation = d;
+  }
   return out;
 }
 

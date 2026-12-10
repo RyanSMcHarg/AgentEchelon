@@ -24,16 +24,17 @@ import { readPendingSplit, clearPendingSplit } from './lib/turn-lock.js';
 import { createConversationFromDrift } from './lib/channel-creation.js';
 import { resolveServiceAdminBearer } from './lib/service-admin-bearer.js';
 import { readChannelClassificationTag } from './lib/channel-classification.js';
-import type { Classification } from '../../lib/config/model-strategy.js';
+import type { Classification } from '../../lib/config/model-strategy';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import {
   ChimeSDKMessagingClient,
   ListChannelMembershipsCommand,
 } from '@aws-sdk/client-chime-sdk-messaging';
-import { personIdFromArn, rosterOf } from './lib/person-arn.js';
+import { botArnFor, botIdFromArn, personIdFromArn, rosterOf, userArnFor } from './lib/person-arn.js';
 import { chimeMessagingClient } from './lib/chime/clients.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
+import { splitMoveAliasRefusal } from './lib/creator-callers.js';
 
 const APP_INSTANCE_ARN = process.env.APP_INSTANCE_ARN || '';
 const CHANNEL_FLOW_ARN_PARAM = process.env.CHANNEL_FLOW_ARN_PARAM || '';
@@ -192,9 +193,88 @@ function principalIdFromUserArn(userArn: string): string {
   return personIdFromArn(userArn) || '';
 }
 
-export const handler = async (req: ConversationSplitRequest): Promise<ConversationSplitResult> => {
+/**
+ * A SUBJECT MOVED BY THE CLASSIFICATION'S ROUTER (`aeMove`): the answer to a drift offer, or a workflow's move step. The router
+ * decided it; this function creates it, at the parent's own classification, which must be this deployment's, for a sender who is
+ * a member of the parent now, carrying only people who are members of it now. The link in the parent is the router's to post.
+ */
+export interface ConversationMoveRequest {
+  aeMove: {
+    parentChannelArn: string;
+    originatingMessageId: string;
+    botArn: string;
+    senderArn: string;
+    topicLabel: string;
+    originatingMessageText?: string;
+    typeKey?: string;
+    memberArns?: string[];
+  };
+}
+export type ConversationMoveResult = { channelArn: string; channelId: string } | { refused: string };
+
+async function moveFor(req: ConversationMoveRequest['aeMove']): Promise<ConversationMoveResult> {
+  const own = DEPLOYED_CLASSIFICATION;
+  if (!APP_INSTANCE_ARN || !own) return { refused: 'not-configured' };
+  const strings = [req?.parentChannelArn, req?.originatingMessageId, req?.botArn, req?.senderArn, req?.topicLabel];
+  if (strings.some((v) => typeof v !== 'string' || !v)) return { refused: 'invalid' };
+  if (!req.parentChannelArn.startsWith(`${APP_INSTANCE_ARN}/channel/`) || botArnFor(APP_INSTANCE_ARN, botIdFromArn(req.botArn) ?? '') !== req.botArn || userArnFor(APP_INSTANCE_ARN, personIdFromArn(req.senderArn) ?? '') !== req.senderArn) {
+    return { refused: 'invalid' };
+  }
+  // THE PARENT IS THIS CLASSIFICATION'S, read from its immutable tag: a router acts in exactly one classification.
+  const parent = await readChannelClassificationTag(chime, req.parentChannelArn, '[conversation-split]');
+  if (!parent) return { refused: 'classification-unreadable' };
+  if (parent !== own) {
+    console.warn('[conversation-split][SecurityEvent] a move named another classification\'s conversation; refusing', { parent, own });
+    return { refused: 'other-classification' };
+  }
+  // THE SENDER AND EVERYONE CARRIED ARE MEMBERS OF THE PARENT NOW, read live.
+  const members = new Set(await parentMembers(req.parentChannelArn, req.botArn));
+  if (!members.has(req.senderArn)) return { refused: 'not-a-member' };
+  const carried = (req.memberArns ?? []).filter((a) => typeof a === 'string');
+  if (carried.some((a) => !members.has(a))) return { refused: 'not-a-member' };
+  const channelFlowArn = await resolveChannelFlowArn();
+  const created = await createConversationFromDrift({
+    postParentLink: false,
+    creatorBearerArn: await resolveServiceAdminBearer(),
+    appInstanceArn: APP_INSTANCE_ARN,
+    botArn: req.botArn,
+    userArn: req.senderArn,
+    modelTier: own as Classification,
+    modelId: '',
+    modelName: '',
+    topicLabel: req.topicLabel,
+    ...(channelFlowArn ? { channelFlowArn } : {}),
+    parentChannelArn: req.parentChannelArn,
+    originatingMessageId: req.originatingMessageId,
+    ...(typeof req.originatingMessageText === 'string' ? { originatingMessageText: req.originatingMessageText } : {}),
+    ...(typeof req.typeKey === 'string' && req.typeKey ? { typeKey: req.typeKey } : {}),
+    ...(carried.length ? { additionalMemberArns: carried } : {}),
+  });
+  return { channelArn: created.channelArn, channelId: created.channelId };
+}
+
+export async function handler(req: ConversationSplitRequest | ConversationMoveRequest, context?: { invokedFunctionArn?: string }): Promise<ConversationSplitResult | ConversationMoveResult> {
   // The deployment's set, read at runtime from the rows its stacks publish (lib/profile-registry.ts).
   await loadProfileRegistry();
+  // A MOVE IS SERVED THROUGH THE ROUTER'S ALIAS ALONE, and that alias serves nothing else (`creator-callers.ts`).
+  const isMove = !!(req as ConversationMoveRequest | null)?.aeMove;
+  const aliasRefusal = splitMoveAliasRefusal(isMove, context?.invokedFunctionArn);
+  if (aliasRefusal) {
+    console.error('[conversation-split][SecurityEvent] refused on the alias it came through', { code: aliasRefusal });
+    return isMove ? { refused: aliasRefusal } : { created: [], refused: (req as ConversationSplitRequest)?.labels ?? [] };
+  }
+  if (isMove) {
+    try {
+      return await moveFor((req as ConversationMoveRequest).aeMove);
+    } catch (err) {
+      console.error('[conversation-split] the moved subject\'s conversation could not be created', { message: (err as Error)?.message });
+      return { refused: 'create-failed' };
+    }
+  }
+  return splitOffered(req as ConversationSplitRequest);
+}
+
+async function splitOffered(req: ConversationSplitRequest): Promise<ConversationSplitResult> {
   const refusedAll = (): ConversationSplitResult => ({ created: [], refused: req?.labels ?? [] });
 
   if (!req?.channelArn || !req.responderId || !req.userArn || !req.labels?.length) return refusedAll();
@@ -203,7 +283,7 @@ export const handler = async (req: ConversationSplitRequest): Promise<Conversati
   // session. So this function holds no assistant session: what it does is checked against the offer record
   // the router wrote, which the model never wrote, and only the classification's processor may invoke it.
   return splitAsTheAssistant(req, refusedAll);
-};
+}
 
 async function splitAsTheAssistant(
   req: ConversationSplitRequest,

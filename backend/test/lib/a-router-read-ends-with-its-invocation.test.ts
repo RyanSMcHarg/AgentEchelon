@@ -16,7 +16,7 @@ jest.mock('@aws-sdk/client-chime-sdk-messaging', () => {
   return { ...actual, ChimeSDKMessagingClient: jest.fn().mockImplementation(() => ({ send: mockMessagingSend })) };
 });
 
-import { eventRunDeps } from '../../lambda/src/router-agent-handler';
+import { eventRunDeps } from '../../lambda/src/lib/router/workflow-engine';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/ai';
 const CHANNEL = `${APP}/channel/conv-ops-1`;

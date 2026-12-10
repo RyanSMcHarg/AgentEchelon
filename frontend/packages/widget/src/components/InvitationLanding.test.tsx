@@ -19,8 +19,8 @@ const peeked = (over: Partial<InvitationPeek> = {}): InvitationPeek => ({
   expiresAt: 2_000_000_000, signInUrl: 'https://app.example.com', ...over,
 });
 
-function Conversation({ session }: { session: WidgetSession }) {
-  return <p>conversation {session.channelArn.split('/').pop()} as {session.kind}</p>;
+function Conversation({ session, conversationArn }: { session: WidgetSession; conversationArn: string }) {
+  return <p>conversation {conversationArn.split('/').pop()} as {session.kind}</p>;
 }
 
 function deps(over: Partial<InvitationLandingDeps> = {}): InvitationLandingDeps & { cleared: ReturnType<typeof vi.fn> } {

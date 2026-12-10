@@ -31,6 +31,8 @@ const mockSsmSend = jest.fn();
 jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
   ChimeSDKMessagingClient: jest.fn(() => ({ send: mockMessagingSend })),
   CreateChannelCommand: jest.fn((input: unknown) => ({ __type: 'CreateChannel', input })),
+  PutChannelExpirationSettingsCommand: jest.fn((input: unknown) => ({ __type: 'PutChannelExpiration', input })),
+  TagResourceCommand: jest.fn((input: unknown) => ({ __type: 'TagResource', input })),
   CreateChannelMembershipCommand: jest.fn((input: unknown) => ({ __type: 'CreateMembership', input })),
   CreateChannelModeratorCommand: jest.fn((input: unknown) => ({ __type: 'CreateModerator', input })),
   AssociateChannelFlowCommand: jest.fn((input: unknown) => ({ __type: 'AssociateFlow', input })),
@@ -251,7 +253,7 @@ describe('a classification\'s creator creates only its own classification', () =
     const res = await create(request('premium'));
     expect(res.ok).toBe(true);
     expect(channelCreates()).toHaveLength(1);
-    expect(channelCreates()[0].input.Tags).toEqual(expect.arrayContaining([{ Key: 'classification', Value: 'premium' }]));
+    expect(mockMessagingSend.mock.calls.map((c) => c[0]).find((c) => c?.__type === 'TagResource').input.Tags).toEqual(expect.arrayContaining([{ Key: 'classification', Value: 'premium' }]));
   });
 
   it('a creator deployed at the admin plane creates nothing', async () => {

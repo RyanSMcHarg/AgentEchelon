@@ -4,7 +4,8 @@
  */
 
 exports.handler = async (event) => {
-  console.log('Pre-authentication trigger:', JSON.stringify(event, null, 2));
+  // WHICH TRIGGER, FOR WHOM, AND NOTHING THE PERSON TYPED: the event carries their email, names and requested tier.
+  console.log('Pre-authentication trigger:', JSON.stringify({ triggerSource: event.triggerSource, userName: event.userName }));
 
   // Get the user's custom attributes
   const approved = event.request.userAttributes['custom:approved'];

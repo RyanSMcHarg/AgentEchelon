@@ -18,6 +18,7 @@ jest.mock('../../lambda/src/lib/router-arn.js', () => ({
 }));
 
 import { dispatchTriageTurn } from '../../lambda/src/lib/turn-triage';
+import { processorSource } from '../helpers/processor-source';
 
 const fs = require('fs') as typeof import('fs');
 const path = require('path') as typeof import('path');
@@ -56,7 +57,7 @@ describe('the release instant a reading is timed from', () => {
   });
 
   it('is handed on by both redispatches in the processor', () => {
-    const core = fs.readFileSync(path.resolve(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     const carried = core.match(/\.\.\.\(event\.triggerAtMs !== undefined \? \{ queueReleasedAtMs: event\.triggerAtMs \} : \{\}\),/g) ?? [];
     expect(carried).toHaveLength(2);
     // One per redispatch: the processor dispatches a further pass from exactly two places.

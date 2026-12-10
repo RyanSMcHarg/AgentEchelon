@@ -11,7 +11,7 @@
  */
 import { BedrockRuntimeClient, ApplyGuardrailCommand } from '@aws-sdk/client-bedrock-runtime';
 import { inGroups, type Anonymize } from './de-identify.js';
-import { describePlaceholders, replacementFor } from '../../../lib/config/deidentify-guardrail.js';
+import { describePlaceholders, replacementFor } from '../../../lib/config/deidentify-guardrail';
 
 /**
  * Replace each match in the text with its description, longest first so a full address is replaced

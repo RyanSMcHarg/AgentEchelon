@@ -25,11 +25,16 @@ const openingOf = (own: Record<string, EventWorkflow> | undefined, conversationT
   selectOpening(welcomePlan(welcomeWorkflowOf(own, conversationType).workflow).opening);
 import { OPS_WELCOME, ADVISOR_WELCOME } from '../../../demo/portable-assistants/welcomes';
 import { CONVERSATION_TYPES } from '../../lib/config/conversation-types';
+import { SERVICE_TEAM } from '../../../demo/portable-assistants/service-team';
+
+/** The demo's incident and team conversation types, where its welcomes are said. */
+const INCIDENT = SERVICE_TEAM.incidentType;
+const TEAM = SERVICE_TEAM.teamType;
 
 describe('an assistant\'s welcome knows what kind of room it is in', () => {
   it('prefers the welcome for this conversation type over the assistant\'s ordinary one', () => {
-    expect(welcomeWorkflowOf(OPS_WELCOME, 'ops').name).toBe('welcome-ops');
-    expect(openingOf(OPS_WELCOME, 'ops')?.template).toBeTruthy();
+    expect(welcomeWorkflowOf(OPS_WELCOME, INCIDENT).name).toBe('welcome-incident');
+    expect(openingOf(OPS_WELCOME, INCIDENT)?.template).toBeTruthy();
   });
 
   it('gives the assistant its ordinary opening in an ordinary room', () => {
@@ -44,17 +49,17 @@ describe('an assistant\'s welcome knows what kind of room it is in', () => {
     expect(openingOf(ADVISOR_WELCOME, 'general')).toBeNull();
     expect(openingOf(ADVISOR_WELCOME, undefined)).toBeNull();
     expect(welcomeWorkflowOf(ADVISOR_WELCOME, 'general').declared).toBe(false);
-    expect(openingOf(ADVISOR_WELCOME, 'ops')?.template).toBeTruthy();
+    expect(openingOf(ADVISOR_WELCOME, INCIDENT)?.template).toBeTruthy();
   });
 
-  it('opens the operations team\'s standing room on what the room is, not on a company introduction', () => {
-    // ops-team has no event behind it, and the ops assistant is its primary, so the classification orientation (company intro, leadership
+  it('opens the service team\'s standing conversation on what it is, not on a company introduction', () => {
+    // The team conversation has no event behind it, and the ops assistant owns its workflows, so the classification orientation (company intro, leadership
     // examples) answered a question nobody there asks. Its variant names the room's topic and why its
     // membership changes on its own, and never claims another thread.
-    const t = openingOf(OPS_WELCOME, 'ops-team')!.template!;
+    const t = openingOf(OPS_WELCOME, TEAM)!.template!;
     const out = renderWelcomeTemplate(t, { topic: 'payments on-call' });
     expect(out.content).toContain('payments on-call');
-    expect(out.content).toMatch(/ops group/);
+    expect(out.content).toContain(`${SERVICE_TEAM.group} group`);
     expect(out.content).not.toMatch(/Stratum|ARR|other thread/);
     // With no topic carried, its line drops rather than printing a hole.
     expect(renderWelcomeTemplate(t, {}).content).not.toMatch(/\{topic\}|It is for \./);
@@ -65,10 +70,10 @@ describe('an assistant\'s welcome knows what kind of room it is in', () => {
     expect(selectOpening(null)).toBeNull();
   });
 
-  it('the two assistants added to an ops room say DIFFERENT things', () => {
+  it('the two assistants added to an incident conversation say DIFFERENT things', () => {
     // The whole point, asserted on the copy the demo actually seeds.
-    const ops = openingOf(OPS_WELCOME, 'ops')!.template!;
-    const primary = openingOf(ADVISOR_WELCOME, 'ops')!.template!;
+    const ops = openingOf(OPS_WELCOME, INCIDENT)!.template!;
+    const primary = openingOf(ADVISOR_WELCOME, INCIDENT)!.template!;
     expect(ops).not.toBe(primary);
     // And the primary does not re-tell the event, which would be the duplicate in a longer form.
     expect(renderWelcomeTemplate(primary, { eventSummary: 'THE EVENT LINE' }).content)
@@ -76,7 +81,7 @@ describe('an assistant\'s welcome knows what kind of room it is in', () => {
   });
 
   it('renders the event line the room carries', () => {
-    const t = openingOf(OPS_WELCOME, 'ops')!.template!;
+    const t = openingOf(OPS_WELCOME, INCIDENT)!.template!;
     const out = renderWelcomeTemplate(t, {
       eventSummary: 'p95 latency on the checkout API crossed its SLA for 10 consecutive minutes.',
     });
@@ -86,7 +91,7 @@ describe('an assistant\'s welcome knows what kind of room it is in', () => {
   });
 
   it('DROPS a line whose field the room does not carry, rather than printing a hole', () => {
-    const t = openingOf(OPS_WELCOME, 'ops')!.template!;
+    const t = openingOf(OPS_WELCOME, INCIDENT)!.template!;
     const out = renderWelcomeTemplate(t, {});
     expect(out.content).not.toMatch(/\{eventSummary\}/);
     expect(out.content).not.toMatch(/undefined/);

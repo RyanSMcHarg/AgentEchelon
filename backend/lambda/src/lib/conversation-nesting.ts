@@ -10,7 +10,7 @@
  * A child whose opener has no row is nested, so no chain grows from a record that cannot be followed; a row that cannot be
  * read throws, and the caller fails the open rather than deciding from a missing answer.
  */
-import { isLeafType } from '../../../lib/config/conversation-types.js';
+import { isLeafType } from '../../../lib/config/conversation-types';
 import { parentConversationOf } from './held-run.js';
 
 /** Reads a conversation's server-side row for its type and the parent it records; throws where it could not be read. */

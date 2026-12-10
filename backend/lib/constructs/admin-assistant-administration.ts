@@ -27,6 +27,7 @@ import type { RouteMethod, RouteSpec } from './http-api';
 import {
   SSM_ROOT, STACK_PREFIX, ASSISTANT_OWNERSHIP_FUNCTION_NAME, ASSISTANT_PROVISIONER_FUNCTION_NAME, OWNER_TEAM_TAG,
   assistantRolePath, alertEmitterWiring, DEPLOY_OWNED_ASSISTANT_KEYS, EVERY_CLASSIFICATION, ownInstanceFunctions,
+  alertRaiserPath,
 } from '../stacks/agent-classification-common';
 import { invokeTheProvisioner, claimWriteFor } from './assistant-provisioner';
 import { defaultProfileRegistry } from '../profile-registry';
@@ -93,6 +94,8 @@ export class AdminAssistantAdministration extends cdk.NestedStack {
     // A golden-set upload is handed over in the profile bucket, under `golden-uploads/`, beside what it evaluates.
     const goldenUploadBucketName = profileBodyBucketName;
     const manageProfilesRole = new iam.Role(this, 'ManageProfilesRole', {
+      // On the raiser path: it raises the golden-gate activation notice, and the admin notice bus admits it by the path.
+      path: alertRaiserPath(),
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       inlinePolicies: {
         ProfileDefinitionsSSM: new iam.PolicyDocument({
@@ -227,7 +230,7 @@ export class AdminAssistantAdministration extends cdk.NestedStack {
     // An activation past the gate is announced in the admin channel, as an `ae.alert` on the default bus.
     const alerts = alertEmitterWiring(this);
     for (const [k, v] of Object.entries(alerts.env)) manageProfilesFn.addEnvironment(k, v);
-    alerts.grant(manageProfilesRole);
+    alerts.grant(manageProfilesRole, ['activated-past-golden-gate']);
     // ── WHERE AN ASSISTANT LIVES, READ ONLY (`lib/profile-infra.ts`) ─────────────────────────────
     //
     // The console's links name the live resource rather than a list page: the identity's Lex alias, the

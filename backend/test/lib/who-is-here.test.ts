@@ -15,6 +15,7 @@ import {
 } from '../../lambda/src/lib/who-is-here';
 import { createTurnContextRegistry } from '../../lambda/src/lib/host-context-resolvers';
 import type { Roommate } from '../../lambda/src/lib/assistant-advertisement';
+import { routerSource } from '../helpers/router-source';
 
 const SELF = 'arn:aws:chime:us-east-1:1:app-instance/a/bot/self';
 const OPS = 'arn:aws:chime:us-east-1:1:app-instance/a/bot/ops';
@@ -126,16 +127,28 @@ describe('the roster comes from the router, and only for the turn that read it',
     // step and a prompt welcome, which the router hands over without a roster so the opening waits on no read. The helper
     // is called only from those two branches, so a person's turn reads the roster the router read for it. The one other
     // read is the thread boundary (`readableRelativesOf`), which checks everyone reading is in both conversations and
-    // renders nothing into this section. Every `resolveChannelSize` in the processor is inside one of these two helpers.
+    // renders nothing into this section. The third is a meeting transcript's speakers (`transcriptSpeakersOf`), which names
+    // the lines of a child's transcript and renders nothing into this section either. The fourth is a proposed call's
+    // callee (`callTargetIsMember`), which decides whether the offer is made and renders nothing into this section. Every
+    // `resolveChannelSize` in the processor is inside one of these four helpers.
     const bodyOf = (name: string): [number, number] => {
       const start = processor.indexOf(`function ${name}(`);
+      expect(start).toBeGreaterThan(-1);
       return [start, processor.indexOf('\n}\n', start)];
     };
+    const helpers = ['machineTurnRoster', 'readableRelativesOf', 'transcriptSpeakersOf', 'callTargetIsMember'].map(bodyOf).sort((a, b) => a[0] - b[0]);
     const [rosterStart, rosterEnd] = bodyOf('machineTurnRoster');
     const [relativesStart, relativesEnd] = bodyOf('readableRelativesOf');
+    const [speakersStart, speakersEnd] = bodyOf('transcriptSpeakersOf');
+    const [calleeStart, calleeEnd] = bodyOf('callTargetIsMember');
+    expect(processor.slice(calleeStart, calleeEnd)).toMatch(/resolveChannelSize\(messagingClient, channelArn, botArn\)/);
     expect(processor.slice(rosterStart, rosterEnd)).toMatch(/resolveChannelSize\(/);
     expect(processor.slice(relativesStart, relativesEnd)).toMatch(/resolveChannelSize\(messagingClient, arn, /);
-    const outsideTheHelpers = processor.slice(0, rosterStart) + processor.slice(rosterEnd, relativesStart) + processor.slice(relativesEnd);
+    expect(processor.slice(speakersStart, speakersEnd)).toMatch(/resolveChannelSize\(messagingClient, transcriptArn, /);
+    let outsideTheHelpers = '';
+    let from = 0;
+    for (const [start, end] of helpers) { outsideTheHelpers += processor.slice(from, start); from = end; }
+    outsideTheHelpers += processor.slice(from);
     expect(outsideTheHelpers).not.toMatch(/resolveChannelSize\(/);
     const eventStep = processor.slice(processor.indexOf('if (event.eventStep) {'), processor.indexOf('if (event.voiceSend) {'));
     const welcomePrompt = processor.slice(processor.indexOf('if (event.welcomePrompt) {'));
@@ -154,7 +167,7 @@ describe('the roster comes from the router, and only for the turn that read it',
   });
 
   it('the router holds no roster between invocations: the turn that read it hands it to its own dispatch', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     // No module-level state carries a roster from one invocation into another.
     expect(router).not.toMatch(/^let [A-Za-z]+\s*:[^=\n]*(WhoIsHere|ReadRoster)/m);
     expect(router).not.toMatch(/turnWhoIsHere/);

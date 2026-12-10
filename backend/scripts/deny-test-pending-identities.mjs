@@ -50,7 +50,7 @@ import { ChimeSDKIdentityClient, DeleteAppInstanceUserCommand, DescribeAppInstan
 
 const require = createRequire(import.meta.url);
 const { resolveStackPrefix, resolveInstanceName } = require('./lib/stack-lookup.cjs');
-const { instanceStacksAmong, listStackNames, listStackResources } = require('./lib/stack-resources.cjs');
+const { instanceStacksAmong, listStackNames, listStackResources, roleArnNamed } = require('./lib/stack-resources.cjs');
 const { loadKey, signAssertion } = require('./lib/host-assertion-signer.cjs');
 const { issuersFromConfig } = require('./lib/issuer-checks.cjs');
 const { appInstanceArnOf, userArnFor } = require('./lib/person-arn.cjs');
@@ -123,7 +123,7 @@ async function main() {
   const roles = [];
   for (const stack of instanceStacksAmong(await listStackNames(cfn), PREFIX)) {
     for (const r of (await listStackResources(cfn, stack)).filter((x) => x.ResourceType === 'AWS::IAM::Role')) {
-      roles.push({ stack, logicalId: r.LogicalResourceId, arn: `arn:aws:iam::${account}:role/${r.PhysicalResourceId}` });
+      roles.push({ stack, logicalId: r.LogicalResourceId, arn: await roleArnNamed(iam, r.PhysicalResourceId) });
     }
   }
   const pendingContext = (k) => ({ 'dynamodb:LeadingKeys': [k], 'dynamodb:Attributes': PENDING_ROW_ATTRIBUTES });

@@ -47,8 +47,9 @@ vi.mock('@ae/shared', async (importOriginal) => ({
 }));
 
 const reportEvents = vi.fn((..._a: unknown[]) => Promise.resolve());
-vi.mock('../services/meetingService', async (importOriginal) => ({
-  meetingCardFromMetadata: (await importOriginal<typeof import('../services/meetingService')>()).meetingCardFromMetadata,
+vi.mock('@ae/shared/meeting/services/meetingService.ts', async (importOriginal) => ({
+  meetingCardFromMetadata: (await importOriginal<typeof import('@ae/shared/meeting/services/meetingService.ts')>()).meetingCardFromMetadata,
+  photoAskFromMetadata: (await importOriginal<typeof import('@ae/shared/meeting/services/meetingService.ts')>()).photoAskFromMetadata,
   isMeetingEnabled: () => true,
   meetingService: { reportEvents: (...a: unknown[]) => reportEvents(...a) },
 }));

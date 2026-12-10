@@ -178,6 +178,14 @@ test.describe.serial('an alarm a room watches starts its workflow (incident-watc
   let leadArn = '';
   let teamRoom = '';
   let room = '';
+  /**
+   * AN ALARM'S WATCH RECORD KEYS: by its ARN, as the creator writes it (ADR-069 decision 13), in the account and region the room's own ARN
+   * names, and by its bare name, as a record written before the ARN is keyed.
+   */
+  const watchKeysOf = (name: string): string[] => {
+    const [, partition, , region, account] = room.split(':');
+    return [...(account ? [alarmWatchKey(`arn:${partition}:cloudwatch:${region}:${account}:alarm:${name}`)] : []), alarmWatchKey(name)];
+  };
   /** The ops assistant's bot: the one that reads the deployment's health, the room's primary and the owner of its workflows. */
   let opsBot = '';
   const alarmsMade: string[] = [];
@@ -237,7 +245,7 @@ test.describe.serial('an alarm a room watches starts its workflow (incident-watc
     };
     if (alarmsMade.length) tryTo('delete the alarms', () => awsv(['cloudwatch', 'delete-alarms', '--alarm-names', ...alarmsMade]));
     if (contextTable) {
-      for (const name of alarmsMade) tryTo(`delete the watch record of ${name}`, () => deleteContextItem(contextTable, alarmWatchKey(name)));
+      for (const name of alarmsMade) for (const key of watchKeysOf(name)) tryTo(`delete the watch record of ${name}`, () => deleteContextItem(contextTable, key));
     }
     for (const arn of [room, teamRoom].filter(Boolean)) {
       const bearer = appInstanceAdmin || leadArn;
@@ -316,8 +324,11 @@ test.describe.serial('an alarm a room watches starts its workflow (incident-watc
     expect(tags.find((t) => t.Key === 'classification')?.Value, 'the room is at the classification the stack was deployed with').toBe('premium');
     const row = contextItem(contextTable, room);
     expect(row?.conversationType, 'the room\'s row records its type').toBe('ops');
-    expect(row?.watchedAlarm, 'the room\'s row records the alarm it watches').toBe(WATCHED);
-    const watch = contextItem(contextTable, alarmWatchKey(WATCHED));
+    // BY ITS ARN (ADR-069 decision 13), in the deployment's own account and region, which the room's own ARN names.
+    const [, partition, , region, account] = room.split(':');
+    const watchedArn = `arn:${partition}:cloudwatch:${region}:${account}:alarm:${WATCHED}`;
+    expect(row?.watchedAlarm, 'the room\'s row records the alarm it watches, by its ARN').toBe(watchedArn);
+    const watch = contextItem(contextTable, alarmWatchKey(watchedArn));
     expect({ room: watch?.room, classification: watch?.classification }, 'the alarm\'s watch record names the room').toEqual({ room, classification: 'premium' });
 
     // THE FIRST LOOK: the opening is posted, and the task the step opened rests on its findings once the turn posted.
@@ -363,7 +374,7 @@ test.describe.serial('an alarm a room watches starts its workflow (incident-watc
   test('a state change on the watched alarm runs the room\'s incident watch, and one on an alarm no room watches posts nothing', async () => {
     test.setTimeout(420_000);
     test.skip(!room, 'no room opened');
-    expect(contextItem(contextTable, alarmWatchKey(UNWATCHED)), 'no room watches the second alarm').toBeUndefined();
+    for (const key of watchKeysOf(UNWATCHED)) expect(contextItem(contextTable, key), 'no room watches the second alarm').toBeUndefined();
 
     // The unwatched change goes first, so by the time the watched one has run, the unwatched one has had longer.
     const unwatchedAt = Date.now();
@@ -399,7 +410,7 @@ test.describe.serial('an alarm a room watches starts its workflow (incident-watc
     expect(alarmState(UNWATCHED), 'the unwatched alarm kept the state the test set').toBe('ALARM');
     const mentions = assistantPosts(room, leadArn).filter((m) => m.text.includes(UNWATCHED));
     expect(mentions.map((m) => m.text.slice(0, 160)), 'a change on an alarm no room watches posted in the room').toEqual([]);
-    expect(contextItem(contextTable, alarmWatchKey(UNWATCHED)), 'no room came to watch the second alarm').toBeUndefined();
+    for (const key of watchKeysOf(UNWATCHED)) expect(contextItem(contextTable, key), 'no room came to watch the second alarm').toBeUndefined();
   });
 
   // ── THE ROOM'S DASHBOARD (DESIGN-CONVERSATION-DASHBOARDS) ─────────────────────────────────────────────────────────────────

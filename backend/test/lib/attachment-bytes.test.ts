@@ -9,6 +9,7 @@ jest.mock('@aws-sdk/client-s3', () => ({
   GetObjectCommand: jest.fn().mockImplementation((args) => ({ __t: 'Get', input: args })),
 }), { virtual: true });
 
+process.env.CLASSIFICATION = 'standard';
 import { conversationHoldsHistoryImageKey, fetchAttachmentBytes, senderOwnsAttachmentKey } from '../../lambda/src/lib/attachment-bytes';
 
 const s3 = { send: mockS3Send };
@@ -48,11 +49,11 @@ describe('fetchAttachmentBytes', () => {
 describe('senderOwnsAttachmentKey (attachment-in object-level authz)', () => {
   // Chime AppInstanceUser ARN; the sub is the segment after `/user/`.
   const SENDER = 'arn:aws:chime:us-east-1:1:app-instance/app/user/sub-alice';
-  const OWN_KEY = 'attachments/conv-1/sub-alice/1700000000-report.pdf';
+  const OWN_KEY = 'attachments/standard/conv-1/sub-alice/1700000000-report.pdf';
   const CHANNEL_1 = 'arn:aws:chime:us-east-1:1:app-instance/app/channel/conv-1';
 
   it("rejects the sender's own upload from another conversation (a file carried across a classification)", () => {
-    expect(senderOwnsAttachmentKey('attachments/conv-premium/sub-alice/1700000000-plan.pdf', CHANNEL_1, SENDER)).toBe(false);
+    expect(senderOwnsAttachmentKey('attachments/standard/conv-premium/sub-alice/1700000000-plan.pdf', CHANNEL_1, SENDER)).toBe(false);
   });
 
   it('rejects every key when the conversation is unknown', () => {
@@ -65,7 +66,7 @@ describe('senderOwnsAttachmentKey (attachment-in object-level authz)', () => {
   });
 
   it("rejects another user's file (the cross-user IDOR this guards)", () => {
-    const victimKey = 'attachments/conv-9/sub-victim/1700000000-secret.pdf';
+    const victimKey = 'attachments/standard/conv-9/sub-victim/1700000000-secret.pdf';
     expect(senderOwnsAttachmentKey(victimKey, CHANNEL_1, SENDER)).toBe(false);
   });
 
@@ -88,25 +89,25 @@ describe('conversationHoldsHistoryImageKey (a history image re-read for a rebutt
   const RIVAL = 'arn:aws:chime:us-east-1:1:app-instance/app/bot/rival';
 
   it("accepts the sender's own upload in this conversation", () => {
-    expect(conversationHoldsHistoryImageKey('attachments/conv-1/sub-alice/1-pic.png', CHANNEL, ALICE)).toBe(true);
+    expect(conversationHoldsHistoryImageKey('attachments/standard/conv-1/sub-alice/1-pic.png', CHANNEL, ALICE)).toBe(true);
   });
 
   it("accepts an image generated for this conversation, whoever posted it (the rival's round-1 image)", () => {
-    expect(conversationHoldsHistoryImageKey('battle-images/conv-1/1700000000-0.png', CHANNEL, RIVAL)).toBe(true);
+    expect(conversationHoldsHistoryImageKey('battle-images/premium/conv-1/1700000000-0.png', CHANNEL, RIVAL)).toBe(true);
   });
 
   it("refuses a key from another conversation, even the sender's own upload there", () => {
-    expect(conversationHoldsHistoryImageKey('attachments/conv-9/sub-alice/1-pic.png', CHANNEL, ALICE)).toBe(false);
-    expect(conversationHoldsHistoryImageKey('battle-images/conv-9/1700000000-0.png', CHANNEL, RIVAL)).toBe(false);
+    expect(conversationHoldsHistoryImageKey('attachments/standard/conv-9/sub-alice/1-pic.png', CHANNEL, ALICE)).toBe(false);
+    expect(conversationHoldsHistoryImageKey('battle-images/premium/conv-9/1700000000-0.png', CHANNEL, RIVAL)).toBe(false);
   });
 
   it("refuses another member's upload named on a message they did not send", () => {
-    expect(conversationHoldsHistoryImageKey('attachments/conv-1/sub-bob/1-pic.png', CHANNEL, ALICE)).toBe(false);
+    expect(conversationHoldsHistoryImageKey('attachments/standard/conv-1/sub-bob/1-pic.png', CHANNEL, ALICE)).toBe(false);
   });
 
   it('refuses any other prefix, and fails closed with no conversation or key', () => {
     expect(conversationHoldsHistoryImageKey('generated-docs/conv-1/x.png', CHANNEL, ALICE)).toBe(false);
-    expect(conversationHoldsHistoryImageKey('battle-images/conv-1/1.png', undefined, RIVAL)).toBe(false);
+    expect(conversationHoldsHistoryImageKey('battle-images/premium/conv-1/1.png', undefined, RIVAL)).toBe(false);
     expect(conversationHoldsHistoryImageKey(undefined, CHANNEL, ALICE)).toBe(false);
   });
 });

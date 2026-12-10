@@ -16,10 +16,11 @@
  * `single-entry-point.test.ts`.
  */
 import { stripComments } from './helpers/strip-comments';
+import { routerSource } from './helpers/router-source';
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from './helpers/processor-source';
 
-const ROUTER = path.join(__dirname, '..', 'lambda', 'src', 'router-agent-handler.ts');
 
 /**
  * Source with comments stripped so the rationale cannot satisfy a check.
@@ -28,7 +29,7 @@ const ROUTER = path.join(__dirname, '..', 'lambda', 'src', 'router-agent-handler
  * ends in `/*`, which a bare pattern treats as a comment opener and then blanks everything up to the
  * next close-comment. That defeated a sibling scan in this repo, so the fixed form is used here.
  */
-const code = stripComments(fs.readFileSync(ROUTER, 'utf8'));
+const code = stripComments(routerSource());
 
 /** Occurrences of a literal in the comment-stripped source. */
 const count = (needle: string): number => code.split(needle).length - 1;
@@ -137,10 +138,13 @@ describe('a duel side keeps its state transitions', () => {
     // `createBattleTask` was a near-duplicate of `createTask`. Being a separate door is what put it
     // ahead of the continue check; collapsing it is what keeps the ordering honest (ADR-026).
     expect(code).not.toContain('createBattleTask');
-    // The battle side, and the ordinary path's one door (`openRequestTask`), which a request's workflow opens through too.
+    // The battle side, the ordinary path's one door (`openRequestTask`), and the same open on the workflows function where a
+    // request's workflow opens it (`handleTurnIntent`, DESIGN-ROUTER-DECOMPOSITION section 5): both take `requestTaskOptions`.
     expect(count('await createTask(')).toBe(1);
-    expect(count('const openRequestTask = async (run?: WorkflowRunRef, extra?: { dueBy?: string; ttlSeconds?: number }) => createTask(')).toBe(1);
-    expect(count('createTask(')).toBe(2);
+    expect(count('const openRequestTask = async () => createTask(event, deliveryOption, taskType, correlationId, {')).toBe(1);
+    expect(count('...requestTaskOptions(requestTaskBase, undefined, undefined), assistantId: principalIdFromArn(botArn),')).toBe(1);
+    expect(count('...requestTaskOptions(opening.opts, run, extra), assistantId: principalIdFromArn(h.botArn),')).toBe(1);
+    expect(count('createTask(')).toBe(3);
   });
 
   it('isTaskContinuation is not forced false for a battle turn', () => {
@@ -176,7 +180,7 @@ describe('a duel side keeps its state transitions', () => {
 
 describe('a task-shaped side waits for its chain before the next round', () => {
   const CORE = stripComments(
-    fs.readFileSync(path.join(__dirname, '..', 'lambda', 'src', 'lib', 'async-processor-core.ts'), 'utf8'),
+    processorSource(),
   );
 
   it('the WAITING branch is checked BEFORE the round-1 terminal transition', () => {

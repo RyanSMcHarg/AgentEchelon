@@ -12,6 +12,10 @@
 
 ---
 
+## Problem
+
+A governed platform that promises provable isolation and consistent behavior across deployment configurations cannot rely on scattered, unlinked test runs to substantiate a release. When shard reports, CI checks, live validation runs, and deny-tests live in separate places without naming the exact commit and configuration they proved, operators cannot tell what a release actually verified. This design defines one commit-bound release report so every claim about a deployment is backed by recorded, auditable evidence.
+
 ## 1. Overview
 
 A release is a claim that one commit, deployed in one configuration, works. Today the pieces that could support that claim exist separately and none of them names the commit it proved:

@@ -49,7 +49,7 @@ import { execFileSync } from 'child_process';
 import https from 'node:https';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { CloudFormationClient, DescribeStackResourcesCommand, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
+import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { CognitoIdentityProviderClient, InitiateAuthCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
@@ -65,6 +65,7 @@ import {
 } from '@aws-sdk/client-chime-sdk-messaging';
 
 const require = createRequire(import.meta.url);
+const { listStackResources } = require('./lib/stack-resources.cjs');
 const { resolveStackPrefix, resolveInstanceName } = require('./lib/stack-lookup.cjs');
 const { appInstanceArnOf, userArnFor } = require('./lib/person-arn.cjs');
 const { exitWhenDrained } = require('./lib/exit-when-drained.cjs');
@@ -98,7 +99,7 @@ function awsIam(args) {
 
 /**
  * The exchange roles, by logical id, from the stacks that hold them: a conversational classification's vend
- * role is its `Assistants-<classification>` stack's, the admin plane's and the `restricted` role are
+ * role is its `Assistants-<classification>` stack's, the admin plane's is
  * Identity's, and the admin backend's admin-plane role is AdminServices' (absent on a deployment without the
  * `admin` capability).
  */
@@ -111,7 +112,7 @@ async function exchangeRoleResources() {
   }
   for (const StackName of [STACK, ADMIN_STACK]) {
     try {
-      const r = await cfn.send(new DescribeStackResourcesCommand({ StackName }));
+      const r = ({ StackResources: await listStackResources(cfn, StackName) });
       out.push(...(r.StackResources || []));
     } catch (e) {
       if (StackName === ADMIN_STACK && /does not exist/.test(String(e?.message || e))) continue;

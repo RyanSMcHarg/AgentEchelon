@@ -45,14 +45,19 @@ describe('the reconcile of a classification a group-sourced role\'s type permits
   beforeAll(() => { st = reconcileStatements('premium'); });
 
   it('reads and writes the participantRoles attribute of the context row, and no other', () => {
-    const holdings = st.filter((s) => s.Sid === 'ReconcileParticipantRoleHoldings');
-    expect(holdings).toHaveLength(1);
-    expect(list(holdings[0].Action).sort()).toEqual(['dynamodb:GetItem', 'dynamodb:UpdateItem']);
-    expect(holdings[0].Condition?.['ForAllValues:StringEquals']?.['dynamodb:Attributes']).toEqual(['channelArn', 'participantRoles']);
-    expect(text(holdings[0].Resource)).not.toContain('/index/');
+    const read = st.filter((s) => s.Sid === 'ReadParticipantRoleHoldings');
+    const write = st.filter((s) => s.Sid === 'ReconcileParticipantRoleHoldings');
+    expect(read).toHaveLength(1);
+    expect(write).toHaveLength(1);
+    expect(list(read[0].Action)).toEqual(['dynamodb:GetItem']);
+    expect(list(write[0].Action)).toEqual(['dynamodb:UpdateItem']);
+    for (const s of [...read, ...write]) expect(s.Condition?.['ForAllValues:StringEquals']?.['dynamodb:Attributes']).toEqual(['channelArn', 'participantRoles']);
+    // A read that names no attribute carries none, which `ForAllValues` alone admits: the read requires the projection.
+    expect((read[0].Condition as Record<string, Record<string, unknown>>)?.Null?.['dynamodb:Attributes']).toBe('false');
     const onTheRow = (s: Statement) => text(s.Resource).toLowerCase().includes('channelcontext') && !text(s.Resource).includes('/index/');
-    expect(onTheRow(holdings[0])).toBe(true);
-    const otherWrites = st.filter((s) => s.Sid !== 'ReconcileParticipantRoleHoldings' && onTheRow(s) && list(s.Action).some((a) => /dynamodb:(Put|Update|Delete|GetItem)/.test(String(a))));
+    expect(onTheRow(read[0]) && onTheRow(write[0])).toBe(true);
+    const ours = new Set(['ReadParticipantRoleHoldings', 'ReconcileParticipantRoleHoldings']);
+    const otherWrites = st.filter((s) => !ours.has(String(s.Sid)) && onTheRow(s) && list(s.Action).some((a) => /dynamodb:(Put|Update|Delete|GetItem)/.test(String(a))));
     expect(otherWrites).toEqual([]);
   });
 
@@ -64,9 +69,13 @@ describe('the reconcile of a classification a group-sourced role\'s type permits
   });
 
   it('names person-joined to its own router alone', () => {
-    const invoke = st.filter((s) => list(s.Action).includes('lambda:InvokeFunction'));
+    const invoke = st.filter((s) => list(s.Action).includes('lambda:InvokeFunction') && s.Effect !== 'Deny');
     expect(invoke).toHaveLength(1);
-    expect(text(invoke[0].Resource)).toMatch(/-AgentHandler\*/);
+    // A grant by name reaches the unqualified function alone: the router's call-record alias is denied beside it by name, never
+    // `:*`, which would match the plain invoke (authorized as `<function>:$LATEST`) and refuse the router itself.
+    const qualified = st.filter((s) => list(s.Action).includes('lambda:InvokeFunction') && s.Effect === 'Deny');
+    expect(qualified.map((s) => text(s.Resource))).toEqual([expect.stringMatching(/-RouterWorkflows\*:call-record/)]);
+    expect(text(invoke[0].Resource)).toMatch(/-RouterWorkflows\*/);
     const tagged = Object.entries(invoke[0].Condition?.StringEquals ?? {}).filter(([k]) => k !== 'aws:ResourceTag/Instance').map(([, v]) => v);
     expect(list(tagged[0])).toEqual(['premium']);
   });

@@ -6,7 +6,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
 
 const mockStatus = vi.fn();
-vi.mock('../services/meetingService', () => ({
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({
   isMeetingEnabled: () => true,
   meetingService: { status: (...a: unknown[]) => mockStatus(...a) },
 }));
@@ -19,7 +19,7 @@ vi.mock('../providers/MessagingProvider', () => ({
 }));
 let presence: ((here: boolean) => void) | undefined;
 let inMeeting = new Set<string>();
-vi.mock('../services/meetingPresence', () => ({
+vi.mock('@ae/shared/meeting/services/meetingPresence.ts', () => ({
   watchMeetingPresenceAs: (_ids: string[], on: (here: boolean) => void) => { presence = on; return () => undefined; },
   unlessInMeeting: (id: string, then: () => void) => { if (!inMeeting.has(id)) then(); },
 }));

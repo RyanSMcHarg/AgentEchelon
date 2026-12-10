@@ -20,6 +20,7 @@ import { defaultProfileRegistry } from '../../lib/profile-registry';
 import { buildIntentStrategy } from '../../lambda/src/lib/active-profile';
 import { resolveModelForIntent } from '../../lambda/src/lib/model-resolver';
 import { resolveTurnImageGenModelId } from '../../lambda/src/lib/async-processor-core';
+import { routerSource } from '../helpers/router-source';
 
 process.env.PROFILE_NAME = process.env.PROFILE_NAME || 'concierge';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -107,7 +108,7 @@ describe('the processor composes them that way', () => {
     expect(code).toMatch(/profileAttribution: \{[\s\S]{0,400}\.\.\.\(active\.version !== undefined && \{ profileVersion: active\.version \}\)/);
   });
   it('the router hands the number on with the version on every path that serves one', () => {
-    const router = stripComments(fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8'));
+    const router = stripComments(routerSource());
     for (const from of ['battleSide.selfVariant?.variantVersion', 'enrolledResolution.variantVersion', 'experiment.variantVersion']) {
       expect(router).toContain(`resolvedVariantVersion = ${from};`);
     }

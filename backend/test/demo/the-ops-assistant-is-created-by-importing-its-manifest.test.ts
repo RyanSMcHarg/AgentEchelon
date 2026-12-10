@@ -6,6 +6,7 @@
  * These pin the manifest to its sources, keep it free of anything bound to one instance, prove it survives an import,
  * activation and export unchanged, and pin what the import step (run by `npm run add-assistant-role -- ops-premium` after its deploy, and by `npm run ops-assistant -- import`) decides from an assistant's export.
  */
+import { EVERY_EDITION_CONVERSATION_TYPES } from '../../../demo/portable-assistants/service-team';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import {
@@ -30,6 +31,12 @@ import { activateDraft, isKnownProfile } from '../../lambda/src/lib/profile-life
 import { defaultProfileRegistry } from '../../lib/profile-registry';
 import { getModelCatalog } from '../../lib/config/model-strategy';
 import { fakeSsmStore } from '../helpers/fake-ssm-store';
+import { SERVICE_TEAM, SERVICE_TEAM_CONVERSATION_TYPES } from '../../../demo/portable-assistants/service-team';
+import { installDeploymentConversationTypes } from '../../lib/config/conversation-types';
+
+// THE VERSION RUNS ON THE SERVICE TEAM'S TYPES, which a deployment running the demo declares (`npm run demo:team-room -- config`).
+beforeAll(() => installDeploymentConversationTypes(EVERY_EDITION_CONVERSATION_TYPES));
+afterAll(() => installDeploymentConversationTypes({}));
 
 /** In-memory S3, the profile body store the persona and pack are offloaded to, as on a deployment. Named `mock*` so jest's hoisted factory may close over it. */
 const mockS3Objects = new Map<string, string>();
@@ -72,12 +79,23 @@ describe('the ops assistant manifest', () => {
   it('carries the persona, pack, boundary and welcomes the demo sources declare', () => {
     expect(manifest.body.persona).toBe(OPS_PERSONA.replace(/\r\n/g, '\n').trim());
     expect(manifest.body.boundary).toBe(OPS_BOUNDARY.trim());
-    // ITS WELCOMES, AND THE OPS ROOMS' WORKFLOWS IT OWNS (`workflowOwner` on `ops` and `ops-team`): the opening and the incident.
+    // ITS WELCOMES, AND THE SERVICE TEAM'S INCIDENT WORKFLOWS IT OWNS (`workflowOwner` on both of the team's types): the opening and the incident.
     expect(manifest.body.eventWorkflows).toEqual(opsEventWorkflows());
     expect(Object.keys(manifest.body.eventWorkflows ?? {})).toEqual(expect.arrayContaining([...Object.keys(OPS_WELCOME), 'ops-room', 'incident-triage']));
     const keys = (p: { intents: Array<{ key: string }> }) => p.intents.map((i) => i.key).sort();
     expect(keys(manifest.body.intentPack as never)).toEqual(keys(opsIntentPack() as never));
     expect(manifest.body.tools?.length).toBeGreaterThan(0);
+  });
+
+  it('watches the alarm the incident conversation was opened for: every change, its recovery included, is told, refreshes the dashboard and is re-read, unasked', () => {
+    // WITHOUT IT THE ALARM'S RECOVERY REACHES THE CONVERSATION AND RUNS NOTHING (the router refuses `no workflow`), and the status
+    // bar keeps saying In alarm while the service is healthy.
+    const watch = manifest.body.eventWorkflows?.['incident-watch'];
+    expect(watch?.on).toBe('alarm-state-changed');
+    expect(watch?.types).toEqual([SERVICE_TEAM.incidentType]);
+    expect(watch?.states.announce?.send?.template).toBe('incident-alarm-changed');
+    expect(watch?.states.refresh?.task?.machine).toBe('dashboard_refresh');
+    expect(watch?.states.recheck?.task?.machine).toBe('deployment_health');
   });
 
   it('names no ARN, account id, region or source instance (FR14)', () => {
@@ -222,7 +240,7 @@ describe('the ops team\'s process travels as its own manifest (SPEC-PROCESSES P1
     expect(versionProcessesErrors(opsIncidentProcess(), assistant.body.eventWorkflows)).toEqual([]);
   });
 
-  it('its requirements are met by the ops manifest plus the shipped types and roles, Advisor holding the primary role', () => {
+  it('its requirements are met by the ops manifest plus the service team\'s declared types and the shipped roles, Advisor holding the primary role', () => {
     const intents = (pack: unknown, name: string) => projectAdvertisement({ assistant: name, pack: pack as never }).intents.map((i) => i.key);
     const target: ProcessTarget = {
       classification: 'premium',
@@ -236,7 +254,7 @@ describe('the ops team\'s process travels as its own manifest (SPEC-PROCESSES P1
       machines: Object.keys(withVersionMachines(DEFAULT_TASK_STATE_MACHINES, assistant.body.intentPack as never)),
     };
     expect(target.assistantRoles.ops.assistant).toBe(OPS_ASSISTANT);
-    expect(processManifest.requires.conversationTypes).toEqual(['customer-messaging', 'ops', 'ops-team']);
+    expect(processManifest.requires.conversationTypes).toEqual([SERVICE_TEAM.incidentType, SERVICE_TEAM.teamType, 'customer-messaging'].sort());
     expect(processRequirementErrors(processManifest.requires, target)).toEqual([]);
   });
 

@@ -20,9 +20,9 @@
  * how long to wait), `captcha_failed`, and `unavailable` (something that decides could not be read).
  * The widget shows each one's localized copy; nothing here writes copy a person reads.
  */
-import { createHmac } from 'crypto';
+import { createHmac, randomUUID } from 'crypto';
 import { isIP } from 'net';
-import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { GetParameterCommand } from '@aws-sdk/client-ssm';
 import { SecretUnavailable, __resetSecretCacheForTests as resetSharedSecretCache, readCachedSecret } from './secret-cache.js';
 
@@ -96,8 +96,13 @@ export async function requireNotPaused(ssm: Sender, name: string, now?: number):
   if (state.paused) throw new GuestRefused('paused', 'guest start is paused');
 }
 
-/** What a per-address row counts: guest starts, or link invitation redemptions. */
-export type AddressCount = 'guest-ip' | 'link-ip';
+/**
+ * What a limit row counts: guest starts or link invitation redemptions by address, a vendor webhook's deliveries by address
+ * (`ingress-ip`, refusals; `ingress-accepted`, the requests an unverifying ingress passes), by the caller it names
+ * (`ingress-caller`), a delivery already taken (`ingress-once`), or a verified Slack workspace or user at the person vend
+ * (`vend-workspace`, `vend-user`).
+ */
+export type AddressCount = 'guest-ip' | 'link-ip' | 'ingress-ip' | 'ingress-accepted' | 'ingress-caller' | 'ingress-once' | 'notify-once' | 'vend-workspace' | 'vend-user';
 
 // ── THE PER-ADDRESS LIMIT ────────────────────────────────────────────────────────────────────────
 
@@ -161,6 +166,152 @@ export async function countAddressStart(
     }
     throw new GuestRefused('unavailable', `the limit store could not be read: ${(err as Error)?.name || 'error'}`);
   }
+}
+
+/**
+ * Count one request against a SUBJECT's window, or refuse: a caller a vendor names (a phone number), counted under the salted
+ * hash of the subject and never the subject itself. Throws `GuestRefused('rate_limited')` over the limit, and
+ * `GuestRefused('unavailable')` when the store cannot answer or nothing names a subject. `max: 0` limits nothing.
+ */
+export async function countSubjectStart(
+  doc: Sender,
+  input: { table: string; salt: string; subject: string; max: number; windowMinutes: number; now: number; prefix: AddressCount },
+): Promise<void> {
+  if (input.max === 0) return;
+  if (!input.subject) throw new GuestRefused('unavailable', 'the request names no caller to count');
+  if (!input.table || !input.salt) throw new GuestRefused('unavailable', 'the limit store is not configured');
+  const windowSeconds = input.windowMinutes * 60;
+  const nowSeconds = Math.floor(input.now / 1000);
+  const windowStart = nowSeconds - (nowSeconds % windowSeconds);
+  const windowEnd = windowStart + windowSeconds;
+  try {
+    await doc.send(new UpdateCommand({
+      TableName: input.table,
+      Key: { pk: addressKey(input.salt, `subject:${input.subject}`, windowStart, input.prefix) },
+      UpdateExpression: 'ADD n :one SET #ttl = :ttl',
+      ConditionExpression: 'attribute_not_exists(n) OR n < :max',
+      ExpressionAttributeNames: { '#ttl': 'ttl' },
+      ExpressionAttributeValues: { ':one': 1, ':max': input.max, ':ttl': windowEnd + 60 },
+    }));
+  } catch (err) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') {
+      throw new GuestRefused('rate_limited', 'this caller has reached its limit for now', Math.max(1, windowEnd - nowSeconds));
+    }
+    throw new GuestRefused('unavailable', `the limit store could not be read: ${(err as Error)?.name || 'error'}`);
+  }
+}
+
+/**
+ * TAKE A SIGNED DELIVERY ONCE: the first request carrying `once` (a value the vendor signed for this delivery) is taken, and
+ * any later one within `ttlSeconds` is refused as a replay (`DeliveryTaken`). Stored under the salted hash of the
+ * value, never the value. Fails closed: a store that cannot answer refuses (`unavailable`), since a replay refusal that
+ * cannot be checked would accept every replay. `prefix` names whose rows it writes: the ingress's signed deliveries
+ * (`ingress-once`, the default), or the notification bridge's sends for one stream record (`notify-once`).
+ */
+/** A signed delivery that was already taken: a replay, answered 409 and acted on never. */
+export class DeliveryTaken extends Error {
+  constructor() {
+    super('this signed delivery was already taken');
+    this.name = 'DeliveryTaken';
+  }
+}
+
+/** A take: the row it wrote and the holder value it wrote there, which only `releaseTaken` reads. */
+export interface Taken { table: string; pk: string; holder: string }
+
+export async function takeOnce(
+  doc: Sender,
+  input: { table: string; salt: string; once: string; ttlSeconds: number; now: number; prefix?: 'ingress-once' | 'notify-once' },
+): Promise<Taken> {
+  if (!input.once) throw new GuestRefused('unavailable', 'the request carries nothing to take once');
+  if (!input.table || !input.salt) throw new GuestRefused('unavailable', 'the replay store is not configured');
+  const nowSeconds = Math.floor(input.now / 1000);
+  const pk = addressKey(input.salt, `once:${input.once}`, 0, input.prefix ?? 'ingress-once');
+  const holder = randomUUID();
+  try {
+    await doc.send(new UpdateCommand({
+      TableName: input.table,
+      Key: { pk },
+      UpdateExpression: 'SET #ttl = :ttl, #at = :now, #by = :by',
+      ConditionExpression: 'attribute_not_exists(pk) OR #ttl < :now',
+      ExpressionAttributeNames: { '#ttl': 'ttl', '#at': 'takenAt', '#by': 'takenBy' },
+      ExpressionAttributeValues: { ':ttl': nowSeconds + input.ttlSeconds, ':now': nowSeconds, ':by': holder },
+    }));
+  } catch (err) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') throw new DeliveryTaken();
+    throw new GuestRefused('unavailable', `the replay store could not be read: ${(err as Error)?.name || 'error'}`);
+  }
+  return { table: input.table, pk, holder };
+}
+
+/**
+ * GIVE BACK A TAKE WHOSE DELIVERY WAS NOT PROCESSED: the row is expired in place, and only while it still holds this take, so the
+ * vendor's retry of the same delivery is taken afresh and a take another request holds is never touched. Answers whether it was
+ * given back; a store that cannot answer leaves the take standing, so the retry is refused rather than processed twice.
+ */
+export async function releaseTaken(doc: Sender, taken: Taken): Promise<boolean> {
+  try {
+    await doc.send(new UpdateCommand({
+      TableName: taken.table,
+      Key: { pk: taken.pk },
+      UpdateExpression: 'SET #ttl = :gone REMOVE #by',
+      ConditionExpression: '#by = :by',
+      ExpressionAttributeNames: { '#ttl': 'ttl', '#by': 'takenBy' },
+      ExpressionAttributeValues: { ':gone': 0, ':by': taken.holder },
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A COUNTER ROW OF THE ABUSE-CONTROLS TABLE (a spend limit's, `telephony/call-limits.ts`): its count read consistently, or zero
+ * where the row is absent; throws where the table cannot be read, so a limit fails closed.
+ */
+export async function readCounter(doc: Sender, input: { table: string; pk: string; field: string }): Promise<number> {
+  const out = await doc.send(new GetCommand({ TableName: input.table, Key: { pk: input.pk }, ConsistentRead: true })) as { Item?: Record<string, unknown> };
+  return Number(out?.Item?.[input.field] ?? 0);
+}
+
+/** ADD to a counter row of the abuse-controls table, which expires by the table's TTL at `expiresAt` (epoch seconds). */
+export async function addToCounter(doc: Sender, input: { table: string; pk: string; field: string; by: number; expiresAt: number }): Promise<void> {
+  await doc.send(new UpdateCommand({
+    TableName: input.table,
+    Key: { pk: input.pk },
+    UpdateExpression: 'ADD #m :m SET #ttl = :ttl',
+    ExpressionAttributeNames: { '#m': input.field, '#ttl': 'ttl' },
+    ExpressionAttributeValues: { ':m': input.by, ':ttl': input.expiresAt },
+  }));
+}
+
+/**
+ * Add one to a counter only while it is below `max`: true when this call took a unit, false when the counter is already
+ * at `max`. The expiry is set once, by the first unit of the window, so a window never outlives its own start.
+ */
+export async function takeUnderLimit(doc: Sender, input: { table: string; pk: string; field: string; max: number; expiresAt: number }): Promise<boolean> {
+  try {
+    await doc.send(new UpdateCommand({
+      TableName: input.table,
+      Key: { pk: input.pk },
+      UpdateExpression: 'ADD #n :one SET #ttl = if_not_exists(#ttl, :ttl)',
+      ConditionExpression: 'attribute_not_exists(#n) OR #n < :max',
+      ExpressionAttributeNames: { '#n': input.field, '#ttl': 'ttl' },
+      ExpressionAttributeValues: { ':one': 1, ':max': input.max, ':ttl': input.expiresAt },
+    }));
+    return true;
+  } catch (err) {
+    if ((err as Error).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/** Record one short string value under `pk` until `expiresAt` (epoch seconds), replacing what was there. */
+export async function recordExpiring(doc: Sender, input: { table: string; pk: string; field: string; value: string; expiresAt: number }): Promise<void> {
+  await doc.send(new PutCommand({
+    TableName: input.table,
+    Item: { pk: input.pk, [input.field]: input.value, ttl: input.expiresAt },
+  }));
 }
 
 // ── THE CAPTCHA ──────────────────────────────────────────────────────────────────────────────────
@@ -227,4 +378,26 @@ export async function readSecret(
       : err.reason === 'empty' ? 'a secret is empty'
       : `a secret could not be read: ${err.cause || 'error'}`);
   }
+}
+
+// ── A PARAMETER A LATER STACK PUBLISHES ──────────────────────────────────────────────────────────
+
+const laterParameters = new Map<string, string>();
+export function __resetLaterParametersForTests(): void {
+  laterParameters.clear();
+}
+
+/** A parameter a later stack publishes (a table's name), read once per container. Unreadable or empty is `unavailable`. */
+export async function laterStackParameter(ssm: Sender, name: string): Promise<string> {
+  const hit = laterParameters.get(name);
+  if (hit) return hit;
+  let value: string | undefined;
+  try {
+    value = (await ssm.send(new GetParameterCommand({ Name: name })))?.Parameter?.Value;
+  } catch (err) {
+    throw new GuestRefused('unavailable', `${name} could not be read: ${(err as Error)?.name || 'error'}`);
+  }
+  if (!value) throw new GuestRefused('unavailable', `${name} is empty`);
+  laterParameters.set(name, value);
+  return value;
 }

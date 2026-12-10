@@ -11,6 +11,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { topicsForOffer } from '../../lambda/src/lib/turn-triage-proposal';
+import { processorSource } from '../helpers/processor-source';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const ALICE = 'arn:aws:chime:us-east-1:1:app-instance/i/user/alice';
@@ -64,10 +65,9 @@ describe('a subject nobody can attribute is not offered', () => {
 });
 
 describe('the clarifying exit does not speak the model prose over a mixed batch', () => {
-  const CORE = path.resolve(ROOT, 'lambda/src/lib/async-processor-core.ts');
 
   it('gates the spoken half on there being no targeted message in the batch', () => {
-    const src = fs.readFileSync(CORE, 'utf8');
+    const src = processorSource();
     // The reading was shown every queued message including the targeted ones, and nothing in its
     // contract tells it which the room may not see. `buildProposalMessage` already refuses its prose
     // on a mixed batch; this exit posts to the same untargeted placeholder and did not.

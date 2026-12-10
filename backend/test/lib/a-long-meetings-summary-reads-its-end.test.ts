@@ -1,7 +1,7 @@
 /**
  * A LONG MEETING'S SUMMARY READS ITS END, AND WHAT IT WRITES ALWAYS ENCODES (SPEC-ASSISTANT-MEETINGS FR66).
  *
- *  - the segments read are the last spoken, since a meeting's decisions and action items come at its end;
+ *  - the lines read are the last spoken, since a meeting's decisions and action items come at its end;
  *  - one result the service shares between two speakers is a line for each, in the transcript's own order;
  *  - a transcript that cannot be read is tried again, and is never taken for a meeting that kept no transcript;
  *  - nothing the platform cuts splits a surrogate pair, so the card's encoded length can always be measured;
@@ -15,25 +15,22 @@ import type { TranscriptSegment } from '../../lambda/src/lib/meeting-transcript'
 
 const seg = (personId: string, startMs: number, text: string, resultId = `r${startMs}`): TranscriptSegment => ({ resultId, personId, startMs, endMs: startMs + 500, text });
 
-describe('the segments read', () => {
-  it('are the last spoken where the meeting has more than are read', async () => {
+describe('the lines read', () => {
+  it('are the last spoken where the transcript conversation holds more than are read', async () => {
     const total = 3500;
-    const keys = Array.from({ length: total }, (_, i) => `transcripts/premium/c/m/segments/${String(i).padStart(13, '0')}-p-r${i}.json`);
-    const s3 = {
+    const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/ai';
+    // Newest first, fifty a page, as the service lists them.
+    const newestFirst = Array.from({ length: total }, (_, i) => total - 1 - i).map((i) => ({
+      Sender: { Arn: `${APP}/user/ae-transcriber-premium` }, Content: `line ${i}`,
+      Metadata: JSON.stringify({ transcript: { speaker: 'p', meetingId: 'm', at: i } }),
+    }));
+    const client = {
       send: async (c: unknown) => {
-        const cmd = c as { __t: string; input: Record<string, unknown> };
-        if (cmd.__t === 'list') {
-          const from = Number(cmd.input.ContinuationToken ?? 0);
-          const page = keys.slice(from, from + 1000);
-          return { Contents: page.map((Key) => ({ Key })), IsTruncated: from + 1000 < total, NextContinuationToken: String(from + 1000) };
-        }
-        const i = Number(/r(\d+)\.json$/.exec(String(cmd.input.Key))![1]);
-        return { Body: { transformToString: async () => JSON.stringify(seg('p', i, `line ${i}`, `r${i}`)) } };
+        const from = Number((c as { input: { NextToken?: string } }).input.NextToken ?? 0);
+        return { ChannelMessages: newestFirst.slice(from, from + 50), ...(from + 50 < total ? { NextToken: String(from + 50) } : {}) };
       },
     };
-    const out = await readMeetingSegments(s3, 'b', { classification: 'premium', conversationId: 'c', meetingId: 'm' }, {
-      list: (input) => ({ __t: 'list', input }), get: (input) => ({ __t: 'get', input }),
-    });
+    const out = await readMeetingSegments(client, { transcriptArn: `${APP}/channel/trn-c`, bearerArn: `${APP}/bot/advisor`, classification: 'premium', meetingId: 'm' });
     expect(out).toHaveLength(3000);
     expect(out[0].startMs).toBe(500);
     expect(out[out.length - 1].startMs).toBe(total - 1);
@@ -58,7 +55,7 @@ describe('a transcript that cannot be read', () => {
     };
     return { d, outcomes };
   };
-  const REQ = { meetingArn: 'arn:a/channel/m', meetingId: 'm', attendees: [], card: { messageId: 'x', room: 'arn:a/channel/r' } };
+  const REQ = { meetingArn: 'arn:a/channel/m', transcriptArn: 'arn:a/channel/trn-m', meetingId: 'm', attendees: [], card: { messageId: 'x', room: 'arn:a/channel/r' } };
 
   it('is read again, and a read that comes back writes the summary', async () => {
     let calls = 0;

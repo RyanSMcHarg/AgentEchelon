@@ -13,6 +13,10 @@
  * reads nothing private, and, with a guest issuer, guest start and guest refresh, which take no token and
  * carry their own abuse controls and a route throttle each (L16).
  *
+ * THE PERSON PAGES (`PersonPagesApi`), where any is declared: the pages a person's browser opens with no session (a vendor link started
+ * from a Slack app home), on their own regional REST API with AWS WAF in front, so each address is limited on its own and no address can
+ * hold a page shut for everyone, which the HTTP API's shared route throttle could not prevent.
+ *
  * CORS: the chat app's and the admin console's origins (the console resolves its person here), and every
  * origin an issuer declares for its clients (the hosts that embed the widget), and the widget frame's own
  * origin (`widgetUrl`) with the `widget` capability.
@@ -24,6 +28,7 @@ import { sharedOrigins, widgetOrigin } from '../config/app-origins';
 import { parseCapabilities } from '../config/capabilities';
 import { EdgeAuthorizer } from '../constructs/edge-authorizer';
 import { RouteTableApi, type RouteSpec } from '../constructs/http-api';
+import { PersonPagesApi } from '../constructs/person-pages-api';
 import { issuersOf } from '../constructs/trusted-issuers';
 import { WIDGET_HOST_ORIGIN } from '../config/issuers';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
@@ -32,6 +37,8 @@ import { INSTANCE_NAME, SHARED_SSM } from './agent-classification-common';
 export interface PersonApiStackProps extends cdk.StackProps {
   /** Every person route, from the stacks this one is built on. */
   routes: readonly RouteSpec[];
+  /** Every person page (`api: 'pages'`), from the same stacks: served by `PersonPagesApi` behind AWS WAF, where any is declared. */
+  pageRoutes?: readonly RouteSpec[];
   /** The app instance whose users the edge resolves a token to. */
   appInstanceArn: string;
   /** This deployment's own pool, or `''` when the registry declares none. */
@@ -66,6 +73,7 @@ export function personApiOrigins(scope: Construct): string[] {
 export class PersonApiStack extends cdk.Stack {
   readonly api: RouteTableApi;
   readonly edge: EdgeAuthorizer;
+  readonly pages?: PersonPagesApi;
 
   constructor(scope: Construct, id: string, props: PersonApiStackProps) {
     super(scope, id, props);
@@ -100,6 +108,21 @@ export class PersonApiStack extends cdk.Stack {
       value: [...new Set(props.routes.map((r) => r.capability))].sort().join(','),
       description: 'The capabilities whose person routes this API serves - VITE_PERSON_API_CAPABILITIES',
     });
+
+    // THE PERSON PAGES, only where a page is declared: each opened by a person's browser with no session, behind AWS WAF's per-address limit.
+    if (props.pageRoutes?.length) {
+      this.pages = new PersonPagesApi(this, 'PersonPages', {
+        apiName: `${INSTANCE_NAME}-person-pages`,
+        description: 'The pages a person opens with no session, each with a single-use token as its credential, behind AWS WAF',
+        routes: props.pageRoutes,
+      });
+      new cdk.CfnOutput(this, 'PersonPagesUrl', {
+        value: this.pages.url,
+        description: 'The person pages base URL, its stage included: the base of each surface redirect (link.surfaceRedirectUri) and Sign in with Slack redirect',
+      });
+      // WHERE A VENDOR LINK OFFER POINTS: the vend and the surface sender deploy before this stack, so they read it at run time.
+      new ssm.StringParameter(this, 'PersonPagesUrlParam', { parameterName: SHARED_SSM.personPagesUrl, stringValue: this.pages.url });
+    }
 
     // THE DEPLOYMENT'S CLASSIFICATIONS ARE NOT AN OUTPUT: the clients read them at load from `GET /classifications`
     // (Conversations), which answers from the runtime registry, so a classification added later changes nothing here.

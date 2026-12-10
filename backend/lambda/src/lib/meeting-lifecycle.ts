@@ -58,7 +58,7 @@ export function lifecycleEventOf(eventType: string, person = false): MeetingLife
 /**
  * AN AMAZON CHIME SDK MEETING ID, as every reader of one holds it: the lifecycle handoff, a run's natural key, the summary
  * firing and entry, the console's figures and the archive's query. The chat app reads a meeting card's id by the same
- * pattern (`frontend/packages/chat/src/services/meetingService.ts`), and a test holds the two to one another.
+ * pattern (`frontend/packages/shared/src/meeting/services/meetingService.ts`), and a test holds the two to one another.
  */
 export const MEETING_ID = /^[A-Za-z0-9-]{1,64}$/;
 /** Whether a value is a meeting id. */

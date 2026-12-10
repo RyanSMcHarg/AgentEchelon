@@ -527,7 +527,7 @@ Detail: [SPEC-TURN-QUEUE](../specs/interaction/conversation/SPEC-TURN-QUEUE.md) 
   Message sent with attachment in Amazon Chime SDK message metadata:
   {
     "attachment": {
-      "fileKey": "attachments/<conversationId>/<personId>/<timestamp>-<filename>",
+      "fileKey": "attachments/<classification>/<conversationId>/<personId>/<timestamp>-<filename>",
       "name": "report.pdf",
       "type": "application/pdf",
       "size": 245000
@@ -541,7 +541,7 @@ Detail: [SPEC-TURN-QUEUE](../specs/interaction/conversation/SPEC-TURN-QUEUE.md) 
 
 `<personId>` is the uploader's AppInstanceUser id, the same id the message's sender ARN carries. The presigned-url Lambda composes the key server-side from `callerPersonId` (`backend/lambda/presigned-url/index.js`), never from the request body.
 
-**A URL is signed only for a current member cleared for the conversation.** The presigner signs with its own role, so before it signs an upload or a download from `attachments/`, `generated-docs/` or `battle-images/` it checks the caller's membership with the caller as `ChimeBearer`, and the caller's clearance against the conversation's `classification` tag (`lib/conversation-access.ts`). A removed member, a person whose clearance does not reach the conversation, and a conversation whose tag cannot be read are refused. Its role writes `attachments/` and reads those three key families only (`conversations-stack.ts`). A signed URL lives five minutes (`EXPIRATION_SECONDS`) and cannot be revoked, so a person removed from a conversation keeps what was already signed for them for at most that long. Verified by `a-conversation-file-is-signed-only-for-a-cleared-member` and `the-presigner-holds-only-the-key-families-it-signs`.
+**A URL is signed only for a current member cleared for the conversation.** The presigner signs with its own role, so before it signs an upload or a download from `attachments/`, `generated-docs/` or `battle-images/` it checks the caller's membership, read bearing the service admin by its exact ARN and never the caller, and the caller's clearance against the conversation's `classification` tag (`lib/conversation-access.ts`). A removed member, a person whose clearance does not reach the conversation, and a conversation whose tag cannot be read are refused. Its role writes `attachments/` and reads those three key families only (`conversations-stack.ts`). A signed URL lives five minutes (`EXPIRATION_SECONDS`) and cannot be revoked, so a person removed from a conversation keeps what was already signed for them for at most that long. Verified by `a-conversation-file-is-signed-only-for-a-cleared-member` and `the-presigner-holds-only-the-key-families-it-signs`.
 
 **Key files:**
 - `frontend/packages/chat/src/services/attachmentService.ts` - Upload/download via presigned URLs
@@ -754,7 +754,7 @@ If a provider fails to initialize, everything below it is unavailable. The `Conn
 | Change the auth flow | `frontend/packages/shared/src/providers/AuthProvider.tsx` + `backend/lib/stacks/identity-stack.ts` |
 | Add an admin dashboard tab | `frontend/packages/admin/src/components/admin/` + `AdminDashboard.tsx` |
 | Modify the analytics pipeline | `backend/lib/stacks/archive-stack.ts` (Athena) or `archive-stack-aurora.ts` (Aurora) |
-| Change file upload limits | `backend/lambda/presigned-url/index.js` (the enforced size cap + MIME allow-list) and `frontend/packages/chat/src/services/attachmentService.ts` (the matching client-side check) |
+| Change file upload limits | `backend/lambda/presigned-url/index.js` (the enforced size cap + MIME allow-list) and `frontend/packages/shared/src/services/attachments.ts` (the matching client-side check, shared by the chat app and the widget) |
 | Debug message delivery | `backend/lambda/src/lib/async-processor-core.ts` → CloudWatch Logs |
 | Debug auth token issues | `frontend/packages/shared/src/providers/AuthProvider.tsx` → browser console |
 | Understand the database schema | `backend/lambda/src/analytics-aurora/schema/001-initial.sql` |

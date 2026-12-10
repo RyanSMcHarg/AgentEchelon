@@ -11,6 +11,8 @@
 import { estimateStepCostUsd } from './model-rate-table.js';
 import type { InteractionKind } from './interaction-kinds.js';
 import type { TurnEntry } from './turn-declaration.js';
+import type { RelayVia } from './relay-vias.js';
+import type { StepUpMethod } from './relayed-step-up.js';
 import type { TerminalKind } from './task-state-machines.js';
 import type { TaskTrajectory } from './task-trajectory.js';
 
@@ -201,6 +203,9 @@ export interface ConverseStep {
   endedAt: string; // ISO
   tokensIn?: number;
   tokensOut?: number;
+  /** Input tokens read from, and written to, the prompt cache; priced at the cache's own rates, never as free. */
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   imageCount?: number; // generation-out only
   /**
    * Structured tool outcomes for a tool-use iteration (P2), so tool identity + success/failure are
@@ -300,6 +305,8 @@ export function makeConverseStep(input: {
   endedAt: string;
   tokensIn?: number;
   tokensOut?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   imageCount?: number;
   tools?: ToolStepOutcome[];
 }): ConverseStep {
@@ -313,6 +320,8 @@ export function makeConverseStep(input: {
       modelId: input.modelId,
       tokensIn: input.tokensIn,
       tokensOut: input.tokensOut,
+      cacheReadTokens: input.cacheReadTokens,
+      cacheWriteTokens: input.cacheWriteTokens,
       imageCount: input.imageCount,
     }),
   };
@@ -374,11 +383,14 @@ export function toolStepOutcome(name: string, payload: unknown): ToolStepOutcome
  * Analytics metadata attached to each message
  */
 /** A run's process as a message's out-of-band record carries it (SPEC-PROCESSES P8): its id, name, edition and the run's team. */
-export interface ProcessRunRecord { processId: string; process: string; processEdition?: string; ownerTeam?: string }
+export interface ProcessRunRecord { processId: string; process: string; processEdition?: string; ownerTeam?: string; finalStage?: { workflow: string; step: string }; reopen?: true }
 
 /** The out-of-band record of a run's process, one shape for every writer: the router's sends, a step's turn and a task's turns. */
-export function processRunOf(proc: { id: string; name: string; edition?: string; ownerTeam?: string }): ProcessRunRecord {
-  return { processId: proc.id, process: proc.name, ...(proc.edition ? { processEdition: proc.edition } : {}), ...(proc.ownerTeam ? { ownerTeam: proc.ownerTeam } : {}) };
+export function processRunOf(proc: { id: string; name: string; edition?: string; ownerTeam?: string; finalStage?: { workflow: string; step: string }; reopen?: true }): ProcessRunRecord {
+  return {
+    processId: proc.id, process: proc.name, ...(proc.edition ? { processEdition: proc.edition } : {}), ...(proc.ownerTeam ? { ownerTeam: proc.ownerTeam } : {}),
+    ...(proc.finalStage ? { finalStage: proc.finalStage } : {}), ...(proc.reopen ? { reopen: true as const } : {}),
+  };
 }
 
 export interface AnalyticsMetadata {
@@ -673,6 +685,16 @@ export interface AnalyticsMetadata {
    * column exists for.
    */
   entry?: TurnEntry;
+  /**
+   * HOW A RELAYED TURN'S MESSAGE ARRIVED: 'email', or a transport the deployment carries such as 'sms' or 'call' (`relayVias`), for a turn its person started from a text, an
+   * email reply or a call's line the classification's relay posted. Absent for a typed message. A dimension beside the entry.
+   */
+  relayedVia?: RelayVia;
+  /**
+   * HOW A RELAYED TURN'S ROUTE WAS STEPPED UP when the relay posted it: `code` or `link` (`relayed-step-up.ts`). Absent for a relayed
+   * turn that was not, and for a typed message. A dimension beside `relayedVia`.
+   */
+  relayedStepUp?: StepUpMethod;
 
   // Timestamp for analytics
   timestamp: string;
@@ -727,6 +749,10 @@ export interface AnalyticsContext {
   triggerAtMs?: number;
   /** How the turn entered. See `AnalyticsMetadata.entry`. */
   entry?: TurnEntry;
+  /** How a relayed turn's message arrived. See `AnalyticsMetadata.relayedVia`. */
+  relayedVia?: RelayVia;
+  /** How a relayed turn's route was stepped up. See `AnalyticsMetadata.relayedStepUp`. */
+  relayedStepUp?: StepUpMethod;
 
   bedrockResponse?: {
     model: string;
@@ -883,6 +909,8 @@ export function buildAnalyticsMetadata(context: AnalyticsContext): AnalyticsMeta
   // The ENTRY rides beside them, and for the same reason: this layer carries what a producer declared
   // and invents nothing, because an invented entry is exactly the bias the dimension exists to remove.
   if (context.entry) metadata.entry = context.entry;
+  if (context.relayedVia) metadata.relayedVia = context.relayedVia;
+  if (context.relayedVia && context.relayedStepUp) metadata.relayedStepUp = context.relayedStepUp;
 
   if (context.bedrockResponse) {
     metadata.bedrockModel = context.bedrockResponse.model;
@@ -968,7 +996,7 @@ export function buildAnalyticsMetadata(context: AnalyticsContext): AnalyticsMeta
     // has a ~1KB cap. These two are short, so they can ride the slimmed set that reaches the
     // channel event while the full context stays out of it.
     //
-    // THE DEFECT THIS FIXES (`conv-1789948530750-b1475e52217c`). Both rounds of
+    // THE DEFECT THIS FIXES (`conv-1800000000104-0000000000a4`). Both rounds of
     // that duel ran and the rebuttal is plainly there in the log - and nothing in the event said so.
     // The round was recoverable only from a `<!--battleround:N-->` marker in the content, which is
     // STRIPPED before the events log returns it, so the admin raw log could not tell a rebuttal from

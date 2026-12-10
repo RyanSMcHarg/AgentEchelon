@@ -2,16 +2,22 @@
  * EVERY ROLE A CREDENTIAL IS MINTED ON, OR THAT SITS ON A PERSON'S REQUEST PATH, CARRIES A PERMISSIONS BOUNDARY
  * (tenet D3, two layers; docs/overview/STACKS.md "Permissions boundaries"). Synthesized, no bundling.
  *
- *  - each person vend role (`ExchangeRole` in each `Assistants-<classification>`, and the admin plane's and
- *    `ExchangeRoleRestricted` in Identity), which a host assertion's session is vended on too: its boundary is its
- *    own bearer-pinned messaging set, statement for statement;
+ *  - each person vend role (`ExchangeRole` in each `Assistants-<classification>`, and the admin plane's in Identity),
+ *    which a host assertion's session is vended on too: its boundary is its own bearer-pinned messaging set, statement
+ *    for statement; no role bears any person but the one its session names (`no role bears any person`);
  *  - the admin exchange's roles: the admin plane (its own statements), the console roles (an admin route and
  *    nothing else) and the team attachment read (assistant deliverables alone);
  *  - the edge authorizer, on both APIs: reads of `Identities`, a person's existence, the guest keys' public
  *    halves and an assertion's `jti` under its own kind, never a write to `Identities`;
  *  - the connector runtime's three roles: the services it uses, with every Amazon Chime SDK action but
  *    `DescribeAppInstanceUser` left out, every secret but its connectors' denied, and every `Identities` write
- *    denied.
+ *    denied;
+ *  - the vendor-account link role, on a person's request path: its own boundary, with no Amazon Chime SDK, KMS, Lambda or
+ *    EventBridge action, every secret but its connectors' denied, and every `Identities` write to a sign-in's row
+ *    (a registry issuer's namespace) or a marker denied; a linking connector's own rows are its only write;
+ *  - the router (`AgentHandlerRole` in each `Assistants-<classification>`), the function every turn enters through: the actions
+ *    it takes, with no IAM write, no assumed role, no person as a bearer and no function but its declared targets; every action it
+ *    is granted is inside it (the full check is `the-router-role-is-bounded.test.ts`).
  *
  * The live half is `backend/scripts/deny-test-permission-boundaries.mjs`.
  */
@@ -29,6 +35,8 @@ import { issuersOf } from '../lib/constructs/trusted-issuers';
 import { connectorsOf } from '../lib/constructs/connectors';
 import { adminServicesStacks, CLASSIFICATION_TEST_PROPS } from './helpers/synth';
 import { assistantsOf } from './helpers/assistants';
+import { CONFIGURATIONS, type Configuration } from './deploy-matrix/configurations';
+import { synthesize, SYNTH_TIMEOUT_MS } from './deploy-matrix/matrix';
 
 const env = { account: '111122223333', region: 'us-east-1' };
 const KEY = (generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ format: 'der', type: 'spki' }) as Buffer).toString('base64');
@@ -38,7 +46,10 @@ const HOST = {
   hostAssertion: { publicKeys: { k1: KEY } }, clearance: { mapping: { claim: 'permsets', values: { AE_Sales: 'standard' } }, classifications: ['basic', 'standard'] },
 };
 const CONNECTORS = [
-  { id: 'pagerduty', vendor: 'pagerduty', subscribes: ['incident.trigger'], classification: 'standard', eventSource: 'aws.partner/pagerduty.com/example-oncall' },
+  {
+    id: 'pagerduty', vendor: 'pagerduty', subscribes: ['incident.trigger'], classification: 'standard', eventSource: 'aws.partner/pagerduty.com/example-oncall',
+    link: { redirectUri: 'https://app.example.com/connectors/link' },
+  },
   { id: 'crm', vendor: 'salesforce', subscribes: ['Lead_Assigned__e'], classification: 'standard', eventSource: 'aws.partner/salesforce.com/00D5e000000AbCdEAF/0YL5e000000XyZaGAK', grants: { redirectUris: ['https://app.example.com/cb'] } },
 ];
 
@@ -47,6 +58,7 @@ const messaging = new MessagingStack(app, 'Messaging', { env, appInstanceName: '
 const identityStack = new IdentityStack(app, 'Identity', {
   env, appInstanceArn: messaging.appInstanceArn,
   subjectProvisioners: provisionerIssuers(issuersOf(messaging), connectorsOf(messaging), new Set(['chat', 'admin', 'connectors'])),
+  linkingConnectors: connectorsOf(messaging).runtime().filter((c) => c.link),
 });
 const conversations = new ConversationsStack(app, 'Conversations', {
   env, appInstanceArn: messaging.appInstanceArn, selfPoolId: identityStack.selfPoolId,
@@ -99,7 +111,7 @@ function identityStatements(t: Template, roleId: string): Statement[] {
 const shape = (s: Statement) => JSON.stringify({ ...s, Sid: undefined });
 
 describe('the person vend roles', () => {
-  // Identity's two (the `restricted` role and the admin plane's chat identity), and a classification's own.
+  // Identity's one (the admin plane's chat identity), and a classification's own.
   const vend = [
     ...rolesMatching(identity, /^ExchangeRole/).map((r) => ({ ...r, t: identity })),
     ...rolesMatching(basicStack, /^ExchangeRole/).map((r) => ({ ...r, t: basicStack })),
@@ -109,7 +121,7 @@ describe('the person vend roles', () => {
   const construct = (id: string) => { const base = id.replace(/[0-9A-F]{8}$/, ''); return base === 'ExchangeRole' ? base : base.replace(/Role$/, ''); };
 
   it('every role carries a boundary, its own', () => {
-    expect(rolesMatching(identity, /^ExchangeRole/).map((r) => construct(r.id)).sort()).toEqual(['ExchangeRoleAdmin', 'ExchangeRoleRestricted']);
+    expect(rolesMatching(identity, /^ExchangeRole/).map((r) => construct(r.id)).sort()).toEqual(['ExchangeRoleAdmin']);
     expect(rolesMatching(basicStack, /^ExchangeRole/).map((r) => construct(r.id))).toEqual(['ExchangeRole']);
     for (const r of vend) expect(r.boundary).toMatch(new RegExp(`^${construct(r.id)}Boundary`));
     expect(new Set(vend.map((r) => `${r.t === identity}:${r.boundary}`)).size).toBe(vend.length);
@@ -119,9 +131,8 @@ describe('the person vend roles', () => {
     for (const r of vend) {
       const bounded = boundaryStatements(r.t, r.boundary!);
       expect(bounded.map(shape).sort()).toEqual(identityStatements(r.t, r.id).map(shape).sort());
-      // Beyond the Amazon Chime SDK a role reads the dashboards of the classifications it grants, and the restricted role nothing.
+      // Beyond the Amazon Chime SDK a role reads the dashboards of the classifications it grants.
       const beyondChime = bounded.filter((s) => list(s.Action).some((a) => !a.startsWith('chime:')));
-      if (/Restricted/.test(r.id)) expect(beyondChime).toEqual([]);
       for (const s of beyondChime) {
         expect(s.Effect).toBe('Allow');
         expect(list(s.Action)).toEqual(['s3:GetObject']);
@@ -268,5 +279,153 @@ describe('the connector runtime', () => {
     for (const r of roles) {
       for (const a of actionsOf(identityStatements(connectors, r.id))) expect([r.id, a, covers(a)]).toEqual([r.id, a, true]);
     }
+  });
+
+  describe('the vendor-account link role, on a person\'s request path', () => {
+    const [link] = rolesMatching(identity, /^VendorAccountLinkRole/);
+
+    it('carries its own boundary', () => {
+      expect(link?.boundary).toMatch(/^VendorAccountLinkBoundary/);
+    });
+
+    it('no Amazon Chime SDK, KMS, Lambda or EventBridge action; no secret but its connectors\'; no write to a sign-in row or a marker', () => {
+      const bounded = boundaryStatements(identity, link.boundary!);
+      const allowedActions = actionsOf(bounded.filter((s) => s.Effect !== 'Deny'));
+      expect(allowedActions.filter((a) => /^(chime|kms|lambda|events):/.test(a) || a.includes('*'))).toEqual([]);
+      const secretDeny = bounded.find((s) => s.Effect === 'Deny' && list(s.Action).includes('secretsmanager:GetSecretValue'))!;
+      expect(JSON.stringify(secretDeny.NotResource)).toContain('/connector/pagerduty/oauth-client');
+      const signIns = bounded.find((s) => s.Effect === 'Deny' && JSON.stringify(s).includes('ForAnyValue:StringLike'))!;
+      expect(JSON.stringify(signIns.Resource)).toContain('IdentitiesTable');
+      expect(JSON.stringify(signIns)).toContain('"deployment|*"');
+      expect(JSON.stringify(signIns)).toContain('"revoked#*"');
+      expect(bounded.some((s) => s.Effect === 'Deny' && JSON.stringify(s).includes('"Null"'))).toBe(true);
+    });
+
+    it('every action it is granted is inside its boundary', () => {
+      const allowed = new Set(actionsOf(boundaryStatements(identity, link.boundary!).filter((s) => s.Effect !== 'Deny')));
+      for (const a of actionsOf(identityStatements(identity, link.id))) expect([a, allowed.has(a)]).toEqual([a, true]);
+    });
+  });
+});
+
+describe('the router, which every turn enters through', () => {
+  const [router] = rolesMatching(basicStack, /^AgentHandlerRole[0-9A-F]{8}$/);
+
+  it('carries its own boundary', () => {
+    expect(router?.boundary).toMatch(/^RouterBoundary/);
+  });
+
+  it('no IAM write, no assumed role, no person as a bearer, and no function but its declared targets', () => {
+    const bounded = boundaryStatements(basicStack, router.boundary!);
+    const denied = (sid: string) => bounded.find((st) => st.Effect === 'Deny' && st.Sid === sid);
+    expect(list(denied('NoIam')!.Action)).toEqual(['iam:*']);
+    expect(list(denied('NoAssume')!.Action)).toEqual(['sts:*']);
+    expect(JSON.stringify(denied('NoPersonBearer')!.NotResource)).not.toMatch(/\/user\/\*/);
+    expect(denied('DeclaredTargetsOnly')!.NotResource).toBeDefined();
+    expect(actionsOf(bounded).filter((a) => a.endsWith(':*') || a === '*')).toEqual([]);
+  });
+
+  it('every action it is granted is inside its boundary', () => {
+    const allowed = actionsOf(boundaryStatements(basicStack, router.boundary!));
+    for (const a of actionsOf(identityStatements(basicStack, router.id)).filter((x) => !x.startsWith('logs:'))) expect([a, allowed.includes(a)]).toEqual([a, true]);
+  });
+});
+
+/**
+ * NO ROLE BEARS ANY PERSON (tenet D1): a credential acts as one person only where its session names that person. The
+ * membership-bounded `restricted` role, which could bear any AppInstanceUser and send wherever that user was a member, is
+ * gone; no vend role exists for a token that is not a classification or the admin plane. No role of the app holds an Amazon
+ * Chime SDK bearer grant, read or write, on every user (`<app instance>/user/*`, a user wildcard, `<app instance>/*`, or `*`):
+ * a person's bearer is pinned by a `${aws:PrincipalTag/...}` variable, and a service reads and acts as its own identity by
+ * its exact ARN (the service admin, the relay, an assistant's bot).
+ *
+ * THE APP IS THE ONE `bin/backend.ts` BUILDS, with every built capability declared and a connector of each kind, so a stack
+ * a capability adds is covered without being named here. The grants counted are a role's own: inline, attached and managed
+ * policies naming it. A permissions boundary and a session policy only narrow, so neither is a grant.
+ */
+describe('no role bears any person', () => {
+  /**
+   * AN ACTION TAKEN AS A BEARER: a channel's messages, memberships, moderators and bans, a channel itself, and a messaging
+   * session (`Connect`), named or by a wildcard that reaches them. A channel flow's own definition and an app instance's users
+   * and admins are managed as resources, not borne, and are left to the app instance's provider.
+   */
+  const bearerAction = (a: string): boolean => a === '*' || a === 'chime:*' || a === 'chime:Connect' || /^chime:[A-Za-z*]*Channel(?!Flow)/.test(a);
+  /** A resource that reaches more than one user of an app instance as a bearer: a user wildcard, the app instance's every resource, or `*`. */
+  const everyUser = (resource: unknown): boolean => {
+    const json = JSON.stringify(resource);
+    return resource === '*'
+      || /\/user\/[^"]*\*/.test(json)
+      || /app-instance\/[^/"]*\/\*"?$/.test(String(resource))
+      || /"\/\*"\]\]\}$/.test(json);
+  };
+  const pinned = (resource: unknown): boolean => JSON.stringify(resource).includes('${aws:PrincipalTag/');
+  const TWILIO = { id: 'fs-twilio', vendor: 'twilio', telephony: { accountSid: `AC${'0'.repeat(31)}1`, numbers: ['+15550100001'], classification: 'standard' } };
+  const c7 = CONFIGURATIONS.find((c) => c.id === 'C7')!;
+  const everything: Configuration = {
+    ...c7, id: 'every-capability-no-bearer', capabilities: [...new Set([...c7.capabilities, 'meetings'])],
+    connectors: [...(c7.connectors ?? []), TWILIO],
+  };
+  let templates: Array<[string, Template]> = [];
+  beforeAll(() => { templates = Object.entries(synthesize(everything, 'aurora').templates).map(([n, raw]) => [n, Template.fromJSON(raw as never)]); }, SYNTH_TIMEOUT_MS);
+
+  /** Each statement a role holds, with the role's logical id. */
+  const grants = (t: Template): Array<[string, Statement]> => {
+    const roles = t.findResources('AWS::IAM::Role') as Record<string, any>;
+    const out: Array<[string, Statement]> = [];
+    for (const [id, r] of Object.entries(roles)) {
+      for (const p of r.Properties.Policies ?? []) for (const st of list(p.PolicyDocument.Statement)) out.push([id, st as Statement]);
+    }
+    for (const type of ['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy']) {
+      for (const [pid, p] of Object.entries(t.findResources(type)) as Array<[string, any]>) {
+        const named = (p.Properties.Roles ?? []).map((x: any) => x.Ref).filter(Boolean);
+        const attachedBy = Object.entries(roles).filter(([, r]) => (r.Properties.ManagedPolicyArns ?? []).some((a: any) => a?.Ref === pid)).map(([id]) => id);
+        for (const id of [...named, ...attachedBy]) for (const st of list(p.Properties.PolicyDocument.Statement)) out.push([id, st as Statement]);
+      }
+    }
+    return out;
+  };
+  const strip = (id: string) => id.replace(/[0-9A-F]{8}$/, '');
+
+  it('the app covers every stack that holds an Amazon Chime SDK channel grant', () => {
+    const names = templates.map(([n]) => n);
+    for (const s of ['Identity', 'Conversations', 'ChannelFlow', 'Archive', 'Notifications', 'PostProcessing', 'Battle', 'Meetings', 'Connectors', 'AdminServices']) {
+      expect(names).toContain(s);
+    }
+  });
+
+  it('no vend role exists but a classification\'s and the admin plane\'s: the `restricted` role is gone', () => {
+    for (const [name, t] of templates) {
+      const vend = (Object.values(t.findResources('AWS::IAM::Role')) as any[]).map((r) => JSON.stringify(r.Properties.RoleName ?? ''));
+      expect([name, vend.filter((n) => /exchange-restricted/.test(n))]).toEqual([name, []]);
+    }
+    expect(JSON.stringify(identity.toJSON())).not.toMatch(/ExchangeRoleRestricted|exchange-restricted/);
+  });
+
+  it('DENY: no role holds a bearer grant, read or write, on every user; a user resource is pinned or names one identity', () => {
+    let checked = 0;
+    const found: string[] = [];
+    for (const [name, t] of templates) {
+      for (const [roleId, s] of grants(t)) {
+        if (s.Effect !== 'Allow') continue;
+        const bearer = list(s.Action).filter(bearerAction);
+        if (bearer.length === 0) continue;
+        checked++;
+        if (!list(s.Resource).some((r) => everyUser(r) && !pinned(r))) continue;
+        for (const a of bearer) found.push(`${name} ${strip(roleId)} ${a}`);
+      }
+    }
+    expect(checked).toBeGreaterThan(50);
+    expect([...new Set(found)].sort()).toEqual([]);
+  });
+
+  it('the scan sees a user wildcard in each form it is written in', () => {
+    expect(everyUser('*')).toBe(true);
+    expect(everyUser('arn:aws:chime:us-east-1:1:app-instance/x/user/*')).toBe(true);
+    expect(everyUser('arn:aws:chime:us-east-1:1:app-instance/x/*')).toBe(true);
+    expect(everyUser({ 'Fn::Join': ['', [{ Ref: 'AppInstance' }, '/user/*']] })).toBe(true);
+    expect(everyUser({ 'Fn::Join': ['', [{ Ref: 'AppInstance' }, '/*']] })).toBe(true);
+    expect(everyUser({ 'Fn::Join': ['', [{ Ref: 'AppInstance' }, '/user/agent-echelon-admin']] })).toBe(false);
+    expect(everyUser({ 'Fn::Join': ['', [{ Ref: 'AppInstance' }, '/channel/*']] })).toBe(false);
+    expect(pinned({ 'Fn::Join': ['', [{ Ref: 'AppInstance' }, '/user/${aws:PrincipalTag/person}']] })).toBe(true);
   });
 });

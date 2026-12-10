@@ -7,14 +7,17 @@
  *   - an attached version is the approver's own Markdown upload in this conversation, and nothing else;
  *   - the version approved is the latest, named by key, and its name rides the run on to the approval notice.
  */
+// THE TASK SERVICE UNDER TEST SERVES premium: the conversations' files below are keyed at premium (conversation-files.ts).
+process.env.SERVICE_CLASSIFICATION = 'premium';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { DRAFT_FILE_VALUE, documentsOf, draftFileValue, isOwnMarkdownUpload, latestDocument } from '../../lambda/src/lib/task-documents';
 import { taskCardOf } from '../../lambda/src/lib/workflow-task';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
+import { routerSource } from '../helpers/router-source';
 
-const draft = { fileKey: 'generated-docs/conv-cm-1/document-2026-11-19T19-40.md', name: 'document-2026-11-19T19-40.md', by: 'assistant:advisor' };
+const draft = { fileKey: 'generated-docs/premium/conv-cm-1/document-2026-11-19T19-40.md', name: 'document-2026-11-19T19-40.md', by: 'assistant:advisor' };
 
 describe('a task\'s versions', () => {
   it('starts with the delivered draft, which rides the run as one value within its limit', () => {
@@ -26,7 +29,7 @@ describe('a task\'s versions', () => {
   });
 
   it('adds each attached version after it, newest last, and has none without either', () => {
-    const edited = { fileKey: 'attachments/conv-cm-1/p-maria/1795-notice.md', name: 'notice.md', by: 'p-maria', at: '2026-11-19T19:50:00Z' };
+    const edited = { fileKey: 'attachments/premium/conv-cm-1/p-maria/1795-notice.md', name: 'notice.md', by: 'p-maria', at: '2026-11-19T19:50:00Z' };
     const task = { workflowRun: { values: { [DRAFT_FILE_VALUE]: draftFileValue(draft) } }, documents: [edited, { junk: true }] } as never;
     expect(documentsOf(task).map((d) => d.fileKey)).toEqual([draft.fileKey, edited.fileKey]);
     expect(latestDocument(task)?.fileKey).toBe(edited.fileKey);
@@ -44,12 +47,12 @@ describe('a task\'s versions', () => {
 
 describe('DENY: an attached version is the approver\'s own Markdown upload here', () => {
   it('refuses another person\'s file, another conversation\'s, a path trick and anything not Markdown', () => {
-    expect(isOwnMarkdownUpload('attachments/conv-cm-1/p-maria/1795-notice.md', 'conv-cm-1', 'p-maria')).toBe(true);
-    expect(isOwnMarkdownUpload('attachments/conv-cm-1/p-chris/1795-notice.md', 'conv-cm-1', 'p-maria')).toBe(false);
-    expect(isOwnMarkdownUpload('attachments/conv-other/p-maria/1795-notice.md', 'conv-cm-1', 'p-maria')).toBe(false);
-    expect(isOwnMarkdownUpload('attachments/conv-cm-1/p-maria/../p-chris/x.md', 'conv-cm-1', 'p-maria')).toBe(false);
-    expect(isOwnMarkdownUpload('attachments/conv-cm-1/p-maria/1795-notice.pdf', 'conv-cm-1', 'p-maria')).toBe(false);
-    expect(isOwnMarkdownUpload('generated-docs/conv-cm-1/document.md', 'conv-cm-1', 'p-maria')).toBe(false);
+    expect(isOwnMarkdownUpload('attachments/premium/conv-cm-1/p-maria/1795-notice.md', 'premium', 'conv-cm-1', 'p-maria')).toBe(true);
+    expect(isOwnMarkdownUpload('attachments/premium/conv-cm-1/p-chris/1795-notice.md', 'premium', 'conv-cm-1', 'p-maria')).toBe(false);
+    expect(isOwnMarkdownUpload('attachments/premium/conv-other/p-maria/1795-notice.md', 'premium', 'conv-cm-1', 'p-maria')).toBe(false);
+    expect(isOwnMarkdownUpload('attachments/premium/conv-cm-1/p-maria/../p-chris/x.md', 'premium', 'conv-cm-1', 'p-maria')).toBe(false);
+    expect(isOwnMarkdownUpload('attachments/premium/conv-cm-1/p-maria/1795-notice.pdf', 'premium', 'conv-cm-1', 'p-maria')).toBe(false);
+    expect(isOwnMarkdownUpload('generated-docs/premium/conv-cm-1/document.md', 'premium', 'conv-cm-1', 'p-maria')).toBe(false);
   });
 });
 
@@ -57,12 +60,26 @@ describe('the approval holds to the latest version and says which', () => {
   const service = readFileSync(join(__dirname, '../../lambda/src/task-service.ts'), 'utf8');
   it('refuses an approval naming any version but the latest, and records the approved one\'s name on the run', () => {
     // A press naming no version (a card that could not read them) is asked to read them; one naming an older version is refused as moved.
-    expect(service).toMatch(/if \(latest && input\.choice === 'approved'\) \{[\s\S]{0,200}if \(!input\.document\) return \{ ok: false, error: 'DOCUMENT_REQUIRED' \};\s*if \(input\.document !== latest\.fileKey\) return \{ ok: false, error: 'DOCUMENT_MOVED' \};\s*await setTaskRunValue\(task\.taskId, task\.channelArn, APPROVED_DOCUMENT_VALUE, latest\.name\);/);
+    // A press that names the hash of the text it showed (a client surface's modal) is held to the hash recorded at delivery, before
+    // anything is written: a version whose recorded text differs, or has none, was not the one shown.
+    expect(service).toMatch(/if \(latest && input\.choice === 'approved'\) \{[\s\S]{0,200}if \(!input\.document\) return \{ ok: false, error: 'DOCUMENT_REQUIRED' \};\s*if \(input\.document !== latest\.fileKey\) return \{ ok: false, error: 'DOCUMENT_MOVED' \};\s*const recorded = await storeReadDocumentText\([^;]+;\s*[\s\S]{0,200}if \(input\.documentSha256 !== undefined && \(typeof recorded\?\.sha256 !== 'string' \|\| recorded\.sha256 !== input\.documentSha256\)\) return \{ ok: false, error: 'DOCUMENT_MOVED' \};\s*await setTaskRunValue\(task\.taskId, task\.channelArn, APPROVED_DOCUMENT_VALUE, latest\.name\);/);
+  });
+  it('a card view is read only by whoever may press the card, and carries the recorded text and hash, never a client\'s', () => {
+    const view = service.slice(service.indexOf('export async function taskCardView('), service.indexOf('/** The task\'s assignee, a person, or nothing'));
+    expect(view).toMatch(/const refusal = assigneeAdvanceRefusal\(task, machines, \{ callerPersonId: input\.callerPersonId, state: input\.state, choice: choices\[0\] \?\? ''/);
+    expect(view).toMatch(/if \(refusal \|\| !task\) return \{ ok: false, error: refusal \?\? 'NOT_FOUND' \};/);
+    expect(view).toContain('storeReadDocumentText({ channelArn: task.channelArn, fileKey: latest.fileKey }, eventRunTable())');
+    expect(view).toContain('{ key: latest.fileKey, name: latest.name, sha256: recorded.sha256, ...(url ? { url } : {}) }');
+    // THE DOWNLOAD IS SIGNED AFTER THE CHECK, for the latest version's own key, in the service's own classification and the task's conversation.
+    expect(view.indexOf('documentDownloadUrl(')).toBeGreaterThan(view.indexOf('if (refusal || !task)'));
+    expect(view).toContain("bucket: process.env.DOCUMENTS_BUCKET, key: latest.fileKey, name: latest.name, classification: SERVICE_CLASSIFICATION, conversationId: task.channelArn.split('/channel/')[1] ?? ''");
+    // DENY: the words themselves never travel in the view; the file is downloaded from its link.
+    expect(view).not.toMatch(/text: recorded.text/);
   });
   it('attaches only for the assignee, only while open, only their own upload', () => {
     expect(service).toMatch(/task\.assigneeType === 'user' && task\.assigneeId === input\.callerPersonId/);
     expect(service).toMatch(/if \(settlementOutcome\(task, machinesOfTask\(task, packTaskStateMachines\(\)\)\)\) return \{ ok: false, error: 'SETTLED' \};/);
-    expect(service).toMatch(/if \(!isOwnMarkdownUpload\(input\.fileKey, conversationId, input\.callerPersonId\)\) return \{ ok: false, error: 'NOT_YOURS' \};/);
+    expect(service).toMatch(/if \(!isOwnMarkdownUpload\(input\.fileKey, SERVICE_CLASSIFICATION, conversationId, input\.callerPersonId\)\) return \{ ok: false, error: 'NOT_YOURS' \};/);
   });
   it('the approval notice names the version', () => {
     const r = renderMessageTemplate(shippedMessageTemplate('customer-notice-approved')!, { label: 'Customer API Availability', approvedDocument: 'notice.md' }, { sections: ['chat'] });
@@ -78,7 +95,7 @@ describe('the approval holds to the latest version and says which', () => {
  */
 describe('a revision of the document', () => {
   const service = readFileSync(join(__dirname, '../../lambda/src/task-service.ts'), 'utf8');
-  const router = readFileSync(join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const processor = readFileSync(join(__dirname, '../../lambda/src/assistant-async-processor.ts'), 'utf8');
 
   it('is asked of the assistant whose draft the versions start from, by its role and intent', () => {
@@ -92,9 +109,9 @@ describe('a revision of the document', () => {
 
   it('DENY: records only an assistant\'s delivered file in this conversation, and only while a revision is asked for', () => {
     const { isAssistantDocumentKey } = jest.requireActual('../../lambda/src/lib/task-documents') as typeof import('../../lambda/src/lib/task-documents');
-    expect(isAssistantDocumentKey('generated-docs/conv-cm-1/document-2.md', 'conv-cm-1')).toBe(true);
-    expect(isAssistantDocumentKey('generated-docs/conv-other/document-2.md', 'conv-cm-1')).toBe(false);
-    expect(isAssistantDocumentKey('attachments/conv-cm-1/p-maria/x.md', 'conv-cm-1')).toBe(false);
+    expect(isAssistantDocumentKey('generated-docs/premium/conv-cm-1/document-2.md', 'premium', 'conv-cm-1')).toBe(true);
+    expect(isAssistantDocumentKey('generated-docs/premium/conv-other/document-2.md', 'premium', 'conv-cm-1')).toBe(false);
+    expect(isAssistantDocumentKey('attachments/premium/conv-cm-1/p-maria/x.md', 'premium', 'conv-cm-1')).toBe(false);
     expect(service).toMatch(/if \(!task\?\.revision\) return \{ ok: false, error: 'NOT_ASKED' \};/);
     expect(service).toMatch(/if \(revisionPending\(task\.revision\)\) return \{ ok: false, error: 'PENDING' \};/);
   });
@@ -111,10 +128,10 @@ describe('a revision of the document', () => {
 describe('a revision that will not land is cleared, so another may be asked', () => {
   const docs = jest.requireActual('../../lambda/src/lib/task-documents') as typeof import('../../lambda/src/lib/task-documents');
   const service = readFileSync(join(__dirname, '../../lambda/src/task-service.ts'), 'utf8');
-  const router = readFileSync(join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const processor = readFileSync(join(__dirname, '../../lambda/src/assistant-async-processor.ts'), 'utf8');
   const tracking = readFileSync(join(__dirname, '../../lambda/src/lib/task-tracking.ts'), 'utf8');
-  const handle = router.slice(router.indexOf('async function handleRevisionRequest('), router.indexOf('export async function handleTaskNaming('));
+  const handle = router.slice(router.indexOf('async function handleRevisionRequest('), router.indexOf('\n}\n', router.indexOf('async function handleRevisionRequest(')));
   const now = Date.parse('2026-11-20T12:00:00Z');
   const asked = (minutesAgo: number) => ({ instructions: 'Shorter.', by: 'p-maria', at: new Date(now - minutesAgo * 60_000).toISOString(), n: 2 });
 

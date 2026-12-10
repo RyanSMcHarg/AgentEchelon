@@ -93,6 +93,9 @@ function flatten(node: unknown, resources: Record<string, any>): string {
   if (ref === 'AWS::AccountId') return env.account;
   if (ref === 'AWS::Partition') return 'aws';
   if (ref === 'AWS::URLSuffix') return 'amazonaws.com';
+  // A DECLARED ASSISTANT'S OWN BOT, by the exact ARN its seed answers (`DeclaredAssistantsSeed.primaryBotArn`): a bot, so a send
+  // bearing it is a bot send, however narrowly it is named.
+  if (Array.isArray(o['Fn::GetAtt']) && o['Fn::GetAtt'][1] === 'PrimaryBotArn') return PROBE.bot[0];
   if (typeof ref === 'string') {
     const r = resources[ref];
     if (r?.Type === 'AWS::Lambda::Function' && /AssistantVend/.test(ref)) return PROBE.vend[0];
@@ -334,6 +337,17 @@ describe('a membership change bearing an assistant is conditioned on the classif
     }
     expect([...seen].sort()).toEqual([...MEMBERSHIP_ROLES].sort());
   });
+
+  it('DENY: a host\'s membership change reaches conversation rows, never a client surface\'s rows or a status message index', () => {
+    const { tpl } = stacks.find((x) => x.stack === 'Conversations')!;
+    const mine = [...statementsByRole(tpl)].filter(([id]) => id.startsWith('ConversationMembershipRole'));
+    expect(mine.length).toBe(1);
+    const denies = mine[0][1].filter((s) => s.Sid === 'NeverASurfacesBindingOrCopy');
+    expect(denies).toEqual([expect.objectContaining({
+      Effect: 'Deny', Action: expect.arrayContaining(['dynamodb:GetItem', 'dynamodb:UpdateItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem']),
+      Condition: { 'ForAnyValue:StringLike': { 'dynamodb:LeadingKeys': ['watch#slack#*', 'surface-*', 'status-message#*'] } },
+    })]);
+  });
 });
 
 describe('every membership change is conditioned on the conversation\'s classification (step 31)', () => {
@@ -447,7 +461,7 @@ describe('every membership change is conditioned on the conversation\'s classifi
       ['Assistants-premium', /^ConversationCreatorRole/],
       ['Assistants-premium', /^ConversationSplitRole/],
       ['Assistants-premium', /^TypedConversationFromEventRole/],
-      ['Assistants-premium', /^AgentHandlerRole/],
+      // The router creates no conversation: a moved subject's is opened by the split, through its `router-move` alias.
       // Step 37: the proactive briefing and a host's add-member create through the shared creator.
       ['Notifications', /^ProactiveBriefingRole/],
       ['Conversations', /^ConversationMembershipRole/],
@@ -494,15 +508,20 @@ describe('every membership change is conditioned on the conversation\'s classifi
     expect(offending).toEqual([]);
   });
 
-  it('every CreateChannel grant requires the classification tag in the request, at declared values (step 39)', () => {
-    // An untagged create, or one tagged with a classification the role does not own, is refused at the
-    // create itself rather than only at the `TagResource` it also authorizes.
+  it('every CreateChannel grant pins the classification, in the request or on the one tag call that stamps it (step 39)', () => {
+    // A create that tags inside itself (the admin plane) requires the classification in the request, at declared values. A
+    // conversation creator creates untagged: its create refuses any tag key (`Null aws:TagKeys`), and its tag grant on the channel
+    // requires a declared classification (`createConversationCore` tags the new channel alone).
     const offending = stacks.flatMap(({ stack, tpl }) => [...statementsByRole(tpl)].flatMap(([roleId, statements]) => statements
       .filter((s) => s.Effect === 'Allow' && asList(s.Action).some((a: string) => glob(a, 'i').test('chime:CreateChannel')))
       .filter((s) => {
         const requested = asList<string>(s.Condition?.StringEquals?.['aws:RequestTag/classification']);
         const present = String(s.Condition?.Null?.['aws:RequestTag/classification']) === 'false';
-        return !(present && requested.length > 0 && requested.every((v) => DECLARED.includes(v)));
+        if (present && requested.length > 0 && requested.every((v) => DECLARED.includes(v))) return false;
+        if (String(s.Condition?.Null?.['aws:TagKeys']) !== 'true') return true;
+        const stamped = statements.filter((t) => t.Effect === 'Allow' && asList(t.Action).includes('chime:TagResource') && JSON.stringify(t.Resource).includes('/channel/*'))
+          .flatMap((t) => asList<string>(t.Condition?.StringEquals?.['aws:RequestTag/classification']));
+        return !(stamped.length > 0 && stamped.every((v) => DECLARED.includes(v)));
       })
       .map((s) => `${stack}/${roleId} ${s.Sid ?? '(no sid)'}`)));
     expect(offending).toEqual([]);
@@ -520,7 +539,10 @@ describe('every membership change is conditioned on the conversation\'s classifi
       expect([c, role !== undefined]).toEqual([c, true]);
       const creates = role![1].filter((s) => s.Effect === 'Allow' && asList(s.Action).includes('chime:CreateChannel'));
       expect([c, creates.length > 0]).toEqual([c, true]);
-      for (const s of creates) expect([c, s.Condition.StringEquals['aws:RequestTag/classification']]).toEqual([c, [c]]);
+      // It creates untagged, and stamps its own classification alone on the new channel.
+      for (const s of creates) expect([c, s.Condition]).toEqual([c, { Null: { 'aws:TagKeys': 'true' } }]);
+      const stamps = role![1].filter((s) => s.Effect === 'Allow' && asList(s.Action).includes('chime:TagResource') && JSON.stringify(s.Resource).includes('/channel/*'));
+      expect([c, stamps.flatMap((s) => asList<string>(s.Condition.StringEquals['aws:RequestTag/classification']))]).toEqual([c, [c]]);
     }
     const api = [...byRole].find(([id]) => /^CreateConversationApiRole/.test(id))!;
     // Its one Amazon Chime SDK action reads who the caller is for the live clearance recheck: the edge authorizer names its

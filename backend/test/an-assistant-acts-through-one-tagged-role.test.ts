@@ -22,6 +22,7 @@ import {
   deploymentAlarmNamePrefixes,
 } from '../lib/stacks/agent-classification-common';
 import { defaultProfileRegistry } from '../lib/profile-registry';
+import { relayFileKey } from '../lambda/src/lib/relay-file-read';
 
 const APP_INSTANCE = 'arn:aws:chime:us-east-1:123456789012:app-instance/abc';
 const ATTACHMENTS = 'arn:aws:s3:::attachments-bucket';
@@ -72,6 +73,26 @@ function boundaryStatements(template: Template): any[] {
 }
 
 describe('an assistant acts through one tagged role', () => {
+  it('reads a relay file (a Zoom transcript) of its own classification alone: another classification\'s relay family is outside its grant and its boundary', () => {
+    // THE READING ROLE: the processor reads a relay file through the acting session (`sessionClient`), so this role is its reach.
+    const matches = (pattern: string, name: string) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`).test(name);
+    // AN ACTION GRANTS A READ BY IAM'S OWN WILDCARDS (`s3:*`, `s3:Get*`, `*`), case aside; A RESOURCE MUST BE READABLE HERE: one
+    // built at deploy time (`Fn::Join`, a reference) in a statement that reads cannot be checked, so it fails the test.
+    const reads = (s: any) => (s.Effect ?? 'Allow') === 'Allow' && ([] as string[]).concat(s.Action ?? []).some((a) => matches(a.toLowerCase(), 's3:getobject'));
+    const readable = (statements: any[], key: string) => {
+      const resources = statements.filter(reads).flatMap((s) => ([] as unknown[]).concat(s.Resource));
+      expect(resources.filter((r) => typeof r !== 'string')).toEqual([]);
+      return (resources as string[]).some((r) => matches(r, `${ATTACHMENTS}/${key}`));
+    };
+    const { template } = synth();
+    const own = relayFileKey('premium', 'inc-1', 'zoom-transcript')!;
+    const other = relayFileKey('basic', 'inc-1', 'zoom-transcript')!;
+    // THE BOUNDARY CAPS WHATEVER THE ROLE IS GRANTED: its own classification's relay family inside it, another's outside it.
+    expect(readable(boundaryStatements(template), own)).toBe(true);
+    expect(readable(boundaryStatements(template), other)).toBe(false);
+    expect(readable(actingStatements(template), other)).toBe(false);
+  });
+
   it('creates ONE acting role for the classification, however many assistant roles it declares', () => {
     actingRole(synth(['primary']).template);
     actingRole(synth(['primary', 'ops', 'reporting']).template);
@@ -208,14 +229,14 @@ describe('an assistant acts through one tagged role', () => {
     // No S3 on `*`: the services statement leaves it out, so S3 is only what the statements below allow.
     const services = statements.find((s) => s.Sid === 'BoundaryTheServicesATurnUses');
     expect(JSON.stringify(services.Action)).not.toContain('s3:');
-    const s3 = statements.filter((s) => JSON.stringify(s.Action).includes('s3:'));
+    const s3 = statements.filter((s) => JSON.stringify(s.Action ?? []).includes('s3:'));
     expect(s3.every((s) => !JSON.stringify(s.Resource).includes('"*"'))).toBe(true);
     // The one Deny narrows a dashboard write to the roles a dashboard tool is offered to.
     expect(s3.filter((s) => s.Effect !== 'Allow').map((s) => s.Sid)).toEqual(['BoundaryDashboardsOnlyForDashboardRoles']);
     // WHAT CONVERSATIONS PRODUCE, read and written, in the attachments bucket and nowhere else.
     const objects = statements.find((s) => s.Sid === 'BoundaryObjectsATurnUses');
     // Its own classification's dashboards share the statement: the classification is in the key.
-    expect([].concat(objects.Resource).sort()).toEqual([`${ATTACHMENTS}/attachments/*`, `${ATTACHMENTS}/battle-images/*`, `${ATTACHMENTS}/dashboards/basic/*`, `${ATTACHMENTS}/generated-docs/*`]);
+    expect([].concat(objects.Resource).sort()).toEqual([`${ATTACHMENTS}/attachments/basic/*`, `${ATTACHMENTS}/battle-images/basic/*`, `${ATTACHMENTS}/dashboards/basic/*`, `${ATTACHMENTS}/generated-docs/basic/*`]);
     // WHAT THE ASSISTANT IS AND WHAT ITS CLASSIFICATION KNOWS, read only: profile bodies and its pack in the profile
     // bucket, its granted context and self-knowledge in the company bucket.
     const reads = statements.find((s) => s.Sid === 'BoundaryWhatATurnReads');

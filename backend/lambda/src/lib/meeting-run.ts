@@ -13,7 +13,8 @@
  */
 import { LambdaClient, InvokeCommand, InvocationType, type InvokeCommandOutput } from '@aws-sdk/client-lambda';
 import { ChimeSDKMeetingsClient, GetMeetingCommand } from '@aws-sdk/client-chime-sdk-meetings';
-import type { RunEndResult, RunStartResult, RunTranscriptResult } from '../meeting-api.js';
+import type { RunEndResult, RunReleaseResult, RunStartResult, RunSummaryResult } from '../meeting-api.js';
+import type { StoredMeetingSummary } from './meeting-summary-turn.js';
 import type { MeetingEndReason } from './channel-context-client.js';
 import type { MeetingSummaryAnswer as SummaryResult } from '../meeting-summary.js';
 
@@ -47,8 +48,9 @@ type Answer<T> = Partial<Omit<Ok<T>, 'ok'>> & { ok?: boolean; code?: No<T> exten
 export type MeetingRunAnswer = Answer<RunStartResult>;
 /** What the run entry answers an end: `ended` once the service no longer runs the meeting, else a `code`. */
 export type MeetingEndAnswer = Answer<RunEndResult>;
+export type MeetingReleaseAnswer = Answer<RunReleaseResult>;
+export type MeetingSummaryStoreAnswer = Answer<RunSummaryResult>;
 /** What the run entry answers for an ended meeting's transcript: its key where one was written, else a `code`. */
-export type MeetingTranscriptAnswer = Answer<RunTranscriptResult>;
 /** What the summary entry answers: counts and minutes once the events were read whole, else a `code`. */
 export type MeetingSummaryAnswer = Answer<SummaryResult>;
 
@@ -90,16 +92,26 @@ export async function endConversationMeeting(functionName: string, channelArn: s
 }
 
 /**
- * WRITES AN ENDED MEETING'S TRANSCRIPT THROUGH THE RUN ENTRY (`meeting-api.ts` `transcriptFromRun`), where it was
- * transcribed. Throws when the run entry cannot be reached.
+ * RELEASES A CONVERSATION'S RECORD OF A MEETING THE SERVICE ENDED, THROUGH THE RUN ENTRY, which writes the record; the router
+ * that asks holds no write of it. Throws when the run entry cannot be reached.
  */
-export async function transcribeEndedMeeting(functionName: string, channelArn: string, meetingId: string): Promise<MeetingTranscriptAnswer> {
+export async function releaseConversationMeeting(functionName: string, channelArn: string, meetingId: string, endedAt: string): Promise<MeetingReleaseAnswer> {
   const res = await boundedClient(MEETING_RUN_TIMEOUT_SECONDS).send(new InvokeCommand({
     FunctionName: functionName,
     InvocationType: InvocationType.RequestResponse,
-    Payload: Buffer.from(JSON.stringify({ op: 'transcript', channelArn, meetingId })),
+    Payload: Buffer.from(JSON.stringify({ op: 'release', channelArn, meetingId, endedAt })),
   }));
-  return answerOf<RunTranscriptResult>(res, 'transcript');
+  return answerOf<RunReleaseResult>(res, 'release');
+}
+
+/** STORES A MEETING'S SUMMARY ON ITS CONVERSATION'S LAST MEETING THROUGH THE RUN ENTRY. Throws when the run entry cannot be reached. */
+export async function storeConversationMeetingSummary(functionName: string, channelArn: string, meetingId: string, summary: StoredMeetingSummary): Promise<MeetingSummaryStoreAnswer> {
+  const res = await boundedClient(MEETING_RUN_TIMEOUT_SECONDS).send(new InvokeCommand({
+    FunctionName: functionName,
+    InvocationType: InvocationType.RequestResponse,
+    Payload: Buffer.from(JSON.stringify({ op: 'record-summary', channelArn, meetingId, summary })),
+  }));
+  return answerOf<RunSummaryResult>(res, 'record-summary');
 }
 
 /** READS A MEETING'S SUMMARY THROUGH THE MEETINGS STACK'S SUMMARY ENTRY. Throws when the entry cannot be reached. */

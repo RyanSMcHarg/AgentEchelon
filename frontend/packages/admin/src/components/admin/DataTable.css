@@ -294,3 +294,8 @@
     background: color-mix(in srgb, var(--focus-ring) 12%, transparent);
   }
 }
+
+/* The registration an admin notice's link named (GuestRegistrations, DESIGN-EVENT-TARGETS 13.11). */
+.data-table tr.registration-marked td {
+  box-shadow: inset 3px 0 0 var(--color-accent, #38bdf8);
+}

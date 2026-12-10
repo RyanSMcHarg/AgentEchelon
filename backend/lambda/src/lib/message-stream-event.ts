@@ -49,6 +49,11 @@ export interface StreamChannelMessage {
    * the channel flow's callback carries no timestamp either.
    */
   CreatedTimestamp?: string;
+  /**
+   * WHEN THE MESSAGE WAS LAST EDITED, on the same clock: the surface mirror applies an edit only where it is no older than the one
+   * its index last applied, so an edit that arrives late never stands over a newer one.
+   */
+  LastEditedTimestamp?: string;
   Type?: string;
   Persistence?: string;
 }

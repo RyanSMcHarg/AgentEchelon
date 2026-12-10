@@ -77,7 +77,9 @@ function synth(issuers: unknown[], connectors: unknown[] = CONNECTORS) {
 /** Every (owner logical id, statement) in a template: managed-by-CDK policies and inline role policies. */
 function grantsOf(t: Template): Array<[string, Statement]> {
   const out: Array<[string, Statement]> = [];
-  for (const [id, p] of Object.entries(t.findResources('AWS::IAM::Policy')) as Array<[string, any]>) {
+  // Managed too, where attached to a role (a boundary is not): a stack grants a role it imports through a managed policy of its own
+  // (`importedRoleGrantedByManagedPolicy`).
+  for (const [id, p] of [...Object.entries(t.findResources('AWS::IAM::Policy')), ...Object.entries(t.findResources('AWS::IAM::ManagedPolicy')).filter(([, m]) => (m as any).Properties.Roles)] as Array<[string, any]>) {
     const owners = (p.Properties.Roles || []).map((r: any) => JSON.stringify(r));
     for (const st of p.Properties.PolicyDocument.Statement) out.push([owners.join(',') || id, st]);
   }

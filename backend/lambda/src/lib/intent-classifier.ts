@@ -21,7 +21,7 @@ import {
   type IntentDef,
   type IntentPack,
 } from './intent-pack.js';
-import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy.js';
+import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy';
 import { sessionClient } from './assistant-session.js';
 
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';

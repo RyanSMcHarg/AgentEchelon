@@ -97,15 +97,17 @@ describe("a golden run's role reaches one classification and cannot speak", () =
     }
   });
 
-  it("each role reads version bodies, and reads and removes only its own classification's upload hand-over", () => {
+  it("each role reads version bodies, reads and removes only its own classification's upload hand-over, and reads only its own staged images", () => {
     for (const { c, fn, t } of goldenRuns()) {
       const s3 = statements(fn, t).filter((s) => actionsOf([s]).some((a) => a.startsWith('s3:')));
       const byResource = s3.map((s) => ({ actions: actionsOf([s]).sort(), resource: JSON.stringify(s.Resource) }));
-      expect(byResource).toHaveLength(2);
+      expect(byResource).toHaveLength(3);
       expect(byResource.find((r) => r.resource.includes('/profiles/*'))?.actions).toEqual(['s3:GetObject']);
       // An upload's entries are read once and removed with their version, under this classification's prefix alone.
       expect(byResource.find((r) => r.resource.includes(`/golden-uploads/${c}/*`))?.actions)
         .toEqual(['s3:DeleteObject', 's3:DeleteObjectVersion', 's3:GetObject', 's3:GetObjectVersion']);
+      // The images an entry is sent with, read only, under this classification's prefix alone (a photo reading, ADR-065).
+      expect(byResource.find((r) => r.resource.includes(`/golden-images/${c}/*`))?.actions).toEqual(['s3:GetObject']);
       expect(fn.Properties.Environment.Variables.GOLDEN_RUN_CLASSIFICATION).toBe(c);
     }
   });

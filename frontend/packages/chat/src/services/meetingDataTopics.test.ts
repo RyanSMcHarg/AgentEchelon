@@ -5,8 +5,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import SendAndReceiveDataMessagesTask from 'amazon-chime-sdk-js/build/task/SendAndReceiveDataMessagesTask';
-import { TRANSCRIPTION_TOPIC } from './meetingTranscription';
-import { HOST_CONTROL_TOPIC } from '../providers/meetingSignals';
+import { TRANSCRIPTION_TOPIC } from '@ae/shared/meeting/services/meetingTranscription.ts';
+import { HOST_CONTROL_TOPIC } from '@ae/shared/meeting/providers/meetingSignals.tsx';
 
 const sdkTopicPattern = (SendAndReceiveDataMessagesTask as unknown as { TOPIC_REGEX: RegExp }).TOPIC_REGEX;
 

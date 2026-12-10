@@ -158,7 +158,7 @@ describe('makeConverseStep — estCostUsd wired from MODEL_RATE_TABLE', () => {
 /**
  * ── A DUEL MUST BE RECONSTRUCTABLE FROM THE EVENT ITSELF ──────────────────────────────────────
  *
- * Observed 2026-09-21 on `conv-1789948530750-b1475e52217c`: both rounds ran and the rebuttal is
+ * Observed 2026-09-21 on `conv-1800000000104-0000000000a4`: both rounds ran and the rebuttal is
  * plainly in the log ("Both answers land on the same correct pick"), and NOTHING in the event said
  * which round it was. The round existed only in a `<!--battleround:N-->` content marker, which is
  * stripped before the events log returns it, so the admin raw log could not tell a rebuttal from a

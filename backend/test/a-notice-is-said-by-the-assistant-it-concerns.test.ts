@@ -55,7 +55,8 @@ process.env.ASSISTANT_ROLE = 'primary';
 process.env.PROFILE_NAME = 'advisor';
 
 import { SendChannelMessageCommand } from '@aws-sdk/client-chime-sdk-messaging';
-import { handler } from '../lambda/src/router-agent-handler';
+// A notice is the notices function's kind (DESIGN-ROUTER-DECOMPOSITION section 4).
+import { handler } from '../lambda/src/router-notices-entry';
 import { DEFAULT_NOTICE_COPY } from '../lambda/src/lib/assistant-notice';
 import { SPEAK_ROUTE_PREFIX } from '../lambda/src/lib/assistant-grant';
 

@@ -17,11 +17,11 @@ import {
   TagResourceCommand,
 } from '@aws-sdk/client-chime-sdk-identity';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
-import { ADMIN_ROLE_GROUP, type AdminRole } from '../../../lib/config/admin-capabilities.js';
+import { ADMIN_ROLE_GROUP, type AdminRole } from '../../../lib/config/admin-capabilities';
 import { ADMIN_TWIN_OWNER_TAG, userArnFor } from './person-arn.js';
 import { recordAccess, recordRefusal, type AccessAuditLine } from './access-log.js';
 import { edgeCallerOf, edgeNamesAnUntrustedIssuer } from './auth.js';
-import { claimValues, groupsOf, holderOfClaims, type TrustedIssuer } from '../../../lib/config/issuers.js';
+import { claimValues, groupsOf, holderOfClaims, type TrustedIssuer } from '../../../lib/config/issuers';
 import { responder, originsFrom, requestOrigin, DEV_ORIGIN, type HttpResult } from './http-response.js';
 import { chimeIdentityClient, chimeMessagingClient } from './chime/clients.js';
 import { accountStateOfPerson, defaultDirectory, type AccountState, type Directory } from './membership-source.js';
@@ -95,8 +95,8 @@ export interface ExchangeResult {
   // stated reason, onto the separate `-admin` AppInstanceUser.
   consoleRole?: AdminRole | null;
   // Path A only: the visitor this sign-in was just bound to, the conversation they had, which this session
-  // does not reach, and the conversation the visit continues in, which it does (`lib/guest-bind.ts`).
-  bound?: { from: 'guest'; channelArn: string; conversationArn: string };
+  // does not reach, and the person's own conversation the visit's hand-off opens, where their classification declares one (`lib/guest-bind.ts`).
+  bound?: { from: 'guest'; channelArn: string; conversationArn?: string };
   // A sign-in redemption only: the conversation the invitation was to, which the person is already in.
   invitation?: { channelArn: string };
   // A dashboard read only (DESIGN-CONVERSATION-DASHBOARDS): the one object the session reads, and where.

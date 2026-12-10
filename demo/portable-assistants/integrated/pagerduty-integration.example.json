@@ -1,0 +1,3 @@
+{
+  "integrationKey": "<the 32-character key of the PagerDuty service's Amazon CloudWatch integration>"
+}

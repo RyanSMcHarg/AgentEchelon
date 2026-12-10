@@ -21,6 +21,7 @@
 import * as fs from 'fs';
 import { stripComments } from './helpers/strip-comments';
 import * as path from 'path';
+import { routerSource } from './helpers/router-source';
 
 const SRC = path.join(__dirname, '..', 'lambda', 'src');
 
@@ -42,7 +43,7 @@ const SRC = path.join(__dirname, '..', 'lambda', 'src');
 // is the refusal itself, which each path states at its own call site.
 const DISPATCH_PATHS: Array<{ file: string; controls: string[]; role: string }> = [
   {
-    file: 'router-agent-handler.ts',
+    file: 'lib/router/run-turn.ts',
     role: 'the 1:1 Lex turn',
     // BOTH dedup keys are minted here now, because the router runs BOTH entries' turns (MESSAGE-FLOW
     // §3.1). A retried turn is only collapsible if both attempts derive the same key, so reverting
@@ -51,10 +52,17 @@ const DISPATCH_PATHS: Array<{ file: string; controls: string[]; role: string }> 
     //     not give Lex the inbound message id.
     //   - mentionCorrelationId - the bypass entry, DECLARED from the message id the flow hands over.
     //     It moved here from channel-flow-processor.ts with the @all handoff; it was not dropped.
+    // The conversation's classification is read through `resolveChannelClassification`, whose tag read
+    // is the router's next entry.
     controls: [
-      'evaluateAbuseGate', 'ChannelClassificationTag', 'capUserMessage',
+      'evaluateAbuseGate', 'resolveChannelClassification(', 'capUserMessage',
       'turnCorrelationId', 'mentionCorrelationId',
     ],
+  },
+  {
+    file: 'lib/router/channel-lookup.ts',
+    role: 'the 1:1 Lex turn\'s classification read',
+    controls: ['ChannelClassificationTag'],
   },
   {
     file: 'channel-flow-processor.ts',
@@ -109,7 +117,7 @@ describe('both entries meter the same person by the same rule', () => {
   //
   // So the parity still holds and is still worth pinning - both sides now meter at the CHANNEL -
   // and this asserts the new rule on both rather than being deleted with the old one.
-  const routerSrc = fs.readFileSync(path.join(SRC, 'router-agent-handler.ts'), 'utf8');
+  const routerSrc = routerSource();
   const flowSrc = fs.readFileSync(path.join(SRC, 'channel-flow-processor.ts'), 'utf8');
 
   it('neither side caps its metering input at the speaker clearance', () => {
@@ -131,7 +139,7 @@ describe('both entries meter the same person by the same rule', () => {
     // The router still resolves clearance - the abuse-exemption isAdmin flag reads it - and must keep
     // taking it from the one implementation. The flow needs no clearance at all now, so the
     // assertion that binds it is the negative one: it must not grow a lookup of its own back.
-    expect(routerSrc).toContain("from './lib/user-clearance.js'");
+    expect(routerSrc).toContain("from '../user-clearance.js'");
     expect(routerSrc).not.toContain('AdminListGroupsForUserCommand');
     expect(flowSrc).not.toContain('AdminListGroupsForUserCommand');
   });

@@ -4,7 +4,7 @@
  *  - preferences are keyed by the person's AppInstanceUser, never by an address;
  *  - a send without consent for that route is refused: a muted kind, every kind muted, an unreadable
  *    preference, and any SMS (no consent record exists, and no SMS sender is built);
- *  - the transactional set (invitation, claim, reply receipt) is sent whatever is muted, with no headers;
+ *  - the transactional set (invitation, claim, reply receipt, step-up, a newly linked vendor account) is sent whatever is muted, with no headers;
  *  - a non-transactional send carries `List-Unsubscribe` and `List-Unsubscribe-Post`, and is not sent at
  *    all when its link cannot be minted;
  *  - the preference page is authenticated by the link's token, acts for the token's person and kind only,
@@ -101,7 +101,7 @@ describe('consent, per route and kind (M-7)', () => {
 
   it('the transactional set is sent whatever is muted, and no one can mute it', async () => {
     const transactional = Object.entries(NOTICE_KINDS).filter(([, v]) => v.transactional).map(([k]) => k).sort();
-    expect(transactional).toEqual(['claim', 'invitation', 'reply-receipt']);
+    expect(transactional).toEqual(['account-linked', 'claim', 'invitation', 'meeting-cancellation', 'meeting-invitation', 'reply-receipt', 'step-up']);
     for (const kind of transactional) {
       expect(mayNotify({ muted: { 'email:*': 't' } }, 'email', kind as never)).toEqual({ ok: true });
       expect(MUTABLE_KINDS).not.toContain(kind);

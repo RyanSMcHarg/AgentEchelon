@@ -163,7 +163,7 @@ Section numbers in this appendix are cited from the code and are kept.
 
 `backend/lib/config/profiles.ts` is the single source, following the same pattern as the model catalog: stacks, IAM generation and runtime all derive from it.
 
-An excerpt; the full interfaces, including `roleContext`, `produces`, `displayName`, `audience`, `badgeToken`, `topology`, `holdsBriefing`, `groupPrecedence` and `models` on a classification, are in `profiles.ts`.
+An excerpt; the full interfaces, including `roleContext`, `produces`, `displayName`, `audience`, `badgeToken`, `topology`, `holdsBriefing`, `releases`, `groupPrecedence` and `models` on a classification, are in `profiles.ts`.
 
 ```ts
 export interface DeploymentClassification {

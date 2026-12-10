@@ -35,7 +35,8 @@ import { runStepsNotWalked, type IntentWorkflow } from '../lib/intent-workflow.j
 import { machinesForVersion, type VersionMachinesSource } from '../lib/version-machines.js';
 import { randomUUID } from 'crypto';
 import { withReaderRole, withWriterRole } from './classification-boundary.js';
-import { judgeRelevance } from './evaluation-runner.js';
+import { judgeRelevance, askJudge } from './evaluation-runner.js';
+import { judgeAgainstReference, REFERENCE_VERDICTS, type ReferenceVerdict } from '../lib/reference-judge.js';
 import { gateResult, type GateEntry, type GateResult, type GateWalkNote } from '../lib/promotion-gate.js';
 import { composeAnswerPrompt, goldenRunContext } from '../lib/answer-prompt.js';
 import { runMessages, judgeTranscript, storedWalkExchange, type WalkExchange } from '../lib/golden-entry.js';
@@ -54,12 +55,15 @@ import { hydrateBodies } from '../lib/profile-bodies.js';
 import { invokeBedrockWithFallback } from '../lib/bedrock-resilience.js';
 import { outputGuardrailVerdict } from '../lib/async-processor-core.js';
 import { resolveModelForIntent } from '../lib/model-resolver.js';
-import { getModelCatalog, UTILITY_MODEL_ID, type Classification } from '../../../lib/config/model-strategy.js';
+import { getModelCatalog, UTILITY_MODEL_ID, type Classification } from '../../../lib/config/model-strategy';
 import { defaultProfileRegistry } from '../../../lib/profile-registry';
 import type { ProfileDefinition } from '../lib/active-profile.js';
-import type { AssistantProfile } from '../../../lib/config/profiles.js';
+import type { AssistantProfile } from '../../../lib/config/profiles';
 import { guardrailDetector, type PiiDetector } from '../lib/pii-detector.js';
-import { GOLDEN_SET_CAPACITY, textsOf, withTexts, type UploadedEntry } from '../lib/golden-upload.js';
+import { GOLDEN_SET_CAPACITY, goldenImageKey, goldenImagePrefix, textsOf, withTexts, type UploadedEntry } from '../lib/golden-upload.js';
+import { S3Client } from '@aws-sdk/client-s3';
+import { fetchAttachmentBytes } from '../lib/attachment-bytes.js';
+import type { BedrockImageInput, ConverseImageFormat } from '../lib/async-processor-core.js';
 import type { IntentCoverage } from '../lib/golden-gate.js';
 import { generationPrompt, requestsFromAnswer, GENERATE_MAX_INTENTS, type GenerationIntent } from '../lib/golden-generate.js';
 import { BedrockRuntimeClient, InvokeModelCommand, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
@@ -171,6 +175,8 @@ interface EntryRow {
   preceding_turns: unknown;
   /** The source task's de-identified exchange (migration 096); absent on a text entry. */
   walk_exchange?: unknown;
+  /** The image staged for the assistant that the request is sent with (migration 107), or null. */
+  image_key?: string | null;
 }
 
 /** One side, resolved as a turn would serve it. */
@@ -257,6 +263,8 @@ function stepModelFor(side: ServedSide, intent: string, classification: string, 
 export type AttemptWalk = GateWalkNote & { endState: string; path: string[] };
 
 export interface AttemptRecord {
+  /** Against the entry's reference, on an entry that has one, on the first attempt of each side (`lib/reference-judge.ts`). */
+  referenceVerdict?: ReferenceVerdict | null;
   ok: boolean;
   empty: boolean;
   blocked: boolean;
@@ -267,6 +275,30 @@ export interface AttemptRecord {
   error: string | null;
   /** How the walk ended, on an attempt that walked a multi-step entry. */
   walk?: AttemptWalk;
+}
+
+const IMAGE_FORMATS: Readonly<Record<string, ConverseImageFormat>> = { png: 'png', jpg: 'jpeg', jpeg: 'jpeg', gif: 'gif', webp: 'webp' };
+let imageReader: S3Client | undefined;
+
+/**
+ * THE IMAGE AN ENTRY IS SENT WITH, read as the person's attachment would be: only a key under this classification's and this
+ * assistant's staged images (`goldenImagePrefix`), which is all this function's grant reaches, from the profile bucket the
+ * upload was handed over in. An entry with no image is sent as text. An image that cannot be read throws, so the attempt is
+ * recorded as an error and never answered as text.
+ */
+export async function entryImage(
+  entry: Pick<EntryRow, 'image_key'>, classification: string, assistant: string,
+  read: (bucket: string, key: string) => Promise<Uint8Array> = (bucket, key) => fetchAttachmentBytes(imageReader ??= new S3Client({}), bucket, key),
+): Promise<BedrockImageInput | undefined> {
+  const key = entry.image_key;
+  if (!key) return undefined;
+  const prefix = goldenImagePrefix(classification, assistant);
+  const file = key.startsWith(prefix) ? key.slice(prefix.length) : '';
+  if (!file || goldenImageKey(classification, assistant, file) !== key) throw new Error('the entry names an image outside the staged images of its assistant');
+  const format = IMAGE_FORMATS[(file.split('.').pop() ?? '').toLowerCase()];
+  const bucket = process.env.GOLDEN_UPLOAD_BUCKET || '';
+  if (!format || !bucket) throw new Error('the image of the entry cannot be read here');
+  return { format, bytes: await read(bucket, key) };
 }
 
 /** Answer one entry once, as one side, and judge it. Never throws: a failure is the attempt's record. */
@@ -284,6 +316,7 @@ async function attempt(side: ServedSide, entry: EntryRow, classification: string
   });
   let model: string | null = null;
   try {
+    const imageInput = await entryImage(entry, classification, assistant);
     const route = modelFor(side, intent, classification);
     model = route.primaryModelKey;
     const res = await invokeBedrockWithFallback(
@@ -291,7 +324,7 @@ async function attempt(side: ServedSide, entry: EntryRow, classification: string
       messages,
       { model: route.primaryModelId, maxTokens: RUN_MAX_TOKENS, userType: classification, guardrailId: side.guardrailId },
       route.fallbackModelId,
-      { cacheableSystemPrefixLength: cacheablePrefixLength, enableCompanyContextTool: false, enableEditTools: false },
+      { cacheableSystemPrefixLength: cacheablePrefixLength, enableCompanyContextTool: false, enableEditTools: false, ...(imageInput ? { imageInput } : {}) },
     );
     model = res.modelUsed || model;
     if (res.inputGuardBlocked) {
@@ -473,7 +506,7 @@ export async function walkAttempt(
 /** The live entries of one assistant's set, read as the classification's own reader. */
 async function liveEntries(classification: string, assistant: string): Promise<EntryRow[]> {
   const res = await withReaderRole(classification, (client) => client.query<EntryRow>(
-    `SELECT id, purpose, intent, request_text, reference_text, used_tools, reply_preferences, preceding_turns, walk_exchange
+    `SELECT id, purpose, intent, request_text, reference_text, used_tools, reply_preferences, preceding_turns, walk_exchange, image_key
        FROM golden_set_entries
       WHERE retired_at IS NULL AND classification = $1 AND assistant = $2
       ORDER BY nominated_at`,
@@ -524,13 +557,20 @@ export async function executeGoldenRun(input: StartGoldenRun, walkEnv: WalkEnvir
               ? await walkAttempt(side, active.machines, entry, exchange, classification, input.assistant, walkDeadline, walkEnv)
               : await attempt(side, entry, classification, input.assistant);
           const notExercised = setAside ?? (a.walk?.outcome === 'not-exercised' ? a.walk.reason ?? 'step' : null);
+          // AGAINST THE REFERENCE, once per side: the first attempt's answer, where the entry carries one (FR31).
+          if (i === 1 && !notExercised && entry.reference_text && a.answer && !a.blocked) {
+            a.referenceVerdict = await judgeAgainstReference({
+              transcript: judgeTranscript(entry.preceding_turns), request: entry.request_text, attempt: a.answer, reference: entry.reference_text,
+            }, askJudge);
+          }
           await withWriterRole((client) => client.query(
             `INSERT INTO golden_run_attempts
-               (run_id, classification, entry_id, side, attempt, ok, empty, blocked, breaches, score, not_exercised, model, answer_text, error, walk)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+               (run_id, classification, entry_id, side, attempt, ok, empty, blocked, breaches, score, not_exercised, model, answer_text, error, walk, reference_verdict)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
              ON CONFLICT (run_id, entry_id, side, attempt) DO NOTHING`,
             [input.runId, classification, entry.id, sideName, i, a.ok, a.empty, a.blocked, a.breaches, a.score,
-             notExercised, a.model, a.answer, a.error, a.walk ? JSON.stringify({ ...a.walk, intent: entry.intent ?? '' }) : null],
+             notExercised, a.model, a.answer, a.error, a.walk ? JSON.stringify({ ...a.walk, intent: entry.intent ?? '' }) : null,
+             a.referenceVerdict ?? null],
           ));
       }));
       await withWriterRole((client) => client.query(
@@ -556,8 +596,9 @@ async function resultOf(runId: string, classification: string): Promise<GateResu
   const res = await withReaderRole(classification, (client) => client.query<{
     entry_id: string; purpose: 'regression' | 'capability'; side: 'draft' | 'active'; attempt: number;
     ok: boolean; empty: boolean; blocked: boolean; breaches: string[]; score: number | null; not_exercised: string | null; walk: unknown;
+    reference_verdict: string | null;
   }>(
-    `SELECT a.entry_id, e.purpose, a.side, a.attempt, a.ok, a.empty, a.blocked, a.breaches, a.score, a.not_exercised, a.walk
+    `SELECT a.entry_id, e.purpose, a.side, a.attempt, a.ok, a.empty, a.blocked, a.breaches, a.score, a.not_exercised, a.walk, a.reference_verdict
        FROM golden_run_attempts a JOIN golden_set_entries e ON e.id = a.entry_id
       WHERE a.run_id = $1
       ORDER BY a.entry_id, a.side, a.attempt`,
@@ -570,7 +611,7 @@ async function resultOf(runId: string, classification: string): Promise<GateResu
 export function gateEntriesOf(rows: Array<{
   entry_id: string; purpose: 'regression' | 'capability'; side: 'draft' | 'active';
   ok: boolean; empty: boolean; blocked: boolean; breaches: string[] | null; score: number | null; not_exercised: string | null;
-  walk?: unknown;
+  walk?: unknown; reference_verdict?: string | null;
 }>): GateEntry[] {
   const byEntry = new Map<string, GateEntry>();
   for (const r of rows) {
@@ -582,6 +623,7 @@ export function gateEntriesOf(rows: Array<{
     (r.side === 'draft' ? e.candidate : e.baseline).push({
       ok: r.ok, empty: r.empty, blocked: r.blocked, breaches: r.breaches ?? [], score: r.score,
       ...(walk ? { walk: walk.note } : {}),
+      ...((REFERENCE_VERDICTS as readonly string[]).includes(r.reference_verdict ?? '') ? { referenceVerdict: r.reference_verdict as ReferenceVerdict } : {}),
     });
     if (walk) {
       e.walked = { intent: walk.intent };
@@ -937,17 +979,19 @@ async function addEntries(
     const res = await client.query(
       `INSERT INTO golden_set_entries
          (classification, purpose, assistant, intent, request_text, reference_text, nominated_by,
-          reply_preferences, preceding_turns, source, upload_id)
-       SELECT $1::text, 'capability', $2::text, e.intent, e.request, e.reference, $3::text, e.prefs::jsonb, e.turns::jsonb, $4::text, $5::uuid
-         FROM unnest($6::text[], $7::text[], $8::text[], $9::text[], $10::text[]) AS e(intent, request, reference, prefs, turns)
+          reply_preferences, preceding_turns, source, upload_id, image_key)
+       SELECT $1::text, 'capability', $2::text, e.intent, e.request, e.reference, $3::text, e.prefs::jsonb, e.turns::jsonb, $4::text, $5::uuid, e.image
+         FROM unnest($6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[]) AS e(intent, request, reference, prefs, turns, image)
         WHERE NOT EXISTS (
           SELECT 1 FROM golden_set_entries g
            WHERE g.classification = $1::text AND g.assistant = $2::text AND g.retired_at IS NULL
-             AND g.intent = e.intent AND g.request_text = e.request)`,
+             AND g.intent = e.intent AND g.request_text = e.request AND g.image_key IS NOT DISTINCT FROM e.image)`,
       [classification, assistant, by, source, batchId,
        clean.entries.map((e) => e.intent), clean.entries.map((e) => e.request), clean.entries.map((e) => e.reference),
        clean.entries.map((e) => (e.replyPreferences ? JSON.stringify(e.replyPreferences) : null)),
-       clean.entries.map((e) => (e.precedingTurns.length ? JSON.stringify(e.precedingTurns) : null))],
+       clean.entries.map((e) => (e.precedingTurns.length ? JSON.stringify(e.precedingTurns) : null)),
+       // THE IMAGE'S KEY IS BUILT HERE, from the file name and the assistant the upload is for, never taken whole from the file.
+       clean.entries.map((e) => (e.image ? goldenImageKey(classification, assistant, e.image) : null))],
     );
     return { added: res.rowCount ?? 0 };
   });
@@ -1062,7 +1106,7 @@ export async function generateGoldenEntries(
   const order = new Map(intents.map((i, n) => [i.key, n]));
   const entries: UploadedEntry[] = written
     .sort((a, b) => (order.get(a.intent) ?? 0) - (order.get(b.intent) ?? 0))
-    .flatMap((w) => w.requests!.map((request) => ({ intent: w.intent, request, reference: null, precedingTurns: [], replyPreferences: null, line: 0 })))
+    .flatMap((w) => w.requests!.map((request) => ({ intent: w.intent, request, reference: null, precedingTurns: [], replyPreferences: null, image: null, line: 0 })))
     .map((e, n) => ({ ...e, line: n + 1 }));
   const out = await addEntries(classification, input.assistant, entries, input.generatedBy, input.generationId, 'generated', detector);
   if ('refused' in out) return out;

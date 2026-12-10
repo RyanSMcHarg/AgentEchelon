@@ -84,8 +84,7 @@ const WRITES = [
 
 /** Every deployed role a PERSON acts through, for this instance only (other instances share the account). */
 function userRoleArns(): Array<{ name: string; arn: string }> {
-  // The roles the credential exchange vends a person (`ExchangeRole<Classification>`, the one-conversation
-  // `ExchangeRoleRestricted` and the admin plane's), read from the Identity stack by construct id rather than
+  // The roles the credential exchange vends a person that the Identity stack builds (the admin plane's), read by construct id rather than
   // matched on the generated name: see helpers/stack-prefix.ts. There is no other way a person holds AWS
   // credentials.
   const names = physicalIdsIn([stackName('Identity')], { type: 'AWS::IAM::Role', logicalId: /^ExchangeRole/ });

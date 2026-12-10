@@ -16,8 +16,9 @@ import * as path from 'path';
 import { EVENT_DISPATCH_ID_MAX, eventDispatchId } from '../../lambda/src/lib/event-dispatch-id';
 import { conversationKey } from '../../lambda/src/lib/event-workflow';
 import { eventNaturalKey } from '../../lambda/src/lib/event-natural-key';
+import { routerSource } from '../helpers/router-source';
 
-const router = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const APP = 'arn:aws:chime:us-east-1:1:app-instance/ai';
 const CHANNEL = `${APP}/channel/ch-1`;
 const ID = '0b7f2a52-0000-4000-8000-000000000001';
@@ -37,7 +38,7 @@ describe('an agent step\'s turn is keyed by its event', () => {
   });
 
   it('the router keys the agent step\'s dispatch by the event', () => {
-    const fn = router.slice(router.indexOf('async function dispatchEventAgentStep('), router.indexOf('export interface EventNaming'));
+    const fn = router.slice(router.indexOf('async function dispatchEventAgentStep('), router.indexOf('\n}\n', router.indexOf('async function dispatchEventAgentStep(')));
     expect(fn).toMatch(/correlationId: eventDispatchId\('event', \[args\.event, runNaturalKey\(/);
   });
 });
@@ -55,7 +56,7 @@ describe('a voice send\'s turn is keyed by its event and its template group', ()
   });
 
   it('the router keys the voice dispatch by the event and the template', () => {
-    const fn = router.slice(router.indexOf('async function dispatchVoiceSend('), router.indexOf('async function roleHolder('));
+    const fn = router.slice(router.indexOf('async function dispatchVoiceSend('), router.indexOf('\n}\n', router.indexOf('async function dispatchVoiceSend(')));
     expect(fn).toMatch(/correlationId: eventDispatchId\('voice', \[args\.event, [^\]]*args\.step, args\.template, botIdFromArn\(args\.botArn\)\]\)/);
   });
 });

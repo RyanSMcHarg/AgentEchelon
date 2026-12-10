@@ -73,8 +73,14 @@ describe('PostProcessingStack', () => {
 
   it('can invoke the classification routers and their vends, each by its own construct id and tags, and nothing else', () => {
     // The vend is how triage reads the queue as the assistant whose queue it is.
-    const invoke = statements(synth()).filter((s) => actionsOf(s).includes('lambda:InvokeFunction')
+    const invokes = statements(synth()).filter((s) => actionsOf(s).includes('lambda:InvokeFunction')
       && !JSON.stringify(s.Resource).includes('AssistantVend'));
+    // The pattern's Deny on the router's `call-record` alias by name, never `:*`: the service authorizes the plain invoke as
+    // `<function>:$LATEST`, so a Deny on every qualifier refused the router itself.
+    const denied = invokes.filter((s) => (s as { Effect?: string }).Effect === 'Deny');
+    expect(denied.map((s) => JSON.stringify(s.Resource))).toEqual([expect.stringContaining('-AgentHandler*:call-record')]);
+    expect(denied.map((s) => JSON.stringify(s.Resource)).join('')).not.toContain('-AgentHandler*:*');
+    const invoke = invokes.filter((s) => (s as { Effect?: string }).Effect !== 'Deny');
     expect(invoke).toHaveLength(1);
     // THE ROUTERS BY THEIR CONSTRUCT ID, never a pattern over the assistant stacks, which would also reach each
     // classification's vend and processor. Found by name at call time, so the grant names no classification:

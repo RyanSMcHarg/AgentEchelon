@@ -5,6 +5,7 @@
 import { trajectoryOf, shortestPathToSuccess } from '../../lambda/src/lib/task-trajectory';
 import type { TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
 import type { StateTransition } from '../../lambda/src/lib/task-tracking';
+import { processorSource } from '../helpers/processor-source';
 
 const report: TaskStateMachine = {
   initial: 'collecting',
@@ -95,7 +96,7 @@ describe('a task path is measured against its own machine', () => {
   it('the processor stamps it from the persisted row and the turn\'s own machines, never the in-memory task', () => {
     // The in-memory task learns a platform move's edge and not a model's, so a trajectory built from it
     // would count one kind twice and the other not at all.
-    const core = require('fs').readFileSync(require('path').join(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8') as string;
+    const core = processorSource();
     const block = core.slice(core.indexOf('let taskTrajectory'), core.indexOf('const taskAnalytics'));
     expect(block).toMatch(/await getTask\(event\.taskId, event\.channelArn\)/);
     expect(block).toMatch(/stateHistory: persisted\.stateHistory/);

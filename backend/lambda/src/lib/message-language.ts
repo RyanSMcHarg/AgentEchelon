@@ -20,7 +20,7 @@
  * PURE: the router, the processor and the console's preview call it with what they hold.
  */
 import type { ParsedTemplate } from './document-template.js';
-import { deploymentLanguage, deploymentLanguages, resolveLanguageTag } from '../../../lib/config/languages.js';
+import { deploymentLanguage, deploymentLanguages, resolveLanguageTag } from '../../../lib/config/languages';
 
 /** What a call site holds that names a language, each a tag or nothing. */
 export interface LanguageSignals {

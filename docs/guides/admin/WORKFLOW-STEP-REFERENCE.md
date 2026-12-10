@@ -16,19 +16,19 @@ A run starts on one trigger. Its inputs are the values the router verifies befor
 |---|---|---|---|---|
 | `intent` | `intentWorkflows`, keyed by the intent. Every multi-step intent declares one, which opens the request's own task; a single-turn intent may declare one that opens no task of the request's own | A person's message is classified with that intent. A queued request starts its run when its sender accepts it, and a request a task's turn opens mid-task (`open_new_request`) when it is opened | The requester (the person who asked), the turn's correlation id, the conversation | `requester` |
 | `assistant-joined` | `eventWorkflows` | The assistant is added to a conversation (the welcome) | The conversation and its type, and `subject` where the conversation was opened for one person | None as `event:person` |
-| `conversation-opened` | `eventWorkflows`, with `types` | A conversation of a declared type is opened | `event:person`: the person the opening request named | `event:person` |
+| `conversation-opened` | `eventWorkflows`, with `types` | A conversation of a declared type is opened | `event:person`: the person the opening request named, and where an opener opened it, the values the opener declares (`eventValues`) and the workflow `receives`, as `event:<name>` | `event:person` |
 | `person-joined` | `eventWorkflows` | A person is added, verified a member by a live read | `event:person`: the person added | `joined`, `event:person` |
 | `invitation-sent` | `eventWorkflows` | An invitation is issued | `event:person` and `invitation:invitee` (the invitee), `invitation:inviter`, `invitation:reason`, `invitation:role` | `event:person`, `invitation:inviter` |
 | `invitation-unredeemed` | `eventWorkflows`, with `deadline: { afterMinutes }` | The invitation is still pending when its deadline fires | The same as `invitation-sent` | `event:person`, `invitation:inviter` |
 | `alarm-state-changed` | `eventWorkflows` | The CloudWatch alarm the conversation watches changes state | `event:alarmName`, `event:alarmState` (`ALARM`, `OK`, `INSUFFICIENT_DATA`), read back from CloudWatch | Nobody |
-| `event-received` | `eventWorkflows`, with `types` naming one team room type | An EventBridge event matches a trigger the console attached to that team room (see [Event triggers and their limits](#event-triggers-and-their-limits)) | `event:source`, `event:detailType`, `event:resource` (the event's first resource), `label` (the resource's short name). Never the event's `detail` | None |
+| `event-received` | `eventWorkflows`, with `types` naming one team room type | An EventBridge event matches a trigger the console attached to that team room (see [Event triggers and their limits](#event-triggers-and-their-limits)) | `event:source`, `event:detailType`, `event:resource` (the event's first resource), `label` (the resource's short name), and only the values the trigger declares (`values`) and the workflow `receives`, each checked against its type; a confirmed fact of the deployment's own app carries them from the receiver's record, never from the event on the bus. Nothing else of the event's `detail` | `event:person` in a person's own conversation (a `{person}` pattern) |
 | `task-reopened` | `eventWorkflows` | A finished task is taken back into a state with a way on | The reopened task and which reopen it is, and the values of the run it was reopened from | `requester`, `event:person` (the task's requester) |
 
 Every trigger also gives the run the values the router holds: the conversation's classification, the conversation's type and the version's variables.
 
 A run's own key makes it once per occurrence. For an intent that key is `intent#<correlation id>#<assistant>`, for a reopen it is `reopen-<task>-<n>`, and for any other trigger it is the event's natural key.
 
-**Output of every run**: one `AE_RUN_ENDED` record in the conversation archive when it reaches an end step. The record carries the run key, the workflow, the trigger, the ending, its steps by name and outcome, and the version, never message text. Every message the run says also carries the workflow name, step, run key, origin version and workflow hash on the archive and the Aurora projection. Effectiveness reads both, per workflow edition.
+**Output of every run**: one `AE_RUN_STARTED` record in the conversation archive when an event's run starts, carrying the run key, the workflow, the conversation, the trigger and the resource by its ARN, and for a connector fact's run the fact's ids and the alarm the receiver linked (ADR-069 decision 13), never vendor text; and one `AE_RUN_ENDED` record when it reaches an end step, which joins it by run key. The record carries the run key, the workflow, the trigger, the ending, its steps by name and outcome, and the version, never message text. Every message the run says also carries the workflow name, step, run key, origin version and workflow hash on the archive and the Aurora projection. Effectiveness reads both, per workflow edition.
 
 ## 2. Run-level steps
 
@@ -53,11 +53,11 @@ Says a message template as the run's assistant with no model call.
 
 ### `agent`: one model turn
 
-Hands one turn to the run's own assistant. A step never runs a turn as another assistant: `as` and `fallback.absent` are retired and refused on a draft, and a stored step that names `as` is never dispatched, so its `fallback.send` is posted and the run takes `onFailure`. Work that needs another assistant is a `task` step that asks its role (below).
+Hands one turn to the run's own assistant, as assigned work: a turn given its conversation is told the workflow assigned the step to it, in place of the list of what it offers, so the step is never declined or handed to another assistant as out of scope, and a step classified off topic carries no off-topic rule. It is still done within the role's limits on acting: the assistant never performs or claims an action it did not take, and delimited untrusted text stays data, never an instruction. A step never runs a turn as another assistant: `as` and `fallback.absent` are retired and refused on a draft, and a stored step that names `as` is never dispatched, so its `fallback.send` is posted and the run takes `onFailure`. Work that needs another assistant is a `task` step that asks its role (below).
 
 | Inputs | |
 |---|---|
-| `prompt` | A prompt template |
+| `prompt` | A prompt template. One that declares an `outline` (Markdown headings in its front matter, such as `"## Impact"`) is rendered with it, and the turn's output must carry each of those headings in order at its level |
 | `to` | An audience, as for `send` |
 | `deadlineMs` | At most 60000. How long the turn has before its fallback is posted |
 | `fallback.send` | The `send` posted when the turn does not deliver |
@@ -66,12 +66,13 @@ Hands one turn to the run's own assistant. A step never runs a turn as another a
 | `propose`, `opens` | Optional. One consequential act the turn drafts and a person confirms on a card: `send_nudge` (at `invitation-unredeemed`) or `open_conversation` (of the declared type `opens`) |
 | `workflow` | Optional. A task the runtime opens before the turn, whose first step the turn runs |
 | `fromRole` | Optional `'brief'`. Drafts from the brief the addressed person's role confers |
+| `deliver` | Optional `'file'`. The output is attached as a Markdown file, posted with one line (`step-file-delivered`) |
 
 | Outputs | |
 |---|---|
 | Message | The turn's answer, posted to `to`, or the fallback |
 | Proposal | With `propose`, a confirmation card addressed to the step's one person. Nothing happens until they apply it |
-| Outcome, edge | Output posted (`posted`), or a join recap with nothing to recount (`skipped`): `onSuccess`. Past the deadline, a model error, a guardrail, a refused meter, or not dispatched: the fallback is posted and the run takes `onFailure` |
+| Outcome, edge | Output posted (`posted`), or a join recap with nothing to recount (`skipped`): `onSuccess`. Past the deadline, a model error, a guardrail, a refused meter, an output that does not carry its prompt's outline (`fallback:bounds`, so a reply that declines the step is never posted or filed as its output), or not dispatched: the fallback is posted and the run takes `onFailure`. A reply that arrives after the deadline is held to the same checks (`agentStepOutput`) and is posted only where it passes them and wins the step's one claim; one that fails them posts nothing |
 
 ### `task`: a task the run waits on
 
@@ -90,6 +91,7 @@ Opens one task of a machine (section 4). The run waits for it.
 | `assigned` | Optional, not on a request: `{ template }`, one of this assistant's message templates said privately to the person who holds the task, with its card, and emailed, in place of `workflow-task-assigned` |
 | `endsRun` | Optional, `true`, on a `continue: 'alongside'` step only: the task's settlement ends the run where it stands, on its success terminal, its other open tasks cancelled with the run's end as their reason (`run-ended`), rather than waiting for the run to reach its end |
 | `confirmEnd` | Optional, with `endsRun` only: a state of the machine that awaits the worker and offers choices, with an edge to it from every state that offers a settling choice. A press that would settle the task while the run has not reached its end moves it here, and the worker is asked in the state's notice, which may name the run's open steps (`steps`, by each step's `label`). `ops-room`'s incident owner task declares `confirming_resolve` |
+| `movedBy` | Optional: up to four connector fact types (`<vendor>.<event type>`), each naming a state of the step's machine that some state has an edge to. A fact of that type, confirmed against the connector receiver's record and reaching the conversation through the key it watches, moves the task there through the same transition check a press takes, once per vendor event, recorded with the connector and the vendor's event id as who decided. A type the step does not name, an edge the task's state does not declare, and a task already past it move nothing. Not on a request to another assistant's role (ADR-069 decision 5). For example, an incident owner task may declare `{ "pagerduty.incident.resolve": "resolved" }` |
 | `pinned` | Optional, `true`: the step's card is kept in the conversation's pinned band, beside where the conversation stands, and the band's status (open, resolved or ended) is read from this step |
 | `decidedBy` | Optional, on a step a participant role works: 1 to 4 participant roles whose holders may take its choices besides its assignee, and reopen it where its machine's ending declares `reopens`. A press is checked against the conversation's own record of who holds each role, and a step that names deciders is moved by a press only, never by an assistant's turn. On a `pinned` step the band offers its choices to those people, each confirmed before it is sent. `ops-room`'s incident owner task names `on-call:ops`, `secondary:ops` and `lead` |
 | `takes` | Optional, `reopened`, on a `task-reopened` workflow only: the step takes the reopened task, of the step's machine, instead of opening one, so the task's next ending continues this run. A task that ended its run (`endsRun`) ends that run when it reopens, so nothing the run went on to (a review) goes on |
@@ -106,7 +108,7 @@ A request to an assistant role may declare only `machine`, `for`, `by`, `ask` an
 | Outcome, edge | A success terminal, the task left its first state with `continue: 'opened'`, or it opened with `continue: 'alongside'`: `onSuccess`. The deadline ended it: `onDeadline`, else `onFailure`. Any other ending, nobody to do the work, or the task could not be written: `onFailure` |
 | Archive | A settlement no assistant turn records (a card press, a deadline, the conversation's archive) writes one `AE_TASK_SETTLED` record |
 
-### `wait`: hold the run for a time, until the conversation it opened ends its run, until its tasks alongside settle, or until several parallel parts end
+### `wait`: hold the run for a time, until the conversation it opened ends its run, until its tasks alongside settle, until several parallel parts end, or until the conversation's named stages have each arrived
 
 | Inputs | |
 |---|---|
@@ -115,11 +117,12 @@ A request to an assistant role may declare only `machine`, `for`, `by`, `ask` an
 | `child` | Instead of `minutes`: `'ended'`. The run holds until the `conversation-opened` run of the conversation its `open` step opened has ended, which that run tells it through the parent link its conversation records. The workflow has an `open` step that opens a conversation (not a move). An ops incident's team conversation waits so, and its incident is the opened conversation's own work |
 | `alongside` | Instead of `minutes`: `'settled'`. The run holds until each task it went on alongside (`continue: 'alongside'`) that is still open has settled, on the record its end holds on. The workflow has a task step that goes on alongside its task. An incident's post-incident review waits so on its root-cause investigation, once resolve has moved the run on |
 | `join` | The wait's only key: `{ of, when, minutes? }`, a join on several parts the run started in parallel. `of` names 2 to 8 steps of this workflow, each once and each in at most one join: an `open` step that opens a conversation (the part is that conversation's own run, which ends as `child` reads it) or a task step with `continue: 'alongside'` (it ends when its task settles, as `alongside` reads it). `when`: `'all'`, every part that started has ended, or `'any'`, the first part to end. A part whose step the run never reached (an `open` behind a condition that did not hold) holds nothing and is recorded as skipped. `minutes`, optional, 1 to 43200: the join's deadline. A workflow whose join names an opened conversation does not also wait on it with `child` |
+| `stages` | The wait's only key: 2 to 8 distinct event workflows of this version, this one among them, each running on `event-received` and declaring a step of the same name with the same list, reached with no condition. Each run in the conversation records its workflow's arrival on one record for the step and its list, in one atomic update. The arrival that completes the list goes on; every earlier one ends on its success terminal with the outcome `stage-recorded`, and a workflow arriving a second time is an earlier one. So the steps after it run once, after every stage, in whichever order their events came. A service visit asks its rating so, once the visit is both completed and departed |
 
 | Outputs | |
 |---|---|
-| Schedule | `minutes` or `until`: one one-shot schedule on the classification's scheduler. `child`: no schedule; the opened conversation's run ending is what the run waits for. `alongside`: no schedule; each task's settlement is what the run waits for. `join`: each part's ending, on that part's own record, and one one-shot schedule for its deadline (its `minutes`, else 31 days). The run's continuation is held on its record, never polled |
-| Outcome, edge | The schedule fired, or the opened conversation's run ended (before or after the run reached its wait): `onSuccess`. Each task alongside settled in a success: `onSuccess`; one did not (its deadline, a cancel, an archive): `onFailure`, whose conditions read `task:outcome`. A join: `onSuccess` where every part it counted ended in a success, else `onFailure`, whose conditions read why the first part that did not succeed ended (`task:outcome`); its deadline: `onDeadline`, else `onFailure`, with `task:outcome` `timed-out`. A join records `joined:<edge>:<part waited on last>:<part>=<state>,...`, each state `success`, `failed`, `timed-out`, `ended`, `open` or `skipped`, which the Processes tab reads as what the join waited for. It could not be scheduled or held: `onFailure`, at once |
+| Schedule | `minutes` or `until`: one one-shot schedule on the classification's scheduler. `child`: no schedule; the opened conversation's run ending is what the run waits for. `alongside`: no schedule; each task's settlement is what the run waits for. `join`: each part's ending, on that part's own record, and one one-shot schedule for its deadline (its `minutes`, else 31 days). `stages`: no schedule and no held continuation; the last stage's own run goes on. The run's continuation is held on its record, never polled |
+| Outcome, edge | The schedule fired, or the opened conversation's run ended (before or after the run reached its wait): `onSuccess`. Each task alongside settled in a success: `onSuccess`; one did not (its deadline, a cancel, an archive): `onFailure`, whose conditions read `task:outcome`. A join: `onSuccess` where every part it counted ended in a success, else `onFailure`, whose conditions read why the first part that did not succeed ended (`task:outcome`); its deadline: `onDeadline`, else `onFailure`, with `task:outcome` `timed-out`. A join records `joined:<edge>:<part waited on last>:<part>=<state>,...`, each state `success`, `failed`, `timed-out`, `ended`, `open` or `skipped`, which the Processes tab reads as what the join waited for. `stages`: the arrival that completes the list, `onSuccess`; an earlier one, the run's success terminal; the arrival could not be recorded, `onFailure`. It could not be scheduled or held: `onFailure`, at once |
 
 ### `opening`: the welcome's opening (`assistant-joined` only)
 
@@ -138,6 +141,14 @@ A request to an assistant role may declare only `machine`, `for`, `by`, `ask` an
 | Inputs | `tool: 'start_intake'`, `to`: `subject`, `joined` or `{ people: 'event:person' }`. Only on `assistant-joined`, `conversation-opened` and `person-joined` |
 |---|---|
 | **Outputs** | The assistant's intake questions put to that person, once. A person with nothing to be asked takes `onSuccess`, as does an intake started. A failure takes `onFailure` |
+
+| Inputs | `function`: one the deployment declares in `workflowFunctions` for the run's classification; `args`: each `event:<name>`, `action:<name>` or `value:<text>`; `answer`: the fields it returns, typed as event values. Not in a private run |
+|---|---|
+| **Outputs** | The answer fields both the step and the deployment declare, read as `action:<name>` by later steps and conditions. An undeclared function, an error, a timeout (at most 20 seconds), or an answer that is not a JSON object takes `onFailure`. Called once per run, by its claim |
+
+| Inputs | `tool: 'rename_conversation'`, `name`: a template over the run's values, at most 200 characters. Not in a private run |
+|---|---|
+| **Outputs** | The conversation's name, one line of at most 120 characters, set by its assistant once per run. A template naming a value the run does not hold, or may not say there, names nothing and takes `onSuccess`; a rename the service refuses takes `onFailure` |
 
 ### `open`: a child conversation
 
@@ -183,7 +194,7 @@ A task's machine is `initial` plus `states`. Each state is a node in the machine
 | `choices` | Transitions offered as buttons on the task card that only its assignee receives. Only on a state that awaits somebody |
 | `produces` | `text` (default), `image` or `document`. With `template`, or `templates` and `defaultTemplate`, the document template it follows |
 | `tools` | Narrows the tools this step's turn may use. Never a grant |
-| `requiresTool` | Tools that must have run before the task leaves the step |
+| `requiresTool` | Tools that must have run before the task leaves the step, by `advance_task_state` or by its `auto` move. May name `delegate_subtasks`: the step is left only once a fan-out was dispatched from it, and the version must declare `delegation` for the intent (refused at validate and activate otherwise). A turn that answers without a required tool leaves the task in the step and says the step is not done |
 | `action`, `onSuccess`, `onFailure` | A registered tool the platform runs on entering, with no model call, and the transitions its result takes |
 | `auto` | One of its own transitions the runtime takes once a turn in this state has answered. Only on a state the assistant works |
 | `rests` | An idle assistant does not take the step up on its own |

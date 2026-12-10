@@ -500,6 +500,8 @@ describe('a private message through the channel flow', () => {
     mockLambdaSend.mockReset();
     deleteResult = () => Promise.resolve({});
     process.env.BASIC_ROUTER_ARN = 'arn:aws:lambda:us-east-1:111122223333:function:basic-router';
+    // A notice is said by the router's notices function (DESIGN-ROUTER-DECOMPOSITION section 4), found by its own name.
+    process.env.BASIC_ROUTER_NOTICES_ARN = 'arn:aws:lambda:us-east-1:111122223333:function:basic-router-notices';
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     jest.doMock('@aws-sdk/client-chime-sdk-messaging', () => ({
@@ -556,7 +558,7 @@ describe('a private message through the channel flow', () => {
     ({ handler } = await import('../../lambda/src/channel-flow-processor.js'));
   });
 
-  afterEach(() => { jest.restoreAllMocks(); delete process.env.BASIC_ROUTER_ARN; });
+  afterEach(() => { jest.restoreAllMocks(); delete process.env.BASIC_ROUTER_ARN; delete process.env.BASIC_ROUTER_NOTICES_ARN; });
 
   it('KEEPS a message addressed to a person, releases once, and tells only the sender', async () => {
     reads = [untargeted];

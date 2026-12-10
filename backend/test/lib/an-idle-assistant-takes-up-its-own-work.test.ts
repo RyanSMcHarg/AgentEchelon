@@ -17,6 +17,8 @@ import { handOverToPickup } from '../../lambda/src/lib/turn-handover';
 import { TURN_KINDS } from '../../lambda/src/lib/turn-declaration';
 import { ANSWERS_NO_MESSAGE_KINDS } from '../../lambda/src/lib/interaction-kinds';
 import type { Task } from '../../lambda/src/lib/task-tracking';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -148,9 +150,9 @@ describe('at a turn\'s exit with nothing queued (the first event)', () => {
 
 describe('the pickup is an ordinary task turn (one path)', () => {
   const processor = read('assistant-async-processor.ts');
-  const core = read('lib/async-processor-core.ts');
-  const router = read('router-agent-handler.ts');
-  const dispatch = router.slice(router.indexOf('async function dispatchTaskPickup('), router.indexOf('export async function handleEventContinuation('));
+  const core = processorSource();
+  const router = routerSource();
+  const dispatch = router.slice(router.indexOf('async function dispatchTaskPickup('), router.indexOf('\n}\n', router.indexOf('async function dispatchTaskPickup(')));
   const payload = dispatch.slice(dispatch.indexOf('await invokeAsync(processorArn, {'), dispatch.indexOf('console.log(\'[Router][pickup]'));
   // The ordinary task-continuation dispatch, whose task fields a pickup carries the same way.
   const ordinaryTask = router.slice(router.indexOf('const [dispatched] = await Promise.all([invokeAsync(asyncProcessorArn, {'), router.indexOf('if (dispatched) lockToRelease = null;'));
@@ -172,11 +174,13 @@ describe('the pickup is an ordinary task turn (one path)', () => {
   });
 
   it('the router dispatches it with the ordinary task turn\'s fields, on an acknowledgment mapped to its correlation, declared task_step', () => {
-    for (const field of ['channelArn', 'correlationId', 'userMessage', 'classification', 'botArn', 'taskId', 'taskType', 'taskCreated', 'isTaskContinuation', 'deliveryOption']) {
+    for (const field of ['channelArn', 'correlationId', 'userMessage', 'classification', 'botArn', 'taskId', 'taskType', 'intent', 'taskCreated', 'isTaskContinuation', 'deliveryOption']) {
       const named = new RegExp(`^\\s+${field}[,:]`, 'm');
       expect(ordinaryTask).toMatch(named);
       expect(payload).toMatch(named);
     }
+    // ITS INTENT IS THE TASK'S, as a message placed in the task carries it, so an incident's first look is offered its fan-out.
+    expect(payload).toMatch(/^\s+intent: task\.taskType,/m);
     expect(payload).toMatch(/placeholderMessageId,/);
     expect(payload).toMatch(/trigger: 'task_step'/);
     expect(dispatch).toMatch(/withTurnDeclaration\(`\$\{placeholder\} <!--corr:\$\{correlationId\}-->`, \{ kind: 'task_step' \}\)/);
@@ -199,7 +203,7 @@ describe('the pickup is an ordinary task turn (one path)', () => {
   });
 
   it('the router takes the lock for a task named ready, records it when held, and with the queue off runs only a first step', () => {
-    const ready = router.slice(router.indexOf('async function handleTaskReady('), router.indexOf('export async function handleTaskPickup('));
+    const ready = router.slice(router.indexOf('async function handleTaskReady('), router.indexOf('\n}\n', router.indexOf('async function handleTaskReady(')));
     expect(ready).toMatch(/claimLockForPickup\(/);
     expect(ready).toMatch(/notePickupPending\(/);
     expect(ready).toMatch(/if \(!turnQueueEnabled\(\)\) \{\n\s+if \(taskHasBeenGivenATurn\(task\)\)/);

@@ -109,3 +109,6 @@ export declare function withTemplateChoice(taskType: string, templates: readonly
  * classification's profile name. No `extends`, for the reason every pack here declines it.
  */
 export declare function opsIntentPack(): StoredIntentPack;
+export declare const FIELD_SERVICE_INLINE_INTENTS: Record<'visit-desk' | 'dispatch-shared' | 'field-assist' | 'support-desk', InlineIntent[]>;
+/** A field-service assistant's pack, by profile name. */
+export declare function fieldServiceIntentPack(profile: keyof typeof FIELD_SERVICE_INLINE_INTENTS): StoredIntentPack;

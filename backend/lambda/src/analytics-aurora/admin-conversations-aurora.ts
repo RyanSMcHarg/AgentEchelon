@@ -304,6 +304,18 @@ export async function moderationStateOf(
   return { archived: row?.archived === true, moderated: row?.moderated === true };
 }
 
+/**
+ * ONE FAN-OUT'S ARCHIVED EXCHANGE, of this conversation alone (`AE_FAN_OUT`, `fan-out-archive.ts`): the fact archival projected,
+ * read by conversation and fan-out id together, so an id from another conversation finds nothing. Null when none is held.
+ */
+export const FAN_OUT_EXCHANGE_SQL = `SELECT metadata FROM messages
+   WHERE channel_arn = $1 AND event_type = 'AE_FAN_OUT' AND metadata->>'fanOutId' = $2
+   ORDER BY created_at DESC LIMIT 1`;
+export async function adminFanOutExchange(channelArn: string, fanOutId: string): Promise<Record<string, unknown> | null> {
+  const res = await query<{ metadata: Record<string, unknown> | null }>(FAN_OUT_EXCHANGE_SQL, [channelArn, fanOutId]);
+  return res.rows[0]?.metadata ?? null;
+}
+
 export async function adminListMessages(channelArn: string): Promise<AdminConvMessage[]> {
   await ensureModerationTable();
   const res = await query<{

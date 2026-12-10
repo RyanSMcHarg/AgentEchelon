@@ -182,6 +182,11 @@ function comparable(t: Template): Template {
 }
 
 function withoutEnvironment(r: Resource): Resource {
+  // AN ALIAS MOVES WITH ITS FUNCTION'S REPUBLISHED VERSION: the version CDK names by a hash of the function's configuration, so an
+  // environment change renames it, and the alias names the same function's new version.
+  if (r.Type === 'AWS::Lambda::Alias' && r.Properties) {
+    return { ...r, Properties: JSON.parse(JSON.stringify(r.Properties).replace(/(CurrentVersion)[0-9A-F]{8}[0-9a-f]{8,}/g, '$1')) };
+  }
   if (r.Type !== 'AWS::Lambda::Function' || !r.Properties) return r;
   const { Environment: _environment, ...rest } = r.Properties;
   return { ...r, Properties: rest };
@@ -209,9 +214,23 @@ const CAPABILITY_ROLE_STATEMENTS: Readonly<Record<string, string>> = {
   ReadAMeetingConversationsRecord: 'Meetings',
 };
 
+/**
+ * A resource a capability adds to a core stack, by the start of its logical id and its type, with the stack that declares the
+ * capability: a core function's alias a capability's caller is granted alone, and the version that alias names. Each is named in the
+ * capability's attach list (`capabilities.ts`) and holds only where that capability's stack is deployed.
+ */
+const CAPABILITY_RESOURCES: ReadonlyArray<{ id: RegExp; type: string; stack: string }> = [
+  { id: /^ConversationManagementMeetingArchive/, type: 'AWS::Lambda::Alias', stack: 'Meetings' },
+  { id: /^ConversationManagementFunctionCurrentVersion/, type: 'AWS::Lambda::Version', stack: 'Meetings' },
+];
+
+/** Whether a resource is one a capability `deployed` holds adds to a core stack. */
+function addedByACapability(id: string, r: Resource, deployed: (stack: string) => boolean): boolean {
+  return CAPABILITY_RESOURCES.some((c) => c.id.test(id) && c.type === r.Type && deployed(c.stack));
+}
+
 /** A core bucket's lifecycle rule a capability adds, by id, with the stack that declares the capability. */
 const CAPABILITY_BUCKET_RULES: Readonly<Record<string, string>> = {
-  DeleteOldTranscripts: 'Meetings',
   DeleteOldRecordings: 'Meetings',
 };
 
@@ -307,7 +326,7 @@ export function additivityViolations(before: Synthesized, after: Synthesized): s
     // A FUNCTION'S PUBLISHED VERSION FOLLOWS ITS CONFIGURATION. CDK names `currentVersion` by a hash of the function's
     // properties, so the environment change an attach point is allowed republishes it under a new id: the version in
     // one template and the version in the other are the same function's, and an alias on it moves with it.
-    const versionOf = (id: string, r: Resource) => (r.Type === 'AWS::Lambda::Version' ? /^(.*CurrentVersion)[0-9a-f]{8,}$/.exec(id)?.[1] : undefined);
+    const versionOf = (id: string, r: Resource) => (r.Type === 'AWS::Lambda::Version' ? /^(.*CurrentVersion)[0-9A-Fa-f]{8,}$/.exec(id)?.[1] : undefined);
     const republished = (id: string, r: Resource, other: Record<string, Resource>) => {
       const base = versionOf(id, r);
       return !!base && Object.entries(other).some(([oid, o]) => oid !== id && versionOf(oid, o) === base);
@@ -323,7 +342,7 @@ export function additivityViolations(before: Synthesized, after: Synthesized): s
     if (kind === 'env-only' || kind === 'env-and-add') {
       if (kind === 'env-only') {
         for (const id of Object.keys(nextResources)) {
-          if (!prevResources[id] && !republished(id, nextResources[id], prevResources)) violations.push(`${stack}: ${id} (${nextResources[id].Type}) is added, and this stack may change only its environment`);
+          if (!prevResources[id] && !republished(id, nextResources[id], prevResources) && !addedByACapability(id, nextResources[id], (s) => afterByNorm.has(norm(s)))) violations.push(`${stack}: ${id} (${nextResources[id].Type}) is added, and this stack may change only its environment`);
         }
       }
       for (const [id, r] of Object.entries(prevResources)) {

@@ -19,6 +19,7 @@
  * selects; the demo seed is what the migration writes for the demo's retired welcomes; and the retired field is refused
  * at every gate, naming the script.
  */
+import { EVERY_EDITION_CONVERSATION_TYPES } from '../../../demo/portable-assistants/service-team';
 import {
   composeOpening,
   parseWelcomeOrientationDetailed,
@@ -40,8 +41,15 @@ import {
 import { legacyWelcomePlan, type LegacyWelcome } from '../../lambda/src/lib/legacy-welcome-migration';
 import { MIGRATE_LEGACY_WELCOME, patchShapeErrors, retiredWelcomeErrors } from '../../lambda/src/lib/profile-copy-fields';
 import { OPS_WELCOME, ADVISOR_WELCOME } from '../../../demo/portable-assistants/welcomes';
+import { SERVICE_TEAM, SERVICE_TEAM_CONVERSATION_TYPES } from '../../../demo/portable-assistants/service-team';
+import { installDeploymentConversationTypes } from '../../lib/config/conversation-types';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { routerSource } from '../helpers/router-source';
+
+// THE DEMO'S WELCOMES ARE SAID IN THE SERVICE TEAM'S CONVERSATIONS, types its deployment declares.
+beforeAll(() => installDeploymentConversationTypes(EVERY_EDITION_CONVERSATION_TYPES));
+afterAll(() => installDeploymentConversationTypes({}));
 
 // ── THE REFERENCE: the selectors the router read a version's `welcome` through before W1, verbatim ──────────────────
 const RETIRED_SHAPE_KEYS = ['template', 'byConversationType', 'mode', 'prompt', 'tools', 'workflow'];
@@ -88,9 +96,8 @@ const ROOMS: Array<[string, WelcomeOrientation]> = [
   ['a topic', { topic: 'the Q4 board deck' }],
   ['drift-spawned', { priorSubject: 'revenue forecasting', priorMessage: 'Can you forecast Q1 revenue for the board?', parentRef: '?conversation=abc#message=m1' }],
   ['an event', { eventSummary: 'p95 latency crossed its SLA for 10 minutes.', topic: 'Latency SLA' }],
-  ['a carried-over visit', { visitSummary: 'You asked about pricing tiers as a visitor.' }],
 ];
-const TYPES = [undefined, 'general', 'ops', 'ops-team', 'guest-visitor'];
+const TYPES = [undefined, 'general', 'ops', 'ops-team', SERVICE_TEAM.incidentType, SERVICE_TEAM.teamType, 'guest-visitor'];
 
 /** The opening a room read, by the retired path. */
 function retiredOpening(welcome: LegacyWelcome | undefined, type: string | undefined, room: WelcomeOrientation, primary: boolean): string {
@@ -117,16 +124,16 @@ const LEGACY_OPS: LegacyWelcome = {
   examples: ['What is the error rate across the deployment right now?', 'Which functions are slowest, and since when?', 'Which alarms are in alarm, and what do they cover?'],
   platformNote: 'I also know the AgentEchelon platform that powers this demo - ask me "how does AgentEchelon work?" or "how do I customize it?"',
   byConversationType: {
-    ops: { template: '{eventSummary}\nAsk me what\'s happening; I\'ll start from the metrics and alarm state.' },
-    'ops-team': { template: 'This is the ops team\'s conversation.\nIt\'s for {topic}.\nMembers follow the ops group. Ask me about the deployment; alerts open their own conversations.' },
+    [SERVICE_TEAM.incidentType]: { template: '{eventSummary}\nAsk me what\'s happening; I\'ll start from the metrics and alarm state.' },
+    [SERVICE_TEAM.teamType]: { template: 'This is the Checkout team\'s conversation.\nIt\'s for {topic}.\nMembers follow the checkout group. Ask me about the deployment; alerts open their own conversations.' },
   },
 };
 const LEGACY_ADVISOR: LegacyWelcome = {
   byConversationType: {
-    ops: { template: 'I\'m Advisor, here for the customer side of this incident. Ask me which customers are affected, what their accounts '
+    [SERVICE_TEAM.incidentType]: { template: 'I\'m Advisor, here for the customer side of this incident. Ask me which customers are affected, what their accounts '
       + 'are worth and when they renew, and who their account contacts are; once the call is running I can bring their '
       + 'account teams in.' },
-    'ops-team': { template: 'I\'m Advisor, here for the customer side. When something breaks, ask me which customers it reaches and who their '
+    [SERVICE_TEAM.teamType]: { template: 'I\'m Advisor, here for the customer side. When something breaks, ask me which customers it reaches and who their '
       + 'account contacts are.' },
   },
 };
@@ -293,7 +300,7 @@ describe('the retired welcome is refused, naming the script', () => {
   });
 
   it('nothing on the runtime path reads a version\'s welcome (no dual read)', () => {
-    for (const file of ['../../lambda/src/router-agent-handler.ts', '../../lambda/src/assistant-async-processor.ts', '../../lambda/src/lib/async-processor-core.ts']) {
+    for (const file of ['../../lambda/src/router-agent-handler.ts', '../../lambda/src/lib/router/run-turn.ts', '../../lambda/src/assistant-async-processor.ts', '../../lambda/src/lib/async-processor-core.ts', '../../lambda/src/lib/turn-contract.ts', '../../lambda/src/lib/turn-identity.ts', '../../lambda/src/lib/turn-history.ts', '../../lambda/src/lib/turn-tools.ts', '../../lambda/src/lib/turn-delivery.ts', '../../lambda/src/lib/turn-task-transitions.ts', '../../lambda/src/lib/turn-record.ts', '../../lambda/src/lib/turn-documents.ts', '../../lambda/src/lib/turn-guardrails.ts', '../../lambda/src/lib/turn-prompt.ts', '../../lambda/src/lib/turn-duel.ts']) {
       expect(readFileSync(join(__dirname, file), 'utf8')).not.toMatch(/version\.welcome|active\.welcome|\.welcome as /);
     }
   });
@@ -382,13 +389,13 @@ describe('a welcome that greets and then continues runs as a workflow, its openi
   });
 
   it('the router gives a run the opening it composed and the prompt values, only where WelcomeIntent runs the welcome', () => {
-    const router = readFileSync(join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
-    const deps = router.slice(router.indexOf('function eventRunDeps('), router.indexOf('async function offerIntakeStep('));
+    const router = routerSource();
+    const deps = router.slice(router.indexOf('function eventRunDeps('), router.indexOf('\n}\n', router.indexOf('function eventRunDeps(')));
     expect(deps).toMatch(/\.\.\.\(who\.welcome \? \{\n\s+opening: [\s\S]*?postWelcomeOpening\(\{[\s\S]*?content: who\.welcome!\.opening/);
     expect(deps).toMatch(/prompt: async [\s\S]*?await dispatchWelcomePrompt\(/);
     expect(router).toMatch(/welcome: \{ opening: welcome\.content, promptValues \},/);
     // Posted as the welcome it is, so the ledger does not count it as an answer.
-    const post = router.slice(router.indexOf('async function postWelcomeOpening('), router.indexOf('export async function handleEventContinuation('));
+    const post = router.slice(router.indexOf('async function postWelcomeOpening('), router.indexOf('\n}\n', router.indexOf('async function postWelcomeOpening(')));
     expect(post).toMatch(/turnKind: 'welcome'/);
   });
 });

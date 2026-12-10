@@ -20,6 +20,8 @@
 import * as cdk from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { BattleStack } from '../lib/stacks/battle-stack';
+import { ChannelFlowStack } from '../lib/stacks/channel-flow-stack';
+import { assistantClassifications } from '../lib/config/profiles';
 import { IdentityStack } from '../lib/stacks/identity-stack';
 import { assistantsOf } from './helpers/assistants';
 import { adminAnalyticsTemplate, adminServicesTemplate, assistantAdministrationTemplate } from './helpers/synth';
@@ -54,6 +56,7 @@ function stacksWithLambdaPermissions(): Array<{ name: string; template: Template
   add('Assistants-standard', (app) => assistantsOf('standard')(app, 'AgentEchelonAssistants-standard', classificationProps));
   add('Assistants-premium', (app) => assistantsOf('premium')(app, 'AgentEchelonAssistants-premium', classificationProps));
   add('Identity', (app) => new IdentityStack(app, 'AgentEchelonIdentity', { env, appInstanceArn }));
+  add('ChannelFlow', (app) => new ChannelFlowStack(app, 'AgentEchelonChannelFlow', { env, classifications: assistantClassifications(), appInstanceArn } as never));
   // THE SWEEP IS ONLY AS WIDE AS THIS LIST, and that is how the admin plane's own Lex handler shipped
   // unconditioned while this file stayed green: it creates an `AWS::Lambda::Permission` and was not
   // enumerated here. A stack that creates one belongs in this list on the commit that creates it.
@@ -99,17 +102,30 @@ describe('service-principal Lambda permissions are source-scoped', () => {
     }
   });
 
-  it('the Lex-invoked router specifically carries the account condition', () => {
-    // Named rather than left to the sweep above: the router is the handler every assistant's Amazon Lex
-    // bot reaches a turn through, a duel's alt included, and it gates message authorship. A future stack
-    // losing its condition should fail the sweep; this failing should be unmistakable.
-    for (const name of ['Assistants-premium']) {
-      const template = stacks.find((s) => s.name === name)!.template;
+  it('the channel-flow processor is invoked by the Amazon Chime SDK for the channels of this app instance alone', () => {
+    // THE SOURCE CHIME PRESENTS IS THE CHANNEL, not the flow: a `channel-flow/*` source admitted no invoke on dev, and the flow's
+    // CONTINUE fallback passed every message through unprocessed with no error anywhere (2026-11-30).
+    const template = stacks.find((s) => s.name === 'ChannelFlow')!.template;
+    const chime = Object.values(template.findResources('AWS::Lambda::Permission'))
+      .map((r) => (r as { Properties?: Record<string, unknown> }).Properties ?? {})
+      .filter((p) => p.Principal === 'chime.amazonaws.com');
+    expect(chime.length).toBeGreaterThan(0);
+    for (const p of chime) {
+      expect(p.SourceAccount).toBe(env.account);
+      expect(p.SourceArn).toBe(`${appInstanceArn}/channel/*`);
+    }
+  });
+
+  it('no stack admits Amazon Lex to the router or the admin handler: the provisioner admits each bot alias alone', () => {
+    // Named rather than left to the sweep above: the router is the handler every assistant's Amazon Lex bot reaches a
+    // turn through, a duel's alt included, and it gates message authorship. A source-account permission admitted every
+    // bot in the account; each provisioned bot's alias is now admitted alone, by a permission the provisioner writes
+    // (`allowLexToFulfill`, test/lib/a-bot-may-invoke-only-its-own-fulfillment.test.ts), so no template carries one.
+    for (const { name, template } of stacks) {
       const lex = Object.values(template.findResources('AWS::Lambda::Permission'))
         .map((r) => (r as { Properties?: Record<string, unknown> }).Properties ?? {})
         .filter((p) => p.Principal === 'lexv2.amazonaws.com');
-      expect(lex.length).toBeGreaterThan(0);
-      for (const p of lex) expect(p.SourceAccount).toBeDefined();
+      expect({ name, lex }).toEqual({ name, lex: [] });
     }
   });
 });

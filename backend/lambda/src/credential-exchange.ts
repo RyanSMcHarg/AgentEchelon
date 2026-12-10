@@ -50,6 +50,7 @@
  * `AdminServices` stack), which exists with the `admin` capability. This exchange vends none of them and
  * holds no role that could.
  */
+import { scimRequest } from './lib/scim/endpoint.js';
 import { AssumeRoleCommand } from '@aws-sdk/client-sts';
 import { bucketNameOf, resolveAttachmentsBucketArn } from './lib/attachments-bucket.js';
 import { conversationIdOf, dashboardKey } from './lib/dashboard-keys.js';
@@ -59,15 +60,15 @@ import { userArnFor } from './lib/person-arn.js';
 import { resolveExchangeRoleArn } from './lib/exchange-role-arn.js';
 import { ADMIN_PLANE_SESSION_TAG } from '../../lib/profile-registry';
 import { bindProvisionedPerson, mintOrResolvePerson, PersonNotActive, PersonNotProvisioned, recordClearanceDecision } from './lib/person-identity.js';
-import { clearanceBasisOf, isGuestIssuer, isProvisionedOnly, type TrustedIssuer } from '../../lib/config/issuers.js';
+import { clearanceBasisOf, isGuestIssuer, isProvisionedOnly, type TrustedIssuer } from '../../lib/config/issuers';
 import { countExchangeRefusal, spendHostAssertion } from './lib/host-assertion-exchange.js';
-import { guestConfigFromEnv, guestRefresh, guestStart, vendGuestSession } from './guest-session.js';
+import { guestConfigFromEnv, guestRefresh, guestStart, guestWarm, vendGuestSession } from './guest-session.js';
 import type { HttpResult } from './lib/http-response.js';
 import { defaultContactCopyStore, writeContactCopy } from './lib/claims-directory.js';
 
 import { edgeCallerOf } from './lib/auth.js';
 import { verifiedAddress } from './lib/issuer-seams.js';
-import { bindGuestPerson, bindRequestOf, BindRefused, boundVisitOf, continueBoundVisit } from './lib/guest-bind.js';
+import { bindGuestPerson, bindRequestOf, BindRefused, boundVisitOf, continueBoundVisit, dropRefusedVisit } from './lib/guest-bind.js';
 import { linkRequestOf, linkSecondIssuer, LinkRefused } from './lib/issuer-link.js';
 import {
   InvitationRefused,
@@ -128,7 +129,9 @@ export function dashboardObjectOf(bucketArn: string, classification: string, cha
 }
 
 /** What the person may ask the exchange for: the chat set, a rename, and one conversation's dashboard read. */
-const PERSON_CAPABILITIES = new Set(['view', 'participate', 'rename', DASHBOARD_CAPABILITY]);
+/** A session that may publish its own device's position to the deployment's tracker (`locationTracking`), and nothing on a channel. */
+export const POSITION_CAPABILITY = 'position';
+const PERSON_CAPABILITIES = new Set(['view', 'participate', 'rename', DASHBOARD_CAPABILITY, POSITION_CAPABILITY]);
 
 /**
  * THE CONTACT COPY (C5), for an issuer whose directory is `claims`: the contact claims of THIS sign-in
@@ -225,7 +228,9 @@ function routeOf(event: any): string {
 }
 
 /** The routes that take no token, whose refusals are their own abuse controls' to count. */
-const UNAUTHENTICATED_ROUTES = new Set(['/guest/start', '/guest/refresh', '/invitations/peek', '/invitations/redeem']);
+const UNAUTHENTICATED_ROUTES = new Set(['/guest/start', '/guest/refresh', '/guest/warm', '/invitations/peek', '/invitations/redeem']);
+/** The SCIM receiver's routes (`/scim/v2/{issuer}/{proxy+}`), verified by the provider's bearer token, never a JWT. */
+export const SCIM_ROUTE_PREFIX = '/scim/v2/';
 
 const exchange = async (event: any): Promise<HttpResult> => {
   // The deployment's set, read at runtime from the rows its stacks publish (lib/profile-registry.ts).
@@ -235,13 +240,17 @@ const exchange = async (event: any): Promise<HttpResult> => {
   if (isMintInviteeOperation(event)) return mintInviteeOperation(event) as unknown as HttpResult;
   if (event?.httpMethod === 'OPTIONS') return { statusCode: 204, headers: cors(event), body: '' };
 
-  // THE GUEST'S TWO UNAUTHENTICATED ENTRY POINTS, AND THE INVITATION LANDING PAGE'S TWO. None reads an
+  // THE GUEST'S THREE UNAUTHENTICATED ENTRY POINTS (start, refresh, and the frame's warm-up), AND THE INVITATION LANDING PAGE'S TWO. None reads an
   // authorizer context: there is none.
   const route = routeOf(event);
   if (route === '/guest/start') return guestStart(event);
   if (route === '/guest/refresh') return guestRefresh(event);
+  if (route === '/guest/warm') return guestWarm(event);
   if (route === '/invitations/peek') return peekInvitation(event);
   if (route === '/invitations/redeem') return redeemLink(event);
+  // AN IDENTITY PROVIDER'S SCIM PROVISIONING (ADR-070 decision 0), on its own bearer token, served here so `Identities` keeps its one
+  // writer: the receiver admits each person through the same minter as a first sign-in.
+  if (route.startsWith(SCIM_ROUTE_PREFIX)) return scimRequest(event) as unknown as HttpResult;
 
   const caller = tokenCallerOf(event);
   if (isRefusal(caller)) return caller;
@@ -265,13 +274,15 @@ const exchange = async (event: any): Promise<HttpResult> => {
   if (invitation === 'malformed') return reply(event, 400, { error: 'Malformed body', code: 'invalid_request' });
   if ([link, bind, invitation].filter(Boolean).length > 1) return reply(event, 400, { error: 'a call binds a visitor, links an issuer or redeems an invitation, one at a time', code: 'UPGRADE_MALFORMED' });
   if (link) return linkVend(event, issuer, link.token);
-  // A SIGN-IN WITH AN ACCOUNT IS PATH B, unless it is this visit's own bind retried: then the visit's
-  // continuation is opened again (the same conversation), and nothing is bound twice.
+  // A SIGN-IN WITH AN ACCOUNT IS AN EXISTING PERSON'S, unless it is this visit's own bind retried: then nothing is bound
+  // twice, and nothing is carried over twice.
   let boundReplay: string | null = null;
   if (bind && edgePersonIdOf(event)) {
     boundReplay = await boundVisitOf({ personId: edgePersonIdOf(event)!, request: bind }, { doc: docClient() });
     if (!boundReplay) {
-      return reply(event, 409, { error: 'this sign-in already has an account; a registration claim carries the visit into it', code: 'SUBJECT_ALREADY_BOUND' });
+      // AN EXISTING PERSON'S VISIT IS DROPPED (DESIGN-PROCESSES section 14.2): nothing of it carries over, and its conversation goes now.
+      await dropRefusedVisit(bind, { doc: docClient() });
+      return reply(event, 409, { error: 'this sign-in already has an account; the visit does not carry over to it', code: 'SUBJECT_ALREADY_BOUND' });
     }
   }
   // A SIGN-IN THAT ALREADY HAS AN ACCOUNT IS NEVER BOUND TO AN INVITEE (R13): it is added by sharing.
@@ -408,17 +419,17 @@ const exchange = async (event: any): Promise<HttpResult> => {
     await classifyIdentity(personId, roleKey, idpName, personCreated);
     const bearerArn = userArnFor(APP_INSTANCE_ARN, personId);
 
-    // A BOUND VISIT CONTINUES IN A CONVERSATION AT THE PERSON'S OWN CLASSIFICATION (P-11), never the
-    // visitor's, which this session does not reach. Unopened, nothing is vended and the same call is
-    // retried: the bind has happened, and its retry opens the same conversation.
-    let bound: { from: 'guest'; channelArn: string; conversationArn: string } | null = null;
+    // A BOUND VISIT BECAME A NEW PERSON (DESIGN-PROCESSES section 14.2): the record names the visit, the visit's `visit-became-person`
+    // is named, and the visitor's conversation goes. The answer names the person's own conversation at their classification, never the
+    // visitor's, which this session does not reach. A retried bind writes and names nothing again.
+    let bound: { from: 'guest'; channelArn: string; conversationArn?: string } | null = null;
     if (boundFromChannel) {
-      const continued = await continueBoundVisit({ personArn: bearerArn, guestChannelArn: boundFromChannel, classification: roleKey }, { doc: docClient() });
+      const continued = await continueBoundVisit({ personArn: bearerArn, guestChannelArn: boundFromChannel, classification: roleKey, replay: !!boundReplay }, {});
       if (!continued.ok) {
-        console.error('[CredentialExchange] a bound visit\'s conversation could not be opened', { why: continued.why });
-        return reply(event, 503, { error: 'the account is linked, and its conversation could not be opened yet; retry the same call', code: 'CONTINUATION_UNAVAILABLE' });
+        console.error('[CredentialExchange] a bound visit could not be carried over', { why: continued.why });
+        return reply(event, 503, { error: 'the account is linked, and its visit could not be carried over yet; retry the same call', code: 'CONTINUATION_UNAVAILABLE' });
       }
-      bound = { from: 'guest', channelArn: boundFromChannel, conversationArn: continued.conversationArn };
+      bound = { from: 'guest', channelArn: boundFromChannel, ...(continued.conversationArn ? { conversationArn: continued.conversationArn } : {}) };
     }
 
     // A session policy scoped to exactly the requested capabilities on the requested resource. The role
@@ -435,12 +446,25 @@ const exchange = async (event: any): Promise<HttpResult> => {
       dashboardObject = dashboardObjectOf(await resolveAttachmentsBucketArn('[CredentialExchange]'), access.classification, scopeChannelArn);
       if (!dashboardObject) return reply(event, 503, { error: 'dashboards are not available on this deployment' });
     }
+    // A POSITION SESSION (`locationTracking`): the declared classification alone, to the deployment's tracker, for the device id that
+    // is this person's own id. The vend role allows the same only for its session's person tag, so each layer refuses another id.
+    let positionTracker = '';
+    if (caps.includes(POSITION_CAPABILITY)) {
+      if (!process.env.POSITION_TRACKER_ARN || process.env.POSITION_CLASSIFICATION !== roleKey) {
+        return reply(event, 403, { error: 'this deployment tracks no position for this classification', code: 'NO_POSITION_TRACKING' });
+      }
+      positionTracker = process.env.POSITION_TRACKER_ARN;
+    }
     const sessionPolicy = JSON.stringify({
       Version: '2012-10-17',
       Statement: [
         { Sid: 'SessionAndConnect', Effect: 'Allow', Action: ['chime:GetMessagingSessionEndpoint', 'chime:Connect'], Resource: '*' },
         ...(requestedActions.length ? [{ Sid: 'RequestedActions', Effect: 'Allow', Action: requestedActions, Resource: [channelResource, bearerArn] }] : []),
         ...(dashboardObject ? [{ Sid: 'DashboardRead', Effect: 'Allow', Action: ['s3:GetObject'], Resource: [dashboardObject.arn] }] : []),
+        ...(positionTracker ? [{
+          Sid: 'ItsOwnPosition', Effect: 'Allow', Action: ['geo:BatchUpdateDevicePosition'], Resource: [positionTracker],
+          Condition: { 'ForAllValues:StringEquals': { 'geo:DeviceIds': [personId] }, Null: { 'geo:DeviceIds': 'false' } },
+        }] : []),
       ],
     });
     const assumed = await sts.send(new AssumeRoleCommand({

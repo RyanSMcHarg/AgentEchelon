@@ -38,10 +38,11 @@ import { principalIdFromArn, resolveTaskAssignee } from './task-tracking.js';
 import { claimCorrelation, flowDeliveryKey, hasCorrelationClaim } from './abuse-controls.js';
 import { readChannelClassificationTag } from './channel-classification.js';
 import { resolveChannelSize } from './channel-size.js';
+import { serviceAdminArn } from './chime/clients.js';
 import { flowBypassToken } from './flow-bypass.js';
 import { parseTaskReference } from './task-reference.js';
 import type { MessageStreamEvent } from './message-stream-event.js';
-import type { TurnRequest } from '../router-agent-handler.js';
+import type { TurnRequest } from './router/turn-request.js';
 import { resolveRouterArn } from './router-arn.js';
 import { emitEmfMetric } from './emf-metrics.js';
 import { sessionClient } from './assistant-session.js';
@@ -268,7 +269,8 @@ export async function repairTaskAnswer(event: MessageStreamEvent): Promise<void>
     // be the SECOND turn on one message. `resolveChannelSize` fails toward the
     // group shape for its own caller, so an unreadable count is checked explicitly and declines: the
     // cheaper mistake is a repair that did not happen, which leaves the person exactly where they were.
-    const size = await resolveChannelSize(messagingClient, channelArn, botArn);
+    // The count, read bearing the service admin by its exact ARN (tenet D1).
+    const size = await resolveChannelSize(messagingClient, channelArn, serviceAdminArn());
     if (size.refused) {
       // Separated from `size-unknown` because it is a different thing to chase: the boundary refused
       // this component the read, rather than the service failing it (ADR-045 decision 1).
@@ -305,7 +307,7 @@ export async function repairTaskAnswer(event: MessageStreamEvent): Promise<void>
       emit('Unresolved', { Reason: 'classification-unreadable' });
       return;
     }
-    const routerArn = await resolveRouterArn(classification);
+    const routerArn = await resolveRouterArn(classification, 'turns');
     if (!routerArn) {
       console.error('[TaskAnswerRepair] no router is wired for this classification; cannot repair', { classification });
       emit('Unresolved', { Reason: 'no-router' });

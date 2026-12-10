@@ -21,6 +21,7 @@
  * Applied with `iam.PermissionsBoundary.of(role).apply(boundary)` where the role is one CDK creates for a
  * function, and with the role's `permissionsBoundary` where the stack creates the role.
  */
+import * as cdk from 'aws-cdk-lib';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
 
@@ -29,8 +30,46 @@ export function functionLogsBoundary(): iam.PolicyStatement {
   return new iam.PolicyStatement({
     sid: 'BoundaryItsOwnLogs',
     actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'],
-    resources: ['*'],
+    resources: inThisAccount(['logs:CreateLogGroup']),
   });
+}
+
+/**
+ * THE RESOURCES A BOUNDARY'S ACTIONS MAY REACH, IN THIS DEPLOYMENT'S ACCOUNT AND REGION ALONE: one ARN pattern per service the
+ * actions name, so a boundary that lists services never reaches another account's or region's resource whatever an inline
+ * policy grants. Cognito narrows further to the pools given (the deployment's own and those its issuers trust). The
+ * Cognito actions must name their pools; none named, none reached. The statements beside it (each connector's own secrets, its own roles, its own functions) narrow further still.
+ *
+ * `cloudwatch:DescribeAlarms` keeps `*`: it reads alarm state, never data, and is the one listed action IAM evaluates on `*`.
+ */
+export function inThisAccount(actions: readonly string[], opts: { pools?: readonly string[] } = {}): string[] {
+  const p = cdk.Aws.PARTITION, r = cdk.Aws.REGION, a = cdk.Aws.ACCOUNT_ID;
+  const out = new Set<string>();
+  for (const service of new Set(actions.map((x) => x.split(':')[0]))) {
+    switch (service) {
+      case 'dynamodb': out.add(`arn:${p}:dynamodb:${r}:${a}:table/*`); break;
+      case 'kms': out.add(`arn:${p}:kms:${r}:${a}:key/*`); out.add(`arn:${p}:kms:${r}:${a}:alias/*`); break;
+      case 'secretsmanager': out.add(`arn:${p}:secretsmanager:${r}:${a}:secret:*`); break;
+      case 'ssm': out.add(`arn:${p}:ssm:${r}:${a}:parameter/*`); break;
+      // AN INVOKE IS NOT LISTED HERE: a function name pattern is this instance's prefix conditioned on its tag, or a named
+      // function, never `function:*`. A boundary keeps `lambda:InvokeFunction` in a statement of its own, narrowed by the
+      // inline grants and the deny statements beside it.
+      case 'lambda': throw new Error('inThisAccount: lambda:InvokeFunction keeps a statement of its own');
+      case 'sqs': out.add(`arn:${p}:sqs:${r}:${a}:*`); break;
+      case 'events': out.add(`arn:${p}:events:${r}:${a}:event-bus/*`); break;
+      case 'chime': out.add(`arn:${p}:chime:${r}:${a}:app-instance/*`); break;
+      case 'logs': out.add(`arn:${p}:logs:${r}:${a}:log-group:*`); break;
+      case 'sts': out.add(`arn:${p}:iam::${a}:role/*`); break;
+      case 'cognito-idp':
+        // THE POOLS NAMED, and none where none is: a deployment with no pool of its own reaches no pool.
+        if (opts.pools) for (const pool of opts.pools) out.add(`arn:${p}:cognito-idp:${r}:${a}:userpool/${pool}`);
+        else throw new Error('inThisAccount: a cognito-idp action names its pools');
+        break;
+      case 'cloudwatch': out.add('*'); break;
+      default: throw new Error(`inThisAccount: no account-scoped resource for ${service}; name its resources`);
+    }
+  }
+  return [...out];
 }
 
 /** A permissions boundary: what a role cannot exceed, named by what it is for. */

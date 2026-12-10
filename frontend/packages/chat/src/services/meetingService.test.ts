@@ -2,12 +2,13 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.stubEnv('VITE_PERSON_API_URL', 'https://api.example.com/');
 vi.stubEnv('VITE_PERSON_API_CAPABILITIES', 'meetings,core');
+vi.mock('@ae/shared/services/ensureFreshToken.ts', async (orig) => ({ ...(await orig<typeof import('@ae/shared/services/ensureFreshToken.ts')>()), ensureFreshIdToken: async () => 'id-token' }));
 vi.mock('@ae/shared', async (orig) => ({ ...(await orig<typeof import('@ae/shared')>()), ensureFreshIdToken: vi.fn(async () => 'id-token') }));
 
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
-import { isMeetingEnabled, meetingService, type MeetingApiError } from './meetingService';
+import { isMeetingEnabled, meetingService, setMeetingBearer, type MeetingApiError } from '@ae/shared/meeting/services/meetingService.ts';
 
 const CHANNEL = 'arn:aws:chime:us-east-1:123456789012:app-instance/abc/channel/conv-1';
 const JOIN = { meeting: { MeetingId: 'm-1', MediaPlacement: {} }, attendee: { AttendeeId: 'a', ExternalUserId: 'p', JoinToken: 't' }, classification: 'premium', startedAt: 'x' };
@@ -30,6 +31,29 @@ describe('the meeting routes on the person API', () => {
     expect(init.method).toBe('POST');
     expect(init.headers.Authorization).toBe('Bearer id-token');
     expect(JSON.parse(init.body)).toEqual({ channelArn: CHANNEL });
+  });
+
+  it('a surface that names its own bearer (the widget) calls every route as that person, and clearing it restores the token of the chat app', async () => {
+    mockFetch.mockResolvedValue({ ok: true, json: async () => JOIN });
+    setMeetingBearer(async () => 'widget-bearer');
+    try {
+      await meetingService.joinMeeting(CHANNEL);
+      expect(mockFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer widget-bearer');
+    } finally {
+      setMeetingBearer(null);
+    }
+    await meetingService.joinMeeting(CHANNEL);
+    expect(mockFetch.mock.calls[1][1].headers.Authorization).toBe('Bearer id-token');
+  });
+
+  it('DENY: a surface whose bearer has nothing calls no route', async () => {
+    setMeetingBearer(async () => null);
+    try {
+      await expect(meetingService.joinMeeting(CHANNEL)).rejects.toThrow('Not authenticated');
+      expect(mockFetch).not.toHaveBeenCalled();
+    } finally {
+      setMeetingBearer(null);
+    }
   });
 
   it('sends the reports a leave flushes as keepalive requests, so closing the meeting window does not cancel them', async () => {

@@ -52,7 +52,7 @@ const SHA = documentSha256(DOCUMENT);
 const ARCHIVE_KEY = `delivered-documents/standard/ch-1/${SHA}`;
 
 const REFERENCE = {
-  fileKey: 'generated-docs/ch-1/report-2026.md',
+  fileKey: 'generated-docs/standard/ch-1/report-2026.md',
   sha256: SHA,
   size: Buffer.byteLength(DOCUMENT),
   contentType: 'text/markdown',
@@ -117,7 +117,7 @@ describe('archival keeps the archive\'s own copy of a delivered document', () =>
     const out = await archiveDeliveredDocument({
       s3, attachmentsBucket: 'attach-bucket', archiveBucket: 'archive-bucket',
       channelArn: CHANNEL, classification: 'standard',
-      reference: { ...REFERENCE, fileKey: 'generated-docs/ch-OTHER/report.md' },
+      reference: { ...REFERENCE, fileKey: 'generated-docs/standard/ch-OTHER/report.md' },
     });
     expect(out.archiveKey).toBeUndefined();
     expect(s3.send).not.toHaveBeenCalled();

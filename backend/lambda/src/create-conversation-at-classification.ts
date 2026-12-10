@@ -22,56 +22,51 @@
  * by the creator of an outside classification (the guest's), the one whose stack grants that exchange
  * the invoke.
  *
- * ── AND A CUSTOMER'S, FROM A CLAIM ────────────────────────────────────────────────────────────────
+ * ── AND THE VISITOR'S CONVERSATION'S EVENTS, AND ITS DELETION (DESIGN-PROCESSES section 14.2) ─────
  *
- * A third, `kind: 'upgrade'`, opens the conversation a path B claim lands in (`guest-upgrade.ts`), at the
- * claim target's classification only (`claimTargetOf`), tagged with the visitor's conversation.
+ * Three more, served only by an outside classification's creator, on a visitor's conversation of its own
+ * classification (`isVisitorConversation`), and sent by a caller with a channel ARN and a person that caller read
+ * from its own records, never from a body:
  *
- * ── AND A BOUND VISITOR'S CONTINUATION ────────────────────────────────────────────────────────────
+ *  - `kind: 'registered'` names the visit's `registered` event to this classification's router, once the visitor
+ *    registered (`guest-upgrade.ts`), with the visitor as its person.
+ *  - `kind: 'became-person'` names `visit-became-person`, where the visit became a new account (a bind, or a claim
+ *    whose account the claim link made), with that account as its person, after the person's record names the visit.
+ *    Synchronous: the router's run, and any hand-off it puts, finish before this answers.
+ *  - `kind: 'retire'` deletes the visitor's conversation.
  *
- * A fourth, `kind: 'bind'`, opens the conversation a path A bind continues the visit in (`lib/guest-bind.ts`),
- * sent by the credential exchange for the visitor's own AppInstanceUser, at the account's classification
- * and never the visitor's (`bindTargetOf`). Its channel id is deterministic from the visitor's
- * conversation, so a retried bind re-opens the one it opened, and only when its tags name that visit and
- * that person.
- *
- * ── AND THE VISITOR'S CONVERSATION, WHEN ITS VISIT CARRIES OVER (FR26, P-12) ─────────────────────
- *
- * Two more, served only by an outside classification's creator, on a visitor's conversation of its own
- * classification (`isVisitorConversation`), and sent by the carry-over's caller (a claim, a bind) with a
- * channel ARN that caller read from its own records, never from a body:
- *
- *  - `kind: 'assess'` reads the visit's newest messages as the service admin and answers with the
- *    visitor's assistant's assessment of it (`lib/visit-assessment.ts`), on that assistant's model and
- *    prompt from its active profile version. No assessment is an answer, never a refusal of the carry-over.
- *  - `kind: 'retire'` deletes the visitor's conversation once the new one and its seed exist.
+ * Each event carries platform values alone: the person, the path, when the visit started and how many messages it
+ * holds, counted as the service admin up to a bound.
  */
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
-import type { ExpirationCriterion } from '../../lib/config/conversation-types.js';
-import type { Classification } from '../../lib/config/model-strategy.js';
+import { isWarmUp, warmNext, type WarmUp } from './lib/warm-up.js';
+import type { ExpirationCriterion } from '../../lib/config/conversation-types';
+import type { Classification } from '../../lib/config/model-strategy';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import {
   completeBoundContinuation,
   createConversationForGuest,
   createConversationForPerson,
-  createConversationForUpgrade,
+  createConversationForSurfaceDirect,
+  surfaceDirectChannelIdOf,
+  SURFACE_DIRECT_PERSON_TAG,
+  SURFACE_DIRECT_TAG,
   isVisitorConversation,
   retireVisitorConversation,
 } from './lib/channel-creation.js';
-import { ApplyGuardrailCommand, BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
-import { bedrockInvokeId, getModelCatalog } from '../../lib/config/model-strategy.js';
-import { concreteModel, resolveActiveProfile } from './lib/active-profile.js';
-import { getIntentPack, instructionsForIntent } from './lib/intent-pack.js';
-import { recentChannelMessages } from './lib/chime/history.js';
-import { assessVisitConversation, VISIT_ASSESSMENT_MESSAGES, type VisitGuard, type VisitModelInvoke } from './lib/visit-assessment.js';
+import { creatorDirectAliasRefusal } from './lib/creator-callers.js';
+import { DescribeChannelCommand } from '@aws-sdk/client-chime-sdk-messaging';
+import { countChannelMessages } from './lib/chime/history.js';
+import { nameEventThroughRouter } from './lib/say-through-router.js';
+import { MAX_VISIT_MESSAGES_COUNTED, VISIT_PATHS } from './lib/event-workflow.js';
 import { primaryAssignmentOf } from './lib/conversation-primary.js';
 import { conversationNameFor, conversationNameText, PLACEHOLDER_TITLE, type ConversationNameKind } from './lib/conversation-name.js';
 import { loadMessageTemplateSet } from './lib/message-template-selection.js';
 import { resolveServiceAdminBearer } from './lib/service-admin-bearer.js';
 import { userArnFor } from './lib/person-arn.js';
 import { chimeMessagingClient } from './lib/chime/clients.js';
-import { bindTargetOf, claimTargetOf, GUEST_VISITOR_TYPE } from '../../lib/config/conversation-types.js';
-import { boundChannelIdOf, registrationFieldsOf, UPGRADE_SOURCE_PERSON_TAG, UPGRADE_SOURCE_TAG, type VisitAssessment, type VisitRequest } from './lib/upgrade.js';
+import { GUEST_VISITOR_TYPE } from '../../lib/config/conversation-types';
+import { type VisitRequest } from './lib/upgrade.js';
 import { readChannelTags } from './lib/channel-classification.js';
 import { loadProfileRegistry, useProfileRegistrySsmClient } from '../../lib/profile-registry';
 import { BOUNDED_REQUEST_HANDLER } from './lib/bounded-request-handler.js';
@@ -79,6 +74,8 @@ import { useDefaultAgentsSsmClient } from './lib/default-agents.js';
 import { useServiceAdminBearerSsmClient } from './lib/service-admin-bearer.js';
 import { useChannelCreationMessagingClient } from './lib/channel-creation.js';
 import { logPhaseTiming, phaseTimer, PrimedRead, runsInLambda, type PhaseTimer } from './lib/cold-path.js';
+import { defaultDirectory } from './lib/membership-source.js';
+import { personReaches } from './lib/email-clearance.js';
 
 // ── ONE CLIENT PER SERVICE, SHARED BY EVERY MODULE THIS FUNCTION READS THROUGH ──────────────────────
 //
@@ -95,7 +92,6 @@ useServiceAdminBearerSsmClient(ssmClient);
 useChannelCreationMessagingClient(messaging);
 const APP_INSTANCE_ARN = process.env.APP_INSTANCE_ARN || '';
 const CHANNEL_FLOW_ARN_PARAM = process.env.CHANNEL_FLOW_ARN_PARAM || '';
-const SSM_ROOT = process.env.SSM_ROOT || '';
 const CLASSIFICATION = (process.env.CREATOR_CLASSIFICATION || '').trim();
 
 /** What the API hands over. `classification` is checked against this function's own, never adopted. */
@@ -119,38 +115,38 @@ export interface CreateGuestAtClassificationRequest {
   userArn: string;
 }
 
-/** A customer's conversation, requested by a path B claim for the account that redeemed it. */
-export interface CreateUpgradeAtClassificationRequest {
-  kind: 'upgrade';
+/**
+ * A PERSON'S 1:1 WITH AN ASSISTANT, requested by a connector's person vend on that person's first top-level direct message to the
+ * assistant's app, after it verified the message and admitted the person at this classification. The assistant must be this
+ * classification's primary.
+ */
+export interface CreateDirectAtClassificationRequest {
+  kind: 'direct';
   classification: string;
   userArn: string;
-  sourceChannelArn: string;
-  sourcePersonArn: string;
-  seed: Record<string, unknown>;
+  assistant: string;
+  surface: { connectorId: string; teamId: string; channelId: string; userId: string };
 }
 
-/** A bound visitor's continuation, requested by the credential exchange after a path A bind. */
-export interface CreateBindAtClassificationRequest {
-  kind: 'bind';
-  classification: string;
-  /** The visitor's AppInstanceUser, which the bind made the account's. */
-  userArn: string;
-  sourceChannelArn: string;
-  /** The same AppInstanceUser: under path A the visitor is the person. */
-  sourcePersonArn: string;
-  seed: Record<string, unknown>;
+/** Why a direct request opens nothing, or null when its shape is one this creator serves. */
+export function directRequestProblem(req: CreateDirectAtClassificationRequest, appInstanceArn: string): string | null {
+  const s = req?.surface;
+  if (!req?.userArn?.startsWith(userArnFor(appInstanceArn, '')) || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(String(req.assistant ?? ''))) return 'userArn and assistant are required';
+  if (!s || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(String(s.connectorId)) || !/^[TE][A-Z0-9]{2,31}$/.test(String(s.teamId))
+    || !/^D[A-Z0-9]{2,31}$/.test(String(s.channelId)) || !/^[UW][A-Z0-9]{2,31}$/.test(String(s.userId))) return 'the surface conversation is named by its connector, workspace, direct channel and user';
+  return null;
 }
 
-/** The visitor's conversation, assessed or retired when its visit carries over (`lib/upgrade.ts`). */
+/** The visitor's conversation: a visit's event named, or the conversation retired (`lib/upgrade.ts`). */
 export type VisitAtClassificationRequest = VisitRequest;
 
 export type VisitAtClassificationResult =
-  | { ok: true; assessment?: VisitAssessment }
-  | { ok: false; code: 'CLASSIFICATION_MISMATCH' | 'SERVER_MISCONFIG' | 'INVALID_REQUEST' | 'NOT_A_VISIT' | 'NO_ASSESSMENT' | 'RETIRE_FAILED'; error: string };
+  | { ok: true; /** A visit's event: whether the router ran a workflow on it. */ ran?: boolean }
+  | { ok: false; code: 'CLASSIFICATION_MISMATCH' | 'SERVER_MISCONFIG' | 'INVALID_REQUEST' | 'NOT_A_VISIT' | 'NOT_NAMED' | 'RETIRE_FAILED'; error: string };
 
 export type CreateAtClassificationResult =
   | { ok: true; channelArn: string; channelId: string; /** The name the room was created with, where the creator chose it. */ title?: string }
-  | { ok: false; code: 'CLASSIFICATION_MISMATCH' | 'SERVER_MISCONFIG' | 'INVALID_REQUEST' | 'CONVERSATION_CREATION_FAILED'; error: string };
+  | { ok: false; code: 'CLASSIFICATION_MISMATCH' | 'SERVER_MISCONFIG' | 'INVALID_REQUEST' | 'CONVERSATION_CREATION_FAILED' | 'NOT_THE_VEND' | 'DIRECT_ONLY' | 'NOT_CLEARED'; error: string };
 
 let cachedFlowArn: string | null = null;
 
@@ -222,20 +218,37 @@ async function roomName(kind: ConversationNameKind, typeKey: string, assistant: 
 /** True until this container has served its first request. */
 let coldContainer = true;
 
-export function handler(req: CreateGuestAtClassificationRequest): Promise<CreateAtClassificationResult>;
-export function handler(req: CreateUpgradeAtClassificationRequest): Promise<CreateAtClassificationResult>;
-export function handler(req: CreateBindAtClassificationRequest): Promise<CreateAtClassificationResult>;
-export function handler(req: VisitAtClassificationRequest): Promise<VisitAtClassificationResult>;
-export function handler(req: CreateAtClassificationRequest): Promise<CreateAtClassificationResult>;
+type InvokeContext = { invokedFunctionArn?: string };
+export function handler(req: CreateGuestAtClassificationRequest, context?: InvokeContext): Promise<CreateAtClassificationResult>;
+export function handler(req: CreateDirectAtClassificationRequest, context?: InvokeContext): Promise<CreateAtClassificationResult>;
+export function handler(req: VisitAtClassificationRequest, context?: InvokeContext): Promise<VisitAtClassificationResult>;
+export function handler(req: CreateAtClassificationRequest, context?: InvokeContext): Promise<CreateAtClassificationResult>;
+export function handler(req: WarmUp, context?: InvokeContext): Promise<{ warmed: true }>;
 export async function handler(
-  req: CreateAtClassificationRequest | CreateGuestAtClassificationRequest
-    | CreateUpgradeAtClassificationRequest | CreateBindAtClassificationRequest | VisitAtClassificationRequest,
-): Promise<CreateAtClassificationResult | VisitAtClassificationResult> {
+  req: WarmUp | CreateAtClassificationRequest | CreateGuestAtClassificationRequest | CreateDirectAtClassificationRequest | VisitAtClassificationRequest,
+  context?: InvokeContext,
+): Promise<CreateAtClassificationResult | VisitAtClassificationResult | { warmed: true }> {
+  // A VISITOR'S PATH WARMED (lib/warm-up.ts): the registry a creation reads first is loaded, and the warm-up goes on to
+  // this classification's assistant's handler. Nothing is created, and nothing about a person is read.
+  if (isWarmUp(req)) {
+    coldContainer = false;
+    await loadProfileRegistry().catch(() => undefined);
+    await warmNext(process.env.WARM_UP_TARGET);
+    return { warmed: true };
+  }
   const timer = phaseTimer();
   const cold = coldContainer;
   coldContainer = false;
   let result: CreateAtClassificationResult | VisitAtClassificationResult | undefined;
   try {
+    // A 1:1 OPEN COMES THROUGH THE DIRECT-OPEN ALIAS, WHICH SERVES NOTHING ELSE (`creator-callers.ts`): the person vend's role is granted
+    // that alias alone, so a vend asks for a 1:1 and no other operation. Refused before anything is read.
+    const aliasRefusal = creatorDirectAliasRefusal(req?.kind === 'direct', context?.invokedFunctionArn);
+    if (aliasRefusal) {
+      console.error('[CreateConversationAtClassification][SecurityEvent] refused an invoke through the wrong alias', { kind: req?.kind ?? 'typed', refusal: aliasRefusal });
+      result = { ok: false, code: aliasRefusal, error: aliasRefusal === 'NOT_THE_VEND' ? 'a 1:1 is opened through the direct-open alias alone' : 'the direct-open alias opens a 1:1 alone' };
+      return result;
+    }
     // The deployment's set, read at runtime from the rows its stacks publish (lib/profile-registry.ts).
     await timer.time('registry', async () => { await loadProfileRegistry(); });
     result = await dispatch(req, timer);
@@ -252,8 +265,7 @@ export async function handler(
 }
 
 async function dispatch(
-  req: CreateAtClassificationRequest | CreateGuestAtClassificationRequest
-    | CreateUpgradeAtClassificationRequest | CreateBindAtClassificationRequest | VisitAtClassificationRequest,
+  req: CreateAtClassificationRequest | CreateGuestAtClassificationRequest | CreateDirectAtClassificationRequest | VisitAtClassificationRequest,
   timer: PhaseTimer,
 ): Promise<CreateAtClassificationResult | VisitAtClassificationResult> {
   // A FUNCTION WITH NO CLASSIFICATION, OR AN ADMIN-PLANE ONE, CREATES NOTHING. The stack builds one per
@@ -271,67 +283,25 @@ async function dispatch(
     return { ok: false, code: 'CLASSIFICATION_MISMATCH', error: `this creator creates ${CLASSIFICATION} conversations only` };
   }
   if (req.kind === 'guest') return createGuestConversation(req, timer);
-  if (req.kind === 'upgrade') return createUpgradeConversation(req, timer);
-  if (req.kind === 'bind') return createBoundConversation(req, timer);
-  if (req.kind === 'assess' || req.kind === 'retire') return visitRequest(req);
+  if (req.kind === 'direct') return createDirectConversation(req, timer);
+  if (req.kind === 'registered' || req.kind === 'became-person' || req.kind === 'retire') return visitRequest(req);
   // AN ORDINARY CREATE NAMES NO KIND, so a kind this creator does not serve opens nothing.
   if ((req as { kind?: unknown }).kind !== undefined) return { ok: false, code: 'INVALID_REQUEST', error: 'this creator does not serve that kind of request' };
   return createTypedConversation(req as CreateAtClassificationRequest, timer);
 }
 
-// ── THE VISITOR'S CONVERSATION, WHEN ITS VISIT CARRIES OVER ──────────────────────────────────────
-
-/** The visitor's assistant's model and prompt, from its active profile version (the profile seam). */
-async function visitModel(): Promise<{ modelId: string; persona?: string; instructions?: string; guardrailId?: string }> {
-  const primary = await primaryAssignmentOf(CLASSIFICATION);
-  const active = await resolveActiveProfile(primary.assistant, { ssm: ssmClient, ssmRoot: SSM_ROOT });
-  const key = concreteModel(active.models?.default) ?? active.profile.modelKey;
-  const def = (getModelCatalog(process.env.AWS_REGION || 'us-east-1', process.env.AWS_ACCOUNT_ID || '') as Record<string, Parameters<typeof bedrockInvokeId>[0] | undefined>)[key];
-  return {
-    modelId: def ? bedrockInvokeId(def) : '',
-    persona: active.persona,
-    instructions: instructionsForIntent('conversation_summary', active.intentPack ?? getIntentPack()),
-    ...(active.guardrailId ? { guardrailId: active.guardrailId } : {}),
-  };
-}
+// ── THE VISITOR'S CONVERSATION: ITS EVENTS, AND ITS DELETION ─────────────────────────────────────
 
 /**
- * THE VISITOR CLASSIFICATION'S GUARDRAIL: the one its active version selects, else its default, read by name
- * at call time from the catalog its assistant stack publishes (`/assistant/<classification>/guardrails`),
- * because that stack deploys after this one. The grant reaches only guardrails tagged with this
- * classification.
+ * WHAT A VISIT'S EVENT CARRIES BESIDE ITS PERSON AND PATH, read as the service admin: when the visitor's conversation was created,
+ * and how many messages it holds, counted up to `MAX_VISIT_MESSAGES_COUNTED`. Either that cannot be read is left out (tenet D5).
  */
-async function visitGuardrail(selected?: string): Promise<{ id: string; version: string }> {
-  if (selected) return { id: selected, version: 'DRAFT' };
-  const raw = (await ssmClient.send(new GetParameterCommand({ Name: `${SSM_ROOT}/assistant/${CLASSIFICATION}/guardrails` })))?.Parameter?.Value;
-  const catalog = JSON.parse(raw || '[]') as Array<{ key?: string; guardrailId?: string; guardrailVersion?: string }>;
-  const entry = catalog.find((e) => e.key === 'default');
-  if (!entry?.guardrailId) throw new Error('the visitor classification publishes no default guardrail');
-  return { id: entry.guardrailId, version: entry.guardrailVersion || 'DRAFT' };
+async function visitFacts(channelArn: string, bearerArn: string): Promise<{ visitStartedAt?: string; messages?: number }> {
+  const started = await messaging.send(new DescribeChannelCommand({ ChannelArn: channelArn, ChimeBearer: bearerArn }))
+    .then((r) => r.Channel?.CreatedTimestamp?.toISOString(), () => undefined);
+  const messages = await countChannelMessages(messaging, channelArn, bearerArn, MAX_VISIT_MESSAGES_COUNTED).catch(() => undefined);
+  return { ...(started ? { visitStartedAt: started } : {}), ...(messages !== undefined ? { messages } : {}) };
 }
-
-/** What the model wrote, through that guardrail as model output. */
-const guardVisit = (selected?: string): VisitGuard => async (texts) => {
-  const g = await visitGuardrail(selected);
-  const res = await (bedrock ??= new BedrockRuntimeClient({})).send(new ApplyGuardrailCommand({
-    guardrailIdentifier: g.id,
-    guardrailVersion: g.version,
-    source: 'OUTPUT',
-    content: texts.map((text) => ({ text: { text } })),
-  }));
-  return res.action === 'GUARDRAIL_INTERVENED' ? 'blocked' : 'pass';
-};
-
-let bedrock: BedrockRuntimeClient | null = null;
-const converse: VisitModelInvoke = async ({ modelId, system, user, maxTokens, signal }) => {
-  const res = await (bedrock ??= new BedrockRuntimeClient({})).send(new ConverseCommand({
-    modelId,
-    system: [{ text: system }],
-    messages: [{ role: 'user', content: [{ text: user }] }],
-    inferenceConfig: { maxTokens, temperature: 0.2 },
-  }), { abortSignal: signal });
-  return (res.output?.message?.content ?? []).map((c) => ('text' in c && c.text ? c.text : '')).join('');
-};
 
 async function visitRequest(req: VisitAtClassificationRequest): Promise<VisitAtClassificationResult> {
   const channelArn = String(req.channelArn || '');
@@ -340,6 +310,10 @@ async function visitRequest(req: VisitAtClassificationRequest): Promise<VisitAtC
   if (!profiles.outsideClassificationValues().includes(CLASSIFICATION)) {
     console.error('[CreateConversationAtClassification][SecurityEvent] a visit request reached a members classification\'s creator', { classification: CLASSIFICATION, kind: req.kind });
     return { ok: false, code: 'CLASSIFICATION_MISMATCH', error: 'this creator holds no visitor\'s conversation' };
+  }
+  const naming = req.kind === 'registered' || req.kind === 'became-person';
+  if (naming && (typeof req.personArn !== 'string' || !req.personArn.startsWith(userArnFor(APP_INSTANCE_ARN, '')) || !(VISIT_PATHS as readonly unknown[]).includes(req.path))) {
+    return { ok: false, code: 'INVALID_REQUEST', error: 'a visit\'s event names its person, an AppInstanceUser of this instance, and its path' };
   }
   try {
     const bearerArn = await resolveServiceAdminBearer();
@@ -350,22 +324,20 @@ async function visitRequest(req: VisitAtClassificationRequest): Promise<VisitAtC
       return { ok: true };
     }
     if (!(await isVisitorConversation(messaging, { appInstanceArn: APP_INSTANCE_ARN, channelArn, classification: CLASSIFICATION }))) {
-      console.error('[CreateConversationAtClassification][SecurityEvent] an assessment was asked of a conversation that is not a visit of this classification', { channelArn });
-      return { ok: false, code: 'NOT_A_VISIT', error: 'only a visitor\'s conversation of this classification is assessed here' };
+      console.error('[CreateConversationAtClassification][SecurityEvent] a visit\'s event was asked of a conversation that is not a visit of this classification', { channelArn, kind: req.kind });
+      return { ok: false, code: 'NOT_A_VISIT', error: 'only a visitor\'s conversation of this classification names a visit\'s event' };
     }
-    const [messages, model] = await Promise.all([
-      recentChannelMessages(messaging, channelArn, bearerArn, VISIT_ASSESSMENT_MESSAGES),
-      visitModel(),
-    ]);
-    const fields = req.fields && typeof req.fields === 'object' ? registrationFieldsOf(req.fields) : null;
-    const { guardrailId, ...prompt } = model;
-    const assessment = await assessVisitConversation({ messages, fields, ...prompt }, converse, guardVisit(guardrailId));
-    return assessment ? { ok: true, assessment } : { ok: false, code: 'NO_ASSESSMENT', error: 'the visit could not be assessed' };
+    const facts = await visitFacts(channelArn, bearerArn);
+    const out = await nameEventThroughRouter(CLASSIFICATION, {
+      event: req.kind === 'registered' ? 'registered' : 'visit-became-person', channelArn, personArn: req.personArn!, path: req.path!, ...facts,
+    });
+    console.log(JSON.stringify({ _auditEvent: 'visit_event_named', kind: req.kind, channelArn, classification: CLASSIFICATION, ran: out.ran, ...(out.reason ? { reason: out.reason } : {}) }));
+    return { ok: true, ran: out.ran };
   } catch (err) {
     console.warn('[CreateConversationAtClassification] the visit request could not be served', { kind: req.kind, err: (err as Error)?.name || (err as Error)?.message });
     return req.kind === 'retire'
       ? { ok: false, code: 'RETIRE_FAILED', error: (err as Error)?.message || 'the conversation could not be deleted' }
-      : { ok: false, code: 'NO_ASSESSMENT', error: (err as Error)?.message || 'the visit could not be read' };
+      : { ok: false, code: 'NOT_NAMED', error: (err as Error)?.message || 'the visit\'s event could not be named' };
   }
 }
 
@@ -439,103 +411,47 @@ async function createGuestConversation(req: CreateGuestAtClassificationRequest, 
   }
 }
 
-// ── A CUSTOMER'S CONVERSATION, FROM A CLAIM ──────────────────────────────────────────────────────
+// ── A PERSON'S 1:1 FROM A CLIENT SURFACE ────────────────────────────────────────────────────────
 
-async function createUpgradeConversation(req: CreateUpgradeAtClassificationRequest, timer: PhaseTimer): Promise<CreateAtClassificationResult> {
-  // ONLY THE CLAIM TARGET'S CREATOR OPENS ONE, at the one classification the target type permits.
-  const target = claimTargetOf(GUEST_VISITOR_TYPE);
-  if (!target || target.classification !== CLASSIFICATION) {
-    console.error('[CreateConversationAtClassification][SecurityEvent] an upgrade request reached a creator that is not the claim target\'s', { classification: CLASSIFICATION });
-    return { ok: false, code: 'CLASSIFICATION_MISMATCH', error: 'this creator does not open a claimed conversation' };
-  }
-  const userPrefix = userArnFor(APP_INSTANCE_ARN, '');
-  if (!req.userArn?.startsWith(userPrefix) || !req.sourcePersonArn?.startsWith(userPrefix) || req.userArn === req.sourcePersonArn
-    || !req.sourceChannelArn?.startsWith(`${APP_INSTANCE_ARN}/channel/`) || !req.seed || typeof req.seed !== 'object') {
-    return { ok: false, code: 'INVALID_REQUEST', error: 'userArn, sourceChannelArn, sourcePersonArn and seed are required' };
-  }
-  try {
-    const [primary, channelFlowArn, creatorBearerArn, name] = await creationReads(timer, { kind: 'customer', typeKey: target.typeKey });
-    const botArn = primary?.botArn || '';
-    if (!botArn) return { ok: false, code: 'SERVER_MISCONFIG', error: 'no assistant is published for this classification' };
-    if (!creatorBearerArn) return { ok: false, code: 'SERVER_MISCONFIG', error: 'no service admin is configured to create conversations' };
-    if (!channelFlowArn) return { ok: false, code: 'SERVER_MISCONFIG', error: 'no channel flow is published, so the conversation could not be addressed' };
-    const created = await createConversationForUpgrade({
-      name,
-      appInstanceArn: APP_INSTANCE_ARN,
-      botArn,
-      userArn: req.userArn,
-      classification: CLASSIFICATION as Classification,
-      typeKey: target.typeKey,
-      sourceChannelArn: req.sourceChannelArn,
-      sourcePersonArn: req.sourcePersonArn,
-      seed: req.seed,
-      modelId: profiles.profileFor(CLASSIFICATION)?.modelKey || '',
-      channelFlowArn,
-      creatorBearerArn,
-      timer,
-    });
-    return { ok: true, channelArn: created.channelArn, channelId: created.channelId };
-  } catch (err) {
-    console.error('[CreateConversationAtClassification] the claimed conversation could not be created', { message: (err as Error)?.message });
-    return { ok: false, code: 'CONVERSATION_CREATION_FAILED', error: (err as Error)?.message || 'creation failed' };
-  }
-}
-
-// ── A BOUND VISITOR'S CONTINUATION, FROM A BIND ──────────────────────────────────────────────────
-
-async function createBoundConversation(req: CreateBindAtClassificationRequest, timer: PhaseTimer): Promise<CreateAtClassificationResult> {
-  // NEVER AT THE VISITOR'S CLASSIFICATION, and only where a type continues a visit at this one.
-  const target = bindTargetOf(GUEST_VISITOR_TYPE, CLASSIFICATION);
-  if (!target) {
-    console.error('[CreateConversationAtClassification][SecurityEvent] a bind reached a creator no visit continues at', { classification: CLASSIFICATION });
-    return { ok: false, code: 'CLASSIFICATION_MISMATCH', error: 'this creator does not continue a bound visit' };
-  }
-  const userPrefix = userArnFor(APP_INSTANCE_ARN, '');
-  if (!req.userArn?.startsWith(userPrefix) || req.userArn !== req.sourcePersonArn
-    || !req.sourceChannelArn?.startsWith(`${APP_INSTANCE_ARN}/channel/`) || !req.seed || typeof req.seed !== 'object') {
-    return { ok: false, code: 'INVALID_REQUEST', error: 'userArn, sourceChannelArn, the same sourcePersonArn and seed are required' };
-  }
-  const channelId = boundChannelIdOf(req.sourceChannelArn);
+async function createDirectConversation(req: CreateDirectAtClassificationRequest, timer: PhaseTimer): Promise<CreateAtClassificationResult> {
+  // A MEMBERS CLASSIFICATION ALONE: a visitor's conversation is opened by guest start.
+  if (profiles.outsideClassificationValues().includes(CLASSIFICATION)) return { ok: false, code: 'CLASSIFICATION_MISMATCH', error: 'this creator does not open direct conversations' };
+  const problem = directRequestProblem(req, APP_INSTANCE_ARN);
+  if (problem) return { ok: false, code: 'INVALID_REQUEST', error: problem };
+  const s = req.surface;
+  const channelId = surfaceDirectChannelIdOf(s.connectorId, s.teamId, s.channelId);
   const channelArn = `${APP_INSTANCE_ARN}/channel/${channelId}`;
   try {
-    const [primary, channelFlowArn, creatorBearerArn, name] = await creationReads(timer, { kind: 'customer', typeKey: target.typeKey });
+    const [primary, channelFlowArn, creatorBearerArn] = await creationReads(timer);
     const botArn = primary?.botArn || '';
     if (!botArn) return { ok: false, code: 'SERVER_MISCONFIG', error: 'no assistant is published for this classification' };
+    // THE CLASSIFICATION'S PRIMARY ALONE holds a 1:1: a direct message to another assistant's app opens nothing.
+    if (primary?.assistant !== req.assistant) return { ok: false, code: 'INVALID_REQUEST', error: 'only the classification\'s primary assistant opens a direct conversation' };
     if (!creatorBearerArn) return { ok: false, code: 'SERVER_MISCONFIG', error: 'no service admin is configured to create conversations' };
     if (!channelFlowArn) return { ok: false, code: 'SERVER_MISCONFIG', error: 'no channel flow is published, so the conversation could not be addressed' };
+    // CLEARED HERE, read now, not only where the caller admitted the person: a person whose clearance does not reach this
+    // classification, or cannot be read, is never added.
+    const reach = await personReaches(defaultDirectory(), req.userArn, CLASSIFICATION).catch(() => 'clearance-unresolved' as const);
+    if (reach !== 'cleared') return { ok: false, code: 'NOT_CLEARED', error: 'the person is not cleared for this classification' };
     try {
-      const created = await createConversationForUpgrade({
-        name,
-        appInstanceArn: APP_INSTANCE_ARN,
-        botArn,
-        userArn: req.userArn,
-        classification: CLASSIFICATION as Classification,
-        typeKey: target.typeKey,
-        sourceChannelArn: req.sourceChannelArn,
-        sourcePersonArn: req.sourcePersonArn,
-        seed: req.seed,
-        channelId,
-        modelId: profiles.profileFor(CLASSIFICATION)?.modelKey || '',
-        channelFlowArn,
-        creatorBearerArn,
-        timer,
+      const created = await createConversationForSurfaceDirect({
+        appInstanceArn: APP_INSTANCE_ARN, botArn, userArn: req.userArn, classification: CLASSIFICATION as Classification, surface: s,
+        title: PLACEHOLDER_TITLE, modelId: profiles.profileFor(CLASSIFICATION)?.modelKey || '', channelFlowArn, creatorBearerArn, timer,
       });
       return { ok: true, channelArn: created.channelArn || channelArn, channelId };
     } catch (err) {
       if ((err as { name?: string }).name !== 'ConflictException') throw err;
     }
-    // IT EXISTS: a retried bind. Re-opened only when it is this visit's continuation for this person, read
-    // from its tags, which only a creator writes. Another classification's channel is not readable here.
+    // IT EXISTS: a retried request. Re-opened only when its tags, which only a creator writes, name this surface conversation and person.
     const tags = await readChannelTags(messaging, channelArn);
-    if (tags[UPGRADE_SOURCE_TAG] !== req.sourceChannelArn || tags[UPGRADE_SOURCE_PERSON_TAG] !== req.userArn) {
-      console.error('[CreateConversationAtClassification][SecurityEvent] a bind channel id names a conversation that is not its continuation', { channelArn });
-      return { ok: false, code: 'CONVERSATION_CREATION_FAILED', error: 'the continuation channel names another visit' };
+    if (tags[SURFACE_DIRECT_TAG] !== `${s.connectorId}/${s.teamId}/${s.channelId}/${s.userId}` || tags[SURFACE_DIRECT_PERSON_TAG] !== req.userArn) {
+      console.error('[CreateConversationAtClassification][SecurityEvent] a direct channel id names a conversation that is not this one', { channelArn });
+      return { ok: false, code: 'CONVERSATION_CREATION_FAILED', error: 'the direct channel names another conversation' };
     }
-    // A creation that stopped part way is finished: its flow, its context row, the assistant and the person, each idempotent.
     await completeBoundContinuation({ channelArn, botArn, userArn: req.userArn, bearerArn: creatorBearerArn, channelFlowArn });
     return { ok: true, channelArn, channelId };
   } catch (err) {
-    console.error('[CreateConversationAtClassification] a bound visitor conversation could not be opened', { message: (err as Error)?.message });
+    console.error('[CreateConversationAtClassification] a direct conversation could not be opened', { message: (err as Error)?.message });
     return { ok: false, code: 'CONVERSATION_CREATION_FAILED', error: (err as Error)?.message || 'creation failed' };
   }
 }

@@ -58,8 +58,10 @@ import { parseTemplate } from '../../lambda/src/lib/document-template';
 // The real one: this file stands the creator's call in for it, so it is required past the mock.
 const { sanitizeTitle } = jest.requireActual('../../lambda/src/lib/channel-creation') as typeof import('../../lambda/src/lib/channel-creation');
 import type { MessageTemplateSet } from '../../lambda/src/lib/message-lines';
+import { routerSource } from '../helpers/router-source';
 
-const APP_INSTANCE = 'arn:aws:chime:us-east-1:111:app-instance/inst';
+const APP_INSTANCE = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst';
+process.env.AWS_REGION ??= 'us-east-1';
 const BOT = `${APP_INSTANCE}/bot/advisor`;
 const LEAD = `${APP_INSTANCE}/user/on-call`;
 const CONCERNED = `${APP_INSTANCE}/channel/conv-platform-on-call`;
@@ -257,7 +259,7 @@ describe('the typed creator opens the room with its name', () => {
 
   it('from the alarm it watches and its service, which is also the room\'s subject', async () => {
     expect((await open({ watchesAlarm: 'checkout-p99', service: 'AWS/Lambda' })).ok).toBe(true);
-    expect(mockCreate.mock.calls[0][0]).toMatchObject({ name: 'checkout-p99 Alarm on AWS/Lambda', topicLabel: 'checkout-p99 Alarm on AWS/Lambda', watchedAlarm: 'checkout-p99' });
+    expect(mockCreate.mock.calls[0][0]).toMatchObject({ name: 'checkout-p99 Alarm on AWS/Lambda', topicLabel: 'checkout-p99 Alarm on AWS/Lambda', watchedAlarm: 'arn:aws:cloudwatch:us-east-1:111122223333:alarm:checkout-p99' });
   });
 
   it('from its summary when it carries no label and no alarm, never from the type\'s key', async () => {
@@ -281,10 +283,9 @@ describe('every creation path names its room through the one order', () => {
   const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
   const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
 
-  it('the classification\'s creator names a visitor\'s and a customer\'s room from its assistant\'s templates', () => {
+  it('the classification\'s creator names a visitor\'s room from its assistant\'s templates', () => {
     const creator = read('create-conversation-at-classification.ts');
     expect(creator).toMatch(/creationReads\(timer, \{ kind: 'visitor', typeKey: GUEST_VISITOR_TYPE \}\)/);
-    expect(creator.match(/creationReads\(timer, \{ kind: 'customer', typeKey: target\.typeKey \}\)/g)).toHaveLength(2);
     expect(creator).toMatch(/loadMessageTemplateSet\(\{ classification: CLASSIFICATION/);
   });
 
@@ -385,9 +386,9 @@ describe('the room\'s primary assistant manages the channel, including its name'
 
   it('every room has its primary as a moderator: the one creator adds it, and the admin assistant creates its channel', () => {
     const creation = fs.readFileSync(path.join(SRC, 'lib', 'channel-creation.ts'), 'utf8');
-    // The core every origin goes through (a person's room, an event's, a visitor's, a continued visit's, a briefing).
+    // The core every origin goes through (a person's room, an event's, a visitor's, a briefing).
     expect(creation).toMatch(/new CreateChannelModeratorCommand\(\{\s*ChannelArn: channelArn,\s*ChannelModeratorArn: input\.botArn,/);
-    for (const origin of ['createConversationForPerson', 'createConversationFromEvent', 'createConversationForGuest', 'createConversationForUpgrade', 'createConversationForBriefing']) {
+    for (const origin of ['createConversationForPerson', 'createConversationFromEvent', 'createConversationForGuest', 'createConversationForBriefing']) {
       const body = creation.slice(creation.indexOf(`export async function ${origin}(`));
       expect(body.slice(0, body.indexOf('\n}\n'))).toMatch(/createConversationCore\(/);
     }
@@ -405,8 +406,9 @@ describe('a room named from an identifier, and a meeting named for its room', ()
   });
 
   it('the router labels an alarm-opened incident in words, and keeps the alarm itself as the resource', () => {
-    const router = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
-    expect(router).toContain("label: (isAlarm ? identifierWords(named) : named) || detailType");
+    const router = routerSource();
+    expect(router).toContain('const ownLabel = isAlarm ? identifierWords(named) : named;');
+    expect(router).toContain('const label = (fact ? recordLabel || ownLabel : ownLabel || recordLabel) || await unnamedLabelOf(');
   });
 
   it("names a meeting's own conversation for its room, through the template", () => {

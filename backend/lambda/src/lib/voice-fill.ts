@@ -24,9 +24,9 @@
  * PURE apart from what is injected: the meter, the model call and the log, so each outcome is a unit test.
  */
 import type { ParsedTemplate } from './document-template.js';
-import { renderMessageTemplate, PROMPT_DATA_CLOSE, PROMPT_DATA_OPEN } from './message-template.js';
+import { renderMessageTemplate, PROMPT_DATA_CLOSE, PROMPT_DATA_OPEN, withoutDataDelimiters } from './message-template.js';
 import { stripMessageMarkers } from './message-markers.js';
-import { languageName } from '../../../lib/config/languages.js';
+import { languageName } from '../../../lib/config/languages';
 import { VOICE_BOUNDS_DEFAULT } from './document-template.js';
 import { holdSessionFor } from './assistant-session.js';
 
@@ -82,7 +82,7 @@ function platformFill(req: VoiceRequest): Record<string, string> {
  * catalog. Exported so the console shows exactly what a render asks.
  */
 export function voicePrompt(filled: Record<string, string>, languageLabel: string, maxChars: number): string {
-  const data = JSON.stringify(filled, null, 2).replace(/<\/?template-data>/gi, '');
+  const data = withoutDataDelimiters(JSON.stringify(filled, null, 2));
   return [
     `Say the message below to the person it is for, in your own voice as this assistant, written natively in ${languageLabel}.`,
     'Each key is one part of the message; say what each part says and nothing more. Add no fact, figure, date, name, link,',

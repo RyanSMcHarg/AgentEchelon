@@ -20,7 +20,7 @@
  * `backend/test/lib/clearance-has-one-provider-seam.test.ts` refuses an adapter constructed anywhere in
  * `backend/lambda` but here and in the adapters' own files.
  */
-import { isTranslation, type TrustedIssuer } from '../../../lib/config/issuers.js';
+import { isTranslation, type TrustedIssuer } from '../../../lib/config/issuers';
 import { cognitoPoolDirectory, type CognitoPoolDirectory, type PoolRecord } from './cognito-pool-directory.js';
 import {
   CognitoClearanceSource,
@@ -33,6 +33,10 @@ import {
   type IssuerClearanceSource,
 } from './clearance-source.js';
 import { claimsDirectory, type ClaimsDirectory } from './claims-directory.js';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import { dynamoScimStore } from './scim/store.js';
+import type { ScimStore } from './scim/receiver.js';
 
 /**
  * VERIFICATION IS THE ISSUER'S, the same rule for every kind of issuer. An address its issuer marks unverified receives no
@@ -58,7 +62,12 @@ export interface SubjectRecord {
  * a question its store cannot answer (a claims copy has no groups and no address search).
  */
 export interface DirectoryAdapter {
-  readonly kind: 'cognito' | 'claims' | 'none';
+  readonly kind: 'cognito' | 'claims' | 'none' | 'scim';
+  /**
+   * True where `usersInGroup` takes an AgentEchelon group and translates it to the provider's own (a SCIM store keeps the
+   * provider's groups, which the issuer's clearance map translates), so an issuer whose groups are translated is still listed.
+   */
+  readonly translates?: boolean;
   readonly issuerId: string;
   /** The store's identity, so two entries reading one pool are asked once. */
   readonly storeKey: string;
@@ -68,7 +77,7 @@ export interface DirectoryAdapter {
    * The subject's contact, for the person it resolved to, or null when the store holds none for them or
    * reports their account disabled. Throws when the store cannot be read.
    */
-  contactOf?(subject: string, personArn: string): Promise<{ email: string | null; name: string | null } | null>;
+  contactOf?(subject: string, personArn: string): Promise<{ email: string | null; name: string | null; phone?: string | null } | null>;
   /**
    * The subject's record with its enabled state, or null when the store has no such subject. Only a store
    * that keeps account state has this; `Directory.accountState` reads it at every vend.
@@ -117,7 +126,11 @@ export function cognitoAdapter(issuerId: string, pool: CognitoPoolDirectory, gro
       // address is refused, because a reply is accepted only from the address this answers. An address
       // the issuer marks unverified is not reached either (`verifiedAddress`).
       if (!record || !record.enabled) return null;
-      return { email: verifiedAddress(record.email, record.attributes?.email_verified) ?? null, name: nameFrom(record) };
+      // A NUMBER is an E.164 `phone_number` the pool holds and does not mark unverified (`verifiedAddress`).
+      const number = record.attributes?.phone_number;
+      const phone = typeof number === 'string' && /^\+[1-9]\d{6,14}$/.test(number)
+        ? verifiedAddress(number, record.attributes?.phone_number_verified) ?? null : null;
+      return { email: verifiedAddress(record.email, record.attributes?.email_verified) ?? null, name: nameFrom(record), phone };
     },
     async record(subject) {
       const r = await pool.record(subject);
@@ -146,6 +159,99 @@ export function claimsAdapter(issuerId: string, copy: ClaimsDirectory): Director
     issuerId,
     storeKey: `claims:${issuerId}`,
     contactOf: (subject, personArn) => copy.contactOf(subject, personArn),
+  };
+}
+
+/** The provider groups an issuer's clearance map translates to one AgentEchelon group. */
+export function providerGroupsFor(issuer: TrustedIssuer, group: string): string[] {
+  const c = issuer.clearance;
+  if (!('groups' in c) || !isTranslation(c.groups)) return [];
+  return Object.entries(c.groups.map as Record<string, string | string[]>)
+    .filter(([, to]) => (Array.isArray(to) ? to : [to]).includes(group)).map(([from]) => from);
+}
+
+/** The AgentEchelon groups an issuer's clearance map translates a person's provider groups to. */
+export function translatedGroups(issuer: TrustedIssuer, providerGroups: readonly string[]): string[] {
+  const c = issuer.clearance;
+  if (!('groups' in c) || !isTranslation(c.groups)) return [];
+  const map = c.groups.map as Record<string, string | string[]>;
+  return [...new Set(providerGroups.flatMap((g) => (map[g] === undefined ? [] : Array.isArray(map[g]) ? map[g] as string[] : [map[g] as string])))];
+}
+
+/**
+ * THE `scim` ADAPTER (ADR-070 decision 0): the people and groups the provider pushed to the receiver, read from its store. A group's
+ * members are the subjects of the pushed groups the clearance map translates to it, a deactivated user is disabled, and a user the
+ * provider never pushed is not in the directory.
+ */
+export function scimAdapter(issuer: TrustedIssuer, store: ScimStore): DirectoryAdapter {
+  const recordOf = (u: { subject: string; active: boolean; email?: string; givenName?: string; familyName?: string }): SubjectRecord => ({
+    subject: u.subject, enabled: u.active, email: u.email ?? null, name: [u.givenName, u.familyName].filter(Boolean).join(' ') || null,
+  });
+  return {
+    kind: 'scim',
+    issuerId: issuer.id,
+    storeKey: `scim:${issuer.id}`,
+    translates: true,
+    async usersInGroup(group) {
+      const from = new Set(providerGroupsFor(issuer, group));
+      if (!from.size) return [];
+      const subjects = new Set((await store.listGroups()).filter((g) => from.has(g.displayName)).flatMap((g) => g.members));
+      if (!subjects.size) return [];
+      return (await store.listUsers()).filter((u) => subjects.has(u.subject)).map(recordOf);
+    },
+    async record(subject) {
+      const u = await store.getUser(subject);
+      return u ? recordOf(u) : null;
+    },
+    async contactOf(subject) {
+      const u = await store.getUser(subject);
+      if (!u || !u.active) return null;
+      const r = recordOf(u);
+      return { email: r.email, name: r.name };
+    },
+    async nameOf(subject) {
+      const u = await store.getUser(subject);
+      return u ? recordOf(u).name : null;
+    },
+  };
+}
+
+/**
+ * A SCIM ISSUER'S CLEARANCE: the person's pushed groups, translated by the issuer's map (and bounded by its classifications where the
+ * clearance is resolved, as for every issuer). A deactivated user, or one the provider never pushed, holds no group: the provider
+ * pushes everyone it assigns, so one it did not push is not assigned. A store that cannot be read throws, which the reader takes as
+ * undetermined, never a grant.
+ */
+export function scimClearanceSource(issuer: TrustedIssuer, store: ScimStore): IssuerClearanceSource {
+  return {
+    source: 'groups',
+    issuerId: issuer.id,
+    async heldFor(subject) {
+      const u = await store.getUser(subject);
+      if (!u || !u.active) return { groups: [] };
+      const mine = (await store.listGroups()).filter((g) => g.members.includes(subject)).map((g) => g.displayName);
+      return { groups: translatedGroups(issuer, mine) };
+    },
+  };
+}
+
+let scimDoc: DynamoDBDocumentClient | null = null;
+/**
+ * The store a SCIM issuer's directory reads: the receiver's table (SCIM_TABLE), granted to every directory reader. Resolved at each
+ * call, so a function never asked about the issuer is not refused for lacking the table; one that is asked and lacks it throws, which
+ * its caller takes as undetermined.
+ */
+function scimStoreOf(issuer: TrustedIssuer): ScimStore {
+  const store = (): ScimStore => {
+    const table = process.env.SCIM_TABLE || '';
+    if (!table) throw new Error(`the ${issuer.id} directory is SCIM, and this function is not given its store (SCIM_TABLE)`);
+    scimDoc ??= DynamoDBDocumentClient.from(new DynamoDBClient({}));
+    return dynamoScimStore(scimDoc, table, issuer.id);
+  };
+  return {
+    getUser: (s) => store().getUser(s), putUser: (r) => store().putUser(r), deleteUser: (s) => store().deleteUser(s), listUsers: () => store().listUsers(),
+    getGroup: (id) => store().getGroup(id), putGroup: (r) => store().putGroup(r), deleteGroup: (id) => store().deleteGroup(id),
+    listGroups: () => store().listGroups(),
   };
 }
 
@@ -206,6 +312,9 @@ export const deployedSeams: SeamFactory = (issuer) => {
   if (issuer.directory === 'cognito' && issuer.pool) {
     const { pool, groups } = poolOf(issuer.pool);
     directory = cognitoAdapter(issuer.id, pool, groups);
+  } else if (issuer.directory === 'scim') {
+    const store = scimStoreOf(issuer);
+    return { issuer, directory: scimAdapter(issuer, store), clearance: scimClearanceSource(issuer, store) };
   } else if (issuer.directory === 'claims') {
     directory = claimsAdapter(issuer.id, claimsDirectory(issuer.id));
   } else {

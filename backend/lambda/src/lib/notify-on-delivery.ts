@@ -41,7 +41,55 @@
  * would only move it somewhere quieter.
  */
 
-import { parseNotifyDirective, fanOutChannelNotification, mentionedMemberIds } from './channel-notify.js';
+import { appInstanceArnOf, principalFromArn, userArnFor } from './person-arn.js';
+import { isTurnVia, readRelayedMessage } from './relayed-message.js';
+import { transcriberClassificationOf } from './meeting-transcriber.js';
+import { conversationClassificationOf } from './email-clearance.js';
+import { chimeMessagingClient, serviceAdminArn } from './chime/clients.js';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import { SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
+import { DeliveryTaken, readSecret, takeOnce } from './guest-abuse.js';
+import { smsFanOutConfigFromEnv } from './telephony/sms-fan-out.js';
+
+let relayMessaging: ReturnType<typeof chimeMessagingClient> | undefined;
+
+/** The conversation's own classification, from its tag, read through one messaging client for the function. Replaceable for a test. */
+export let relayClassificationCheck = (channelArn: string): Promise<string | undefined> =>
+  conversationClassificationOf((relayMessaging ??= chimeMessagingClient({})) as never, channelArn, '[notify-on-delivery]');
+export function setRelayClassificationCheckForTest(f: typeof relayClassificationCheck): void { relayClassificationCheck = f; }
+
+/** How long a stream record's send stays taken: past the stream's 24-hour retention, so no redelivery of it sends again. */
+export const NOTIFY_ONCE_TTL_SECONDS = 26 * 3600;
+
+let onceDoc: DynamoDBDocumentClient | undefined;
+let onceSecrets: SecretsManagerClient | undefined;
+
+/**
+ * TAKE ONE TRANSPORT'S SEND FOR ONE STREAM RECORD, ONCE (`takeOnce`, rows `notify-once#`): a conditional write keyed by the salted
+ * hash of the message id and the transport, expiring after `NOTIFY_ONCE_TTL_SECONDS`. True for the first take alone. A record
+ * delivered twice, or a batch retried, finds its send taken and places no second call and sends no second text. Fails closed:
+ * a message without an id, a store that is not configured or cannot answer, or a salt that cannot be read takes nothing, and so
+ * sends nothing.
+ */
+export let takeDeliveryOnce = async (messageId: string | undefined, transport: 'sms' | 'call'): Promise<boolean> => {
+  if (!messageId) return false;
+  const salt = smsFanOutConfigFromEnv(process.env.TWILIO_SMS)?.saltSecret;
+  try {
+    await takeOnce((onceDoc ??= DynamoDBDocumentClient.from(new DynamoDBClient({}))), {
+      table: process.env.NOTIFY_ONCE_TABLE || '',
+      salt: salt ? await readSecret({ secretId: salt }, { secrets: (onceSecrets ??= new SecretsManagerClient({})), now: Date.now() }) : '',
+      once: `${transport}:${messageId}`, ttlSeconds: NOTIFY_ONCE_TTL_SECONDS, now: Date.now(), prefix: 'notify-once',
+    });
+    return true;
+  } catch (e) {
+    if (e instanceof DeliveryTaken) return false;
+    console.warn('[notify-on-delivery] the send could not be taken once; nothing is sent:', (e as Error)?.name);
+    return false;
+  }
+};
+export function setTakeDeliveryOnceForTest(f: typeof takeDeliveryOnce): void { takeDeliveryOnce = f; }
+import { callChannelNotification, parseNotifyDirective, fanOutChannelNotification, mentionedMemberIds, textChannelNotification, type SurfaceLinkFor } from './channel-notify.js';
 import { addressesTheRoom } from './flow-bypass.js';
 import { emitEmfMetric } from './emf-metrics.js';
 import type { MessageStreamEvent } from './message-stream-event.js';
@@ -91,18 +139,50 @@ export function recordNotificationOutcome(outcome: {
   }
 }
 
+/**
+ * What one SMS fan-out texted, skipped and failed to reach, beside email's outcomes in the same namespace and read by the
+ * console's SMS view (`analytics-aurora/channel-health.ts`). Named apart from email's (`Texted`, not `Emailed`), so the
+ * email failure alarm watches email alone. A zero is not emitted. Never throws.
+ */
+export function recordTextOutcome(outcome: { texted: number; skipped: number; failed: number }): void {
+  try {
+    for (const [metricName, value] of [
+      ['Texted', outcome.texted],
+      ['TextSkipped', outcome.skipped],
+      ['TextFailed', outcome.failed],
+    ] as const) {
+      if (!value) continue;
+      emitEmfMetric({
+        namespace: METRIC_NAMESPACE,
+        metrics: [{ name: metricName, unit: 'Count' }],
+        dimensionSets: [[]],
+        properties: { [metricName]: value },
+      });
+    }
+  } catch {
+    // Measurement must never cost the text.
+  }
+}
+
 /** Why a message was not fanned out. Every branch names itself, so a quiet path is still legible. */
 export type NotifySkipReason =
   | 'not-a-new-message'
   | 'no-channel'
   | 'no-sender'
   | 'person-mentions-no-one'
+  | 'transcript-line'
   | 'no-directive';
 
 export type NotifyDecision =
   | { notify: false; reason: NotifySkipReason }
   | { notify: true; channelArn: string; senderArn: string; messageText: string; personSent: boolean; privateMessage: boolean;
-      directive: NonNullable<ReturnType<typeof parseNotifyDirective>> };
+      /** The stream record's message id, the key its text and its call are each taken once by (`takeDeliveryOnce`). */
+      messageId?: string;
+      directive: NonNullable<ReturnType<typeof parseNotifyDirective>>;
+      /** A relayed turn's relay classification, checked against the conversation's tag before anything is sent. */
+      relayedBy?: string;
+      /** Who posted it: the relay for a relayed message, never the person it is attributed to. */
+      postedBy: string };
 
 /**
  * Everything decidable from the record alone, and nothing that needs a lookup.
@@ -122,7 +202,8 @@ export function decideNotify(event: MessageStreamEvent): NotifyDecision {
   const p = event.Payload || {};
   if (!p.ChannelArn) return { notify: false, reason: 'no-channel' };
 
-  const senderArn = p.Sender?.Arn || '';
+  let senderArn = p.Sender?.Arn || '';
+  const postedBy = senderArn;
   if (!senderArn) return { notify: false, reason: 'no-sender' };
 
   // The STORED text. The flow unwrapped the Amazon Lex envelope before releasing, so what the stream
@@ -133,13 +214,25 @@ export function decideNotify(event: MessageStreamEvent): NotifyDecision {
   // `@all` or `@humans` to address anyone, and the fan-out reaches only those members (`channel-notify.ts`). An
   // assistant's message is written by the platform and keeps every shape it had. Checked before the
   // directive parse, because it rejects most of the people's traffic for less.
+  // A MEETING'S TRANSCRIPT LINE notifies nobody: it is the transcriber's post of what was said, never a message to anyone.
+  // A RELAYED TEXT OR EMAIL REPLY IS ITS PERSON'S MESSAGE (`relayedTurnOf`): it notifies as theirs, from their id, so the fan-out
+  // never reaches back to them; the relay's classification is checked against the conversation's tag before a send.
+  let relayedBy: string | undefined;
+  if (principalFromArn(senderArn)?.kind === 'transcriber') {
+    const relayClassification = transcriberClassificationOf(senderArn) ?? '';
+    const relayed = readRelayedMessage(p as never, relayClassification);
+    const app = appInstanceArnOf(p.ChannelArn);
+    if (!relayed || !isTurnVia(relayed.via) || !app) return { notify: false, reason: 'transcript-line' };
+    senderArn = userArnFor(app, relayed.speaker);
+    relayedBy = relayClassification;
+  }
   const personSent = !senderArn.includes('/bot/');
   if (personSent && !mentionedMemberIds(messageText).length && !addressesTheRoom(messageText)) return { notify: false, reason: 'person-mentions-no-one' };
 
   const directive = parseNotifyDirective(p.Metadata);
   if (!directive) return { notify: false, reason: 'no-directive' };
 
-  return { notify: true, channelArn: p.ChannelArn, senderArn, messageText, personSent, privateMessage: [p.Target, p.Targets].some((t) => Array.isArray(t) && t.length > 0), directive };
+  return { notify: true, channelArn: p.ChannelArn, ...(p.MessageId ? { messageId: p.MessageId } : {}), senderArn, messageText, personSent, privateMessage: [p.Target, p.Targets].some((t) => Array.isArray(t) && t.length > 0), directive, postedBy, ...(relayedBy && { relayedBy }) };
 }
 
 /**
@@ -148,9 +241,20 @@ export function decideNotify(event: MessageStreamEvent): NotifyDecision {
  * Every exit is a no-op and almost every message takes one: `decideNotify` rejects ordinary traffic
  * without a single call.
  */
-export async function notifyOnDelivery(event: MessageStreamEvent): Promise<void> {
+export async function notifyOnDelivery(
+  event: MessageStreamEvent,
+  deps: { text?: typeof textChannelNotification; call?: typeof callChannelNotification; surfaceLink?: SurfaceLinkFor } = {},
+): Promise<void> {
   const decision = decideNotify(event);
   if (!decision.notify) return;
+  // A RELAYED MESSAGE COUNTS AS ITS PERSON'S ONLY FROM THE RELAY OF THE CONVERSATION'S OWN CLASSIFICATION.
+  if (decision.relayedBy) {
+    const own = await relayClassificationCheck(decision.channelArn).catch(() => undefined);
+    if (own !== decision.relayedBy) {
+      console.warn('[notify-on-delivery] a relayed message from relay of another classification notifies nobody');
+      return;
+    }
+  }
 
   // WITHOUT A DIRECTORY THAT HOLDS CONTACTS THERE IS NOBODY TO RESOLVE: no trusted issuer reads a pool or
   // keeps a contact copy (C5), so there is no contact lookup and no send.
@@ -161,17 +265,55 @@ export async function notifyOnDelivery(event: MessageStreamEvent): Promise<void>
     return;
   }
 
+  // THE SMS SELECTOR: a person's own message that asks for SMS is texted to the members it mentions (`textChannelNotification`).
+  // Each transport is taken once per stream record before it sends (`takeDeliveryOnce`): a record delivered twice texts once.
+  if (decision.directive.notify.sms && !(await takeDeliveryOnce(decision.messageId, 'sms'))) {
+    console.log(JSON.stringify({ _auditEvent: 'sms_not_sent', channelArn: decision.channelArn, reason: 'not-taken-once' }));
+  } else if (decision.directive.notify.sms) {
+    try {
+      const texted = await (deps.text ?? textChannelNotification)({
+        channelArn: decision.channelArn, bearerArn: serviceAdminArn(), senderArn: decision.senderArn, messageText: decision.messageText,
+        directive: decision.directive, personSent: decision.personSent, privateMessage: decision.privateMessage,
+      });
+      console.log('[notify-on-delivery] sms fan-out', { texted: texted.texted.length, skipped: texted.skipped.length, failed: texted.failed.length, refused: texted.refused });
+      recordTextOutcome({ texted: texted.texted.length, skipped: texted.skipped.length, failed: texted.failed.length });
+    } catch (e) {
+      console.warn('[notify-on-delivery] sms fan-out failed (non-fatal):', (e as Error)?.name);
+      recordTextOutcome({ texted: 0, skipped: 0, failed: 1 });
+    }
+  }
+
+  // THE CALL SELECTOR: a person's own message that asks for a call places one, to the one member it mentions (`callChannelNotification`).
+  // A relayed message is never a request to call: the relay's line is what a person said elsewhere, not what they asked here.
+  // A record delivered twice places one call: the call is taken once per stream record before `placeCall` runs.
+  if (decision.directive.notify.call && !decision.relayedBy && !(await takeDeliveryOnce(decision.messageId, 'call'))) {
+    console.log(JSON.stringify({ _auditEvent: 'call_not_placed', channelArn: decision.channelArn, reason: 'not-taken-once' }));
+  } else if (decision.directive.notify.call && !decision.relayedBy) {
+    try {
+      const call = await (deps.call ?? callChannelNotification)({
+        channelArn: decision.channelArn, senderArn: decision.senderArn, messageText: decision.messageText,
+        directive: decision.directive, personSent: decision.personSent, privateMessage: decision.privateMessage,
+      });
+      console.log(JSON.stringify({ _auditEvent: call.placed ? 'call_placed' : 'call_not_placed', channelArn: decision.channelArn, ...(call.placed ? {} : { reason: call.refused }) }));
+    } catch (e) {
+      console.warn('[notify-on-delivery] call placing failed (non-fatal):', (e as Error)?.name);
+    }
+  }
+
   try {
     const res = await fanOutChannelNotification({
       channelArn: decision.channelArn,
-      // WHOEVER POSTED IT IS THE BEARER, exactly as on the flow's pass: assistant or person, they are a
-      // member of the channel, so they may read the membership that decides who is reached.
-      bearerArn: decision.senderArn,
+      // THE SERVICE ADMIN BEARS THE MEMBERSHIP READ that decides who is reached, by its exact ARN, whoever posted the
+      // message: an assistant, a person or a relay. No role bears a person (tenet D1), and the members listed are the ones
+      // the poster's own read listed.
+      bearerArn: serviceAdminArn(),
       senderArn: decision.senderArn,
       personSent: decision.personSent,
       privateMessage: decision.privateMessage,
       messageText: decision.messageText,
       directive: decision.directive,
+      // A PERSON WHO WORKS ON A CLIENT SURFACE is sent the conversation's surface channel, where it is bound (`SurfaceLinkFor`).
+      ...(deps.surfaceLink ? { deps: { surfaceLink: deps.surfaceLink } } : {}),
     });
     console.log('[notify-on-delivery] notify fan-out', res);
     recordNotificationOutcome({

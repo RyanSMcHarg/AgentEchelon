@@ -6,7 +6,8 @@
   "repository": "https://github.com/RyanSMcHarg/AgentEchelon",
   "purpose": "AgentEchelon is a governed, multi-party, multi-channel AI platform you deploy into your own AWS account. This context lets the assistant answer questions about the platform itself - what it is, how it works, and where a topic is documented.",
   "overview": "AgentEchelon is a governed, multi-party agentic AI platform that runs in your own AWS account and serves internal and customer-facing use cases from one place. A core feature is that agent governance can be enforced with AWS's own identity primitives instead of a bolted-on policy engine. Every user, assistant, and conversation is an AWS resource with an ARN; every actor holds a bearer-pinned ident",
-  "answering_guidance": "Answer from these summaries and, when deployed in Aurora mode, from the retrieved full docs. Point the user at the named doc path for detail. Do not fabricate; if it is not here, say so. The `author`, `since`, `license` and `repository` fields above answer questions about who made the platform and where its source is - answer those from here rather than from the deploying company's documents, which do not carry them. You cannot browse the web or read that repository: cite it as where the source lives, and do not offer to look anything up in it.",
+  "built_on": "AgentEchelon is built on AWS services, in an AWS account the deploying organization owns (Amazon Chime SDK messaging, AWS Lambda, Amazon DynamoDB, AWS IAM and Amazon Bedrock among them). It is not built on any one AI model: each deployment chooses the models its assistants use, per assistant and per step, and can change them without changing the platform. The model answering a conversation is the current choice of that deployment, not what AgentEchelon is built on.",
+  "answering_guidance": "Answer from these summaries and, when deployed in Aurora mode, from the retrieved full docs. Point the user at the named doc path for detail. Do not fabricate; if it is not here, say so. The `author`, `since`, `license` and `repository` fields above answer questions about who made the platform and where its source is - answer those from here rather than from the deploying company's documents, which do not carry them. You cannot browse the web or read that repository: cite it as where the source lives, and do not offer to look anything up in it. Asked what the platform is built on, or which model it uses, answer from `built_on`: never name the model answering as what the platform is built on.",
   "docs": [
     {
       "title": "Agent Echelon",
@@ -79,6 +80,11 @@
       "path": "docs/guides/developer/CHIME_SDK_INTEGRATION.md"
     },
     {
+      "title": "Communication paths: how one part of the platform reaches another",
+      "summary": "The rules come from the tenets: an actor acts only as itself (D1), events over polling (D6), one store per question (D7), and governance enforced by IAM before a request runs (P4). [MESSAGE-FLOW](./MESSAGE-FLOW.md) traces one message end to end; this guide says which path a new reach takes.",
+      "path": "docs/guides/developer/COMMUNICATION-PATHS.md"
+    },
+    {
       "title": "AgentEchelon Design System",
       "summary": "The design tokens and shared component classes described here are implemented in `frontend/packages/shared/src/styles/`. The [Migration Guide](#migration-guide) below is the reference for bringing a component's CSS onto the system.",
       "path": "docs/guides/developer/DESIGN-SYSTEM.md"
@@ -97,6 +103,11 @@
       "title": "Guide: Building and operating assistant context",
       "summary": "**Audience:** developers building an assistant for a new use case, and admins/deployers who load and scope the content an assistant reads.",
       "path": "docs/guides/developer/GUIDE-ASSISTANT-CONTEXT.md"
+    },
+    {
+      "title": "How to add a connector or a chat surface",
+      "summary": "**Audience:** engineers adding a vendor integration. **Status:** guide. The rules below are derived from the code that enforces them and the tests that prove them; the design is [SPEC-CONNECTORS](../../specs/communication/SPEC-CONNECTORS.md).",
+      "path": "docs/guides/developer/HOW-TO-ADD-A-CONNECTOR.md"
     },
     {
       "title": "How to add or manage an assistant profile",
@@ -174,6 +185,11 @@
       "path": "docs/overview/ARCHITECTURE.md"
     },
     {
+      "title": "Data inventory: where user input lands, how long it stays, and who can reach it",
+      "summary": "**Audience:** anyone deploying AgentEchelon who answers for the data it holds: a security or privacy reviewer, a data protection officer, an operator handling an access or erasure request, and an engineer adding a store.",
+      "path": "docs/overview/DATA-INVENTORY.md"
+    },
+    {
       "title": "Personas",
       "summary": "The canonical people AgentEchelon serves. Specs reference these by name and link here; they do NOT re-define personas inline. This is the single source of truth for who the product is for.",
       "path": "docs/overview/PERSONAS.md"
@@ -200,7 +216,7 @@
     },
     {
       "title": "API contract reference",
-      "summary": "Do not edit by hand. Generated by synthesizing the CDK app in `backend/bin/backend.ts` and reading every `AWS::ApiGatewayV2::Route` out of the resulting CloudFormation templates. Regenerate with:",
+      "summary": "Do not edit by hand. Generated by synthesizing the CDK app in `backend/bin/backend.ts` and reading every `AWS::ApiGatewayV2::Route` and `AWS::ApiGateway::Method` out of the resulting CloudFormation templates. Regenerate with:",
       "path": "docs/reference/api-contract.md"
     },
     {
@@ -219,8 +235,13 @@
       "path": "docs/reference/message-path-and-analytics-map.md"
     },
     {
+      "title": "DESIGN: Contact-center routing with Amazon Connect, the conversation staying the platform's",
+      "summary": "**Status:** Partly built. The `amazon-connect` connector's registry entry, its event rule on the default bus, its adapter, the task's input and grant, the agent's admission rules, the escalation that starts a task (`/person`, and the assistant's proposal the person confirms with their own `/person`), the trigger service's platform-recorded `contact-center-contact` kind, and the service visit's `co",
+      "path": "docs/specs/communication/DESIGN-AMAZON-CONNECT.md"
+    },
+    {
       "title": "DESIGN: Telephony and SMS over Twilio, with no Amazon Chime SDK",
-      "summary": "**Status:** Draft design (**NOT BUILT**). Nothing here is implemented; the connector registry refuses the `twilio` vendor, and `IngressApi` does not exist. This is how the requirements in [SPEC-TELEPHONY.md](./SPEC-TELEPHONY.md) would be built, worked through one delivery from start to finish.",
+      "summary": "**Status:** Draft design, partly built, not deployed (section 6). The registry builds the `twilio` vendor, and `IngressApi` is built, not deployed, in `Connectors` for each declared `twilio` connector (`POST /twilio/<id>/<kind>`, `twilio-ingress.ts`): it verifies `X-Twilio-Signature` before reading anything and applies ADR-056's limits, each failing closed. The SMS routes, the SMS selector, SMS co",
       "path": "docs/specs/communication/DESIGN-TELEPHONY.md"
     },
     {
@@ -240,7 +261,7 @@
     },
     {
       "title": "SPEC: Telephony and SMS - a call or a text is part of a conversation, and a phone number is never an identity",
-      "summary": "**Status:** Draft design (**NOT BUILT**). No telephony or SMS code exists. The connector registry (`backend/lib/config/connectors.ts`) refuses the `twilio` vendor as NOT BUILT, and `provideComms` is a declared capability with no consumer. `IngressApi` is **NOT BUILT**: the PagerDuty and Salesforce connectors receive their events through Amazon EventBridge partner event sources, and Twilio, which h",
+      "summary": "**Status:** Draft design, partly built, not deployed. The connector registry (`backend/lib/config/connectors.ts`) builds the `twilio` vendor (`provideComms`, its account, pool and classification under `telephony`, its auth token in its own secret). `IngressApi` is built, not deployed, in `Connectors` for each declared `twilio` connector (`POST /twilio/<id>/<kind>`, `twilio-ingress.ts`): it verifie",
       "path": "docs/specs/communication/SPEC-TELEPHONY.md"
     },
     {
@@ -280,12 +301,12 @@
     },
     {
       "title": "DESIGN: Multi-Agent Orchestration",
-      "summary": "**Status:** Design (alignment doc), not scheduled - the backend swarm is not being built yet. This proposes a structure and a set of explicit decisions to confirm. Every \"Recommendation\" below is a starting position, not a committed design, and Decision 2 (sub-agent identity) is an OPEN question rather than a recommendation - the identity mechanism this doc originally leaned on",
+      "summary": "**Status:** Design (alignment doc), not scheduled - the backend swarm is not being built yet. This proposes a structure and a set of explicit decisions to confirm. Every \"Recommendation\" below is a starting position, not a committed design, and Decision 2 (sub-agent identity) is an OPEN question rather than a recommendation - the identity mechanism this doc originally leaned on no longer exists in",
       "path": "docs/specs/interaction/assistants/DESIGN-MULTI-AGENT-ORCHESTRATION.md"
     },
     {
       "title": "DESIGN: Multi-agent fan-out on Strands, the runtime",
-      "summary": "**Status:** NOT BUILT, under consideration. Draft design for review; no code, infrastructure or tests exist for anything this document proposes. Proposes a buildable runtime for the fan-out that [DESIGN-MULTI-AGENT-ORCHESTRATION.md](./DESIGN-MULTI-AGENT-ORCHESTRATION.md) specifies at the level of shape and decisions. Every recommendation here is a starting position, not a decision. Nothing is buil",
+      "summary": "**Status:** PARTLY BUILT. The ledger and the process analytics (P1, sections 8 and 8.1) and the runtime (P2: the delegate tool, the version's delegation block, the fan-out record, the coordinator on a Strands Graph, the narrowed leaf session, the platform rules as hooks, fail-soft collation, recovery, the per-leaf step record and its drill-down, and the proposal hand-off) are built and verified by",
       "path": "docs/specs/interaction/assistants/DESIGN-MULTI-AGENT-STRANDS-RUNTIME.md"
     },
     {
@@ -294,13 +315,18 @@
       "path": "docs/specs/interaction/assistants/DESIGN-MULTI-ASSISTANT-TURN-ENGINE.md"
     },
     {
+      "title": "DESIGN: Splitting the router into turns, workflows and notices",
+      "summary": "**Status:** NOT BUILT. The router is one function per classification (`backend/lambda/src/router-agent-handler.ts`, deployed as `AgentHandler`, `backend/lib/stacks/assistant-profile-stack.ts:2380`) that serves every entry kind on one role (`AgentHandlerRole`, `assistant-profile-stack.ts:1519`), and a turn runs workflow work in its own process (`backend/lambda/src/lib/router/run-turn.ts:118-121`). ",
+      "path": "docs/specs/interaction/assistants/DESIGN-ROUTER-DECOMPOSITION.md"
+    },
+    {
       "title": "DESIGN: Separate assistants, separately owned, and how work reaches the right one",
       "summary": "**Status:** Partially implemented. Phases 2 and 4 are built, Phase 1b is built (see its NOT BUILT list), Phase 1 is built and partly wired, and Phase 3 is **NOT BUILT**. This completes [`SPEC-PORTABLE-PROFILES.md`](./SPEC-PORTABLE-PROFILES.md), which defines a profile as what an assistant is and names a classification hosting several assistants as the model, with one assistant per classification a",
       "path": "docs/specs/interaction/assistants/DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION.md"
     },
     {
       "title": "DESIGN: Decomposing the turn processor",
-      "summary": "**Status:** NOT BUILT. No new module named here exists; `backend/lambda/src/lib/async-processor-core.ts` holds every responsibility described in section 2. This document is the extraction plan only.",
+      "summary": "**Status:** PARTLY BUILT. Steps 0 to 3 and 8 to 10 have landed, steps 4, 5, 7 and 11 in part, and step 6 is open. The C2 types live in `backend/lambda/src/lib/turn-contract.ts:23-771`, imported as types only and re-exported from `backend/lambda/src/lib/async-processor-core.ts:137`. The C1 identity and its session-bound clients live in `backend/lambda/src/lib/turn-identity.ts:13-98`, re-exported fr",
       "path": "docs/specs/interaction/assistants/DESIGN-TURN-PROCESSOR-DECOMPOSITION.md"
     },
     {
@@ -375,18 +401,23 @@
     },
     {
       "title": "DESIGN: Conversation dashboards",
-      "summary": "**Status:** Built. Verified on dev 2026-11-08 (`an-alarm-a-room-watches-starts-its-workflow.spec.ts`, 6 of 6): the required refresh, a member's own read and its refusals, and the signed page. Designed 2026-11-08 for the ops demo: an incident's key metrics, kept current by the ops assistant and readable by the conversation's members alone. Two delivery tools are built side by side so they can be ",
+      "summary": "**Status:** Built. Verified on dev 2026-11-08 (`an-alarm-a-room-watches-starts-its-workflow.spec.ts`, 6 of 6): the required refresh, a member's own read and its refusals, and the signed page. Designed 2026-11-08 for the ops demo: an incident's key metrics, kept current by the ops assistant and readable by the conversation's members alone. Two delivery tools are built side by side so they can be co",
       "path": "docs/specs/interaction/conversation/DESIGN-CONVERSATION-DASHBOARDS.md"
     },
     {
       "title": "DESIGN: Conversation Types",
-      "summary": "**Status:** Section 2 is built on one creation path. Section 6 (membership) is built for the manual and group modes, with group and list sources; the hybrid mode is **NOT BUILT**, and participant roles (section 6.1) are built for every source except `resolveVia`, which is **NOT BUILT**. Sections 5, 7 and 8 are **NOT BUILT**. Sections 3 and 4 are an enumeration of what a conversation carries and a ",
+      "summary": "**Status:** Section 2 is built on one creation path. Section 6 (membership) is built for the manual and group modes, with group and list sources; the hybrid mode is **NOT BUILT**, and participant roles (section 6.1) are built for every source except `resolveVia`, which is **NOT BUILT**. Sections 5 and 7 are **NOT BUILT**; section 8 is built for a deployment's own types, and its versioned storage i",
       "path": "docs/specs/interaction/conversation/DESIGN-CONVERSATION-TYPES.md"
     },
     {
       "title": "DESIGN: Where an event's workflow runs",
-      "summary": "**Status:** Partial. The team room target is built and verified (WT121). The new-conversation target is built as a deploy-time declaration (ADR-053 `openedBy`). Phase 1, the watched-conversation target, the watch it reads and the console's choice of target, is built and proven by unit tests (`an-opener-records-the-key-it-watches.test.ts`, `an-event-reaches-only-the-conversation-that-watches-its-ke",
+      "summary": "**Status:** Partial. The team room target is built and verified (WT121). The new-conversation target is built as a deploy-time declaration (ADR-053 `openedBy`). Phases 5 to 7 (the trigger form, a standing conversation named by a pattern, and a fact's person or named conversation, section 11) are built and proven by unit tests; their dev run is owed. Phase 1, the watched-conversation target, the wa",
       "path": "docs/specs/interaction/conversation/DESIGN-EVENT-TARGETS.md"
+    },
+    {
+      "title": "DESIGN: Processes across teams and classifications",
+      "summary": "**Status:** Partial. Steps 1, 2, 6, 7 and 9 to 12 of section 8 are built and deployed to dev; steps 3 to 5, the hand-off of sections 4, 5 and 12, are built and not deployed (O37); step 8 is planned. The requirements and their status are in [SPEC-PROCESSES](./SPEC-PROCESSES.md) (P1 to P15).",
+      "path": "docs/specs/interaction/conversation/DESIGN-PROCESSES.md"
     },
     {
       "title": "DESIGN: Task access, and where the queue's work happens",
@@ -417,6 +448,11 @@
       "title": "SPEC: Document templates",
       "summary": "**Status:** Partial (the template format, storage behind an active-version pointer, the workflow declaration and the choice, the rendered guidance, the structural check, the recording and the platform fill, a tool-result binding included, ship, and so does the platform's `report` template, which the platform report workflow declares and the deploy writes for each classification serving it; the man",
       "path": "docs/specs/interaction/conversation/SPEC-DOCUMENT-TEMPLATES.md"
+    },
+    {
+      "title": "SPEC: Processes across teams and classifications",
+      "summary": "**Status:** Partial. P1 to P3, P8 to P11 and P13 to P15 are built and deployed to dev; the processes e2e phase passed 16 of 16 on dev on 2026-11-18 at 1266ce74f, with skips refused. P4 to P7, the hand-off between teams, are deployed to dev on the process event bus and the event targets, and their sending boundary is deny-tested on dev (DESIGN-PROCESSES section 12, O37); no hand-off has been attach",
+      "path": "docs/specs/interaction/conversation/SPEC-PROCESSES.md"
     },
     {
       "title": "SPEC: Task state transitions",
@@ -452,6 +488,16 @@
       "title": "DESIGN: Admin Assistant and Admin Notification Channel",
       "summary": "**Status:** Not built end-to-end. The code is complete and unit-tested; no alert has ever been posted as the admin assistant and seen to land, in-app or by email, against a deployment. That last step is the one the service app-instance-admin cannot perform, so it is the one that decides whether this path works.",
       "path": "docs/specs/interaction/governance/DESIGN-ADMIN-AGENT-NOTIFICATIONS.md"
+    },
+    {
+      "title": "DESIGN: Connector Person Messages",
+      "summary": "**Status:** Proposed. The owner's decision (2026-11-23, section 9) splits connectors by assurance: a vendor-authenticated account posts as the person through a vended per-message session (option B), and texts, calls and email replies keep the relay with its attribution fixed (option A'). Option B is not built. The relay is built (`backend/lambda/src/lib/relayed-message.ts`), and so is the step-up ",
+      "path": "docs/specs/interaction/governance/DESIGN-CONNECTOR-PERSON-MESSAGES.md"
+    },
+    {
+      "title": "DESIGN: Location Data",
+      "summary": "**Status:** Proposed. Nothing here is built; section 7 lists what replaces the first bridge, which is deployed to dev only and holds no positions.",
+      "path": "docs/specs/interaction/governance/DESIGN-LOCATION-DATA.md"
     },
     {
       "title": "DESIGN: Person-Route Authorization",
@@ -490,7 +536,7 @@
     },
     {
       "title": "SPEC: Conversation Security, Membership and Information Isolation",
-      "summary": "**Status:** Partial (Layers 1-6 ship; Layer 7 mixed-trust visibility is partial; caller resolution (§4e) and the audience rule's declared grants and outward guard are NOT BUILT).",
+      "summary": "**Status:** Partial (Layers 1-6 ship; Layer 7 mixed-trust visibility is partial; the shared audience is built, its escalation add is NOT BUILT; caller resolution (§4e) and the audience rule's declared grants and outward guard are NOT BUILT).",
       "path": "docs/specs/interaction/governance/SPEC-CONVERSATION-SECURITY.md"
     },
     {
@@ -502,6 +548,11 @@
       "title": "SPEC: Federated Participants",
       "summary": "**Status:** Design, built (an external issuer declared in the trusted-issuer registry is served by the one exchange, and the host's backend opens its conversation through the membership function); enabled only where a deployment declares a host's issuer and its `contextClassification`; unit-proven (`a-host-pool-person-takes-the-ordinary-exchange`, `the-edge-admits-a-token-only-where-its-person-is-",
       "path": "docs/specs/interaction/governance/SPEC-FEDERATED-PARTICIPANTS.md"
+    },
+    {
+      "title": "SPEC: Location Data",
+      "summary": "**Status:** Proposed. Nothing here is built. A first location bridge is built and deployed to dev only (an Amazon Location tracker with its EventBridge copy on, `backend/lib/stacks/location-tracking-stack.ts`); it holds no positions and is replaced by this design ([DESIGN-LOCATION-DATA.md](./DESIGN-LOCATION-DATA.md) section 7).",
+      "path": "docs/specs/interaction/governance/SPEC-LOCATION-DATA.md"
     },
     {
       "title": "SPEC: Moderation",
@@ -570,7 +621,7 @@
     },
     {
       "title": "SPEC: Embeddable widget - an assistant on someone else's page, with no account or with the host's sign-in",
-      "summary": "**Status:** Built, not deployed. The widget is `frontend/packages/widget` and its hosting is the `Widget` stack (`backend/lib/stacks/widget-stack.ts`, the `widget` capability). It signs people in through the guest issuer ([GUEST-ISSUER](../../guides/admin/GUEST-ISSUER.md)) and the `host-assertion` issuer ([SPEC-CREDENTIAL-EXCHANGE](../interaction/governance/SPEC-CREDENTIAL-EXCHANGE.md), \"The host ",
+      "summary": "**Status:** Built, not deployed. The widget is `frontend/packages/widget` and its hosting is the `Widget` stack (`backend/lib/stacks/widget-stack.ts`, the `widget` capability). It signs people in through the guest issuer ([GUEST-ISSUER](../../guides/admin/GUEST-ISSUER.md)), the `host-assertion` issuer ([SPEC-CREDENTIAL-EXCHANGE](../interaction/governance/SPEC-CREDENTIAL-EXCHANGE.md), \"The host ass",
       "path": "docs/specs/interface/SPEC-EMBEDDABLE-WIDGET.md"
     },
     {
@@ -581,7 +632,7 @@
   ],
   "blog": [],
   "generated_from": {
-    "repo_docs": 114,
+    "repo_docs": 124,
     "public_blog_posts": 0,
     "blog_vault_used": false
   }

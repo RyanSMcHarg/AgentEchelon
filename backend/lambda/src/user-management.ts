@@ -37,7 +37,7 @@ import {
 } from '@aws-sdk/client-chime-sdk-identity';
 import { LambdaClient, InvokeCommand, InvocationType } from '@aws-sdk/client-lambda';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
-import { isGuestIssuer } from '../../lib/config/issuers.js';
+import { isGuestIssuer } from '../../lib/config/issuers';
 import { issuerById } from './lib/trusted-issuers.js';
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { parseJsonBody, callerIsAdmin, callerActor, callerPersonId, callerCanSeeUserIdentity } from './lib/auth.js';
@@ -62,8 +62,8 @@ import {
 } from './lib/offboarding.js';
 import type { ConsoleOffboardingAnswer, ConsoleOffboardingRequest } from './lib/offboarding-console.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
-import { TEAM_NAME_PATTERN } from '../../lib/config/profiles.js';
-import { ADMIN_ROLE_GROUP } from '../../lib/config/admin-capabilities.js';
+import { TEAM_NAME_PATTERN } from '../../lib/config/profiles';
+import { ADMIN_ROLE_GROUP } from '../../lib/config/admin-capabilities';
 import { TEAM_GROUP_PREFIX, teamsOfGroups } from './lib/assistant-ownership.js';
 
 const REGION = process.env.AWS_REGION || 'us-east-1';

@@ -42,6 +42,7 @@ import { LambdaClient } from '@aws-sdk/client-lambda';
 import { invokeTaskServiceOp } from './lib/task-service-op.js';
 import { requireAdmin } from './lib/auth.js';
 import { resolveTaskServiceArn } from './lib/classification-env.js';
+import { TASK_SERVICE_OPERATOR_ALIAS, qualifiedTaskService } from './lib/task-service-callers.js';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import { responder, originsFrom, requestOrigin, DEV_ORIGIN } from './lib/http-response.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
@@ -61,7 +62,8 @@ const lambda = new LambdaClient({ region: AWS_REGION });
  */
 async function serviceArns(): Promise<string[]> {
   const arns = await Promise.all(profiles.classificationValues().map((c) => resolveTaskServiceArn(c)));
-  return arns.filter((a): a is string => !!a);
+  // THROUGH THE `operator` ALIAS, the one this route is granted and the one that serves an operator's cancel (`task-service-callers.ts`).
+  return arns.filter((a): a is string => !!a).map((a) => qualifiedTaskService(a, TASK_SERVICE_OPERATOR_ALIAS));
 }
 
 const http = responder({ origin: { allow: ALLOWED_ORIGINS }, methods: 'GET,POST,OPTIONS' });

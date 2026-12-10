@@ -21,18 +21,18 @@ import {
   DeleteParameterCommand,
 } from '@aws-sdk/client-ssm';
 import { ssmJsonValue } from './ssm-json-value.js';
-import type { BackendModelDefinition, BackendModelKey, RouteKey } from '../../../lib/config/model-strategy.js';
+import type { BackendModelDefinition, BackendModelKey, RouteKey } from '../../../lib/config/model-strategy';
 import { defaultProfileRegistry } from '../../../lib/profile-registry';
 import { SSM_STANDARD_TIER_MAX } from './seed-profile-definitions.js';
-import { offloadBodies, hydrateBodies, bodyBucket, withConsoleBodies } from './profile-bodies.js';
+import { offloadBodies, hydrateBodies, bodyBucket, withConsoleBodies, storedProcessesOf } from './profile-bodies.js';
 import { keptWelcomeErrors } from './kept-welcome.js';
 import { roleTasksOf, versionIntentWorkflowsErrors, withIntentWorkflowsDeclared } from './intent-workflow.js';
 import { inCurrentForm } from './retired-fields.js';
 import { layoutFor, workflowLayoutErrors, type WorkflowLayout } from './workflow-layout.js';
 import { DEFAULT_INTENT_PACK, parseIntentPack, resolveStoredPack, resolvePackParameterValue, intentKeysOf, taskStateMachines, canOpenWork, needsOf, UNIVERSAL_INTENT_KEYS, WORK_MANAGEMENT_INTENT_KEYS, MAX_INTENT_PACK_BYTES } from './intent-pack.js';
 import { RETIRED_ROUTE_KEYS, retiredRouteKeyError, TRIVIAL_ROUTE_KEYS } from './model-resolver.js';
-import { modelFits } from '../../../lib/config/model-availability.js';
-import { modelKindOf } from '../../../lib/config/model-catalog.js';
+import { modelFits } from '../../../lib/config/model-availability';
+import { modelKindOf } from '../../../lib/config/model-catalog';
 import { IMAGE_GEN_MODELS, type ImageGenModelKey } from './image-gen-models.js';
 import { IMAGE_ROUTE_KEY, isImageModelKey, isImageRoute, routeKindError, routeKindErrorDetail } from './image-route.js';
 import { stepRouteErrors, type IntentRoute, type RouteError } from './step-models.js';
@@ -67,7 +67,12 @@ import {
   DEFAULT_MODEL,
 } from './active-profile.js';
 import { isNoActiveVersion } from './active-label.js';
+import { delegationReachOf, versionDelegationErrors, requiredFanOutErrors, DELEGATE_SUBTASKS_TOOL_NAME, type VersionDelegation } from './fan-out-delegation.js';
 import { labelJustWrittenVersion } from './label-active.js';
+
+/** A delegation value whose every block names a leaf model and tools, the shape its reach is projected from. */
+const isDelegationObject = (d: unknown): d is VersionDelegation => !!d && typeof d === 'object' && !Array.isArray(d)
+  && Object.values(d as Record<string, unknown>).every((b) => !!b && typeof (b as { leafModelKey?: unknown }).leafModelKey === 'string' && Array.isArray((b as { leafTools?: unknown }).leafTools));
 
 const ACTIVE_LABEL = 'active';
 
@@ -303,6 +308,7 @@ export async function listProfile(ssm: SSMClient, ssmRoot: string, profileName: 
   let activeVersion: number | null = null;
   let activeDisplayName: string | undefined;
   let activeWorkflows: Pick<ProfileListing, 'activeEventWorkflows' | 'activeOnboarding' | 'activeRoleTasks'> = {};
+  let activeRaw: string | undefined;
   let nextToken: string | undefined;
   do {
     let page;
@@ -318,6 +324,7 @@ export async function listProfile(ssm: SSMClient, ssmRoot: string, profileName: 
         activeVersion = p.Version;
         activeDisplayName = displayNameOf(p.Value)?.trim() || undefined;
         activeWorkflows = eventWorkflowsListedOf(p.Value);
+        activeRaw = p.Value;
       }
       versions.push({
         version: p.Version ?? 0,
@@ -346,14 +353,16 @@ export async function listProfile(ssm: SSMClient, ssmRoot: string, profileName: 
   }
 
   versions.sort((a, b) => b.version - a.version);
+  const activeProcesses = await activeProcessesListedOf(activeRaw);
   return {
     profileName, activeVersion, versions, hasDraft, draftConfigId, ...startedFrom,
     ...(activeDisplayName ? { activeDisplayName } : {}), ...activeWorkflows,
+    ...(Object.keys(activeProcesses).length ? { activeProcesses } : {}),
   };
 }
 
 /** A stored definition's event workflows as the listing names them, and whether it declares an onboarding intake. */
-export function eventWorkflowsListedOf(rawValue: string | undefined): Pick<ProfileListing, 'activeEventWorkflows' | 'activeOnboarding' | 'activeRoleTasks' | 'activeProcesses'> {
+export function eventWorkflowsListedOf(rawValue: string | undefined): Pick<ProfileListing, 'activeEventWorkflows' | 'activeOnboarding' | 'activeRoleTasks'> {
   if (!rawValue) return {};
   try {
     const def = JSON.parse(rawValue) as ProfileDefinition;
@@ -371,11 +380,33 @@ export function eventWorkflowsListedOf(rawValue: string | undefined): Pick<Profi
       ...(def.eventWorkflows ? roleTasksOf(def.eventWorkflows as never) : (def.eventRoleTasks ?? [])),
       ...(intentWorkflows ? roleTasksOf(intentWorkflows) : (def.intentRoleTasks ?? [])),
     ];
-    const processes = Object.entries(def.processes ?? {}).map(([name, p]) => [name, { label: p.label, ...(p.description ? { description: p.description } : {}), edition: processEditionOf(p), workflows: [...(p.workflows ?? [])] as string[], ...(p.metrics?.length ? { metrics: p.metrics } : {}) }] as [string, NonNullable<ProfileListing["activeProcesses"]>[string]]);
-    return { activeEventWorkflows: workflows, activeOnboarding: !!def.onboarding, ...(roleTasks.length ? { activeRoleTasks: roleTasks } : {}), ...(processes.length ? { activeProcesses: Object.fromEntries(processes) } : {}) };
+    return { activeEventWorkflows: workflows, activeOnboarding: !!def.onboarding, ...(roleTasks.length ? { activeRoleTasks: roleTasks } : {}) };
   } catch {
     return {};
   }
+}
+
+/**
+ * A STORED ACTIVE DEFINITION'S PROCESSES AS THE LISTING NAMES THEM: inline where an older definition holds them, otherwise read
+ * from the processes body its pointer names (`storedProcessesOf`, DESIGN-PROCESSES section 4.2). A definition that does not
+ * parse declares none, as the rest of the listing reads it; a body that cannot be read throws, so the Processes view never
+ * shows a team's process as missing because its body was unread.
+ */
+export async function activeProcessesListedOf(
+  rawValue: string | undefined, deps?: import('./profile-bodies.js').BodyStoreDeps,
+): Promise<NonNullable<ProfileListing['activeProcesses']>> {
+  let def: ProfileDefinition;
+  try {
+    def = JSON.parse(rawValue ?? '') as ProfileDefinition;
+  } catch {
+    return {};
+  }
+  if (!def || typeof def !== 'object') return {};
+  const declared = await storedProcessesOf(def, deps);
+  return Object.fromEntries(Object.entries(declared).map(([name, p]) => [name, {
+    label: p.label, ...(p.description ? { description: p.description } : {}), edition: processEditionOf(p),
+    workflows: [...(p.workflows ?? [])] as string[], ...(p.metrics?.length ? { metrics: p.metrics } : {}),
+  }]));
 }
 
 /**
@@ -452,9 +483,10 @@ export async function servedIntentKeys(def: ProfileDefinition, packRaw: string |
 /**
  * THE DEPLOYMENT'S INTENT PACK FOR THE CLASSIFICATION A PROFILE SERVES, as stored: what a version carrying no pack of its
  * own classifies and answers against. Undefined when absent or unreadable, which is the platform default, exactly what
- * the runtime would use.
+ * the runtime would use. With `strict`, only an absent pack is the default, and a read that fails throws, for a check that must
+ * not pass on a pack it could not read.
  */
-export async function deploymentPackRaw(ssm: SSMClient, ssmRoot: string, profileName: string): Promise<string | undefined> {
+export async function deploymentPackRaw(ssm: SSMClient, ssmRoot: string, profileName: string, opts: { strict?: boolean } = {}): Promise<string | undefined> {
   try {
     // THE DEPLOYMENT PACK IS CLASSIFICATION-KEYED, so the profile is mapped back to the
     // classification it serves rather than used as the segment. It is published per classification
@@ -469,7 +501,8 @@ export async function deploymentPackRaw(ssm: SSMClient, ssmRoot: string, profile
     // A pointer is followed into the classification's pack prefix, which this role reads for every
     // classification because it edits every classification's profiles.
     return await resolvePackParameterValue(got.Parameter?.Value, classification);
-  } catch {
+  } catch (err) {
+    if (opts.strict && (err as { name?: string })?.name !== 'ParameterNotFound') throw err;
     return undefined;
   }
 }
@@ -783,7 +816,7 @@ export async function editDraft(
   const patchedVariables = 'variables' in (patch as Record<string, unknown>)
     ? ((patch as { variables?: ProfileDefinitionBody['variables'] | null }).variables ?? undefined)
     : storedDraft ? bodyFrom(storedDraft).variables : baseBody!.variables;
-  const shapeErrors = patchShapeErrors(patch, { ...(patchMachines ? { machines: patchMachines.machines } : {}), lookup: routerHeldVariables(patchedVariables ?? undefined).lookup });
+  const shapeErrors = patchShapeErrors(patch, { ...(patchMachines ? { machines: patchMachines.machines } : {}), lookup: routerHeldVariables(patchedVariables ?? undefined).lookup, adminPlane: isAdminPlaneAssistant(profileName) });
   if (shapeErrors.length) throw new ProfileValidationError(shapeErrors);
   if (basedOn) {
     const refusal = draftBasisError(profileName, storedDraft?.configId ?? null, basedOn.configId);
@@ -1009,9 +1042,18 @@ export function validateBody(
   // would reject a version that stores perfectly well, and precisely on the deployments that use a store: an Advisor version
   // with the demo's ops workflows measures 4796 characters inline, and stored keeps only a pointer and the names the listing reads.
   const tooBig = storageBoundaryError(
-    bodyBucket() ? { ...body, persona: undefined, intentPack: undefined, intentWorkflows: undefined, eventWorkflows: undefined } : body,
+    bodyBucket()
+      ? {
+        ...body, persona: undefined, intentPack: undefined, intentWorkflows: undefined, eventWorkflows: undefined,
+        // The fan-outs leave their reach behind, which is counted. The processes leave nothing behind.
+        processes: undefined, delegation: undefined, ...(isDelegationObject(body.delegation) ? { delegationReach: delegationReachOf(body.delegation) } : {}),
+      } as Partial<ProfileDefinition>
+      : body,
   );
   if (tooBig) errs.push(tooBig);
+  // A FAN-OUT REACHES NOTHING ITS ASSISTANT DOES NOT (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.3): each block's leaf model
+  // is one this version answers on, its leaf tools this version's own read-only tools, its bound under the deployment's.
+  errs.push(...versionDelegationErrors(body));
   return errs;
 }
 
@@ -1247,6 +1289,11 @@ export async function stepModelErrorDetails(body: Partial<ProfileDefinitionBody>
  * A WORKFLOW'S REQUIRED TOOL IS ONE THE VERSION ALLOWS (ADR-064 decision 3): a version whose `tools` omit a tool a step of
  * a workflow it selects requires is refused, naming both, so no task can be left in a step it cannot leave. Read only
  * where the version narrows its tools.
+ *
+ * A REQUIRED FAN-OUT IS HELD TO THE VERSION'S `delegation` (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.5): a step of a
+ * multi-step intent the version runs that requires `delegate_subtasks` is refused where the version declares no delegation
+ * for that intent (`requiredFanOutErrors`), whether or not it narrows its tools, because the delegate tool is offered by
+ * that block and by nothing else.
  */
 export async function requiredToolErrors(body: Partial<ProfileDefinitionBody>, ssm: SSMClient, ssmRoot: string, profileName: string): Promise<string[]> {
   return (await requiredToolErrorDetails(body, ssm, ssmRoot, profileName)).map((e) => e.message);
@@ -1254,19 +1301,36 @@ export async function requiredToolErrors(body: Partial<ProfileDefinitionBody>, s
 
 /** The same refusals, structured: each anchored to the workflow step that requires the tool (`workflows['<m>'].steps['<s>'].requiresTool`). */
 export async function requiredToolErrorDetails(body: Partial<ProfileDefinitionBody>, ssm: SSMClient, ssmRoot: string, profileName: string): Promise<RouteError[]> {
-  if (!Array.isArray(body.tools)) return [];
+  // A READ THAT FAILS REFUSES, retryably, never passes: the check cannot say a step's required tools are reachable without the
+  // machines and the intents, so validate and activate name the read and ask for another try, as a step override's check does.
+  const unreadable = (why: string): RouteError[] => [{
+    code: 'required_tools_unreadable', path: 'workflows',
+    message: `the workflows this version runs could not be read to check each step's required tools (${why}); try again`,
+  }];
   const read = await versionTaskMachines(body, ssm, ssmRoot, profileName);
-  if ('error' in read) return [];
-  const allowed = new Set(body.tools);
+  if ('error' in read) return unreadable(read.error.replace(/^eventWorkflows assigns a task, and /, '').replace(/; try again$/, ''));
   const selected = Array.isArray(body.workflows) ? body.workflows : Object.keys(read.machines);
+  let multiStepIntents: string[];
+  try {
+    ({ multiStepIntents } = await versionIntentsOf(body, ssm, ssmRoot, profileName, { strict: true }));
+  } catch (err) {
+    return unreadable(`the intents of this assistant's classification could not be read (${(err as { name?: string })?.name ?? 'error'})`);
+  }
+  const errs: RouteError[] = requiredFanOutErrors(read.machines, multiStepIntents.filter((i) => selected.includes(i)), body.delegation)
+    .map((e) => ({
+      code: 'required_fan_out_not_delegated', path: `workflows['${e.workflow}'].steps['${e.state}'].requiresTool`,
+      params: { workflow: e.workflow, state: e.state, tool: DELEGATE_SUBTASKS_TOOL_NAME }, message: e.message,
+    }));
+  if (!Array.isArray(body.tools)) return errs;
+  const allowed = new Set(body.tools);
   // A machine the version declares is checked with the version, step by step (`versionMachineErrors`).
   const declared = versionDeclaredMachines(body.intentPack) ?? {};
-  const errs: RouteError[] = [];
   for (const name of selected) {
     if (declared[name]) continue;
     for (const [state, def] of Object.entries(read.machines[name]?.states ?? {})) {
       for (const t of def.requiresTool ?? []) {
-        if (allowed.has(t)) continue;
+        // The delegate tool is the version's `delegation` block's to offer, held above, never a name in `tools`.
+        if (allowed.has(t) || t === DELEGATE_SUBTASKS_TOOL_NAME) continue;
         errs.push({
           code: 'required_tool_not_allowed', path: `workflows['${name}'].steps['${state}'].requiresTool`, params: { workflow: name, state, tool: t },
           message: 'the `' + name + '` workflow requires `' + t + '` at `' + state + "`, and this version's tools do not include it; add it to tools or stop selecting `" + name + '`',
@@ -1304,9 +1368,10 @@ export function routeErrorDetails(models: ProfileDefinitionBody['models'] | unde
 /** Each event-workflow check that needs the runtime's machines, read only where a step assigns a task. */
 async function workflowErrorsWithMachines(body: ProfileDefinitionBody, ssm: SSMClient, ssmRoot: string, profileName: string): Promise<string[]> {
   const intentErrs = await intentWorkflowErrorsWithPack(body, ssm, ssmRoot, profileName);
-  if (!hasTaskStep(body.eventWorkflows)) return [...welcomeWorkflowErrors(body), ...intentErrs];
+  const plane = { adminPlane: isAdminPlaneAssistant(profileName) };
+  if (!hasTaskStep(body.eventWorkflows)) return [...welcomeWorkflowErrors(body, undefined, plane), ...intentErrs];
   const read = await deploymentTaskMachines(ssm, ssmRoot, profileName);
-  return 'error' in read ? [read.error, ...intentErrs] : [...welcomeWorkflowErrors(body, read.machines), ...intentErrs];
+  return 'error' in read ? [read.error, ...intentErrs] : [...welcomeWorkflowErrors(body, read.machines, plane), ...intentErrs];
 }
 
 /**
@@ -1321,12 +1386,18 @@ async function intentWorkflowErrorsWithPack(body: ProfileDefinitionBody, ssm: SS
   const read = await versionTaskMachines(body, ssm, ssmRoot, profileName);
   if ('error' in read) return [read.error.replace('eventWorkflows assigns a task', 'intentWorkflows opens a task')];
   // A DEPLOYMENT WITH NO BODY STORE writes no workflow out (withDeclaredWorkflows), so it is not asked for one.
-  return versionIntentWorkflowsErrors(body.intentWorkflows, { multiStepIntents, intents, machines: read.machines, requireDeclared: !!bodyBucket() });
+  // A VERSION'S OWN WORKFLOWS: a task step's template the shipped set does not hold is the store check's (`eventWorkflowTemplateErrors`).
+  return versionIntentWorkflowsErrors(body.intentWorkflows, { multiStepIntents, intents, machines: read.machines, requireDeclared: !!bodyBucket(), templatesInStore: true });
 }
 
-/** The intents a version answers, and the multi-step ones: its own pack's, else the deployment's for its classification. */
-export async function versionIntentsOf(body: Partial<ProfileDefinitionBody>, ssm: SSMClient, ssmRoot: string, profileName: string): Promise<{ multiStepIntents: string[]; intents: string[] }> {
-  const pack = body.intentPack ? resolveStoredPack(body.intentPack) : parseIntentPack(await deploymentPackRaw(ssm, ssmRoot, profileName));
+/**
+ * The intents a version answers, and the multi-step ones: its own pack's, else the deployment's for its classification. With `strict`,
+ * a deployment pack that cannot be read throws rather than reading as the platform default (`deploymentPackRaw`).
+ */
+export async function versionIntentsOf(
+  body: Partial<ProfileDefinitionBody>, ssm: SSMClient, ssmRoot: string, profileName: string, opts: { strict?: boolean } = {},
+): Promise<{ multiStepIntents: string[]; intents: string[] }> {
+  const pack = body.intentPack ? resolveStoredPack(body.intentPack) : parseIntentPack(await deploymentPackRaw(ssm, ssmRoot, profileName, opts));
   return {
     multiStepIntents: pack.intents.filter((i) => i.delivery === 'TASK_MULTI_STEP').map((i) => i.key),
     intents: pack.intents.map((i) => i.key),
@@ -1426,14 +1497,18 @@ async function classificationPackOf(ssm: SSMClient, ssmRoot: string, profileName
  * deliver a guarantee they can be told about instead.
  */
 export function workIntentErrors(body: Partial<ProfileDefinitionBody>): string[] {
-  const pack = body.intentPack as { intents?: Array<{ key: string }>; extends?: string } | undefined;
+  const pack = body.intentPack as { intents?: Array<{ key: string }>; extends?: string; workManagement?: boolean } | undefined;
   if (!pack?.intents?.length) return [];
   if (pack.extends === 'default') return [];
   if (canOpenWork(pack.intents)) return [];
+  // THE AUTHOR SAID SO: an assistant that takes no work from a request (a greeter, a notice poster) declares it, and the
+  // rule exists to catch the absence when it is an accident.
+  if (pack.workManagement === false) return [];
   return [
     'this intent pack REPLACES the platform taxonomy (no `extends: "default"`) and declares no '
     + 'work-management intent, so the assistant could never open a tracked task. Declare one of '
-    + `${WORK_MANAGEMENT_INTENT_KEYS.join(', ')}, or set extends:"default" to inherit them.`,
+    + `${WORK_MANAGEMENT_INTENT_KEYS.join(', ')}, set extends:"default" to inherit them, or declare workManagement: false `
+    + 'if this assistant takes no work from a request.',
   ];
 }
 /**
@@ -1689,13 +1764,18 @@ export const declaredConnectors = (): string[] => (process.env.DECLARED_CONNECTO
  * welcome per kind of room are `versionEventWorkflowsErrors`). An agent step's and a prompt step's tools are the
  * assistant's own, and a task an agent step opens is one this version offers.
  */
-export function welcomeWorkflowErrors(body: ProfileDefinitionBody, machines?: Readonly<Record<string, TaskStateMachine>>): string[] {
+/** Whether an assistant is the admin plane's: its version's workflows are notice workflows (DESIGN-EVENT-TARGETS 13.1). */
+export function isAdminPlaneAssistant(profileName: string): boolean {
+  return defaultProfileRegistry.adminPlaneValues().includes(defaultProfileRegistry.classificationOfAssistant(profileName) ?? '');
+}
+
+export function welcomeWorkflowErrors(body: ProfileDefinitionBody, machines?: Readonly<Record<string, TaskStateMachine>>, opts: { adminPlane?: boolean } = {}): string[] {
   const own = body.eventWorkflows ?? {};
   // A TASK STEP OPENS A MACHINE THE RUNTIME RUNS (ADR-063 decision 1): the classification's pack merged over the
   // platform's (`deploymentTaskMachines`), the set the router and the task service resolve. Absent, the platform's.
   // CHECKED THROUGH THE VERSION'S VARIABLES, the lookup the router evaluates a step's condition with (`routerHeldVariables`).
   const errors: string[] = [
-    ...versionEventWorkflowsErrors(body.eventWorkflows, { lookup: routerHeldVariables(body.variables).lookup, ...(machines ? { machines } : {}) }),
+    ...versionEventWorkflowsErrors(body.eventWorkflows, { lookup: routerHeldVariables(body.variables).lookup, ...(machines ? { machines } : {}), ...(opts.adminPlane ? { adminPlane: true } : {}) }),
     // THE PROCESSES THE VERSION DECLARES (SPEC-PROCESSES P1), checked against its workflows and the declared connectors.
     ...versionProcessesErrors(body.processes, body.eventWorkflows, body.intentWorkflows, { connectors: declaredConnectors() }),
   ];
@@ -1732,7 +1812,14 @@ export async function eventWorkflowTemplateErrors(
   profileName: string,
   deps?: import('./template-store.js').TemplateStoreDeps,
 ): Promise<string[]> {
-  const own = body.eventWorkflows ?? {};
+  // A VERSION'S OWN WORKFLOWS, its event workflows and its intent workflows alike, each named where it is declared.
+  const own: Record<string, EventWorkflow> = { ...(body.eventWorkflows ?? {}) };
+  const where = new Map<string, string>(Object.keys(own).map((n) => [n, 'eventWorkflows']));
+  for (const [intent, wf] of Object.entries((body.intentWorkflows ?? {}) as unknown as Record<string, EventWorkflow>)) {
+    const key = own[intent] ? `intent:${intent}` : intent;
+    own[key] = wf;
+    where.set(key, 'intentWorkflows');
+  }
   const machines = (body.intentPack as { machines?: Record<string, TaskStateMachine> } | undefined)?.machines ?? {};
   const notices = Object.entries(machines).flatMap(([machine, m]) => Object.entries(m?.states ?? {})
     .filter(([, def]) => def?.notice?.template)
@@ -1751,7 +1838,7 @@ export async function eventWorkflowTemplateErrors(
       // A shipped template of the kind the step needs exists wherever the version lands; only another name reads the store.
       if ((shipped.get(t.name)?.template.kind ?? 'message') === t.kind && shipped.has(t.name)) continue;
       if (!(await loadNamedTemplate({ classification, assistant: profileName, name: t.name }, t.kind, deps))) {
-        errors.push(`eventWorkflows.${name}.states.${t.at} names "${t.name}", which is not a ${t.kind} template the platform ships, this assistant holds, or its classification holds`);
+        errors.push(`${where.get(name)}.${name.replace(/^intent:/, '')}.states.${t.at} names "${t.name}", which is not a ${t.kind} template the platform ships, this assistant holds, or its classification holds`);
       }
     }
   }
@@ -2656,7 +2743,7 @@ export async function previewDraftWorkflow(
   const errors = [
     ...previewValuesErrors(req.values),
     ...outcomeErrors,
-    ...versionEventWorkflowsErrors({ [name]: wf }, { lookup: routerHeldVariables(body?.variables).lookup, ...(machines ? { machines: machines.machines } : {}) }),
+    ...versionEventWorkflowsErrors({ [name]: wf }, { lookup: routerHeldVariables(body?.variables).lookup, ...(machines ? { machines: machines.machines } : {}), ...(isAdminPlaneAssistant(profileName) ? { adminPlane: true } : {}) }),
   ];
   if (errors.length) throw new ProfileValidationError(errors);
   return previewWorkflowRun(name, wf as EventWorkflow, {

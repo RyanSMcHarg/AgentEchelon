@@ -6,8 +6,8 @@
  *    every other source, so a principal of this account whose IAM allows `events:PutEvents` on `*` is still refused there;
  *  - an app connector names its principal, and no other connector may;
  *  - the app adapter reads its declared schema: its people by the app's user id, and a conversation as a channel id only;
- *  - the receiver records whom it admitted and the conversation an app event named, and a consumer trusts a fact's person or
- *    conversation only where that record says the same;
+ *  - the receiver records the fact's vendor, type and external record, whom it admitted in which role, and the conversation an
+ *    app event named, and a consumer acts on a fact, and takes its person or conversation, only where that record says the same;
  *  - DENY: the router takes a person or a named conversation from a connector fact only, only where the receiver's record
  *    agrees, and a named conversation only of the rule's type.
  */
@@ -19,7 +19,7 @@ import { appEventBus } from '../lib/stacks/connectors-stack';
 import { ADAPTERS, UnreadableEvent } from '../lambda/src/lib/connectors/vendors';
 import { connectorRecordConfirms } from '../lambda/src/lib/connector-fact-record';
 import { CONVERSATION_TYPES } from '../lib/config/conversation-types';
-import { handleWatchEvent } from '../lambda/src/router-agent-handler';
+import { handleWatchEvent } from '../lambda/src/lib/router/watch-events';
 
 jest.mock('../lambda/src/lib/event-policy', () => {
   const actual = jest.requireActual('../lambda/src/lib/event-policy');
@@ -70,45 +70,52 @@ describe('the app adapter', () => {
 describe('the receiver\'s record, and a consumer\'s check against it', () => {
   it('the receiver records whom it admitted, at which classification, and the conversation an app event named', () => {
     const ingest = read('lambda/src/connector-ingest.ts');
-    expect(ingest).toMatch(/admittedPeople = :people, factClassification = :cls/);
+    expect(ingest).toMatch(/admittedPeople = :people, factClassification = :cls, admittedRoles = :roles, factVendor = :vendor, factType = :type, factRecordId = :record/);
     expect(ingest).toMatch(/namedConversation = :conv/);
   });
 
-  const record = (over: Record<string, unknown> = {}) => ({ state: 'published', factClassification: 'premium', admittedPeople: ['p-1'], namedConversation: 'conv-abc', ...over });
+  const record = (over: Record<string, unknown> = {}) => ({
+    state: 'published', publishedAt: 1_790_000_000, factClassification: 'premium', factVendor: 'app', factType: 'order.shipped', factRecordId: 'ORD-9',
+    admittedPeople: ['p-1'], admittedRoles: [{ person: 'p-1', role: 'customer' }], namedConversation: 'conv-abc', ...over,
+  });
   const deps = (rec: Record<string, unknown> | undefined) => ({ table: async () => 'replay', get: async () => rec });
-  const fact = { connectorId: 'shop', eventId: 'e-1', classification: 'premium' };
+  const fact = { connectorId: 'shop', eventId: 'e-1', classification: 'premium', detailType: 'app.order.shipped', recordId: 'ORD-9' };
 
-  it('confirms the one person admitted, or the conversation named, by the published event at this classification', async () => {
-    expect(await connectorRecordConfirms(fact, { person: 'p-1' }, deps(record()))).toBe(true);
-    expect(await connectorRecordConfirms(fact, { conversation: 'conv-abc' }, deps(record()))).toBe(true);
+  it('confirms the published event at this classification, and gives back whom it admitted and the conversation it named', async () => {
+    expect(await connectorRecordConfirms(fact, deps(record())))
+      .toEqual({ publishedAt: 1_790_000_000, recordId: 'ORD-9', admitted: [{ person: 'p-1', role: 'customer' }], unlinked: 0, conversation: 'conv-abc' });
   });
 
   it('DENY: anything else confirms nothing', async () => {
-    expect(await connectorRecordConfirms(fact, { person: 'p-2' }, deps(record()))).toBe(false);
-    expect(await connectorRecordConfirms(fact, { person: 'p-1' }, deps(record({ admittedPeople: ['p-1', 'p-3'] })))).toBe(false);
-    expect(await connectorRecordConfirms(fact, { conversation: 'conv-other' }, deps(record()))).toBe(false);
-    expect(await connectorRecordConfirms(fact, { person: 'p-1' }, deps(record({ state: 'claimed' })))).toBe(false);
-    expect(await connectorRecordConfirms(fact, { person: 'p-1' }, deps(record({ factClassification: 'standard' })))).toBe(false);
-    expect(await connectorRecordConfirms(fact, { person: 'p-1' }, deps(undefined))).toBe(false);
-    expect(await connectorRecordConfirms(fact, { person: 'p-1' }, { table: async () => undefined })).toBe(false);
-    expect(await connectorRecordConfirms(fact, {}, deps(record()))).toBe(false);
+    expect(await connectorRecordConfirms(fact, deps(record({ state: 'claimed' })))).toBeUndefined();
+    expect(await connectorRecordConfirms(fact, deps(record({ factClassification: 'standard' })))).toBeUndefined();
+    expect(await connectorRecordConfirms(fact, deps(record({ factType: 'order.cancelled' })))).toBeUndefined();
+    expect(await connectorRecordConfirms(fact, deps(record({ factRecordId: 'ORD-1' })))).toBeUndefined();
+    expect(await connectorRecordConfirms(fact, deps(record({ admittedRoles: undefined })))).toBeUndefined();
+    expect(await connectorRecordConfirms(fact, deps(undefined))).toBeUndefined();
+    expect(await connectorRecordConfirms(fact, { table: async () => undefined })).toBeUndefined();
   });
 });
 
 describe('the router, for a person or a conversation a connector fact names', () => {
   const AT = new Date().toISOString();
-  const ev = (fact: Record<string, unknown>, over: Record<string, unknown> = {}) => ({ rule: 'abcdef012345', at: AT, source: 'ae.connector', detailType: 'app.order.shipped', resource: '', key: 'ORD-9', fact: { connectorId: 'shop', eventId: 'e-1', ...fact }, ...over });
+  const NOW_S = Math.floor(Date.now() / 1000);
+  const ev = (fact: Record<string, unknown>, over: Record<string, unknown> = {}) => ({ rule: 'abcdef012345', at: AT, source: 'ae.connector', detailType: 'app.order.shipped', resource: '', key: 'ORD-9', fact: { connectorId: 'shop', eventId: 'e-1', recordId: 'ORD-9', ...fact }, ...over });
+  // THE RECEIVER'S RECORD, as the router's confirmation gives it back.
+  const confirmed = (over: Record<string, unknown> = {}) => async () => ({ publishedAt: NOW_S, recordId: 'ORD-9', admitted: [{ person: 'p-1', role: 'customer' }], unlinked: 0, conversation: 'conv-abc', ...over });
+  const savedApp = process.env.APP_INSTANCE_ARN;
   beforeAll(() => {
+    process.env.APP_INSTANCE_ARN = 'arn:aws:chime:us-east-1:111122223333:app-instance/i';
     (CONVERSATION_TYPES as Record<string, unknown>)['test-main'] = { classifications: ['premium'], initiation: 'system', conversationPattern: 'main:{person}' };
   });
-  afterAll(() => { delete (CONVERSATION_TYPES as Record<string, unknown>)['test-main']; });
+  afterAll(() => { delete (CONVERSATION_TYPES as Record<string, unknown>)['test-main']; process.env.APP_INSTANCE_ARN = savedApp; });
   const PERSON = 'arn:aws:chime:us-east-1:111122223333:app-instance/i/user/p-1';
 
   it('opens the person\'s pattern conversation for them once the receiver\'s record agrees', async () => {
     const asked: unknown[][] = [];
     await handleWatchEvent(ev({ person: PERSON }), {
       binding: async () => ({ workflow: 'w', type: 'test-main', kind: 'pattern', source: 'ae.connector', detailType: 'app.order.shipped' }),
-      confirms: async (_f, expect) => expect.person === 'p-1',
+      confirms: confirmed(),
       roomTags: async () => null,
       patternRuns: async () => undefined, openPattern: async (...a) => { asked.push(a); return true; },
     });
@@ -118,20 +125,22 @@ describe('the router, for a person or a conversation a connector fact names', ()
   it('DENY: a person the record does not show admitted alone, or from any other source, opens nothing', async () => {
     const open = jest.fn();
     const binding = { workflow: 'w', type: 'test-main', kind: 'pattern', source: 'ae.connector', detailType: 'app.order.shipped' };
-    expect(await handleWatchEvent(ev({ person: PERSON }), { binding: async () => binding, confirms: async () => false, patternRuns: async () => undefined, openPattern: open }))
+    expect(await handleWatchEvent(ev({ person: PERSON }), { binding: async () => binding, confirms: async () => undefined, patternRuns: async () => undefined, openPattern: open }))
+      .toEqual({ ran: false, reason: 'the receiver did not record this fact' });
+    expect(await handleWatchEvent(ev({ person: PERSON }), { binding: async () => binding, confirms: confirmed({ admitted: [{ person: 'p-1', role: 'customer' }, { person: 'p-3', role: 'customer' }] }), patternRuns: async () => undefined, openPattern: open }))
       .toEqual({ ran: false, reason: 'the receiver did not admit that person alone for the event' });
-    expect(await handleWatchEvent(ev({ person: PERSON }, { source: 'ae.ops', detailType: 'Incident updated' }), { binding: async () => ({ ...binding, source: 'ae.ops', detailType: 'Incident updated' }), confirms: async () => true, patternRuns: async () => undefined, openPattern: open }))
+    expect(await handleWatchEvent(ev({ person: PERSON }, { source: 'ae.ops', detailType: 'Incident updated' }), { binding: async () => ({ ...binding, source: 'ae.ops', detailType: 'Incident updated' }), confirms: confirmed(), patternRuns: async () => undefined, openPattern: open }))
       .toEqual({ ran: false, reason: 'a person is taken only from a connector fact' });
     expect(open).not.toHaveBeenCalled();
   });
 
   it('DENY: a named conversation the record does not show, or from any other source, is not run in', async () => {
     const binding = { workflow: 'w', type: 'ops', kind: 'named', source: 'ae.connector', detailType: 'app.order.shipped' };
-    expect(await handleWatchEvent(ev({ conversation: 'conv-abc' }), { binding: async () => binding, confirms: async () => false }))
+    expect(await handleWatchEvent(ev({ conversation: 'conv-abc' }), { binding: async () => binding, confirms: confirmed({ conversation: 'conv-other' }) }))
       .toEqual({ ran: false, reason: 'the receiver did not record that conversation for the event' });
-    expect(await handleWatchEvent(ev({ conversation: '../x' }), { binding: async () => binding, confirms: async () => true }))
-      .toEqual({ ran: false, reason: 'the event names no conversation' });
-    expect(await handleWatchEvent(ev({ conversation: 'conv-abc' }, { source: 'ae.ops', detailType: 'Incident updated' }), { binding: async () => ({ ...binding, source: 'ae.ops', detailType: 'Incident updated' }), confirms: async () => true }))
+    expect(await handleWatchEvent(ev({ conversation: '../x' }), { binding: async () => binding, confirms: confirmed() }))
+      .toEqual({ ran: false, reason: 'the receiver did not record that conversation for the event' });
+    expect(await handleWatchEvent(ev({ conversation: 'conv-abc' }, { source: 'ae.ops', detailType: 'Incident updated' }), { binding: async () => ({ ...binding, source: 'ae.ops', detailType: 'Incident updated' }), confirms: confirmed() }))
       .toEqual({ ran: false, reason: 'a named conversation is taken only from a connector fact' });
   });
 

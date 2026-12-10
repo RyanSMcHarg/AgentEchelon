@@ -22,6 +22,9 @@
  *
  * 4. WHETHER A DEPLOY WOULD ROLL A LIVE STACK BACK, for `deploy.mjs` and `deploy-stack.mjs` alike
  *    (see `rollbackVerdict`).
+ *
+ * 5. HOW A CHILD PROCESS STARTS (`spawnPlan`), WHETHER THE FRONTEND IS INSTALLED (`frontendInstallGap`),
+ *    AND WHETHER THE REGION CAN HOLD THE DEPLOYMENT'S RESERVED CONCURRENCY (`concurrencyVerdict`).
  */
 
 // The one prefix resolver every operator script uses (tenet D9). `resolveInstancePrefix` is that
@@ -344,13 +347,17 @@ function corsPassOrigins({ pre = {}, late = {} }) {
  *  - the mode is recorded only after the first backend pass succeeds;
  *  - a configuration that drops a classification an assistant created in the console is active in is refused
  *    before the first backend pass (a classification's seed never fails its stack's delete);
- *  - each operational admin notice's state parameter exists before the first backend pass, since its rule reads it at deploy.
+ *  - each operational admin notice's state parameter exists before the first backend pass, since its rule reads it at deploy;
+ *  - a pending deadline schedule is moved to its router's workflows function right after the backend pass and its record,
+ *    since the turn function it targeted refuses a deadline (DESIGN-ROUTER-DECOMPOSITION section 5).
  */
 const DEPLOY_STEPS = [
   'build',
   'resolveContext',
   'assertAnalyticsModeRecord',
+  'assertFrontendInstalled',
   'assertOnlyOurStacks',
+  'assertConcurrencyFits',
   'assertAnalyticsModeMatchesDeployment',
   'assertImportedVpcEgress',
   'resolveOrigins',
@@ -359,6 +366,7 @@ const DEPLOY_STEPS = [
   'ensureAdminNoticeStates',
   'deployBackend',
   'recordAnalyticsMode',
+  'retargetDeadlineSchedules',
   'recordDeployedCommits',
   'syncContext',
   'genFrontendEnv',
@@ -592,7 +600,187 @@ function rollbackVerdict(input) {
   };
 }
 
+/**
+ * HOW A DEPLOY SCRIPT STARTS A CHILD PROCESS, never through a shell that could read a configured value.
+ *
+ * The context the scripts forward is operator-written (`deploy.config.json`): a value such as
+ * `sleepCheckRate=rate(15 minutes)` reaches `cmd.exe` as words it splits, and a metacharacter in one
+ * reaches it as syntax. So the CDK CLI runs as its own JavaScript entry point under this Node, and a
+ * `node` step runs under this Node, both with an argument array and no shell.
+ *
+ * `npm` runs as its own JavaScript entry point too (`npm-cli.js`, the one `npm run` names in
+ * `npm_execpath`, else the copy beside this Node), since its `.cmd` shim on Windows would need a shell.
+ * No command runs through a shell, and any other command is refused.
+ */
+function spawnPlan(cmd, args, { backendDir, execPath = process.execPath, npmCli = npmCliPath(execPath), contextDir } = {}) {
+  const path = require('path');
+  if (cmd === 'npx' && args[0] === 'cdk') {
+    return { file: execPath, args: [path.join(backendDir, 'node_modules', 'aws-cdk', 'bin', 'cdk'), ...spillLargeContext(args.slice(1), { dir: contextDir })], shell: false };
+  }
+  if (cmd === 'node') return { file: execPath, args, shell: false };
+  if (cmd === 'npm') return { file: execPath, args: [npmCli, ...args], shell: false };
+  throw new Error(`a deploy script starts only npx cdk, node and npm; refusing ${JSON.stringify(cmd)}`);
+}
+
+/** The context key that names the file `spillLargeContext` wrote, read by the app before anything else (`lib/config/context-file.ts`). */
+const CONTEXT_FILE_KEY = 'aeContextFile';
+/**
+ * The longest a CDK command's arguments may be before structured values move to a file. Windows refuses a command line over 32,767
+ * characters (CreateProcess), and the deploy config's registries passed that; well below it, so the CLI's own arguments always fit.
+ */
+const CONTEXT_ARGS_BUDGET = 16000;
+
+/**
+ * A CONFIG TOO LARGE FOR A COMMAND LINE TRAVELS AS A FILE. Where a CDK command's arguments would exceed `CONTEXT_ARGS_BUDGET`, the
+ * largest `--context key=json64:...` values move, largest first, to one JSON file named by the hash of its contents (in `dir`, by
+ * default the system's temporary directory), and the command carries `--context aeContextFile=<path>` instead. The app sets each
+ * value as context before any construct reads one, so a stack sees the same context either way. Under the budget, nothing changes.
+ * The callers keep their own flags, so `contextValue` still reads every value from them.
+ */
+function spillLargeContext(args, { dir, budget = CONTEXT_ARGS_BUDGET } = {}) {
+  const length = (list) => list.reduce((n, a) => n + String(a).length + 3, 0);
+  if (length(args) <= budget) return [...args];
+  const pairs = [];
+  for (let i = 0; i < args.length - 1; i++) {
+    if ((args[i] === '--context' || args[i] === '-c') && /^[A-Za-z][A-Za-z0-9_.-]*=json64:/.test(String(args[i + 1]))) pairs.push(i);
+  }
+  pairs.sort((x, y) => String(args[y + 1]).length - String(args[x + 1]).length);
+  const moved = {};
+  const skip = new Set();
+  let remaining = length(args);
+  for (const i of pairs) {
+    if (remaining <= budget) break;
+    const text = String(args[i + 1]);
+    const eq = text.indexOf('=');
+    moved[text.slice(0, eq)] = text.slice(eq + 1);
+    skip.add(i);
+    skip.add(i + 1);
+    remaining -= text.length + args[i].length + 6;
+  }
+  if (!skip.size) return [...args];
+  const path = require('path');
+  const fsys = require('fs');
+  const body = JSON.stringify(moved);
+  const target = dir ?? path.join(require('os').tmpdir(), 'agentechelon-cdk-context');
+  fsys.mkdirSync(target, { recursive: true });
+  const file = path.join(target, `${require('crypto').createHash('sha256').update(body).digest('hex').slice(0, 24)}.json`);
+  fsys.writeFileSync(file, body, { encoding: 'utf8', mode: 0o600 });
+  return [...args.filter((_, i) => !skip.has(i)), '--context', `${CONTEXT_FILE_KEY}=${file}`];
+}
+
+/** npm's JavaScript entry point: the one running this script (`npm_execpath`), else the copy installed beside this Node. */
+function npmCliPath(execPath, env = process.env) {
+  const path = require('path');
+  const fromNpm = env.npm_execpath;
+  if (fromNpm && /npm-cli\.js$/.test(fromNpm)) return fromNpm;
+  const dir = path.dirname(execPath);
+  const beside = [path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'), path.join(dir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')];
+  return beside.find((p) => require('fs').existsSync(p)) ?? beside[0];
+}
+
+/**
+ * WHAT A FRONTEND PUBLISH NEEDS INSTALLED BEFORE ANYTHING DEPLOYS. `npm run deploy` builds each declared
+ * console after the backend pass, so a clone without `frontend/node_modules` would provision every stack
+ * and then fail with no app published. The deploy refuses up front instead, naming the install.
+ */
+function frontendInstallGap({ frontendDir, existsSync = require('fs').existsSync }) {
+  const path = require('path');
+  if (existsSync(path.join(frontendDir, 'node_modules', 'vite', 'package.json'))) return null;
+  return `The frontend's dependencies are not installed (${path.join(frontendDir, 'node_modules')} has no vite), so the publish step that follows the backend pass would fail with no app published. Install them first: cd frontend && npm ci`;
+}
+
+/** Lambda keeps this much of a region's concurrency unreserved; no reservation may take it. */
+const LAMBDA_MIN_UNRESERVED = 100;
+
+/**
+ * THE CONCURRENCY THE DEPLOYMENT RESERVES IN ITS REGION, read from the synthesized cloud assembly the
+ * deploy is about to send (its stacks and their nested stacks), so the number is the templates' own and
+ * not a second copy of how each construct sizes itself. A stack bound to another region (an image
+ * guardrail beside its model) draws on that region's quota and is not counted here.
+ */
+function reservedConcurrencyOf({ assemblyDir, stacks, region, readJson }) {
+  const path = require('path');
+  const read = readJson || ((f) => JSON.parse(require('fs').readFileSync(f, 'utf8')));
+  const manifest = read(path.join(assemblyDir, 'manifest.json'));
+  const wanted = new Set(stacks);
+  let total = 0;
+  const functions = [];
+  const count = (stack, template) => {
+    for (const [id, r] of Object.entries(template.Resources || {})) {
+      const n = r.Type === 'AWS::Lambda::Function' ? Number(r.Properties?.ReservedConcurrentExecutions) : NaN;
+      if (Number.isFinite(n) && n > 0) {
+        total += n;
+        functions.push({ stack, logicalId: id, reserved: n });
+      }
+    }
+  };
+  for (const [id, a] of Object.entries(manifest.artifacts || {})) {
+    if (a.type !== 'aws:cloudformation:stack') continue;
+    const name = a.properties?.stackName || id;
+    if (!wanted.has(name)) continue;
+    const envRegion = String(a.environment || '').split('/').pop();
+    if (envRegion && envRegion !== 'unknown-region' && region && envRegion !== region) continue;
+    count(name, read(path.join(assemblyDir, a.properties.templateFile)));
+    const assetsFile = (a.dependencies || []).map((d) => manifest.artifacts[d])
+      .find((d) => d?.type === 'cdk:asset-manifest')?.properties?.file;
+    if (!assetsFile) continue;
+    for (const f of Object.values(read(path.join(assemblyDir, assetsFile)).files || {})) {
+      if (String(f.source?.path || '').endsWith('.nested.template.json')) count(name, read(path.join(assemblyDir, f.source.path)));
+    }
+  }
+  return { total, functions };
+}
+
+/**
+ * THE RESERVATIONS THIS DEPLOY ADDS: each synthesized function's reservation beyond what its deployed function already holds.
+ * `deployed` maps `<stack>/<logicalId>` to the deployed function's reservation (0 where it holds none); a function it does not
+ * name is one this deploy creates (a new stack, a function new to an existing stack, or one in a nested stack not looked up),
+ * so its whole reservation is drawn from what the region has left. A raised reservation counts its increase; a lowered one adds
+ * nothing.
+ */
+function reservationsToGrant(functions, deployed) {
+  const held = deployed instanceof Map ? deployed : new Map(Object.entries(deployed || {}));
+  return functions.reduce((n, f) => {
+    const has = held.get(`${f.stack}/${f.logicalId}`);
+    return n + Math.max(0, f.reserved - (Number.isFinite(has) ? has : 0));
+  }, 0);
+}
+
+/**
+ * WHETHER THE REGION CAN HOLD WHAT THE DEPLOYMENT RESERVES, decided before CloudFormation starts. A
+ * function's reservation that the region cannot grant fails the stack partway, with an error that reads
+ * as the function's and not the account's; a new account's concurrency quota is often far below the
+ * default 1,000.
+ *
+ * Two refusals: the deployment can never fit (its reservations plus the 100 Lambda keeps unreserved
+ * exceed the region's quota), and this deploy adds more reservation than the region has left
+ * (`newReserved`, `reservationsToGrant`: every reservation on a first deploy, and on a later one each new
+ * function's and each raise of a deployed function's). What a deployed function already reserves is held
+ * inside the account's unreserved figure, so it is counted only in the first refusal.
+ */
+function concurrencyVerdict({ reserved, newReserved, accountLimit, unreserved, region }) {
+  const needed = reserved + LAMBDA_MIN_UNRESERVED;
+  const fix = `Request an increase of "Concurrent executions" in Service Quotas (Lambda, ${region}), or lower the reservedConcurrency of the profiles in deploy.config.json.`;
+  if (needed > accountLimit) {
+    return `This deployment reserves ${reserved} concurrent Lambda executions, and Lambda keeps ${LAMBDA_MIN_UNRESERVED} unreserved, so ${region} needs a concurrency quota of at least ${needed}; the account's is ${accountLimit}. ${fix}`;
+  }
+  const left = Math.max(0, unreserved - LAMBDA_MIN_UNRESERVED);
+  if (newReserved > left) {
+    return `This deploy adds ${newReserved} reserved concurrent Lambda executions (new functions and raised reservations), and ${region} has ${left} left to reserve (quota ${accountLimit}, ${unreserved} unreserved, of which Lambda keeps ${LAMBDA_MIN_UNRESERVED}); other functions in the account hold the rest. ${fix}`;
+  }
+  return null;
+}
+
 module.exports = {
+  spawnPlan,
+  spillLargeContext,
+  CONTEXT_FILE_KEY,
+  CONTEXT_ARGS_BUDGET,
+  frontendInstallGap,
+  LAMBDA_MIN_UNRESERVED,
+  reservedConcurrencyOf,
+  reservationsToGrant,
+  concurrencyVerdict,
   DEPLOYED_COMMIT_DIR,
   deployedCommitParamName,
   deployedCommitRecord,

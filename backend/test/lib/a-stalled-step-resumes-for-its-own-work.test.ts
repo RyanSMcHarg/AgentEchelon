@@ -14,6 +14,7 @@
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { isStalledStepCandidate, resumesAStalledStep } from '../../lambda/src/lib/task-continuity';
+import { routerSource } from '../helpers/router-source';
 
 const PERSON = 'person-1';
 const IDLE = { enabled: true, busy: false };
@@ -112,7 +113,7 @@ describe('the candidate: a step this assistant holds, of the speaker\'s own work
 });
 
 describe('the router wires it as decided', () => {
-  const router = readFileSync(resolve(__dirname, '../..', 'lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
 
   it('marks a candidate through one predicate, wherever the turn finds the task', () => {
     // In this assistant's own partition, and in the person's, where a task opened at a step the assistant

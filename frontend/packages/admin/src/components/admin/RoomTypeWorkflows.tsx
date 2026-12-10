@@ -8,10 +8,12 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import type { EventWorkflow } from '../../../../../../backend/lambda/src/lib/event-workflow.ts';
 import { workflowsByRoomType } from './assistantSections';
+import { useDeclaredConversationTypes } from '../../declaredConversationTypes';
 
 const cx = (...c: Array<string | false | undefined>) => c.filter(Boolean).join(' ');
 
 const RoomTypeWorkflows: React.FC<{ name: string; workflows: Readonly<Record<string, EventWorkflow>> | null | undefined; classification?: string | null }> = ({ name, workflows, classification }) => {
+  useDeclaredConversationTypes();
   const { t } = useTranslation();
   const rooms = workflowsByRoomType(workflows, classification);
   return (

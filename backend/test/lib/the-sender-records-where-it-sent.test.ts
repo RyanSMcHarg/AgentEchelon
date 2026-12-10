@@ -19,7 +19,7 @@
  * Because it is not redundant, and `channel-flow-processor.ts:508-520` is an explicit warning against
  * reading it as such: it is ADR-022's one-placeholder-per-turn duplicate guard, and it also covers
  * placeholders Amazon Chime SDK materializes from a Lex fulfillment, which `postAsAssistant` never
- * posts (it is bypass-only, `router-agent-handler.ts:748`).
+ * posts (it is bypass-only, `lambda/src/lib/router/router-notices.ts:51`).
  *
  * That makes the pre-claim's real risk a false duplicate: if the router's claim made the flow see the
  * correlation as already owned, the flow would DENY the very message the router just sent, and the
@@ -40,6 +40,8 @@ jest.mock('@aws-sdk/client-ssm', () => ({
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const src = (rel: string) =>
   fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', rel), 'utf8');
@@ -104,7 +106,7 @@ describe('the router claiming first does not make the flow deny its own message'
  * `only-a-private-request-makes-a-private-task.test.ts` already guard the same function.
  */
 describe('the send records what it sent', () => {
-  const router = src('router-agent-handler.ts');
+  const router = routerSource();
   const post = router.slice(router.indexOf('async function postAsAssistant('));
 
   it('keeps the MessageId the send returns instead of discarding it', () => {
@@ -160,7 +162,7 @@ describe('the send records what it sent', () => {
  * thing a later edit changes without looking at the flow. Each is pinned so that change fails here.
  */
 describe('the three drops the claim now precedes cannot reach it', () => {
-  const router = src('router-agent-handler.ts');
+  const router = routerSource();
   const post = router.slice(router.indexOf('async function postAsAssistant('));
 
   it('never posts an empty message, so the empty-envelope drop has nothing to catch', () => {
@@ -215,7 +217,7 @@ describe('and there is no longer a wait to label', () => {
    * it sent is what makes the wait unnecessary.
    */
   it('resolves from the mapping, with no retry loop behind it', () => {
-    const core = src('lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).not.toContain('export async function pollForPlaceholderMessage');
     expect(core).not.toMatch(/site: 'before-inference' \| 'at-delivery'/);
     const at = core.indexOf('export async function resolveDeliveryMessageId');

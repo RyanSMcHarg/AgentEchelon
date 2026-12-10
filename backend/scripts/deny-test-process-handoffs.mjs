@@ -26,7 +26,7 @@
  * Exit 0 = every refusal held; 1 = a gap; 2 = a setup error.
  */
 import { createRequire } from 'node:module';
-import { CloudFormationClient, DescribeStackResourcesCommand } from '@aws-sdk/client-cloudformation';
+import { CloudFormationClient } from '@aws-sdk/client-cloudformation';
 import {
   DeleteRuleCommand, DescribeEventBusCommand, EventBridgeClient, ListRulesCommand, ListTargetsByRuleCommand, PutEventsCommand, PutRuleCommand, TestEventPatternCommand,
 } from '@aws-sdk/client-eventbridge';
@@ -35,6 +35,7 @@ import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
 import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
 
 const require = createRequire(import.meta.url);
+const { listStackResources } = require('./lib/stack-resources.cjs');
 const { resolveStackPrefix, resolveInstanceName } = require('./lib/stack-lookup.cjs');
 
 const REGION = process.env.AWS_REGION || 'us-east-1';
@@ -55,7 +56,10 @@ const setup = (m) => { console.error(`SETUP: ${m}`); process.exit(2); };
 
 const me = await sts.send(new GetCallerIdentityCommand({}));
 const account = me.Account;
-const routerRole = (c) => `arn:aws:iam::${account}:role/${PREFIX}-router-${c}`;
+// The router of a classification is three functions on three roles; only the workflows role puts process events
+// (DESIGN-ROUTER-DECOMPOSITION 4.3). The turn role is the base name, the others carry their function.
+const routerRole = (c) => `arn:aws:iam::${account}:role/${PREFIX}-router-${c}-workflows`;
+const otherRouterRoles = (c) => [`${PREFIX}-router-${c}`, `${PREFIX}-router-${c}-notices`].map((n) => `arn:aws:iam::${account}:role/${n}`);
 const triggersRole = `arn:aws:iam::${account}:role/${PREFIX}-event-triggers`;
 if (/:assumed-role\/[^/]*-(router-[a-z0-9-]+|event-triggers)\//.test(me.Arn ?? '')) setup('run this as an operator, not as a router role or the trigger service\'s role');
 console.log(`instance ${INSTANCE}, bus ${BUS}, caller ${me.Arn}`);
@@ -68,7 +72,7 @@ statements.every((s) => s.Effect === 'Deny') ? pass('the bus policy only denies'
 for (const c of CLASSIFICATIONS) {
   const s = denies.find((x) => x.Condition?.StringEquals?.['events:source'] === `ae.process.${c}`);
   s && s.Condition?.ArnNotEquals?.['aws:PrincipalArn'] === routerRole(c)
-    ? pass(`ae.process.${c} is denied to all but ${PREFIX}-router-${c}`) : fail(`no deny of ae.process.${c} to all but its router role`);
+    ? pass(`ae.process.${c} is denied to all but ${PREFIX}-router-${c}-workflows`) : fail(`no deny of ae.process.${c} to all but its router's workflows role`);
 }
 denies.some((x) => x.Condition?.StringNotLike?.['events:source'] === 'ae.process.*') ? pass('every other source is denied') : fail('another source is not denied');
 const sub = denies.find((x) => [x.Action].flat().includes('events:PutRule'));
@@ -103,11 +107,15 @@ for (const c of CLASSIFICATIONS) {
   (await sim(routerRole(c), `ae.process.${c}`, busArn)) === 'allowed' ? pass(`CONTROL: ${c}'s router may put its own source on the bus`) : fail(`${c}'s router may not put its own source`);
   (await sim(routerRole(c), `ae.process.${other}`, busArn)) !== 'allowed' ? pass(`${c}'s router is refused ae.process.${other}`) : fail(`${c}'s router may put ae.process.${other}`);
   (await sim(routerRole(c), `ae.process.${c}`, defaultArn)) !== 'allowed' ? pass(`${c}'s router is refused its process source on the default bus`) : fail(`${c}'s router may put its process source on the default bus`);
+  // (f) The turn and notices roles put nothing: a turn hands its workflow work to the workflows function.
+  for (const role of otherRouterRoles(c)) {
+    (await sim(role, `ae.process.${c}`, busArn)) !== 'allowed' ? pass(`${role.split('/').pop()} is refused ae.process.${c}`) : fail(`${role.split('/').pop()} may put ae.process.${c}`);
+  }
 }
 
 // 5. Every attached hand-off.
 async function stackResource(classification, logicalPrefix) {
-  const res = await cfn.send(new DescribeStackResourcesCommand({ StackName: `${PREFIX}Assistants-${classification}` }));
+  const res = ({ StackResources: await listStackResources(cfn, `${PREFIX}Assistants-${classification}`) });
   return (res.StackResources ?? []).find((r) => r.LogicalResourceId?.startsWith(logicalPrefix))?.PhysicalResourceId;
 }
 function inputFor(transformer, event) {

@@ -13,11 +13,11 @@
  */
 
 import { shippedLineText } from '../../lambda/src/lib/message-lines';
+import { routerSource } from '../helpers/router-source';
 
 const fs = require('fs') as typeof import('fs');
 const path = require('path') as typeof import('path');
-const router = fs.readFileSync(
-  path.resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 
 describe('a handover that could not be made', () => {
   const at = router.indexOf('const handed = senderArn && await handOverToOwningAssistant({');

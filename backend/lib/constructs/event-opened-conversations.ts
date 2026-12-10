@@ -31,9 +31,10 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as destinations from 'aws-cdk-lib/aws-lambda-destinations';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Construct } from 'constructs';
-import { CONVERSATION_TYPES, conversationPatternErrors } from '../config/conversation-types';
-import { eventOpenersAt, resolveEventOpeners, type ResolvedOpener } from '../config/event-openers';
-import { INSTANCE_NAME, RES_PREFIX, STACK_PREFIX, sayThroughRouterWiring } from '../stacks/agent-classification-common';
+import { CONVERSATION_TYPES, conversationPatternErrors, manualStagesErrors, relayDeclarationErrors } from '../config/conversation-types';
+import { eventOpenersAt, ownBusKey, resolveEventOpeners, type ResolvedOpener } from '../config/event-openers';
+import { partitionOfRegion } from '../config/connectors';
+import { INSTANCE_NAME, RES_PREFIX, STACK_PREFIX, ownEventBusName, sayThroughRouterWiring } from '../stacks/agent-classification-common';
 
 /** Delivery bounds for an event that opens a conversation. An incident room opened hours late misleads. */
 export const EVENT_OPENER_RETRY = { targetRetryAttempts: 8, maxEventAgeHours: 1, dlqRetentionDays: 14 } as const;
@@ -70,12 +71,32 @@ export function incidentWatchAlarmPrefixes(stackPrefix: string = STACK_PREFIX, r
   return [...new Set([stackPrefix, `${resPrefix}-`])].filter(Boolean);
 }
 
-/** The incident watch's pattern: a CloudWatch alarm state change on the default bus, of this deployment's alarms. */
-export function incidentWatchPattern(prefixes: readonly string[]): events.EventPattern {
+/**
+ * THE DEPLOYMENT'S PARTITION, as an ARN names it: the one its region is in (`partitionOfRegion`, the function a connector's declared
+ * alarms are checked against), and the deploy-time `AWS::Partition` where the region is not known at synth.
+ */
+export function deploymentPartition(region: string): string {
+  return cdk.Token.isUnresolved(region) ? cdk.Aws.PARTITION : partitionOfRegion(region);
+}
+
+/**
+ * The incident watch's pattern: a CloudWatch alarm state change on the default bus, matched by the alarm's ARN, the event's own
+ * resource (ADR-069 decision 13): this deployment's alarms by their name prefixes, in its own partition, account and region, and each
+ * alarm a connector declares for its services by its exact ARN. Nothing else. The partition is the deployment's own
+ * (`deploymentPartition`), so a GovCloud or China deployment matches its own alarms.
+ */
+export function incidentWatchPattern(
+  prefixes: readonly string[], declared: readonly string[] = [],
+  own: { region: string; account: string; partition?: string } = { region: cdk.Aws.REGION, account: cdk.Aws.ACCOUNT_ID },
+): events.EventPattern {
+  const partition = own.partition ?? deploymentPartition(own.region);
   return {
     source: ['aws.cloudwatch'],
     detailType: ['CloudWatch Alarm State Change'],
-    detail: { alarmName: prefixes.map((prefix) => ({ prefix })) },
+    resources: [
+      ...prefixes.map((p) => ({ prefix: `arn:${partition}:cloudwatch:${own.region}:${own.account}:alarm:${p}` })),
+      ...declared,
+    ] as never,
   };
 }
 
@@ -104,9 +125,15 @@ export function wireEventOpenedConversations(scope: Construct, props: EventOpene
   // A TYPE'S CONVERSATION PATTERN IS CHECKED HERE TOO, so a deployment with a malformed one never synthesizes.
   const patternErrors = conversationPatternErrors(CONVERSATION_TYPES);
   if (patternErrors.length) throw new Error(`conversation patterns: ${patternErrors.join('; ')}`);
+  // AND WHAT EACH TYPE RELAYS, so a type naming a transport the relay does not carry never synthesizes.
+  const relayErrors = relayDeclarationErrors(CONVERSATION_TYPES);
+  if (relayErrors.length) throw new Error(`conversation relays: ${relayErrors.join('; ')}`);
+  // AND EACH TYPE'S MANUAL STAGES, so a stage no opener of its type can carry never synthesizes.
+  const stageErrors = manualStagesErrors(CONVERSATION_TYPES);
+  if (stageErrors.length) throw new Error(`manual stages: ${stageErrors.join('; ')}`);
 
   // The welcomes: this classification's router, by name. The creator already knows the room's primary.
-  const notices = sayThroughRouterWiring(scope, [props.classification], { resolvesPrimary: false });
+  const notices = sayThroughRouterWiring(scope, [props.classification], ['workflows', 'notices'], { resolvesPrimary: false });
   for (const [key, value] of Object.entries(notices.env)) props.creator.addEnvironment(key, value);
   for (const statement of notices.statements) props.creatorRole.addToPrincipalPolicy(statement);
 
@@ -127,8 +154,9 @@ export function wireEventOpenedConversations(scope: Construct, props: EventOpene
   const rules = openers.map((o) => {
     const rule = new events.Rule(scope, `OpensTypedConversation-${idOf(o)}`, {
       description: `Opens a "${o.typeKey}" conversation at ${o.classification} for ${o.opener.source} / ${o.opener.detailType}`,
+      // AN OWN BUS (`ae:<key>`) IS NAMED BY THE INSTANCE'S PREFIX, as the Messaging stack created it; any other is named outright.
       ...(o.opener.eventBus && o.opener.eventBus !== 'default'
-        ? { eventBus: events.EventBus.fromEventBusName(scope, `OpenerBus-${idOf(o)}`, o.opener.eventBus) }
+        ? { eventBus: events.EventBus.fromEventBusName(scope, `OpenerBus-${idOf(o)}`, ownBusKey(o.opener.eventBus) ? ownEventBusName(ownBusKey(o.opener.eventBus)!) : o.opener.eventBus) }
         : {}),
       eventPattern: openerEventPattern(o),
     });

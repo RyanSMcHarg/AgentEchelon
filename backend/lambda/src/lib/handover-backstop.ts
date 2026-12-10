@@ -21,11 +21,12 @@ import { parseHandover } from './assistant-handover.js';
 import { parsePrivateAddress } from './private-prefix.js';
 import { routeHandover, type HandoverDispatch } from './handover-routing.js';
 import { resolveChannelSize } from './channel-size.js';
+import { serviceAdminArn } from './chime/clients.js';
 import { claimCorrelation } from './abuse-controls.js';
 import { readChannelClassificationTag } from './channel-classification.js';
 import { resolveRouterArn } from './router-arn.js';
 import { BOUNDED_REQUEST_HANDLER } from './bounded-request-handler.js';
-import type { TurnRequest } from '../router-agent-handler.js';
+import type { TurnRequest } from './router/turn-request.js';
 import { sessionClient } from './assistant-session.js';
 
 const messagingClient = sessionClient(ChimeSDKMessagingClient, { requestHandler: BOUNDED_REQUEST_HANDLER });
@@ -68,8 +69,9 @@ export async function deliverMissedHandover(event: MessageStreamEvent): Promise<
 
 const backstopDeps = {
   readMessage: async () => null,
-  async listMembers(channelArn: string, bearerArn: string) {
-    const size = await resolveChannelSize(messagingClient, channelArn, bearerArn);
+  // The roster, read bearing the service admin by its exact ARN, never a person or an assistant (tenet D1).
+  async listMembers(channelArn: string) {
+    const size = await resolveChannelSize(messagingClient, channelArn, serviceAdminArn());
     return size?.unknown ? null : (size?.members ?? null);
   },
   claim: (key: string) => claimCorrelation(key),
@@ -77,7 +79,7 @@ const backstopDeps = {
     const classification = await readChannelClassificationTag(messagingClient, turn.channelArn, '[Handover]');
     // That classification's OWN router or nothing (ADR-046): an unreadable tag or an unwired router
     // declines the handover rather than answering it on another classification's router.
-    const routerArn = classification ? await resolveRouterArn(classification) : undefined;
+    const routerArn = classification ? await resolveRouterArn(classification, 'turns') : undefined;
     if (!routerArn) {
       console.error('[Handover] no router for this conversation\'s classification; the handover is not dispatched', {
         channelArn: turn.channelArn, classification: classification ?? '(unreadable)',

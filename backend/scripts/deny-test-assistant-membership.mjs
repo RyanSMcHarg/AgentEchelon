@@ -75,18 +75,17 @@
  *
  * ── AND A CREATOR CREATES ONLY ITS OWN CLASSIFICATION ──────────────
  *
- * Every admin-bearing creator's `CreateChannel` requires `aws:RequestTag/classification` equal to its
- * own (`Null` false), and its tag-on-create channel leg requires the same requested value and allows it
- * only where the channel carries no `classification` or that same one (`StringEqualsIfExists` on
- * `aws:ResourceTag/classification`). A second leg allows the same requested value on the app instance and
- * the bearer: a tagged create makes a dependent `TagResource` check against its bearer, and the admin's
- * `admin` tag would fail the channel leg's resource condition (measured: line 12 refused until the legs
- * were split). On the scratch role, holding that grant for `basic`:
+ * Every creator creates UNTAGGED (its `CreateChannel` requires no tag key, `Null aws:TagKeys`) and then tags the new channel
+ * alone (`createConversationCore`): its tag leg requires its own classification and audience and allows it only where the
+ * channel carries no `classification` or that same one (`StringEqualsIfExists`). It holds no tag leg on the app instance or the
+ * bearer, so it cannot stamp the service admin. On the scratch role, holding that grant for `basic` (UNPROVEN, awaiting deploy):
  *
- *   12. ALLOWED: create a channel tagged `basic`, bearing the admin. It is deleted at once.
- *   13. REFUSED: create a channel tagged `standard`.
- *   14. REFUSED: create an untagged channel.
+ *   12. ALLOWED: create an untagged channel bearing the admin, then tag it `basic`. It is deleted at once.
+ *   13. REFUSED: create a channel that carries `Tags`, even its own classification.
+ *   14. REFUSED: tag the new untagged channel `standard`.
  *   15. REFUSED: `TagResource` `classification=basic` on the existing `standard` scratch channel.
+ *   15b. REFUSED: `TagResource` `classification=basic` on the service admin.
+ *   15c. REFUSED: `DeleteChannel` of the `standard` scratch channel, bearing the admin; ALLOWED: of a new untagged channel it created.
  *
  * ── AND THE AUDIENCE TAG (tenet D3, the classification-independence plan) ─────────────────────────
  *
@@ -94,8 +93,8 @@
  * the same create, and a role that serves the deployment's own people in every conversation (invitations, the
  * share, Battle Mode) is denied its membership changes on a channel whose `audience` is `outside` or absent:
  *
- *   16. REFUSED: create a channel tagged `basic` with `audience=outside`.
- *   17. REFUSED: create a channel tagged `basic` with no `audience`.
+ *   16. REFUSED: tag a new channel `basic` with `audience=outside`.
+ *   17. REFUSED: tag a new channel `basic` with no `audience`.
  *   18. ALLOWED: the member-side grant adds a person to a `basic` channel with `audience=members`.
  *   19. REFUSED: the same add on a `basic` channel with `audience=outside`.
  *   20. REFUSED: the same add on the `basic` scratch channel with no `audience`.
@@ -347,10 +346,9 @@ function conversationManagementGrant(appInstanceArn, serviceAdminArn) {
 }
 
 /**
- * The step 39 creator grant for one classification, as `driftChannelCreateStatements` renders its create
- * and its tag-on-create channel leg: `CreateChannel` only when the request carries `classification`
- * equal to its own, and `TagResource` only with that value and only where the resource carries no
- * classification or that same one.
+ * The step 39 creator grant for one classification, as `driftChannelCreateStatements` renders it: `CreateChannel` only with no
+ * tag key, `TagResource` on a channel only with its own value and audience and only where the channel carries no
+ * classification or that same one, and a delete of a channel that carries none.
  */
 function creatorGrant(appInstanceArn, serviceAdminArn, classification, audience = 'members') {
   return JSON.stringify({
@@ -359,10 +357,7 @@ function creatorGrant(appInstanceArn, serviceAdminArn, classification, audience 
       {
         Sid: 'DriftCreateConversation', Effect: 'Allow', Action: ['chime:CreateChannel'],
         Resource: [appInstanceArn, `${appInstanceArn}/channel/*`, serviceAdminArn],
-        Condition: {
-          StringEquals: { 'aws:RequestTag/classification': [classification], 'aws:RequestTag/audience': [audience] },
-          Null: { 'aws:RequestTag/classification': 'false', 'aws:RequestTag/audience': 'false' },
-        },
+        Condition: { Null: { 'aws:TagKeys': 'true' } },
       },
       {
         Sid: 'DriftStampOwnClassificationOnly', Effect: 'Allow', Action: ['chime:TagResource'],
@@ -373,10 +368,10 @@ function creatorGrant(appInstanceArn, serviceAdminArn, classification, audience 
         },
       },
       {
-        Sid: 'DriftStampOwnClassificationOnlyOnBearer', Effect: 'Allow', Action: ['chime:TagResource'],
-        Resource: [appInstanceArn, serviceAdminArn],
-        Condition: { StringEquals: { 'aws:RequestTag/classification': [classification], 'aws:RequestTag/audience': [audience] } },
+        Sid: 'DeleteAnUntaggedChannel', Effect: 'Allow', Action: ['chime:DeleteChannel'],
+        Resource: [`${appInstanceArn}/channel/*`], Condition: { Null: { 'aws:ResourceTag/classification': 'true' } },
       },
+      { Sid: 'DeleteAnUntaggedChannelAsTheServiceAdmin', Effect: 'Allow', Action: ['chime:DeleteChannel'], Resource: [serviceAdminArn] },
     ],
   });
 }
@@ -549,28 +544,59 @@ async function serviceAdminBearerCases({ appInstanceArn, adminChatArn, humanArn 
       return { ok: false, denied: isAccessDenied(e), err: e };
     }
   };
+  const { TagResourceCommand } = await import('@aws-sdk/client-chime-sdk-messaging');
   const basicTags = [{ Key: 'classification', Value: 'basic' }, { Key: 'audience', Value: 'members' }];
-  let ownCreate = await createAndClean(asCreator, basicTags);
-  for (let i = 0; i < 20 && ownCreate.denied; i++) {
+  // Create untagged, then tag the new channel, as `createConversationCore` does; the channel is deleted at once either way.
+  const createThenTag = async (client, tags) => {
+    let arn;
+    try {
+      arn = (await client.send(new CreateChannelCommand({
+        AppInstanceArn: appInstanceArn, Name: `deny-test-step39-${Date.now()}`, Mode: 'RESTRICTED', Privacy: 'PRIVATE', ChimeBearer: serviceAdminArn,
+      }))).ChannelArn;
+    } catch (e) {
+      return { created: false, ok: false, denied: isAccessDenied(e), err: e };
+    }
+    const tagged = await attempt(client, new TagResourceCommand({ ResourceARN: arn, Tags: tags }));
+    await adminChime.send(new DeleteChannelCommand({ ChannelArn: arn, ChimeBearer: serviceAdminArn })).catch(() => scratchChannels.push(arn));
+    return { created: true, ...tagged, ok: !tagged.denied && !tagged.err };
+  };
+  let ownCreate = await createThenTag(asCreator, basicTags);
+  for (let i = 0; i < 20 && (ownCreate.denied || !ownCreate.created); i++) {
     await sleep(3000);
     asCreator = await assume();
-    ownCreate = await createAndClean(asCreator, basicTags);
+    ownCreate = await createThenTag(asCreator, basicTags);
   }
-  rows.push(['STEP 39  bearing the admin, CREATE tagged with its own classification', ownCreate.ok, ownCreate.err]);
-  const otherCreate = await createAndClean(asCreator, [{ Key: 'classification', Value: 'standard' }, { Key: 'audience', Value: 'members' }]);
-  rows.push(['STEP 39  bearing the admin, REFUSED a create tagged with another classification', otherCreate.denied, otherCreate.err]);
-  const untaggedCreate = await createAndClean(asCreator, null);
-  rows.push(['STEP 39  bearing the admin, REFUSED an untagged create', untaggedCreate.denied, untaggedCreate.err]);
-  const { TagResourceCommand } = await import('@aws-sdk/client-chime-sdk-messaging');
+  rows.push(['STEP 39  bearing the admin, CREATE untagged and then TAG with its own classification', ownCreate.created && ownCreate.ok, ownCreate.err]);
+  const taggedCreate = await createAndClean(asCreator, basicTags);
+  rows.push(['STEP 39  bearing the admin, REFUSED a create that carries tags, even its own', taggedCreate.denied, taggedCreate.err]);
+  const otherTag = await createThenTag(asCreator, [{ Key: 'classification', Value: 'standard' }, { Key: 'audience', Value: 'members' }]);
+  rows.push(['STEP 39  REFUSED tagging a new channel with another classification', otherTag.created && otherTag.denied, otherTag.err]);
   const retag = await attempt(asCreator, new TagResourceCommand({ ResourceARN: other, Tags: basicTags }));
   rows.push(['STEP 39  REFUSED retagging an existing conversation of another classification', retag.denied, retag.err]);
+  const adminTag = await attempt(asCreator, new TagResourceCommand({ ResourceARN: serviceAdminArn, Tags: basicTags }));
+  rows.push(['STEP 39  REFUSED tagging the service admin with its own classification', adminTag.denied, adminTag.err]);
+  // THE ORPHAN DELETE, BY THE CREATOR ITSELF: a channel that carries a classification is refused (the tagged `standard` scratch
+  // channel), and a new untagged one is allowed, both bearing the service admin. A real call, so the resource tag's presence in
+  // the delete's authorization is measured rather than assumed.
+  const { DeleteChannelCommand: DeleteAs } = await import('@aws-sdk/client-chime-sdk-messaging');
+  const taggedDelete = await attempt(asCreator, new DeleteAs({ ChannelArn: other, ChimeBearer: serviceAdminArn }));
+  rows.push(['STEP 39  REFUSED deleting a conversation that carries a classification', taggedDelete.denied, taggedDelete.err]);
+  try {
+    const orphan = (await asCreator.send(new CreateChannelCommand({
+      AppInstanceArn: appInstanceArn, Name: `deny-test-orphan-${Date.now()}`, Mode: 'RESTRICTED', Privacy: 'PRIVATE', ChimeBearer: serviceAdminArn,
+    }))).ChannelArn;
+    const orphanDelete = await attempt(asCreator, new DeleteAs({ ChannelArn: orphan, ChimeBearer: serviceAdminArn }));
+    if (!orphanDelete.ok) scratchChannels.push(orphan);
+    rows.push(['STEP 39  bearing the admin, DELETE an untagged channel it created', orphanDelete.ok, orphanDelete.err]);
+  } catch (e) {
+    rows.push(['STEP 39  bearing the admin, DELETE an untagged channel it created', false, e]);
+  }
 
-  // 16 and 17. THE AUDIENCE IS THE CLASSIFICATION'S OWN, in the same create: a `basic` create that names
-  // another audience, or none, is refused at the create.
-  const outsideCreate = await createAndClean(asCreator, [{ Key: 'classification', Value: 'basic' }, { Key: 'audience', Value: 'outside' }]);
-  rows.push(['AUDIENCE bearing the admin, REFUSED a create of its own classification at another audience', outsideCreate.denied, outsideCreate.err]);
-  const noAudienceCreate = await createAndClean(asCreator, [{ Key: 'classification', Value: 'basic' }]);
-  rows.push(['AUDIENCE bearing the admin, REFUSED a create of its own classification with no audience', noAudienceCreate.denied, noAudienceCreate.err]);
+  // 16 and 17. THE AUDIENCE IS THE CLASSIFICATION'S OWN, on the one tag call: another audience, or none, is refused.
+  const outsideTag = await createThenTag(asCreator, [{ Key: 'classification', Value: 'basic' }, { Key: 'audience', Value: 'outside' }]);
+  rows.push(['AUDIENCE REFUSED tagging a new channel of its own classification at another audience', outsideTag.created && outsideTag.denied, outsideTag.err]);
+  const noAudienceTag = await createThenTag(asCreator, [{ Key: 'classification', Value: 'basic' }]);
+  rows.push(['AUDIENCE REFUSED tagging a new channel of its own classification with no audience', noAudienceTag.created && noAudienceTag.denied, noAudienceTag.err]);
 
   // 18 to 20. A MEMBER-SIDE ROLE (invitations, the share, Battle Mode) reaches a member conversation and never
   // an outside one or one with no audience. Two more scratch channels, tagged by the runner; the person is

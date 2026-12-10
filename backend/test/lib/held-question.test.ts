@@ -7,6 +7,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { heldQuestionDirective } from '../../lambda/src/lib/held-question';
+import { routerSource } from '../helpers/router-source';
 
 describe('the held question', () => {
   it('tells the assistant to answer it first, then anything else the reply asks', () => {
@@ -30,15 +31,15 @@ describe('the held question', () => {
 
   it('is carried from the decline to the reply: router dispatch, then the system prompt', () => {
     const src = (rel: string) => fs.readFileSync(path.join(__dirname, '../../lambda/src', rel), 'utf8');
-    expect(src('router-agent-handler.ts')).toMatch(/onHeldQuestion: \(q\) => \{ turnHeldQuestion = q; \}/);
-    expect(src('router-agent-handler.ts')).toMatch(/payload = \{ \.\.\.payload, heldQuestion: turnHeldQuestion \}/);
+    expect(routerSource()).toMatch(/onHeldQuestion: \(q\) => \{ turnMemo\.heldQuestion = q; \}/);
+    expect(routerSource()).toMatch(/payload = \{ \.\.\.payload, heldQuestion: turnMemo\.heldQuestion \}/);
     expect(src('assistant-async-processor.ts')).toMatch(/heldQuestion: event\.heldQuestion,/);
     expect(src('lib/answer-prompt.ts')).toMatch(/systemPrompt \+= heldQuestionDirective\(c\.heldQuestion\);/);
   });
 });
 
 describe('a short decline that holds a question', () => {
-  const router = fs.readFileSync(path.resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
 
   it('is relabeled before the quick reply, so the held question gets a turn ("no" is a greeting to the fast path)', () => {
     // Labeled a greeting, "no" to a drift offer would be answered "Hey, what can I help you with?".
@@ -48,7 +49,7 @@ describe('a short decline that holds a question', () => {
     expect(drift).toBeGreaterThan(0);
     expect(relabel).toBeGreaterThan(drift);
     expect(relabel).toBeLessThan(quick);
-    const block = router.slice(router.lastIndexOf('if (!driftResponse && turnHeldQuestion', relabel), relabel + 400);
+    const block = router.slice(router.lastIndexOf('if (!driftResponse && turnMemo.heldQuestion', relabel), relabel + 400);
     expect(block).toContain('classification.intent === IntentType.GREETING || classification.intent === IntentType.ACKNOWLEDGMENT');
     expect(block).toContain('classification.intent = IntentType.GENERAL;');
   });

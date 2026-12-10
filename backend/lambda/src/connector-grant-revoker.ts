@@ -15,7 +15,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { KMSClient } from '@aws-sdk/client-kms';
-import { runtimeConnectors } from '../../lib/config/connectors.js';
+import { runtimeConnectors } from '../../lib/config/connectors';
 import { retryFailedRevocations, revokePersonGrants, type GrantDeps, type PersonRevocation, type SweepResult } from './lib/connector-grants.js';
 import { oauthClient } from './lib/connectors/secrets.js';
 import { adminNotice, postAdminNotice } from './lib/admin-notice.js';

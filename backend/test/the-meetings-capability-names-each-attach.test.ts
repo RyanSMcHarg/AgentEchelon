@@ -14,7 +14,7 @@ describe('the meetings capability\'s attach list', () => {
   const named = (stack: string) => attaches.filter((a) => a.stack === stack).map((a) => a.change).join('\n');
 
   it.each([
-    ['AssistantTranscriptRead', 'TRANSCRIPT_BUCKET'],
+    ["processorEnv.MEETINGS_DECLARED = 'true'", 'MEETINGS_DECLARED'],
     ['ProcessorMeetingInviteeNames', 'ProcessorMeetingInviteeNames'],
     ['TypedCreatorReadsRoomMembership', 'TypedCreatorReadsRoomMembership'],
     ['MEETING_RING_SECONDS', 'MEETING_RING_SECONDS'],

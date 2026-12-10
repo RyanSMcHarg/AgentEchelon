@@ -47,7 +47,7 @@ import {
   GetChannelMessageCommand,
 } from '@aws-sdk/client-chime-sdk-messaging';
 import { readTurnState, readDispatchFailure, type DispatchFailureReason } from './lib/turn-lock.js';
-import { userArnFor } from './lib/person-arn.js';
+import { botArnFor, userArnFor } from './lib/person-arn.js';
 import { callerPersonId } from './lib/auth.js';
 import { callerReachesConversation, refusalAnswer } from './lib/conversation-access.js';
 import { responder, originsFrom, DEV_ORIGIN } from './lib/http-response.js';
@@ -87,11 +87,25 @@ export interface TurnStateView {
   dispatchFailed?: DispatchFailureReason;
 }
 
+/** An assistant id as an AppInstanceBot id: letters, digits, `.`, `_` and `-` alone, so it names one bot of this app instance. */
+const BOT_ID = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * Whether the caller may see a message, by the Amazon Chime SDK's own rule for a targeted message: an untargeted
+ * message is the room's, and a targeted one is seen by its sender and its targets alone.
+ */
+export function callerSees(message: { Sender?: { Arn?: string }; Target?: Array<{ MemberArn?: string }> } | undefined, callerArn: string): boolean {
+  if (!message) return false;
+  const targets = (message.Target ?? []).map((t) => t.MemberArn).filter(Boolean);
+  return targets.length === 0 || message.Sender?.Arn === callerArn || targets.includes(callerArn);
+}
+
 /**
  * Keep only the queued messages this caller may already see.
  *
- * READ AS THE CALLER, so the service answers the question rather than this code re-deriving it: a
- * targeted message the caller is not on simply cannot be fetched with their bearer.
+ * READ BEARING THE RESPONDER, the assistant the queue waits on, never the caller (tenet D1): every queued message
+ * is one that assistant was addressed by, so it reads each one, and the caller sees it by the service's rule for
+ * a targeted message (`callerSees`). A targeted message the caller is not on is omitted, as their own read omitted it.
  *
  * A MESSAGE THAT CANNOT BE READ IS OMITTED, which is the safe direction. Being wrong that way costs
  * a moment of missing styling on a message they could have seen; being wrong the other way tells them
@@ -100,15 +114,16 @@ export interface TurnStateView {
 export async function visibleQueued(args: {
   channelArn: string;
   callerArn: string;
+  responderBotArn: string;
   queued: string[];
 }): Promise<string[]> {
-  const { channelArn, callerArn, queued } = args;
+  const { channelArn, callerArn, responderBotArn, queued } = args;
   const seen = await Promise.all(queued.map(async (messageId) => {
     try {
-      await chime.send(new GetChannelMessageCommand({
-        ChannelArn: channelArn, MessageId: messageId, ChimeBearer: callerArn,
+      const res = await chime.send(new GetChannelMessageCommand({
+        ChannelArn: channelArn, MessageId: messageId, ChimeBearer: responderBotArn,
       }));
-      return messageId;
+      return callerSees(res?.ChannelMessage, callerArn) ? messageId : null;
     } catch {
       return null;
     }
@@ -143,6 +158,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
    */
   const responderId = event.queryStringParameters?.responderId || '';
   if (!responderId) return respond(400, { error: 'responderId is required' }, origin);
+  if (!BOT_ID.test(responderId)) return respond(400, { error: 'responderId is not an assistant id' }, origin);
   // The conversation must belong to THIS deployment's app instance. Without it the caller names any
   // ARN they like and the membership check below runs against somebody else's conversation.
   if (APP_INSTANCE_ARN && !channelArn.startsWith(`${APP_INSTANCE_ARN}/channel/`)) {
@@ -171,7 +187,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
       console.error('[turn-state-api] the conversation state could not be read', { channelArn });
       return respond(500, { error: 'Could not read the conversation state' }, origin);
     }
-    const queued = await visibleQueued({ channelArn, callerArn, queued: state.queued });
+    const queued = await visibleQueued({ channelArn, callerArn, responderBotArn: botArnFor(APP_INSTANCE_ARN, responderId), queued: state.queued });
     // WHY THIS CALLER'S TURN NEVER RAN, if it did not. Read AFTER the membership check above, so a
     // non-member cannot learn even that a dispatch failed here. Read per caller rather than per
     // conversation, because the failure belongs to the person whose message went unanswered.

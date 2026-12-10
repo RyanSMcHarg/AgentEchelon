@@ -10,6 +10,9 @@
  *    capability, for every `provisioned-only` issuer the registry declares.
  *  - `connectors`: the connector event receiver, present with the `connectors` capability, for the
  *    `provisioned-only` issuers a subscribing connector names as its `personIssuer` (V8).
+ *  - `apps`: the connector event receiver again, for the issuers an app connector declaring `createsPeople` names as its
+ *    `personIssuer`, each one that mints at first sign-in. Its one operation writes the person as their first sign-in would, an
+ *    `active` row marked `awaitingFirstSignIn` and its AppInstanceUser (`admitBeforeSignIn`, DESIGN-EVENT-TARGETS section 14.5).
  *
  * A direct invoke attests nothing about its caller, so each caller gets its own function with the caller
  * fixed in its environment (`PROVISION_CALLER`), and the caller's role is granted the invoke of its own
@@ -33,13 +36,17 @@ import * as lambdaNodeJs from 'aws-cdk-lib/aws-lambda-nodejs';
 import { Construct } from 'constructs';
 import type { ConnectorRegistry } from '../config/connectors';
 import { isProvisionedOnly, type IssuerRegistry } from '../config/issuers';
+import { serviceAdminArnOf } from '../stacks/agent-classification-common';
 
 /** The two callers that may provision a subject. */
-export const PROVISIONERS = ['admin', 'connectors'] as const;
+export const PROVISIONERS = ['admin', 'connectors', 'apps'] as const;
 export type ProvisionerCaller = (typeof PROVISIONERS)[number];
 
 /** The attributes a `pending` row carries, and the only ones a provisioner may write. */
 export const PENDING_ROW_ATTRIBUTES = ['issuerSubject', 'personArn', 'issuer', 'status', 'createdAt', 'provisionedBy'] as const;
+
+/** The attributes a row written before its subject's first sign-in carries, and the only ones the apps provisioner may write. */
+export const EARLY_ROW_ATTRIBUTES = ['issuerSubject', 'personArn', 'issuer', 'status', 'createdAt', 'awaitingFirstSignIn'] as const;
 
 /** The issuers each caller may provision for. A caller absent from the result gets no provisioner. */
 export function provisionerIssuers(
@@ -55,19 +62,24 @@ export function provisionerIssuers(
       .map((c) => c.personIssuer)
       .filter((id): id is string => !!id && isProvisionedOnly(issuers.byId(id))))];
     if (named.length) out.connectors = named;
+    const early = [...new Set(connectors.subscribing()
+      .filter((c) => c.vendor === 'app' && c.createsPeople === true)
+      .map((c) => c.personIssuer)
+      .filter((id): id is string => !!id && !!issuers.byId(id) && !isProvisionedOnly(issuers.byId(id))))];
+    if (early.length) out.apps = early;
   }
   return out;
 }
 
 export interface SubjectProvisionerProps {
   caller: ProvisionerCaller;
-  /** The `provisioned-only` issuers this caller may provision for. Never empty. */
+  /** The issuers this caller may provision for: `provisioned-only` ones, or, for `apps`, ones that mint at first sign-in. Never empty. */
   issuerIds: readonly string[];
   identities: dynamodb.ITable;
   accessLog: dynamodb.ITable;
   appInstanceArn: string;
-  /** The registry's travelling form (`TRUSTED_ISSUERS`), which the handler checks each issuer against. */
-  trustedIssuersJson: string;
+  /** What its `TRUSTED_ISSUERS` holds (`issuerRegistryMarker`): the registry the handler checks each issuer against. */
+  trustedIssuers: string;
 }
 
 export class SubjectProvisioner extends Construct {
@@ -80,7 +92,9 @@ export class SubjectProvisioner extends Construct {
     this.role = new iam.Role(this, 'Role', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole')],
-      description: `Writes pending Identities rows for ${props.issuerIds.join(', ')}, for the ${props.caller} caller alone`,
+      description: props.caller === 'apps'
+        ? `Makes people of ${props.issuerIds.join(', ')} known before they sign in, for the deployment's own app alone`
+        : `Writes pending Identities rows for ${props.issuerIds.join(', ')}, for the ${props.caller} caller alone`,
       inlinePolicies: {
         PendingRows: new iam.PolicyDocument({
           statements: [
@@ -91,9 +105,20 @@ export class SubjectProvisioner extends Construct {
               resources: [props.identities.tableArn],
               conditions: {
                 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': props.issuerIds.map((i) => `${i}|*`) },
-                'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...PENDING_ROW_ATTRIBUTES] },
+                'ForAllValues:StringEquals': { 'dynamodb:Attributes': props.caller === 'apps' ? [...EARLY_ROW_ATTRIBUTES] : [...PENDING_ROW_ATTRIBUTES] },
               },
             }),
+            // The person their first sign-in would create, created now: an AppInstanceUser of this app instance, and nothing else of it.
+            ...(props.caller === 'apps' ? [new iam.PolicyStatement({
+              sid: 'CreateThePerson',
+              actions: ['chime:CreateAppInstanceUser'],
+              resources: [props.appInstanceArn, `${props.appInstanceArn}/user/*`],
+            }), new iam.PolicyStatement({
+              sid: 'NeverTheServiceAdmin',
+              effect: iam.Effect.DENY,
+              actions: ['chime:CreateAppInstanceUser'],
+              resources: [serviceAdminArnOf(props.appInstanceArn)],
+            })] : []),
             // The audit record of each row, added and never read.
             new iam.PolicyStatement({ sid: 'AuditRecord', actions: ['dynamodb:PutItem'], resources: [props.accessLog.tableArn] }),
             // An administrator links a subject only to a person who exists.
@@ -120,7 +145,7 @@ export class SubjectProvisioner extends Construct {
         IDENTITIES_TABLE: props.identities.tableName,
         ACCESS_LOG_TABLE: props.accessLog.tableName,
         APP_INSTANCE_ARN: props.appInstanceArn,
-        TRUSTED_ISSUERS: props.trustedIssuersJson,
+        TRUSTED_ISSUERS: props.trustedIssuers,
       },
       bundling: { minify: false, forceDockerBundling: false, externalModules: ['@aws-sdk/*'] },
     });

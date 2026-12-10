@@ -11,7 +11,7 @@
  * 429 `TRIGGER_THROTTLED`, which the console says as "try again".
  */
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
-import { ADMIN_NOTICE_TYPES, adminNoticeStateParam, switchableNotice, type AdminNoticeType } from './lib/admin-notice-types.js';
+import { patternCouldMatchAdminNotice, ADMIN_NOTICE_TYPES, adminNoticeStateParam, switchableNotice, type AdminNoticeType } from './lib/admin-notice-types.js';
 import { DeleteRuleCommand, DescribeRuleCommand, DisableRuleCommand, EnableRuleCommand, EventBridgeClient, ListRulesCommand, ListTagsForResourceCommand, ListTargetsByRuleCommand, PutRuleCommand, PutTargetsCommand, RemoveTargetsCommand } from '@aws-sdk/client-eventbridge';
 import { GetParameterCommand, PutParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { CloudWatchClient, DescribeAlarmsCommand } from '@aws-sdk/client-cloudwatch';
@@ -21,8 +21,11 @@ import { TagResourceCommand, UntagResourceCommand } from '@aws-sdk/client-chime-
 import { chimeMessagingClient } from './lib/chime/clients.js';
 import { defaultProfileRegistry, loadProfileRegistry } from '../../lib/profile-registry';
 import { definitionParamName } from './lib/active-profile.js';
-import { HANDOFF_FIELD_TYPES, PROCESS_SOURCE_PREFIX, type AttachedHandoff, type HandoffField } from './lib/event-workflow.js';
+import { storedProcessesOf, type ProfileBodyRef } from './lib/profile-bodies.js';
+import { HANDOFF_FIELD_TYPES, PROCESS_SOURCE_PREFIX, eventWorkflowNamed, type AttachedHandoff, type HandoffField } from './lib/event-workflow.js';
 import { InvocationType, InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { requireAdmin } from './lib/auth.js';
 import { requireOwnedAssistant, isRefusal as isScopeRefusal } from './lib/assistant-scope.js';
 import { readChannelTags } from './lib/channel-classification.js';
@@ -30,9 +33,9 @@ import { DEV_ORIGIN, originsFrom, requestOrigin, responder } from './lib/http-re
 import {
   EVENT_RULE_TAG_PREFIX, describeSchema, patternFor, patternFromRule, teamRoomArn, triggerRuleId, triggerRuleName, triggerTargetInput, type EventPattern, eventTypeMatches,
   ASSISTANT_HANDLE, WATCH_TAG, watchRuleId, watchRuleName, watchRuleTags, watchTargetInput,
-  HANDOFF_KEY_PATH, MAX_INPUT_TEMPLATE, RUN_ROOT_TAG, attachedHandoffOf, editRunRoot, handoffPattern } from './lib/event-triggers.js';
-import { REF_KIND, isRefPath, watchedKindSources } from '../../lib/config/event-openers';
-import { CONNECTOR_FACT_SOURCE, CONVERSATION_TYPES, NAMED_WATCH_KIND, PATTERN_WATCH_KIND, PROCESS_CONVERSATION_PATTERN, PROCESS_WATCH_KIND, classificationAllowedForType, eventReachesType, isPatternType, isTeamRoomType, patternVariables } from '../../lib/config/conversation-types';
+  HANDOFF_KEY_PATH, MAX_INPUT_TEMPLATE, RUN_ROOT_TAG, attachedHandoffOf, editRunRoot, handoffPattern, watchValuesOf, watchValuesOfInput, type WatchValues } from './lib/event-triggers.js';
+import { OWN_BUS_PREFIX, REF_KIND, isRefPath, ownBusNamesBeside, ownBusOfSource, watchedKindSources } from '../../lib/config/event-openers';
+import { type ConversationTypeConfig, CONNECTOR_FACT_KEY_PATH, CONNECTOR_FACT_SOURCE, CONVERSATION_TYPES, PLATFORM_WATCH_KINDS, connectorWatchKindOf, declaredConnectorKinds, deploymentConversationTypes, NAMED_WATCH_KIND, PATTERN_WATCH_KIND, PROCESS_CONVERSATION_PATTERN, PROCESS_WATCH_KIND, classificationAllowedForType, eventReachesType, isPatternType, isPersonsOwnType, isTeamRoomType, patternVariables } from '../../lib/config/conversation-types';
 import { groupSourcedRoles } from '../../lib/config/participant-roles';
 
 
@@ -45,6 +48,8 @@ const RULE_PREFIX = process.env.EVENT_TRIGGER_RULE_PREFIX ?? '';
 const CREATOR_NAME_PATTERN = process.env.TYPED_CREATOR_NAME_PATTERN ?? '';
 /** This deployment's instance, which a platform source's events name (`detail.instance`). */
 const INSTANCE_NAME = process.env.AE_INSTANCE_NAME ?? '';
+/** The deployment's event connectors (ADR-069 decision 4), fixed at deploy: a watch of a connector's own kind names one of them. */
+const CONNECTOR_KINDS = declaredConnectorKinds(process.env.CONNECTOR_KINDS);
 const REGISTRIES = ['aws.events', 'discovered-schemas'];
 const NAME = /^[A-Za-z0-9._@-]{1,256}$/;
 const WORKFLOW = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -67,7 +72,9 @@ export interface DeclaredHandoff { assistant: string; classification: string; pr
 
 /**
  * ONE ASSISTANT'S ACTIVE `processes`, read from its active definition by name (`ReadActiveDefinitions`), the rest of the
- * definition discarded: configuration, never a conversation or a person's data. An assistant with no active version has none.
+ * definition discarded: configuration, never a conversation or a person's data. A definition that stores them as a body is
+ * followed to the processes body alone (`ReadProcessBodies`, DESIGN-PROCESSES section 4.2); a body that cannot be read throws,
+ * so a declared hand-off is never listed as absent. An assistant with no active version has none.
  */
 async function activeProcessesOf(assistant: string): Promise<Record<string, unknown>> {
   const res = await ssm.send(new GetParameterCommand({ Name: `${definitionParamName(process.env.SSM_ROOT ?? '', assistant)}:active` })).catch((err) => {
@@ -75,10 +82,15 @@ async function activeProcessesOf(assistant: string): Promise<Record<string, unkn
     if (name === 'ParameterNotFound' || name === 'ParameterVersionLabelNotFound') return undefined;
     throw err;
   });
-  try {
-    const p = (JSON.parse(res?.Parameter?.Value ?? '{}') as { processes?: unknown }).processes;
+  let def: { profileName?: unknown; configId?: unknown; processes?: unknown; processesRef?: unknown };
+  try { def = JSON.parse(res?.Parameter?.Value ?? '{}'); } catch { return {}; }
+  if (!def || typeof def !== 'object') return {};
+  if (def.processes !== undefined) {
+    const p = def.processes;
     return p && typeof p === 'object' && !Array.isArray(p) ? p as Record<string, unknown> : {};
-  } catch { return {}; }
+  }
+  if (!def.processesRef || typeof def.configId !== 'string') return {};
+  return await storedProcessesOf({ profileName: assistant, configId: def.configId, processesRef: def.processesRef as ProfileBodyRef }) as Record<string, unknown>;
 }
 
 /** A declaration's fields, kept only where every field is of a closed type (O2); anything else declares nothing to attach. */
@@ -141,10 +153,44 @@ export function handoffRuleBus(): string | undefined {
   return process.env.PROCESS_EVENT_BUS || undefined;
 }
 
+/**
+ * THE DEPLOYMENT'S OWN EVENT BUSES by key (`ownEventBuses`, the buses its declared types open from), named beside the process event bus
+ * this function is told: a watch rule for a source one of them carries is written on that bus, where alone the source's events arrive
+ * (DESIGN-EVENT-TARGETS section 4). Read at call time, after the registry that declares them is loaded.
+ */
+const ownBuses = (): Readonly<Record<string, string>> => ownBusNamesBeside(process.env.PROCESS_EVENT_BUS);
+
+/**
+ * THE BUS A WATCH RULE FOR A SOURCE IS WRITTEN ON: the own bus that carries it, by the name this function is told; the default
+ * bus (undefined) for a source no own bus carries; null for an own bus's source whose bus this function is not told, which
+ * attaches nothing.
+ */
+export function watchRuleBusOf(source: string, buses: Readonly<Record<string, string>> = ownBuses()): string | undefined | null {
+  const key = ownBusOfSource(source);
+  if (!key) return undefined;
+  return buses[key] ?? null;
+}
+
+/** Whether a pattern names a source one of the deployment's own buses carries: such a source is attached as a watch trigger. */
+export const namesAnOwnBusSource = (p: { source?: unknown }): boolean =>
+  (Array.isArray(p.source) ? p.source : []).some((x) => typeof x === 'string' && !!ownBusOfSource(x));
+
+/**
+ * THE FIELD A HAND-OFF IS KEYED BY (`handoffKey: { field }`): one the declaration types as an `id`, so the key is an id the
+ * receiving conversation watches, checked against `REF_ID` by the router as every watched key is.
+ */
+export function handoffKeyOf(raw: unknown, fields: Readonly<Record<string, { type: string }>>): { field: string } | { error: string } {
+  const field = raw && typeof raw === 'object' ? (raw as { field?: unknown }).field : undefined;
+  if (typeof field !== 'string' || !ASSISTANT_HANDLE.test(field)) return { error: 'handoffKey names one of the hand-off\'s fields' };
+  return fields[field]?.type === 'id' ? { field } : { error: 'handoffKey names a field the hand-off declares as an id' };
+}
+
 /** Whether a pattern names a process source: such an event is a hand-off, attached only as one (`handoffChoice`). */
 export const namesAProcessSource = (p: { source?: unknown }): boolean =>
   (Array.isArray(p.source) ? p.source : []).some((x) => typeof x === 'string' && x.startsWith(PROCESS_SOURCE_PREFIX));
 const PROCESS_SOURCE_ONLY_AS_HANDOFF = { code: 'HANDOFF_ONLY', error: 'a process source is attached as a hand-off, whose declared fields the receiving router checks' };
+const CONNECTOR_FACT_SOURCE_ALONE = { code: 'TRIGGER_INVALID', error: `a connector fact's trigger matches ${CONNECTOR_FACT_SOURCE} alone, so its rule carries the fact's references to be confirmed` };
+const OWN_BUS_SOURCE_IS_WATCHED = { code: 'OWN_BUS_SOURCE', error: 'a source the deployment\'s own bus carries is attached to a type whose conversation watches its key' };
 
 const TRIGGERS_ROUTE = '/admin/event-triggers/{typeKey}/{classification}';
 /** The platform's admin notices, which no workflow may start on. */
@@ -152,6 +198,45 @@ export const ADMIN_NOTICE_SOURCE = 'ae.alert';
 /** A team's own triggers (`view-event-triggers`): the rules attached for the route's assistant, which the caller's team owns. */
 const TEAM_TRIGGERS_ROUTE = '/admin/assistants/{assistant}/event-triggers/{typeKey}/{classification}';
 const REMOVE_ROUTE = `${TRIGGERS_ROUTE}/{ruleId}/remove`;
+/**
+ * THE DEPLOYMENT'S DECLARED CONVERSATION TYPES (`conversationTypes` in deploy.config.json, `manage-event-triggers`), as this
+ * function installed them from the registry rows: the console installs them beside the core types its build carries, so the
+ * trigger panel and the workflow editor offer them. An admin's alone, since a declaration names the deployment's own groups.
+ */
+export const CONVERSATION_TYPES_ROUTE = '/admin/conversation-types';
+/**
+ * A TEAM'S DECLARED CONVERSATION TYPES (`view-event-triggers`, on its team route): only the declared types that permit one of the
+ * classifications the route's assistant serves, after the second check that the caller's team owns it. A type for a
+ * classification the team's assistant does not serve is never listed.
+ */
+export const TEAM_CONVERSATION_TYPES_ROUTE = '/admin/assistants/{assistant}/conversation-types';
+
+/**
+ * THE DECLARED TYPES THAT PERMIT ONE OF `classifications`: a type naming its classifications is listed only where one of them is
+ * the team's; a type naming none permits every classification and is listed. No classification lists nothing.
+ */
+export function declaredTypesPermitting(
+  declared: Readonly<Record<string, ConversationTypeConfig>>,
+  classifications: readonly string[],
+): Record<string, ConversationTypeConfig> {
+  const own = new Set(classifications.filter(Boolean));
+  if (!own.size) return {};
+  return Object.fromEntries(Object.entries(declared)
+    .filter(([, c]) => !c.classifications || c.classifications.some((x) => own.has(x)))
+    .map(([k, c]) => [k, withoutGroups(c)]));
+}
+
+/**
+ * A DECLARATION WITHOUT THE DEPLOYMENT'S OWN GROUPS: its membership source and each participant role's group source are left out,
+ * so a team's copy names the roles a workflow addresses and never which identity-provider group fills them.
+ */
+export function withoutGroups(c: ConversationTypeConfig): ConversationTypeConfig {
+  const { membershipSource: _source, ...rest } = c;
+  const roles = c.participants?.participantRoles;
+  if (!roles) return rest;
+  const kept = Object.fromEntries(Object.entries(roles).map(([name, r]) => [name, { ...r, from: (r.from ?? []).filter((s) => !('group' in s)) }]));
+  return { ...rest, participants: { ...c.participants, participantRoles: kept } };
+}
 
 /**
  * THE ASSISTANT A REMOVAL IS ASKED FOR (the console's editor of that assistant's version), from the body: absent, or a
@@ -264,10 +349,13 @@ async function deleteTriggerRule(Rule: string): Promise<void> {
   }
 }
 
-/** Every bus a trigger's rule is written on: the default bus, and the process event bus a hand-off's rule is on. */
+/**
+ * Every bus a trigger's rule is written on: the default bus, the process event bus a hand-off's rule is on, and each own bus a
+ * watch rule for its sources is on.
+ */
 function triggerBuses(): Array<string | undefined> {
   const bus = handoffRuleBus();
-  return bus ? [undefined, bus] : [undefined];
+  return [undefined, ...(bus ? [bus] : []), ...Object.values(ownBuses())];
 }
 
 /** A trigger's rule by its name, on whichever bus holds it, with the bus it was found on; undefined where none holds it. */
@@ -327,21 +415,36 @@ async function typeOfSchemaNamed(name: string): Promise<{ source: string; detail
   return d ? { source: d.source, detailType: d.detailType } : undefined;
 }
 
-/** A rule named by its ARN or its name, on the bus its ARN names, the default otherwise. A trigger copies a rule on the default bus only. */
+/**
+ * A rule named by its ARN or its name, on the bus its ARN names, the default otherwise. A trigger copies a rule on the default
+ * bus or on one of the deployment's own buses.
+ */
 function ruleRef(ref: string): { Name: string; EventBusName?: string } {
   const after = ref.startsWith('arn:') ? ref.split(':rule/')[1] ?? '' : ref;
   const [first, second] = after.split('/');
   return second ? { Name: second, EventBusName: first } : { Name: first };
 }
 
-/** What the caller chose, as one pattern, or why it means nothing a rule could match precisely. */
+/**
+ * What the caller chose, as one pattern, or why it means nothing a rule could match precisely. EVERY BRANCH'S PATTERN IS CHECKED
+ * ONCE MORE AT THE END (DESIGN-EVENT-TARGETS 13.3): none that could match a platform notice is ever attached to a member's workflow.
+ */
 async function patternOfChoice(body: Record<string, unknown>): Promise<EventPattern | { error: string }> {
+  const chosen = await patternOfChoiceUnchecked(body);
+  if (!('error' in chosen && typeof chosen.error === 'string') && patternCouldMatchAdminNotice(chosen as EventPattern)) {
+    return { error: 'an admin notice is not a trigger: a pattern that could match one reaches the admin notifications conversation alone' };
+  }
+  return chosen;
+}
+
+async function patternOfChoiceUnchecked(body: Record<string, unknown>): Promise<EventPattern | { error: string }> {
   const str = (k: string) => (typeof body[k] === 'string' && body[k] ? body[k] as string : undefined);
   const rule = str('rule');
   if (rule) {
     const ref = ruleRef(rule);
-    if (ref.EventBusName && ref.EventBusName !== 'default') return { error: 'a trigger copies a rule on the default event bus; a rule on a custom bus cannot be copied yet' };
-    const res = await eventbridge.send(new DescribeRuleCommand({ Name: ref.Name })).catch(() => undefined);
+    const own = !!ref.EventBusName && Object.values(ownBuses()).includes(ref.EventBusName);
+    if (ref.EventBusName && ref.EventBusName !== 'default' && !own) return { error: 'a trigger copies a rule on the default event bus or on one of the deployment\'s own buses; a rule on another custom bus cannot be copied' };
+    const res = await eventbridge.send(new DescribeRuleCommand({ Name: ref.Name, ...(own ? { EventBusName: ref.EventBusName } : {}) })).catch(() => undefined);
     return res ? patternFromRule(res.EventPattern) : { error: 'no such rule on this account' };
   }
   // AN AGENTECHELON EVENT, named by its source and detail type: the platform's own, never an admin notice (`ae.alert`), which
@@ -367,7 +470,7 @@ async function patternOfChoice(body: Record<string, unknown>): Promise<EventPatt
 }
 
 /** One watch rule this classification holds for a type, as the console lists it: its binding from its tags, its key path from its target. */
-interface WatchTrigger { id: string; workflow: string; ruleArn: string | null; pattern: string | null; kind: string; keyPath: string | null; assistant?: string; supersedes?: string }
+interface WatchTrigger { id: string; workflow: string; ruleArn: string | null; pattern: string | null; kind: string; keyPath: string | null; assistant?: string; supersedes?: string; values?: WatchValues }
 
 /**
  * One listed rule as this type's watch trigger, or undefined when it is another's or is gone before its tags are read. A tag
@@ -381,8 +484,14 @@ async function watchTriggerFrom(r: { Name?: string; Arn?: string; EventPattern?:
   const tags = Object.fromEntries((tagged.Tags ?? []).map((t) => [t.Key, t.Value]));
   if (tags[WATCH_TAG.type] !== typeKey || tags[WATCH_TAG.classification] !== classification) return undefined;
   const target = (await eventbridge.send(new ListTargetsByRuleCommand({ Rule: r.Name, ...(bus ? { EventBusName: bus } : {}) })).catch(() => undefined))?.Targets?.[0];
-  return { id, workflow: tags[WATCH_TAG.workflow] ?? '', ruleArn: r.Arn, pattern: r.EventPattern ?? null, kind: tags[WATCH_TAG.kind] ?? '', keyPath: target?.InputTransformer?.InputPathsMap?.key ?? null, ...(tags[WATCH_TAG.assistant] ? { assistant: tags[WATCH_TAG.assistant] } : {}), ...(tags[RUN_ROOT_TAG] ? { supersedes: tags[RUN_ROOT_TAG] } : {}) };
+  return { id, workflow: tags[WATCH_TAG.workflow] ?? '', ruleArn: r.Arn, pattern: r.EventPattern ?? null, kind: tags[WATCH_TAG.kind] ?? '', keyPath: target?.InputTransformer?.InputPathsMap?.key ?? null, ...valuesOfTarget(target?.InputTransformer?.InputTemplate), ...(tags[WATCH_TAG.assistant] ? { assistant: tags[WATCH_TAG.assistant] } : {}), ...(tags[RUN_ROOT_TAG] ? { supersedes: tags[RUN_ROOT_TAG] } : {}) };
 }
+
+/** A listed rule's declared values, where its input records any. */
+const valuesOfTarget = (template: string | undefined): { values?: WatchValues } => {
+  const values = watchValuesOfInput(template);
+  return values ? { values } : {};
+};
 
 /** One watch rule by its id, read by itself: this type's at this classification, or undefined. */
 async function watchTriggerById(typeKey: string, classification: string, id: string): Promise<WatchTrigger | undefined> {
@@ -454,7 +563,11 @@ export async function listAdminNotices(): Promise<Array<{ key: string; messageTy
  */
 export async function switchAdminNotice(notice: AdminNoticeType, enabled: boolean): Promise<void> {
   if (notice.security) throw new Error('a security notice is always on');
-  const ruleTo = (on: boolean) => eventbridge.send(on ? new EnableRuleCommand({ Name: noticeRule(notice.key) }) : new DisableRuleCommand({ Name: noticeRule(notice.key) }));
+  // The notice rules live on the admin notice bus (DESIGN-EVENT-TARGETS 13.2); no bus named, and nothing is switched.
+  const bus = process.env.ADMIN_NOTICE_BUS;
+  if (!bus) throw new Error('ADMIN_NOTICE_BUS is not set');
+  const at = { Name: noticeRule(notice.key), EventBusName: bus };
+  const ruleTo = (on: boolean) => eventbridge.send(on ? new EnableRuleCommand(at) : new DisableRuleCommand(at));
   await ruleTo(enabled);
   try {
     await ssm.send(new PutParameterCommand({ Name: noticeParam(notice.key), Value: enabled ? 'ENABLED' : 'DISABLED', Type: 'String', Overwrite: true }));
@@ -473,60 +586,156 @@ const isSweepRequest = (event: unknown): event is TriggerSweepRequest => {
 };
 
 /**
- * THE WORKFLOWS AN ASSISTANT'S ACTIVE VERSION RUNS ON AN ATTACHED EVENT (`event-received`), read from its active definition by
- * name (`ReadActiveDefinitions`): inline where the definition holds them, else the names it keeps where they are a body of the
- * store (`eventWorkflowsListed`). Null where no version is active or the definition cannot be read, so nothing is judged.
+ * WHETHER A VERSION'S DEFINITION RUNS A WORKFLOW ON AN ATTACHED EVENT (`event-received`), as the router selects it
+ * (`workflowFor`): the version's own of that name, inline where the definition holds them, else the names it keeps where they are
+ * a body of the store (`eventWorkflowsListed`), else the platform's shipped one, which a version runs without declaring it. A
+ * definition that declares no event workflow runs the shipped ones alone. Null where the definition cannot be read, or names a
+ * stored body without listing what it holds, so nothing is judged.
  */
-async function attachableWorkflowsOf(assistant: string): Promise<Set<string> | null> {
-  const res = await ssm.send(new GetParameterCommand({ Name: `${definitionParamName(process.env.SSM_ROOT ?? '', assistant)}:active` })).catch((err) => {
-    const name = (err as { name?: string }).name;
-    if (name === 'ParameterNotFound' || name === 'ParameterVersionLabelNotFound') return undefined;
-    throw err;
-  });
-  if (!res?.Parameter?.Value) return null;
+export function attachedRunsOf(raw: string | undefined): ((workflow: string) => boolean) | null {
+  if (!raw) return null;
   try {
-    const def = JSON.parse(res.Parameter.Value) as { eventWorkflows?: Record<string, { on?: unknown }>; eventWorkflowsListed?: Array<{ name: string; on: string }> };
+    const def = JSON.parse(raw) as { eventWorkflows?: Record<string, { on?: unknown }>; eventWorkflowsListed?: Array<{ name: string; on: string }>; eventWorkflowsRef?: unknown } | null;
+    if (!def || typeof def !== 'object' || Array.isArray(def)) return null;
+    const declaresNone = def.eventWorkflows === undefined && def.eventWorkflowsListed === undefined && def.eventWorkflowsRef === undefined;
     const listed = def.eventWorkflows
       ? Object.entries(def.eventWorkflows).map(([name, wf]) => ({ name, on: wf?.on }))
-      : def.eventWorkflowsListed;
+      : declaresNone ? [] : def.eventWorkflowsListed;
     if (!Array.isArray(listed)) return null;
-    return new Set(listed.filter((w) => w.on === 'event-received').map((w) => w.name));
+    const declared = new Map(listed.map((w) => [w.name, w.on]));
+    return (workflow: string) => (declared.has(workflow) ? declared.get(workflow) : eventWorkflowNamed(workflow)?.on) === 'event-received';
   } catch { return null; }
 }
 
+/** A version an experiment pins: a profile and its version number, or its active version where no number is pinned. */
+export interface PinnedVersion { profileName: string; version?: number }
+
+/**
+ * THE EXPERIMENTS WHOSE PINNED VERSIONS KEEP THEIR RULES: an active one serves its pins to every enrolled conversation, and a draft's
+ * or a paused one's are kept too, although an arm or a resume pins its versions again, so the cleanup errs toward keeping a rule. A
+ * completed or deleted one keeps none.
+ */
+const SERVING_EXPERIMENT_STATUSES = new Set(['draft', 'active', 'paused']);
+
+/** The part of an experiment row the cleanup reads: its status and each variant's pinned versions. */
+export interface ExperimentPins { status?: string; variants?: Array<{ controlPin?: PinnedVersion; altPin?: PinnedVersion; profileRef?: PinnedVersion }> }
+
+/**
+ * EVERY VERSION AN EXPERIMENT OF THIS ASSISTANT PINS, beside its active version: each variant's control, candidate and referenced
+ * version, of every experiment that serves or may serve again and names the assistant on any variant. A conversation enrolled in
+ * one of them runs that version's workflows, so a rule one of them still runs on an attached event is kept.
+ */
+export function experimentPinsFor(assistant: string, experiments: ExperimentPins[]): PinnedVersion[] {
+  const pins: PinnedVersion[] = [];
+  for (const exp of experiments) {
+    if (!SERVING_EXPERIMENT_STATUSES.has(String(exp.status)) || !Array.isArray(exp.variants)) continue;
+    const own = exp.variants.flatMap((v) => [v?.controlPin, v?.altPin, v?.profileRef]).filter((p): p is PinnedVersion => !!p && typeof p.profileName === 'string');
+    if (own.some((p) => p.profileName === assistant)) pins.push(...own);
+  }
+  return pins;
+}
+
+const experimentsDb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+
+/** The experiments' statuses and pins, read whole (`ReadExperimentPins`). None where the deployment runs no experiments. */
+async function listExperimentPins(): Promise<ExperimentPins[]> {
+  const TableName = process.env.EXPERIMENTS_TABLE;
+  if (!TableName) return [];
+  const items: ExperimentPins[] = [];
+  let ExclusiveStartKey: Record<string, unknown> | undefined;
+  do {
+    const page = await experimentsDb.send(new ScanCommand({ TableName, ProjectionExpression: '#s, variants', ExpressionAttributeNames: { '#s': 'status' }, ConsistentRead: true, ExclusiveStartKey }));
+    items.push(...((page.Items ?? []) as ExperimentPins[]));
+    ExclusiveStartKey = page.LastEvaluatedKey as Record<string, unknown> | undefined;
+  } while (ExclusiveStartKey);
+  return items;
+}
+
+/** A definition parameter's value by selector; undefined where that version does not exist, so it serves nothing. */
+async function definitionValue(Name: string): Promise<string | undefined> {
+  const res = await ssm.send(new GetParameterCommand({ Name })).catch((err) => {
+    const name = (err as { name?: string }).name;
+    if (name === 'ParameterNotFound' || name === 'ParameterVersionNotFound' || name === 'ParameterVersionLabelNotFound') return undefined;
+    throw err;
+  });
+  return res?.Parameter?.Value;
+}
+
+/**
+ * THE WORKFLOWS ANY VERSION THIS ASSISTANT SERVES RUNS ON AN ATTACHED EVENT: its active version, read by name
+ * (`ReadActiveDefinitions`), and every version its experiments pin (`experimentPinsFor`), by number. A workflow any of them runs
+ * keeps its rule. Null where no version is active, or where the experiments or a pinned version that exists cannot be read, so
+ * nothing is judged and no rule is lost. A pinned version that no longer exists serves nothing and is passed over.
+ */
+async function attachableWorkflowsOf(assistant: string): Promise<((workflow: string) => boolean) | null> {
+  const root = process.env.SSM_ROOT ?? '';
+  const active = attachedRunsOf(await definitionValue(`${definitionParamName(root, assistant)}:active`));
+  if (!active) return null;
+  const runs = [active];
+  for (const pin of experimentPinsFor(assistant, await listExperimentPins())) {
+    const raw = await definitionValue(`${definitionParamName(root, pin.profileName)}:${pin.version ?? 'active'}`);
+    if (raw === undefined) continue;
+    const pinned = attachedRunsOf(raw);
+    if (!pinned) return null;
+    runs.push(pinned);
+  }
+  return (workflow: string) => runs.some((run) => run(workflow));
+}
+
+/** How many rules' tags an activation's cleanup reads at once. */
+const SWEEP_TAG_READS_AT_ONCE = 10;
+
 /**
  * AN ACTIVATION'S TRIGGER CLEANUP (DESIGN-EVENT-TARGETS section 7): every trigger rule this deployment's trigger service owns
- * (its prefix, a trigger or watch rule) that was attached for this assistant (its `assistant` tag), whose workflow the
- * assistant's active version no longer runs on an attached event (it starts on a lifecycle event now, or is gone), is
- * detached as a removal detaches one: the team conversation's tag, then the rule's target, then the rule. Another assistant's
+ * (its prefix, a trigger or watch rule) that was attached for this assistant (its `assistant` tag), whose workflow no version
+ * the assistant serves runs on an attached event (`attachableWorkflowsOf`: neither its active version nor any version its
+ * experiments pin; it starts on a lifecycle event now, or is gone), is
+ * detached as a removal detaches one: the rule's target and the rule, then the team conversation's tag. Another assistant's
  * rule, or one attached for none, is never touched. Each rule that cannot be removed is logged and left, so the next activation
  * tries again; nothing here fails the activation that named it.
  */
-export async function sweepAssistantTriggers(assistant: string): Promise<{ removed: string[]; failed: string[] }> {
+export async function sweepAssistantTriggers(assistant: string): Promise<{ removed: string[]; failed: string[]; unchecked: string[] }> {
   const removed: string[] = [];
   const failed: string[] = [];
-  if (!ASSISTANT_HANDLE.test(assistant) || !RULE_PREFIX || !APP_INSTANCE_ARN) return { removed, failed };
-  const keep = await attachableWorkflowsOf(assistant).catch(() => null);
-  if (!keep) return { removed, failed };
+  const unchecked: string[] = [];
+  if (!ASSISTANT_HANDLE.test(assistant) || !RULE_PREFIX || !APP_INSTANCE_ARN) return { removed, failed, unchecked };
+  const runs = await attachableWorkflowsOf(assistant).catch(() => null);
+  if (!runs) return { removed, failed, unchecked };
   for (const bus of triggerBuses()) {
     let token: string | undefined;
     do {
       const res = await eventbridge.send(new ListRulesCommand({ NamePrefix: RULE_PREFIX, NextToken: token, Limit: 100, ...(bus ? { EventBusName: bus } : {}) }));
-      for (const r of res.Rules ?? []) {
-        const name = r.Name ?? '';
-        const kind = TRIGGER_RULE.exec(name)?.[1];
-        if (!kind || !r.Arn) continue;
+      // THE PAGE'S TAGS ARE READ TOGETHER, a few at a time, so a deployment with many rules is swept within the function's time.
+      const owned = (res.Rules ?? []).flatMap((r) => {
+        const kind = TRIGGER_RULE.exec(r.Name ?? '')?.[1];
+        return kind && r.Arn ? [{ name: r.Name ?? '', arn: r.Arn, kind }] : [];
+      });
+      const tagged: Array<Record<string, string> | null> = [];
+      for (let i = 0; i < owned.length; i += SWEEP_TAG_READS_AT_ONCE) {
+        tagged.push(...await Promise.all(owned.slice(i, i + SWEEP_TAG_READS_AT_ONCE).map(async (r) => {
+          try {
+            const out = await ruleRead(eventbridge.send(new ListTagsForResourceCommand({ ResourceARN: r.arn })));
+            return Object.fromEntries((out?.Tags ?? []).map((t) => [t.Key ?? '', t.Value ?? ''])) as Record<string, string>;
+          } catch { return null; }
+        })));
+      }
+      for (const [n, { name, kind }] of owned.entries()) {
+        // A RULE WHOSE TAGS CANNOT BE READ is not known to be this assistant's: it is counted apart, never as this assistant's failure.
+        const tags = tagged[n];
+        if (!tags) {
+          unchecked.push(name);
+          continue;
+        }
+        if (tags.assistant !== assistant || !tags.workflow || runs(tags.workflow)) continue;
         try {
-          const tagged = await ruleRead(eventbridge.send(new ListTagsForResourceCommand({ ResourceARN: r.Arn })));
-          const tags = Object.fromEntries((tagged?.Tags ?? []).map((t) => [t.Key ?? '', t.Value ?? '']));
-          if (tags.assistant !== assistant || !tags.workflow || keep.has(tags.workflow)) continue;
           const classification = tags.classification ?? '';
           const id = name.slice(name.length - 12);
-          // THE TEAM CONVERSATION'S TAG FIRST, so the conversation never names a trigger whose rule is gone.
+          // THE RULE FIRST, THEN THE TEAM CONVERSATION'S TAG, as a removal does: a rule that stays keeps its tag, so it is still listed
+          // in the console and still removable there, and no rule runs on with nothing naming it.
+          await deleteTriggerRule(name);
           if (kind === 'trigger' && tags['team-room'] && classification) {
             await chime.send(new UntagResourceCommand({ ResourceARN: teamRoomArn(APP_INSTANCE_ARN, tags['team-room'], classification), TagKeys: [`${EVENT_RULE_TAG_PREFIX}${id}`] }));
           }
-          await deleteTriggerRule(name);
           removed.push(id);
         } catch (err) {
           failed.push(name);
@@ -536,8 +745,8 @@ export async function sweepAssistantTriggers(assistant: string): Promise<{ remov
       token = res.NextToken;
     } while (token);
   }
-  if (removed.length || failed.length) console.log(JSON.stringify({ _auditEvent: 'event_triggers_swept_after_activation', assistant, removed, failed }));
-  return { removed, failed };
+  if (removed.length || failed.length || unchecked.length) console.log(JSON.stringify({ _auditEvent: 'event_triggers_swept_after_activation', assistant, removed, failed, unchecked }));
+  return { removed, failed, unchecked };
 }
 
 export const handler = async (event: APIGatewayProxyEvent | TriggerSweepRequest): Promise<APIGatewayProxyResult> => {
@@ -559,6 +768,18 @@ export const handler = async (event: APIGatewayProxyEvent | TriggerSweepRequest)
     // THE ROUTE THE GATEWAY MATCHED, never a suffix of the path: each route's capability is what IAM checked, so a path that
     // ends like another route (`/admin/event-triggers/x/event-policy`) must reach only the route it matched.
     const route = event.resource ?? '';
+    if (route === CONVERSATION_TYPES_ROUTE) {
+      if (event.httpMethod !== 'GET') return respond(event, 405, { error: 'method not allowed' });
+      return respond(event, 200, { conversationTypes: deploymentConversationTypes() });
+    }
+    if (route === TEAM_CONVERSATION_TYPES_ROUTE) {
+      if (event.httpMethod !== 'GET') return respond(event, 405, { error: 'method not allowed' });
+      const owned = await requireOwnedAssistant(event);
+      if (!owned) return respond(event, 404, { error: 'not found' });
+      if (isScopeRefusal(owned)) return owned;
+      const classifications = owned.bots.map((b) => b.classification ?? '').filter(Boolean);
+      return respond(event, 200, { conversationTypes: declaredTypesPermitting(deploymentConversationTypes(), classifications) });
+    }
     if (route === '/admin/event-policy') {
       if (event.httpMethod === 'GET') return respond(event, 200, { policy: await readEventPolicy() });
       if (event.httpMethod !== 'POST') return respond(event, 405, { error: 'method not allowed' });
@@ -646,6 +867,15 @@ async function listTriggers(event: APIGatewayProxyEvent): Promise<APIGatewayProx
     // ONE RULE FOR WHICH TYPES AN EVENT REACHES, the one the workflow validator and the console read (`eventReachesType`), and a
     // trigger whose event names its conversation reaches any type an event may run in but a meeting's.
     const namesItsConversation = event.httpMethod === 'POST' && route === TRIGGERS_ROUTE && (() => { try { return JSON.parse(event.body ?? '{}')?.target === 'named'; } catch { return false; } })();
+    // NO TRIGGER IS ATTACHED ON THE ADMIN PLANE (DESIGN-EVENT-TARGETS 13.3): an admin assistant's workflows run on their notices
+    // alone, at a classification no member's and for an assistant no member's. Only an attach is refused: one attached before this
+    // rule is still listed and removed here, so its rule can be taken down.
+    const attaching = event.httpMethod === 'POST' && route === TRIGGERS_ROUTE;
+    const plane = new Set(defaultProfileRegistry.adminPlaneValues());
+    const attachingFor = (() => { try { return JSON.parse(event.body ?? '{}')?.assistant as unknown; } catch { return undefined; } })();
+    if (attaching && (plane.has(classification) || (typeof attachingFor === 'string' && plane.has(defaultProfileRegistry.classificationOfAssistant(attachingFor) ?? '')))) {
+      return respond(event, 403, { code: 'ADMIN_PLANE', error: 'a workflow of an admin assistant runs on its notices alone, and takes no trigger' });
+    }
     if ((!eventReachesType(typeKey) && !(namesItsConversation && CONVERSATION_TYPES[typeKey] && !CONVERSATION_TYPES[typeKey]!.meeting)) || !classificationAllowedForType(typeKey, classification)) {
       return respond(event, 400, { code: 'NOT_A_TRIGGER_TYPE', error: 'a trigger runs in a conversation type an event reaches (a team conversation type, or one whose opener watches a key), at a classification it permits' });
     }
@@ -710,6 +940,14 @@ async function listTriggers(event: APIGatewayProxyEvent): Promise<APIGatewayProx
     const pattern = handoff ? handoff.pattern : await patternOfChoice(body);
     if ('error' in pattern && typeof pattern.error === 'string') return respond(event, 400, { code: 'TRIGGER_INVALID', error: pattern.error });
     if (!handoff && namesAProcessSource(pattern as EventPattern)) return respond(event, 400, PROCESS_SOURCE_ONLY_AS_HANDOFF);
+    // AN OWN BUS'S SOURCE REACHES THE CONVERSATION THAT WATCHES ITS KEY: a team conversation's rule is on the default bus, where
+    // that source never arrives, so it is refused rather than written to match nothing.
+    if (!handoff && namesAnOwnBusSource(pattern as EventPattern)) return respond(event, 409, OWN_BUS_SOURCE_IS_WATCHED);
+    // A CONNECTOR FACT'S RULE CARRIES THE FACT'S REFERENCES, which the router confirms against the receiver's record before
+    // anything runs (ADR-069 decision 2), so it matches that source alone: a rule that mixed it with another would hand the
+    // router a fact's references on events that have none.
+    const factRule = (pattern as EventPattern).source.includes(CONNECTOR_FACT_SOURCE);
+    if (factRule && (pattern as EventPattern).source.length !== 1) return respond(event, 400, CONNECTOR_FACT_SOURCE_ALONE);
     // THE POLICY HOLDS AT ATTACH, and the router holds it again on every event.
     const policy = await readEventPolicy();
     if (!policy.enabled) return respond(event, 409, { code: 'TRIGGERS_OFF', error: 'event triggers are switched off in this deployment\'s policy' });
@@ -745,7 +983,7 @@ async function listTriggers(event: APIGatewayProxyEvent): Promise<APIGatewayProx
     const Name = triggerRuleName(RULE_PREFIX, classification, id);
     // AN EDIT THAT CHANGED THE RULE keys its runs by the rule it replaces, so an event both match during the swap starts one run.
     const supersedes = runRoot && runRoot !== id ? runRoot : undefined;
-    const input = triggerTargetInput({ rule: id, channelArn, workflow, assistant, ...(supersedes ? { supersedes } : {}), ...(handoff ? { handoff: handoff.attached } : {}) });
+    const input = triggerTargetInput({ rule: id, channelArn, workflow, assistant, ...(supersedes ? { supersedes } : {}), ...(factRule ? { connector: true } : {}), ...(handoff ? { handoff: handoff.attached } : {}) });
     if (input.InputTemplate.length > MAX_INPUT_TEMPLATE) return respond(event, 409, { code: 'HANDOFF_TOO_LARGE', error: 'the hand-off declares more than a rule\'s input can record' });
     const rule = await eventbridge.send(new PutRuleCommand({
       Name,
@@ -836,11 +1074,17 @@ async function watchedTarget(event: APIGatewayProxyEvent, route: string, typeKey
   if (handoff && 'error' in handoff) return respond(event, handoff.status, { code: handoff.code, error: handoff.error });
   if (handoff && named) return respond(event, 400, { code: 'TRIGGER_INVALID', error: 'a hand-off runs in a new conversation, a conversation per process or the conversation watching the process' });
   if (!handoff && body.kind === PROCESS_WATCH_KIND) return respond(event, 400, { code: 'TRIGGER_INVALID', error: 'the process kind is the platform\'s own, attached as a hand-off' });
-  if (handoff && byPattern && CONVERSATION_TYPES[typeKey]!.conversationPattern !== PROCESS_CONVERSATION_PATTERN) {
+  // A HAND-OFF TO THE PERSON'S OWN CONVERSATION (DESIGN-PROCESSES section 14.3): a `{person}` type, only for a hand-off that declares
+  // the person as a field `person` of type id, which the receiving router checks against the visit record the platform wrote.
+  const toPerson = !!handoff && byPattern && isPersonsOwnType(typeKey);
+  if (toPerson && handoff!.attached.fields.person?.type !== 'id') {
+    return respond(event, 409, { code: 'HANDOFF_NO_PERSON_FIELD', error: 'a hand-off reaches a person\'s own conversation only where it declares the person, a field named person of type id' });
+  }
+  if (handoff && byPattern && !toPerson && CONVERSATION_TYPES[typeKey]!.conversationPattern !== PROCESS_CONVERSATION_PATTERN) {
     return respond(event, 409, { code: 'HANDOFF_PATTERN', error: `a hand-off reaches a conversation per process only where the type's pattern is ${PROCESS_CONVERSATION_PATTERN}` });
   }
-  // A HAND-OFF NAMES NO PERSON, so its pattern conversation is opened for the type's one-holder lead role, which it must declare.
-  if (handoff && byPattern && !teamRoomLeadRole(typeKey)) return respond(event, 409, { code: 'HANDOFF_NO_LEAD_ROLE', error: 'the type declares no role with one holder to open a hand-off\'s conversation for' });
+  // ANY OTHER HAND-OFF NAMES NO PERSON, so its pattern conversation is opened for the type's one-holder lead role, which it must declare.
+  if (handoff && byPattern && !toPerson && !teamRoomLeadRole(typeKey)) return respond(event, 409, { code: 'HANDOFF_NO_LEAD_ROLE', error: 'the type declares no role with one holder to open a hand-off\'s conversation for' });
   const variables = byPattern ? patternVariables(CONVERSATION_TYPES[typeKey]!.conversationPattern!) ?? [] : [];
   // A PATTERN CONVERSATION IS OPENED FOR SOMEONE: the person its pattern names, or the type's one-holder lead role. A type with
   // neither could never be opened, so its trigger is refused here rather than refused on every event.
@@ -848,16 +1092,40 @@ async function watchedTarget(event: APIGatewayProxyEvent, route: string, typeKey
     return respond(event, 409, { code: 'PATTERN_NO_LEAD_ROLE', error: 'the type\'s pattern names no person and the type declares no role with one holder to open its conversation for' });
   }
   const usesKey = variables.includes('key');
-  const kind = named ? NAMED_WATCH_KIND : byPattern ? PATTERN_WATCH_KIND : handoff ? PROCESS_WATCH_KIND : typeof body.kind === 'string' ? body.kind : '';
-  const keyPath = handoff ? HANDOFF_KEY_PATH : named || (byPattern && !usesKey) ? '$.resources[0]' : typeof body.keyPath === 'string' ? body.keyPath : '';
-  // A PERSON, OR A CONVERSATION THE EVENT NAMES, IS TRUSTED ONLY FROM A CONNECTOR FACT, whose receiver records them.
-  const needsFact = named || variables.includes('person');
+  // A HAND-OFF TO THE CONVERSATION THAT WATCHES THE KEY ONE OF ITS DECLARED ID FIELDS NAMES (`handoffKey`): the kind is one this
+  // type's openers record, and the key is read from that field of the event's typed fields alone, never from anything else.
+  const byKey = handoff && body.handoffKey !== undefined ? handoffKeyOf(body.handoffKey, handoff.attached.fields) : undefined;
+  if (byKey && 'error' in byKey) return respond(event, 400, { code: 'TRIGGER_INVALID', error: byKey.error });
+  if (byKey && byPattern) return respond(event, 400, { code: 'TRIGGER_INVALID', error: 'a hand-off keyed by a field reaches the conversation that watches that key, not a conversation per process' });
+  const kind = named ? NAMED_WATCH_KIND : byPattern ? PATTERN_WATCH_KIND : byKey ? (typeof body.kind === 'string' ? body.kind : '') : handoff ? PROCESS_WATCH_KIND : typeof body.kind === 'string' ? body.kind : '';
+  // A KIND THE PLATFORM RECORDS ITSELF (a contact-center contact): its key path is the platform's, never the caller's.
+  const platformKind = !named && !byPattern && !handoff ? PLATFORM_WATCH_KINDS[kind] : undefined;
+  // A CONNECTOR'S OWN KIND (ADR-069 decision 4): a declared event connector's id, whose key is the record its facts are about.
+  const connectorKind = !named && !byPattern && !handoff && !platformKind ? connectorWatchKindOf(kind, CONNECTOR_KINDS) : undefined;
+  const keyPath = platformKind || connectorKind ? CONNECTOR_FACT_KEY_PATH : byKey ? `$.detail.fields.${byKey.field}` : handoff ? HANDOFF_KEY_PATH : named || (byPattern && !usesKey) ? '$.resources[0]' : typeof body.keyPath === 'string' ? body.keyPath : '';
+  if (byKey && [PROCESS_WATCH_KIND, PATTERN_WATCH_KIND, NAMED_WATCH_KIND].includes(kind)) return respond(event, 400, { code: 'TRIGGER_INVALID', error: 'a hand-off keyed by a field names a kind the type\'s openers record' });
+  // A PERSON, OR A CONVERSATION THE EVENT NAMES, IS TRUSTED ONLY FROM A CONNECTOR FACT, whose receiver records them, or from a
+  // hand-off to the person's own conversation, which the receiving router checks against the person's visit record.
+  const needsFact = named || (variables.includes('person') && !toPerson) || !!platformKind || !!connectorKind;
+  // EVERY CONNECTOR FACT CARRIES ITS REFERENCES to the router, which confirms the fact against the receiver's record before it
+  // reads anything from it (ADR-069 decision 2); a key it watches is the external record that record names, so a watch on a
+  // connector fact reads its key from there alone.
   if (!REF_KIND.test(kind)) return respond(event, 400, { code: 'TRIGGER_INVALID', error: 'kind names the kind of key the conversation watches' });
   if (!isRefPath(keyPath)) return respond(event, 400, { code: 'TRIGGER_INVALID', error: 'keyPath is a plain path under $.detail. or $.resources[' });
   const pattern = handoff ? handoff.pattern : await patternOfChoice(body);
+  // DECLARED VALUES (`watchValuesOf`): a plain watch's alone. A hand-off and a connector fact carry their own checked fields.
+  const declaredValues = watchValuesOf(body.values);
+  if ('error' in declaredValues) return respond(event, 400, { code: 'TRIGGER_INVALID', error: declaredValues.error });
+  const values = declaredValues.values;
   if ('error' in pattern && typeof pattern.error === 'string') return respond(event, 400, { code: 'TRIGGER_INVALID', error: pattern.error });
   const p = pattern as EventPattern;
   if (!handoff && namesAProcessSource(p)) return respond(event, 400, PROCESS_SOURCE_ONLY_AS_HANDOFF);
+  const factRule = p.source.includes(CONNECTOR_FACT_SOURCE);
+  if (factRule && p.source.length !== 1) return respond(event, 400, CONNECTOR_FACT_SOURCE_ALONE);
+  if (values && (handoff || factRule || needsFact)) return respond(event, 400, { code: 'TRIGGER_INVALID', error: 'values are declared on a plain watch trigger; a hand-off and a connector fact carry their own fields' });
+  if (factRule && !named && (!byPattern || usesKey) && keyPath !== CONNECTOR_FACT_KEY_PATH) {
+    return respond(event, 400, { code: 'TRIGGER_INVALID', error: `a connector fact's key is the record it is about, read at ${CONNECTOR_FACT_KEY_PATH}` });
+  }
   // ONE SOURCE AND ONE DETAIL TYPE: the router compares the event with them, so a rule that names several could not be checked.
   if (p.source.length !== 1 || p['detail-type'].length !== 1) return respond(event, 400, { code: 'TRIGGER_INVALID', error: 'a watch trigger matches exactly one source and one detail type' });
   // THE KIND BELONGS TO ONE SOURCE, the one this type's openers record it from, so another source cannot reach these conversations.
@@ -866,18 +1134,37 @@ async function watchedTarget(event: APIGatewayProxyEvent, route: string, typeKey
   if (needsFact && p.source[0] !== CONNECTOR_FACT_SOURCE) {
     return respond(event, 409, { code: 'NEEDS_A_CONNECTOR_FACT', error: `a person or a named conversation is trusted only from a connector fact (${CONNECTOR_FACT_SOURCE}), whose receiver records them` });
   }
-  if (!byPattern && !named && !handoff && (!kindSource || !recorded)) return respond(event, 409, { code: 'NO_CONVERSATION_WATCHES_KIND', error: `no opener of "${typeKey}" records a "${kind}" key, so no conversation would receive the event` });
-  if (!byPattern && !named && !handoff && kindSource !== `default|${p.source[0]}`) return respond(event, 409, { code: 'KIND_OF_ANOTHER_SOURCE', error: `a "${kind}" key belongs to the source ${(kindSource ?? '').split('|')[1]}` });
+  // A PLATFORM-RECORDED KIND: only its vendor's connector facts, only at a type the platform records it on.
+  if (platformKind && !p['detail-type'][0].startsWith(`${platformKind.vendor}.`)) {
+    return respond(event, 409, { code: 'KIND_OF_ANOTHER_SOURCE', error: `a "${kind}" key is reached only by the ${platformKind.vendor} connector's facts` });
+  }
+  // A CONNECTOR'S KIND: only that connector's vendor's facts, only at the classification the connector admits its people at.
+  if (connectorKind && !p['detail-type'][0].startsWith(`${connectorKind.vendor}.`)) {
+    return respond(event, 409, { code: 'KIND_OF_ANOTHER_SOURCE', error: `a "${kind}" key is reached only by the ${connectorKind.vendor} connector's facts` });
+  }
+  if (connectorKind && connectorKind.classification !== classification) {
+    return respond(event, 409, { code: 'NO_CONVERSATION_WATCHES_KIND', error: `the "${kind}" connector admits its facts at another classification, so no conversation here would receive them` });
+  }
+  if (platformKind && !platformKind.recordedOn(typeKey)) return respond(event, 409, { code: 'NO_CONVERSATION_WATCHES_KIND', error: `the platform records no "${kind}" key on "${typeKey}", so no conversation would receive the event` });
+  if (!platformKind && !connectorKind && !byPattern && !named && (!handoff || byKey) && (!kindSource || !recorded)) return respond(event, 409, { code: 'NO_CONVERSATION_WATCHES_KIND', error: `no opener of "${typeKey}" records a "${kind}" key, so no conversation would receive the event` });
+  // THE BUS THE RULE IS WRITTEN ON: a hand-off's on the process bus; an own bus's source's on that bus, where alone its events
+  // arrive; any other on the default bus. A kind belongs to its source on its bus, so the two are compared together.
+  const ownBus = handoff ? undefined : watchRuleBusOf(p.source[0]);
+  if (ownBus === null) return respond(event, 503, { code: 'NO_OWN_BUS', error: 'this deployment names no bus for that source, so its trigger cannot be attached' });
+  const carrier = ownBusOfSource(p.source[0]);
+  const sourceOnItsBus = `${carrier ? `${OWN_BUS_PREFIX}${carrier}` : 'default'}|${p.source[0]}`;
+  if (!platformKind && !connectorKind && !byPattern && !named && !handoff && kindSource !== sourceOnItsBus) return respond(event, 409, { code: 'KIND_OF_ANOTHER_SOURCE', error: `a "${kind}" key belongs to the source ${(kindSource ?? '').split('|')[1]}` });
+  const ruleBus = handoff ? handoff.bus : ownBus;
   // A PLATFORM SOURCE'S EVENTS MATCH THIS DEPLOYMENT'S INSTANCE, as the kind's opener does (`matchInstance`), so another
   // deployment in the account never reaches this one's conversations. The instance is fixed here, never taken from the caller.
-  if (!handoff && (CONVERSATION_TYPES[typeKey]?.openedBy ?? []).some((o) => o.watches?.kind === kind && o.matchInstance)) {
+  if (!handoff && (platformKind || (CONVERSATION_TYPES[typeKey]?.openedBy ?? []).some((o) => o.watches?.kind === kind && o.matchInstance))) {
     if (!INSTANCE_NAME) return respond(event, 503, { error: 'this deployment names no instance, so a platform event cannot be matched to it' });
     p.detail = { ...(p.detail ?? {}), instance: [INSTANCE_NAME] };
   }
   const policy = await readEventPolicy();
   if (!policy.enabled) return respond(event, 409, { code: 'TRIGGERS_OFF', error: 'event triggers are switched off in this deployment\'s policy' });
   if (!patternAllowed(policy, p)) return respond(event, 409, { code: 'EVENT_TYPE_NOT_ALLOWED', error: 'this deployment\'s policy does not allow that event type' });
-  const id = watchRuleId({ typeKey, workflow, pattern: p, kind, keyPath, assistant });
+  const id = watchRuleId({ typeKey, workflow, pattern: p, kind, keyPath, assistant, ...(values ? { values } : {}) });
   const existing = await watchTriggersOf(typeKey, classification);
   // AN EDIT NAMES THE WATCH TRIGGER IT REPLACES: one of this type's, for the same workflow, attached for the same assistant.
   const replaces = body.replaces === undefined ? undefined : typeof body.replaces === 'string' && RULE_ID.test(body.replaces) ? body.replaces : null;
@@ -897,11 +1184,11 @@ async function watchedTarget(event: APIGatewayProxyEvent, route: string, typeKey
   // AN EDIT OF AN EDIT KEYS ITS RUNS BY THE FIRST RULE OF THE CHAIN, which the replaced rule records (`RUN_ROOT_TAG`).
   const runRoot = replaces ? editRunRoot(replaces, old?.supersedes, RULE_ID) : undefined;
   const supersedes = runRoot && runRoot !== id ? runRoot : undefined;
-  const input = watchTargetInput({ rule: id, keyPath, ...(supersedes ? { supersedes } : {}), ...(needsFact ? { connector: true } : {}), ...(handoff ? { handoff: handoff.attached } : {}) });
+  const input = watchTargetInput({ rule: id, keyPath, ...(supersedes ? { supersedes } : {}), ...(needsFact || factRule ? { connector: true } : {}), ...(handoff ? { handoff: handoff.attached } : {}), ...(values ? { values } : {}) });
   if (input.InputTemplate.length > MAX_INPUT_TEMPLATE) return respond(event, 409, { code: 'HANDOFF_TOO_LARGE', error: 'the hand-off declares more than a rule\'s input can record' });
   const rule = await eventbridge.send(new PutRuleCommand({
     Name,
-    ...(handoff ? { EventBusName: handoff.bus } : {}),
+    ...(ruleBus ? { EventBusName: ruleBus } : {}),
     Description: `Starts ${workflow} in the ${typeKey} conversation that watches the event's ${kind} key at ${classification}`,
     EventPattern: JSON.stringify(p),
     State: 'ENABLED',
@@ -909,10 +1196,10 @@ async function watchedTarget(event: APIGatewayProxyEvent, route: string, typeKey
   }));
   await eventbridge.send(new PutTargetsCommand({
     Rule: Name,
-    ...(handoff ? { EventBusName: handoff.bus } : {}),
+    ...(ruleBus ? { EventBusName: ruleBus } : {}),
     Targets: [{ Id: 'router', Arn: relayArn, InputTransformer: input, RetryPolicy: { MaximumRetryAttempts: policy.retryAttempts, MaximumEventAgeInSeconds: policy.maxEventAgeSeconds } }],
   }));
   // THE TRIGGER IT REPLACED GOES ONCE THE NEW ONE STANDS; an edit that kept every part is the same rule, rewritten above.
   if (replaces && replaces !== id) await deleteTriggerRule(watchRuleName(RULE_PREFIX, classification, replaces));
-  return respond(event, 200, { id, ruleArn: rule.RuleArn, target: 'watched', kind, keyPath, pattern: p, ...(assistant ? { assistant } : {}), ...(replaces ? { replaced: replaces } : {}) });
+  return respond(event, 200, { id, ruleArn: rule.RuleArn, target: 'watched', kind, keyPath, pattern: p, ...(values ? { values } : {}), ...(assistant ? { assistant } : {}), ...(replaces ? { replaced: replaces } : {}) });
 }

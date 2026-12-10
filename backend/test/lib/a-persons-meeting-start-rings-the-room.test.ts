@@ -6,14 +6,15 @@
  * step, so the lifecycle does not ring it twice. Every end sends the ring-off, so a ring still sounding stops. The ring
  * is the meeting's (one ring key): it sounds in the meeting's own conversation, which everyone in the parent conversation is a member of
  * from its opening, and a person who takes the meeting is sent a ring-off addressed to them alone, so their other tabs
- * and devices stop ringing (the sibling project's cancel on accept).
+ * and devices stop ringing: taking the call in one place answers it everywhere.
  */
 import * as fs from 'fs';
 import * as path from 'path';
 import { RING_OFF, parseRing, ringUntilOf } from '../../lambda/src/lib/meeting-ring';
 import { readLifecycleHandoff } from '../../lambda/src/lib/meeting-lifecycle';
+import { routerSource } from '../helpers/router-source';
 
-const router = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const fnOf = (name: string): string => {
   const start = router.search(new RegExp(`\\n(export )?(async )?function ${name}[(<]`));
   expect(start).toBeGreaterThan(-1);

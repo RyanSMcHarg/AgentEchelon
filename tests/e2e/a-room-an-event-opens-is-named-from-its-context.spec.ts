@@ -92,7 +92,10 @@ test.describe.serial('a room an event opens is named from its context', () => {
       if (contextTable) tryTo(`delete the row of ${arn}`, () => awsv(['dynamodb', 'delete-item', '--table-name', contextTable, '--key', JSON.stringify({ channelArn: { S: arn } })]));
     }
     if (contextTable) {
-      tryTo('delete the alarm\'s watch record', () => awsv(['dynamodb', 'delete-item', '--table-name', contextTable, '--key', JSON.stringify({ channelArn: { S: `watch#alarm#${ALARM}` } })]));
+      // KEYED BY THE ALARM'S ARN (ADR-069 decision 13), in the account and region a room's own ARN names, and by its name before the ARN.
+      const [, partition, , region, account] = (rooms[0] ?? '').split(':');
+      const keys = [...(account ? [`watch#alarm#arn:${partition}:cloudwatch:${region}:${account}:alarm:${ALARM}`] : []), `watch#alarm#${ALARM}`];
+      for (const key of keys) tryTo('delete the alarm\'s watch record', () => awsv(['dynamodb', 'delete-item', '--table-name', contextTable, '--key', JSON.stringify({ channelArn: { S: key } })]));
     }
   });
 

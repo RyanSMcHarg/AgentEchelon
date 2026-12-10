@@ -1,6 +1,6 @@
 /**
- * THE UPGRADE PATHS' SHARED FACTS (PLAN §16.6, P-11, P-12): the registration record, the claim, the
- * channel tags that relate an upgraded conversation to the visitor's, its seed, and its creator call.
+ * THE UPGRADE PATHS' SHARED FACTS (PLAN §16.6, P-11, P-12, DESIGN-PROCESSES section 14): the registration record, the claim, and
+ * the visitor classification creator's calls about the visitor's conversation.
  *
  * A registration record is written when a visitor registers (`guest-upgrade.ts`, `POST /guest/register`).
  * It lives in `Tokens` under the `registration` kind, keyed by the hash of the visitor's conversation
@@ -11,46 +11,53 @@
  *
  * A claim is a `claim` token (`lib/tokens.ts`): 256 bits, single-use, carried only in the sign-in link
  * emailed to the address the visitor registered, and redeemed by the account that signs in from it
- * (`POST /upgrade/claim`). Redeeming it opens a new `customer-engagement` conversation for the
- * account through the customer classification's creator, and that channel carries two resource tags:
- * `upgradedFrom`, the visitor's conversation ARN, and `upgradedFromPerson`, the visitor's AppInstanceUser
- * ARN. Tags are written only at creation, by the creator's role, never by a member, so they are trusted
- * state where channel Metadata is not (`METADATA-AND-TAGS.md`). The funnel joins the two conversations by
- * the first tag, and erasure follows both (`lib/offboarding.ts`).
+ * (`POST /upgrade/claim`).
  *
- * PATH A (P-11) uses the same tags and the same seed: a bind keeps the visitor's AppInstanceUser, which is
- * vended at the account's classification and so no longer reaches the visitor's conversation, and the
- * credential exchange opens a new conversation at that classification (`bindTargetOf`), tagged with the
- * visitor's conversation and AppInstanceUser and seeded as a claim's is. Its channel id is deterministic
- * from the visitor's conversation (`boundChannelIdOf`), so a retried bind opens the same conversation.
- *
- * BOTH PATHS, ONCE THE CONVERSATION IS OPEN (FR26): the seed is the visitor's assistant's assessment of the
- * visit (`assessVisit`) beside the registered fields, and the visitor's conversation is then deleted
- * (`retireVisit`). Neither step ever stops a carry-over.
+ * WHERE A VISIT BECOMES A NEW ACCOUNT (a bind, or a claim whose account the claim link made), the visit is a reference on the
+ * person's record (`recordVisit`), written before the visitor classification's creator names `visit-became-person` to its router
+ * (`nameVisitEvent`). The visitor assistant's `chat-onboarding` workflow on it hands the onboarding off, as typed fields, into
+ * the person's own conversation at the account's classification. Nothing of the visit is copied into a conversation. The visitor's
+ * conversation is then deleted (`retireVisit`). A person who already had an account carries nothing over: their visit is deleted
+ * at once.
  */
 import { InvokeCommand } from '@aws-sdk/client-lambda';
-import { GUEST_VISITOR_TYPE } from '../../../lib/config/conversation-types.js';
-import { readTokenRecord, sha256Hex, tokenKey, type TokenRecord } from './tokens.js';
+import { parsePhoneNumberFromString, type CountryCode } from 'libphonenumber-js/max';
+import { readTokenRecord, tokenKey, type TokenRecord } from './tokens.js';
+import type { VisitPath } from './event-workflow.js';
 
 type Sender = { send(command: unknown): Promise<any> };
 
-/** How long an unclaimed registration, and its claim, lasts. */
-export const REGISTRATION_DAYS = 30;
+import { REGISTRATION_DAYS } from './registration-window.js';
+export { REGISTRATION_DAYS };
 
-/** The tag on a customer's conversation naming the visitor's conversation it was opened from. */
+/**
+ * The tag a conversation a claim or a bind opened before the person's `visit` record existed carries, naming the visitor's
+ * conversation it was opened from. Nothing writes it now; erasure and export still follow it for those conversations.
+ */
 export const UPGRADE_SOURCE_TAG = 'upgradedFrom';
 /** The tag naming the visitor's AppInstanceUser, whose messages erasure removes from that conversation. */
 export const UPGRADE_SOURCE_PERSON_TAG = 'upgradedFromPerson';
 
-/** The structured fields a visitor registers, each bounded. A name is required; nothing is an address. */
+/**
+ * The structured fields a visitor registers, each bounded. A name is required; nothing is an address or a number, because
+ * these fields are written to a new person's own profile when their claim is redeemed (DESIGN-PROCESSES section 14.2).
+ * `kind` is the contact form's declared kind (`recruiter`, `client`, `general`, as the platform wrote it on the
+ * message), and `reason` is why the visitor reached out, in their own words.
+ */
 export interface RegistrationFields {
   name: string;
   company?: string;
   role?: string;
   note?: string;
+  kind?: string;
+  reason?: string;
 }
 
-const LIMITS: Record<keyof RegistrationFields, number> = { name: 80, company: 120, role: 80, note: 600 };
+type TextField = Exclude<keyof RegistrationFields, 'kind'>;
+const LIMITS: Record<TextField, number> = { name: 80, company: 120, role: 80, note: 600, reason: 600 };
+
+/** A contact form's kind: the id the deployment declares (`[a-z][a-z0-9-]*`), never free text. */
+const CONTACT_KIND = /^[a-z][a-z0-9-]{0,39}$/;
 
 /** Control characters out, whitespace collapsed, bounded. */
 function clean(v: unknown, max: number): string | undefined {
@@ -67,11 +74,31 @@ export function registrationFieldsOf(raw: unknown): RegistrationFields | null {
   const name = clean(r.name, LIMITS.name);
   if (!name) return null;
   const out: RegistrationFields = { name };
-  for (const k of ['company', 'role', 'note'] as const) {
+  for (const k of ['company', 'role', 'note', 'reason'] as const) {
     const v = clean(r[k], LIMITS[k]);
     if (v) out[k] = v;
   }
+  if (typeof r.kind === 'string' && CONTACT_KIND.test(r.kind)) out.kind = r.kind;
   return out;
+}
+
+/**
+ * THE NUMBER A VISITOR GAVE (a contact route, like the address): its E.164 form, else null. It is kept on the registration record beside the address and never in `fields`, so it
+ * never reaches the person's profile as a registered field. It is shown to the operator who
+ * approves the registration, and it reaches the customer's account only once the person has verified it.
+ */
+export function registrationPhoneOf(raw: unknown, country?: string): string | null {
+  if (typeof raw !== 'string' || raw.length > 40) return null;
+  // READ AS PEOPLE WRITE NUMBERS, by the standard rules (libphonenumber): "(206) 555-0100", "206.555.0100" and
+  // "+1 206 555 0100" are each one number. A DECLARED COUNTRY (`guest.registration.phoneCountry`) is the one country a
+  // number may be in: a number without + and a country code is read in it, and a number in any other country is refused,
+  // one that shares its calling code included (a Canadian number is not a US one). With none declared, any valid
+  // international number is one. What is kept is the E.164 form.
+  const declared = country && /^[A-Z]{2}$/.test(country) ? (country as CountryCode) : undefined;
+  const parsed = parsePhoneNumberFromString(raw, declared);
+  if (!parsed?.isValid()) return null;
+  if (declared && parsed.country !== declared) return null;
+  return /^\+[1-9]\d{6,14}$/.test(parsed.number) ? parsed.number : null;
 }
 
 /**
@@ -89,78 +116,49 @@ export function registrationAddressOf(raw: unknown): string | null {
 export const REGISTRATIONS_AWAITING_APPROVAL = 'registrationsAwaitingApproval';
 /** The attribute that index is keyed on: set while a registration waits, removed when it is approved. */
 export const APPROVAL_QUEUE_ATTRIBUTE = 'approvalQueue';
+/** Its one value: the queue a waiting registration is in. */
+export const AWAITING_APPROVAL_QUEUE = 'awaiting';
+
+/** Whether a registration on the index still waits: unexpired, and awaiting approval or left by an approval that ran out. */
+export const isRegistrationWaiting = (r: { expiresAt?: unknown; status?: unknown; approvingUntil?: unknown }, now: number): boolean =>
+  Number(r.expiresAt) > now && (r.status === 'awaiting-approval' || (r.status === 'approving' && Number(r.approvingUntil) < now));
+
+/**
+ * WHAT THE ADMIN ASSISTANT MAY READ OF A WAITING REGISTRATION (DESIGN-ADMIN-AGENT-NOTIFICATIONS 5.1): who and what, and the
+ * attributes that decide whether it still waits, never `deliverTo` or `phone`. Its role's Query on the index is limited to these
+ * by IAM (`dynamodb:Attributes`), and the turn's read names them.
+ */
+export const ADMIN_ASSISTANT_REGISTRATION_ATTRIBUTES = [
+  'pk', APPROVAL_QUEUE_ATTRIBUTE, 'createdAt', 'registrationId', 'fields', 'expiresAt', 'status', 'approvingUntil',
+] as const;
 
 /** The registration record's key: one per visitor conversation. */
 export const registrationKeyOf = (guestChannelArn: string): string => tokenKey('registration', guestChannelArn);
-
-/**
- * WHAT THE ASSISTANT WROTE ABOUT THE VISIT (FR26), read from the visitor's conversation when the visit
- * carries over (`lib/visit-assessment.ts`). It is the assistant's own account, never a copy of what was
- * said: `summary` is what the visit was about, `assessment` what the visitor appears to want and how well
- * the deployment can serve it, `openQuestions` what is still unanswered, `welcome` one line the new
- * conversation opens with, addressed to the person, and `language` the BCP 47 tag the visitor wrote in.
- */
-export interface VisitAssessment {
-  summary: string;
-  assessment: string;
-  openQuestions: string[];
-  welcome: string;
-  language?: string;
-}
-
-/**
- * THE SEED (V5, FR26): what the new conversation carries from the visit, as grounding the assistant reads
- * in the server-only channel context (`domainContext`), never as fixed copy: the visitor's registered
- * fields, and the assistant's assessment of the visit when one could be written. No message of the visit
- * is copied. Without an assessment (the model could not answer) the seed carries the fields alone, and the
- * carry-over goes ahead (tenet D5).
- */
-export function upgradeSeedOf(fields: RegistrationFields | null, sourceType: string, assessment?: VisitAssessment | null): Record<string, unknown> {
-  return {
-    upgradedFrom: sourceType,
-    ...(fields ? { registration: { ...fields } } : {}),
-    ...(assessment ? { assessment: { ...assessment, openQuestions: [...assessment.openQuestions] } } : {}),
-  };
-}
-
-/**
- * THE SEED A VISIT CARRIES, from its registration record and the assessment, for either path: a claim reads
- * the record it redeems, and a bind reads the record of the conversation it continues, if the visitor
- * registered. Without either the seed names only the type the visit was.
- */
-export function visitSeedOf(registration: TokenRecord | null | undefined, assessment?: VisitAssessment | null): Record<string, unknown> {
-  if (!registration || registration.kind !== 'registration') return upgradeSeedOf(null, GUEST_VISITOR_TYPE, assessment);
-  return upgradeSeedOf((registration.fields ?? { name: '' }) as RegistrationFields, String(registration.sourceType || GUEST_VISITOR_TYPE), assessment);
-}
 
 /** The registration record of the visitor's conversation, or null. Unreadable is a throw. */
 export function readVisitRegistration(doc: Sender, tokensTable: string, guestChannelArn: string): Promise<TokenRecord | null> {
   return readTokenRecord(doc, tokensTable, registrationKeyOf(guestChannelArn));
 }
 
-/**
- * THE LINE THE NEW CONVERSATION'S WELCOME CARRIES (`visitSummary` in the channel context), from the seed:
- * the assistant's own sentence, in the visitor's language. Absent when the visit was not assessed.
- */
-export function visitWelcomeOf(seed: Record<string, unknown> | null | undefined): string | undefined {
-  const a = (seed?.assessment ?? null) as { welcome?: unknown } | null;
-  return typeof a?.welcome === 'string' && a.welcome.trim() ? a.welcome.trim() : undefined;
-}
-
-// ── THE VISITOR'S CONVERSATION, ASSESSED AND THEN RETIRED ────────────────────────────────────────
+// ── THE VISITOR'S CONVERSATION: ITS EVENTS, THEN ITS DELETION ─────────────────────────────────────
 
 /**
- * What the guest classification's creator is asked about the visitor's conversation: `assess` reads it
- * (at most `MAX_LISTED_MESSAGES` of its newest messages) and answers with the assistant's assessment;
- * `retire` deletes it once its seed is written. Each acts on a conversation of the creator's own
- * classification only, of the visitor type (`create-conversation-at-classification.ts`).
+ * What the visitor classification's creator is asked about the visitor's conversation (`create-conversation-at-classification.ts`),
+ * each on a conversation of its own classification only, of the visitor type:
+ *
+ *  - `registered` names the `registered` event to its router, the visitor as its person, once the registration is written;
+ *  - `became-person` names `visit-became-person`, the new account as its person, where the visit became a new account, after the
+ *    person's record names the visit (`recordVisit`), and answers once the router's run returns, so a hand-off is put first;
+ *  - `retire` deletes the conversation.
  */
 export interface VisitRequest {
-  kind: 'assess' | 'retire';
+  kind: 'registered' | 'became-person' | 'retire';
   classification: string;
   channelArn: string;
-  /** For `assess`: what the visitor registered, which the assessment may use. */
-  fields?: RegistrationFields | null;
+  /** `registered` and `became-person`: the event's person, resolved by the caller from its own records, never from a body. */
+  personArn?: string;
+  /** `registered` and `became-person`: how the visit became a person. */
+  path?: VisitPath;
 }
 
 async function invokeCreator(lambda: Sender, creator: string, request: unknown): Promise<Record<string, unknown> | null> {
@@ -173,34 +171,40 @@ async function invokeCreator(lambda: Sender, creator: string, request: unknown):
 }
 
 /**
- * THE ASSISTANT'S ASSESSMENT OF THE VISIT, or null when there is none: the creator could not be asked, the
- * conversation could not be read, or the model did not answer. Null never stops a carry-over (tenet D5):
- * the seed then carries the registered fields alone.
+ * NAME A VISIT'S EVENT through the visitor classification's creator: true when the router ran a workflow on it. Never throws, and
+ * false never stops a sign-in or a deletion (tenet D5): the refusal is logged by the creator and the router, and nothing crosses.
  */
-export async function assessVisit(
-  lambda: Sender,
-  guestCreator: string,
-  request: { classification: string; channelArn: string; fields?: RegistrationFields | null },
-): Promise<VisitAssessment | null> {
+export async function nameVisitEvent(
+  lambda: Sender, guestCreator: string,
+  request: { kind: 'registered' | 'became-person'; classification: string; channelArn: string; personArn: string; path: VisitPath },
+): Promise<boolean> {
+  return (await visitEventOutcome(lambda, guestCreator, request)) === 'ran';
+}
+
+/**
+ * WHAT NAMING A VISIT'S EVENT CAME TO: `ran`, a run started; `no-run`, the router answered and nothing runs on it (no workflow is
+ * attached, which a retry does not change); `gone`, the visitor's conversation is no longer a visit (already carried over and
+ * deleted, or lapsed); `failed`, no answer, which the same call may retry.
+ */
+export async function visitEventOutcome(
+  lambda: Sender, guestCreator: string,
+  request: { kind: 'registered' | 'became-person'; classification: string; channelArn: string; personArn: string; path: VisitPath },
+): Promise<'ran' | 'no-run' | 'gone' | 'failed'> {
   try {
-    const answer = await invokeCreator(lambda, guestCreator, { kind: 'assess', ...request } satisfies VisitRequest);
-    const a = answer?.ok === true ? (answer.assessment as VisitAssessment | undefined) : undefined;
-    if (!a || typeof a.welcome !== 'string' || typeof a.summary !== 'string') {
-      console.warn('[Upgrade] the visit carries over without an assessment', { why: String(answer?.error || 'no assessment') });
-      return null;
-    }
-    return a;
+    const answer = await invokeCreator(lambda, guestCreator, request satisfies VisitRequest);
+    if (answer?.ok === true) return answer.ran === true ? 'ran' : 'no-run';
+    console.warn('[Upgrade] the visit\'s event started no run', { kind: request.kind, why: String(answer?.error || answer?.code || 'no answer') });
+    return answer?.code === 'NOT_A_VISIT' ? 'gone' : 'failed';
   } catch (err) {
-    console.warn('[Upgrade] the visit carries over without an assessment', { why: (err as { name?: string })?.name || 'error' });
-    return null;
+    console.warn('[Upgrade] the visit\'s event could not be named', { kind: request.kind, why: (err as { name?: string })?.name || 'error' });
+    return 'failed';
   }
 }
 
 /**
- * DELETE THE VISITOR'S CONVERSATION once its seed is written (P-12): the visit continues in the new
- * conversation, and the old one is not left open beside it. Best-effort: a conversation that cannot be
- * deleted lapses on its own expiration (a day after its last message), so a failure here is logged and
- * never undoes a carry-over. True when it is gone.
+ * DELETE THE VISITOR'S CONVERSATION (P-12) once its visit is a reference on the person, or at once for a person who already had an
+ * account. Best-effort: a conversation that cannot be deleted lapses on its own expiration (two days after its last message), so a
+ * failure here is logged and never undoes a sign-in. True when it is gone.
  */
 export async function retireVisit(lambda: Sender, guestCreator: string, request: { classification: string; channelArn: string }): Promise<boolean> {
   try {
@@ -211,41 +215,5 @@ export async function retireVisit(lambda: Sender, guestCreator: string, request:
   } catch (err) {
     console.warn('[Upgrade] the visitor\'s conversation was not deleted; it lapses on its expiration', { why: (err as { name?: string })?.name || 'error' });
     return false;
-  }
-}
-
-/**
- * THE CHANNEL ID OF A BIND'S CONTINUATION: deterministic from the visitor's conversation, so a retried
- * bind names the same channel (create-or-get) and a visit continues in exactly one conversation.
- */
-export function boundChannelIdOf(guestChannelArn: string): string {
-  return `conv-bound-${sha256Hex(guestChannelArn).slice(0, 40)}`;
-}
-
-/** What a creator is asked to open for an upgraded visit (`create-conversation-at-classification.ts`). */
-export interface UpgradeConversationRequest {
-  /** `upgrade` for a claim (a second AppInstanceUser), `bind` for path A (the visitor's own). */
-  kind: 'upgrade' | 'bind';
-  classification: string;
-  userArn: string;
-  sourceChannelArn: string;
-  sourcePersonArn: string;
-  seed: Record<string, unknown>;
-}
-
-/**
- * OPEN THE UPGRADED CONVERSATION through the classification's creator, for either path. The creator's
- * answer, or null when it could not be invoked or failed.
- */
-export async function openUpgradeConversation(
-  lambda: Sender,
-  creator: string,
-  request: UpgradeConversationRequest,
-): Promise<{ ok: boolean; channelArn?: string; error?: string } | null> {
-  try {
-    return (await invokeCreator(lambda, creator, request)) as { ok: boolean; channelArn?: string; error?: string } | null;
-  } catch (err) {
-    console.error('[Upgrade] the creator could not be invoked', { kind: request.kind, err: (err as { name?: string })?.name || 'error' });
-    return null;
   }
 }

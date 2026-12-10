@@ -20,9 +20,10 @@
 import { stripComments } from '../helpers/strip-comments';
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
-const router = stripComments(fs.readFileSync(path.join(SRC, 'router-agent-handler.ts'), 'utf8'));
+const router = stripComments(routerSource());
 const processor = stripComments(fs.readFileSync(path.join(SRC, 'assistant-async-processor.ts'), 'utf8'));
 
 const count = (code: string, needle: string): number => code.split(needle).length - 1;

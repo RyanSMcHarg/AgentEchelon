@@ -26,7 +26,7 @@ import { callerPersonArn } from './lib/auth.js';
 import { personIdFromArn } from './lib/person-arn.js';
 import { responder, originsFrom, DEV_ORIGIN, requestOrigin, type HttpResult } from './lib/http-response.js';
 import { PREFERRED_LANGUAGE_KEY } from './lib/variables.js';
-import { declaredLanguageEntries, deploymentLanguage, deploymentLanguages, resolveLanguageTag, type LanguageEntry } from '../../lib/config/languages.js';
+import { declaredLanguageEntries, deploymentLanguage, deploymentLanguages, resolveLanguageTag, type LanguageEntry } from '../../lib/config/languages';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 
 type Sender = { send(command: unknown): Promise<any> };

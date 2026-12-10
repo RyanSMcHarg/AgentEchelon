@@ -36,7 +36,7 @@ export class DashboardPagesStack extends cdk.Stack implements RouteSource {
       appInstanceArn: props.appInstanceArn,
       allowedOrigin: this.node.tryGetContext('appUrl') || props.appUrl || 'http://localhost:5173',
     });
-    grantIssuerRegistry(pages.linkFunction, props.selfPoolId);
+    grantIssuerRegistry(pages.linkFunction);
     grantLiveClearance(pages.linkFunction, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
     this.routes.push({
       api: 'person', method: 'POST', path: '/dashboard-link', handler: pages.linkFunction, capability: 'dashboard-pages',

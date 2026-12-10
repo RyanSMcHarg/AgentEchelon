@@ -5,9 +5,9 @@
  * A person route that acts on its own role (the presigner, the battle, task, turn-state, feedback and
  * proposal routes) carries none of the caller's IAM scope, so the caller's own boundary is put in front
  * of the action here. The same two checks run on every such route, in this order:
- *   1. Membership, proven with the caller's OWN AppInstanceUser as `ChimeBearer`: the Amazon Chime SDK
- *      answers a person's lookup of their own membership and refuses anybody else's, so a removed member
- *      and a non-member are both refused by the service that holds the membership. Nothing about the
+ *   1. Membership of the caller the edge verified, read from the Amazon Chime SDK bearing the service admin by
+ *      its exact ARN (`serviceAdminArn`), never the caller, so the role bears no person (tenet D1). A removed
+ *      member and a non-member are both refused by the service that holds the membership. Nothing about the
  *      conversation is read for a caller this check refuses.
  *   2. Clearance against the conversation's immutable `classification` tag: the caller's token
  *      (`callerHolderToken`) must reach it (`profiles.reaches`). A member whose clearance no longer
@@ -28,8 +28,8 @@
  */
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 import { DescribeChannelMembershipCommand, ListChannelMembershipsForAppInstanceUserCommand } from '@aws-sdk/client-chime-sdk-messaging';
-import { chimeMessagingClient } from './chime/clients.js';
-import { callerHolderToken, callerPerson } from './auth.js';
+import { chimeMessagingClient, serviceAdminArn } from './chime/clients.js';
+import { callerHolderToken, callerPerson, type CallerAdmission } from './auth.js';
 import { userArnFor } from './person-arn.js';
 import { CLASSIFICATION_TAG, readChannelTags } from './channel-classification.js';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
@@ -64,12 +64,15 @@ export const CONVERSATION_REFUSAL_MESSAGES: Readonly<Record<ConversationRefusal,
   NOT_A_PERSON_SESSION: 'This request must be made from a person\'s own sign-in',
 };
 
+/** How long a denied membership read waits before it is read again (membershipGrantCoversClassifiedOnly). */
+export const MEMBERSHIP_DENIAL_RECHECK_MS = 300;
+
 /** The Amazon Chime SDK's answers that mean the caller is not a member, as opposed to an outage. */
 const NOT_A_MEMBER_ERRORS = new Set(['ForbiddenException', 'NotFoundException', 'BadRequestException']);
 
 /**
- * Whether an Amazon Chime SDK error, read bearing the caller, is the service saying the caller is not a member,
- * as opposed to an outage. One set, so a route reading a conversation as the caller decides the same way.
+ * Whether an Amazon Chime SDK error, read about the caller, is the service saying the caller is not a member,
+ * as opposed to an outage. One set, so every route reading a membership decides the same way.
  */
 export function isNotAMemberError(err: unknown): boolean {
   return NOT_A_MEMBER_ERRORS.has(String((err as { name?: string } | null)?.name ?? ''));
@@ -117,6 +120,8 @@ export function recordCheck(startedAt: number, outcome: 'ALLOWED' | Conversation
 
 export interface ConversationAccessOptions {
   appInstanceArn?: string;
+  /** Who the route admits beyond an ordinary person (`CallerAdmission`): a guest, only where the route says so. */
+  admit?: CallerAdmission;
   client?: MessagingClient;
   /** What the check is for, recorded with its outcome (`CheckUse`). Default `check`. */
   use?: CheckUse;
@@ -139,6 +144,12 @@ export interface ConversationAccessOptions {
   membershipGrantCoversClassifiedOnly?: boolean;
   /** The directory the live clearance is read from. Default: the deployment's, on a function wired for it. */
   directory?: Pick<Directory, 'clearedByGroups'>;
+  /**
+   * The identity the membership reads bear: the service admin by its exact ARN (`serviceAdminArn`), never the caller, so the
+   * role holds no grant on any person (tenet D1). An app-instance admin reads any conversation's membership and any user's
+   * memberships, so the answer is the one the caller's own read gave. Unset, every check answers `UNAVAILABLE`.
+   */
+  membershipBearerArn?: string;
 }
 
 /**
@@ -197,14 +208,14 @@ function refusalFor(startedAt: number, state: CheckState): Refuse {
 }
 
 /** Who is asking, or why nobody can be: the same answer for every conversation a request names. */
-async function callerOf(event: APIGatewayProxyEvent, appInstanceArn: string): Promise<{ personArn: string } | { refusal: ConversationRefusal }> {
+async function callerOf(event: APIGatewayProxyEvent, appInstanceArn: string, admit: CallerAdmission = {}): Promise<{ personArn: string } | { refusal: ConversationRefusal }> {
   // THE DEPLOYMENT, NOT THE CALLER: a function without its app instance cannot ask anything, and saying
   // "not a member" would blame the person for a misconfiguration the operator must see.
   if (!appInstanceArn) {
     console.error(`${LOG} APP_INSTANCE_ARN is not configured for this function; no conversation can be checked`);
     return { refusal: 'UNAVAILABLE' };
   }
-  const person = await callerPerson(event);
+  const person = await callerPerson(event, admit);
   if (person?.source === 'console-session') return { refusal: 'NOT_A_PERSON_SESSION' };
   if (!person) return { refusal: 'NOT_A_MEMBER' };
   return { personArn: person.personArn ?? userArnFor(appInstanceArn, person.personId) };
@@ -296,24 +307,42 @@ export async function callerReachesConversation(
   const refuse = refusalFor(startedAt, state);
 
   const appInstanceArn = opts.appInstanceArn ?? process.env.APP_INSTANCE_ARN ?? '';
-  const caller = await callerOf(event, appInstanceArn);
+  const caller = await callerOf(event, appInstanceArn, opts.admit);
   if ('refusal' in caller) return refuse(caller.refusal);
   const channelArn = conversationChannelArn(conversation, appInstanceArn);
   if (!channelArn) return refuse('NOT_A_MEMBER');
   const send = opts.client ?? messaging();
+  const bearer = opts.membershipBearerArn ?? serviceAdminArn();
+  if (!bearer) {
+    console.error(`${LOG} no service admin to read membership bearing; refusing`, { channelArn });
+    return refuse('UNAVAILABLE');
+  }
 
   // MEMBERSHIP FIRST, and never remembered: removal is what it exists to see, and a caller it refuses
-  // costs no tag read, no log line and no cache entry.
+  // costs no tag read, no log line and no cache entry. Read bearing the service admin, about the caller.
+  const readMembership = () => send.send(new DescribeChannelMembershipCommand({
+    ChannelArn: channelArn, MemberArn: caller.personArn, ChimeBearer: bearer,
+  }));
   try {
-    await send.send(new DescribeChannelMembershipCommand({
-      ChannelArn: channelArn, MemberArn: caller.personArn, ChimeBearer: caller.personArn,
-    }));
+    try {
+      await readMembership();
+    } catch (first) {
+      // A DENIAL IS READ TWICE where the grant is the conversation's `classification` tag. That grant was refused on a tagged
+      // conversation for a member, between reads of the same channel that succeeded, with no tag, membership or IAM policy change
+      // in CloudTrail (dev, 2026-11-30: about two in a hundred reads, the role's policy unchanged all day and no policy change in
+      // the account within 54 minutes before any denial; cause unknown). A single denial is therefore not proof the conversation
+      // carries no classification, and a conversation that truly carries none is refused by the second read as by the first.
+      if (!(opts.membershipGrantCoversClassifiedOnly && (first as Error).name === 'AccessDeniedException')) throw first;
+      await new Promise((resolve) => setTimeout(resolve, MEMBERSHIP_DENIAL_RECHECK_MS));
+      await readMembership();
+    }
   } catch (err) {
     const name = (err as Error).name;
     if (isNotAMemberError(err) || (opts.membershipGrantCoversClassifiedOnly && name === 'AccessDeniedException')) {
       // AN ANSWER, NOT A FAULT: a caller who is not a member is refused, which callers rely on (a room member opening a
-      // meeting's link is answered from the room). Logged as information, so a failure search finds only real faults.
-      console.info(`${LOG} caller is not a member`, { channelArn, refusedAs: 'NOT_A_MEMBER' });
+      // meeting's link is answered from the room). Logged as information, so a failure search finds only real faults; the
+      // service's answer is named, so a refusal that should not have happened can be told from one that should.
+      console.info(`${LOG} caller is not a member`, { channelArn, refusedAs: 'NOT_A_MEMBER', answer: name });
       return refuse('NOT_A_MEMBER');
     }
     console.error(`${LOG} membership lookup failed`, { channelArn, err: name });
@@ -332,9 +361,9 @@ const LIST_CHECK_CONCURRENCY = 4;
 
 /**
  * A LIST ACROSS CONVERSATIONS, CHECKED WITH ONE MEMBERSHIP READ (`use: 'list'`). The conversations the caller is a
- * member of come from `ListChannelMembershipsForAppInstanceUser` bearing the caller, so a list of open work in N
- * conversations costs one paged read rather than N membership lookups. The caller is the bearer and the user asked
- * about, so the read can only ever return the caller's own memberships (tenet D1).
+ * member of come from `ListChannelMembershipsForAppInstanceUser` about the caller, bearing the service admin, so a list of
+ * open work in N conversations costs one paged read rather than N membership lookups. The user asked about is the caller
+ * the edge verified, so the read returns only the caller's own memberships, and no role bears a person (tenet D1).
  *
  * THE MEMBERSHIP STORE, NOT THE SEARCH INDEX. `SearchChannels` (MEMBERS INCLUDES the caller) answers the same
  * question from an index that lags: measured on a deployed instance, 10 add-then-remove cycles each read
@@ -357,6 +386,7 @@ export function listReach(event: APIGatewayProxyEvent, opts: ConversationAccessO
 } {
   const appInstanceArn = opts.appInstanceArn ?? process.env.APP_INSTANCE_ARN ?? '';
   const send = opts.client ?? messaging();
+  const bearer = opts.membershipBearerArn ?? serviceAdminArn();
   let caller: Promise<{ personArn: string } | { refusal: ConversationRefusal }> | undefined;
   const members = new Set<string>();
   let nextToken: string | undefined;
@@ -365,12 +395,13 @@ export function listReach(event: APIGatewayProxyEvent, opts: ConversationAccessO
   let failed: string | undefined;
 
   const readUntilFound = async (personArn: string, wanted: string[]): Promise<void> => {
+    if (!bearer) failed = 'NoServiceAdmin';
     while (!exhausted && !failed && pages < LIST_MEMBERSHIP_MAX_PAGES && wanted.some((arn) => !members.has(arn))) {
       pages += 1;
       try {
         const res = await send.send(new ListChannelMembershipsForAppInstanceUserCommand({
           AppInstanceUserArn: personArn,
-          ChimeBearer: personArn,
+          ChimeBearer: bearer,
           MaxResults: 50,
           NextToken: nextToken,
         }));

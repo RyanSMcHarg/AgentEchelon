@@ -10,7 +10,15 @@ import { personUrl } from '@ae/shared';
 export type ProposalDecision = 'apply' | 'decline';
 
 /** What a confirmation card is drawn from: the proposal's handle, its op and when it expires (epoch seconds). */
-export interface ProposalOnMessage { id: string; op: string; expiresAt: number }
+export interface ProposalOnMessage {
+  id: string;
+  op: string;
+  expiresAt: number;
+  /** `request_call`: the member the call is to, by AppInstanceUser id. */
+  callee?: string;
+}
+
+const MEMBER_ID = /^[A-Za-z0-9_.@:+=-]{1,128}$/;
 
 /**
  * THE PROPOSAL A MESSAGE CARRIES, lifted from its Metadata by the one function the live path and the history load
@@ -22,7 +30,8 @@ export function proposalFromMetadata(metadata: Record<string, unknown>): Proposa
   const id = typeof raw.id === 'string' && raw.id.length <= 128 ? raw.id : '';
   const op = typeof raw.op === 'string' ? raw.op : '';
   const expiresAt = typeof raw.expiresAt === 'number' ? raw.expiresAt : NaN;
-  return id && op && Number.isFinite(expiresAt) ? { id, op, expiresAt } : undefined;
+  const callee = op === 'request_call' && typeof raw.callee === 'string' && MEMBER_ID.test(raw.callee) ? raw.callee : undefined;
+  return id && op && Number.isFinite(expiresAt) ? { id, op, expiresAt, ...(callee ? { callee } : {}) } : undefined;
 }
 
 export interface ProposalAnswer {

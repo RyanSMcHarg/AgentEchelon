@@ -10,7 +10,7 @@
  * It is pure metadata — the loop keeps the executable `toolSpec`s next to their handlers; this only mirrors
  * their names + intent so the config layer and the loop agree on one vocabulary.
  */
-export type ToolCategory = 'context' | 'connector' | 'work-item' | 'task';
+export type ToolCategory = 'context' | 'connector' | 'work-item' | 'task' | 'egress';
 
 /** `platform`, or the connector or context source that serves a tool. */
 export type ToolOwner = 'platform' | `connector:${string}` | `context:${string}`;
@@ -124,6 +124,75 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     description:
       "Proposes adding people a record names (such as each affected account's team, by the person id the record gives) to this conversation's running meeting, to the meeting and its chat only, each with a brief said privately when they join. Never executed in-loop: it records an add_to_meeting proposal and posts the person who asked a card, which only the meeting's host or a moderator can confirm (SPEC-ASSISTANT-MEETINGS FR42).",
     requires: "a person's turn in a conversation whose meeting is running and takes people from outside it",
+  },
+  {
+    name: 'propose_person',
+    category: 'work-item',
+    changesState: false,
+    owner: 'platform',
+    description:
+      "Proposes bringing a person (the conversation type's escalation role) into this conversation. Never executed in-loop: it records a request_person proposal and posts the person who asked a card, whose confirm sends their own /person message (WT28).",
+    requires: "a person's turn in a conversation whose type declares an escalation role",
+  },
+  {
+    name: 'propose_call',
+    category: 'work-item',
+    changesState: false,
+    owner: 'platform',
+    description:
+      "Proposes a phone call between the person who asked and one other member of this conversation. Never executed in-loop: it records a request_call proposal and posts the person who asked a card, whose confirm sends their own message asking for the call (SPEC-TELEPHONY FR9).",
+    requires: "a person's turn in a conversation whose type relays call",
+  },
+  {
+    name: 'read_link',
+    category: 'egress',
+    changesState: false,
+    owner: 'platform',
+    description:
+      "Reads the text of a web page the person linked in their own message this turn, such as a job posting. The model picks one of the person's links by its index and never writes a URL. The fetch runs in its own function, outside any VPC and holding no grant, on https and port 443 only, to a public address checked where the socket connects, with at most three redirects, each checked; the page comes back wrapped as a web page's untrusted text, screened by the input guardrail (DESIGN-URL-FETCH-TOOL).",
+    requires: "the url-fetch capability, and a link in the person's message this turn",
+  },
+  {
+    name: 'read_owner_availability',
+    category: 'connector',
+    changesState: false,
+    owner: 'platform',
+    description:
+      "The free start times of the one person the deployment books time with (`meetingRequests.owner`), in their time zone, inside their working hours, horizon and lengths. The meeting scheduler reads busy times alone through that person's own free/busy grant; the turn sees start times and never what makes a time busy (DESIGN-MEETING-REQUESTS 1).",
+    requires: 'the meeting-requests capability, and a version that lists the tool',
+  },
+  {
+    name: 'request_meeting',
+    category: 'task',
+    changesState: true,
+    owner: 'platform',
+    description:
+      "Asks the deployment's owner for a meeting at one free start, for the person whose turn it is in this conversation. Refused for a start that is not free on a fresh read, a length not allowed, a purpose past its bound, or a second open request from the same person; the owner is told by the meeting-requested notice and accepts or declines in the console (DESIGN-MEETING-REQUESTS 2).",
+    requires: 'the meeting-requests capability, and a version that lists the tool',
+  },
+  {
+    name: 'my_meetings',
+    category: 'task',
+    changesState: false,
+    owner: 'platform',
+    description: 'The meetings the person whose turn it is asked for that are still ahead, waiting or accepted, each by its request id, start and length. Bound to that person by the processor; the model names no person.',
+    requires: 'the meeting-requests capability, and a version that lists the tool',
+  },
+  {
+    name: 'cancel_meeting',
+    category: 'task',
+    changesState: true,
+    owner: 'platform',
+    description: 'Cancels an accepted meeting, or withdraws a waiting request, of the person whose turn it is, in this conversation, by a request id my_meetings answered. Refused, as an unknown id is, for a request of another person or conversation; the conversation is told, and a cancelled meeting\'s calendar event is cancelled for both sides.',
+    requires: 'the meeting-requests capability, and a version that lists the tool',
+  },
+  {
+    name: 'reschedule_meeting',
+    category: 'task',
+    changesState: true,
+    owner: 'platform',
+    description: "Asks the deployment's owner to move an accepted meeting of the person whose turn it is, in this conversation, to another start free on a fresh read; the meeting stands at its time until the owner accepts, which moves the same calendar event. Refused, as an unknown id is, for a request of another person or conversation.",
+    requires: 'the meeting-requests capability, and a version that lists the tool',
   },
   {
     name: 'search_corporate_travel',

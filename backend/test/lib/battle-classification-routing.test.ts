@@ -75,7 +75,8 @@ describe('battle DISPATCH routes on classification, never a hardwired premium pr
     expect(processors.length + routers.length).toBeGreaterThanOrEqual(2);
     // The fan-out specifically: it must resolve a router, not a processor - dispatching a worker
     // directly is the second entry point the handoff removes.
-    expect(flowSrc).toMatch(/const battleRouterArn = await resolveRouterArn\(channelClassification\)/);
+    // A duel's round is a turn, so it reaches the classification's turn function (DESIGN-ROUTER-DECOMPOSITION Figure 1).
+    expect(flowSrc).toMatch(/const battleRouterArn = await resolveRouterArn\(channelClassification, 'turns'\)/);
   });
 
   it('does not label a non-premium battle turn as premium in analytics', () => {

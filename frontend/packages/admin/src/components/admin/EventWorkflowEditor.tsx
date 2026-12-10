@@ -34,6 +34,7 @@
 import MarkdownHelp from './MarkdownHelp';
 import React, { useCallback, useState } from 'react';
 import WorkflowTriggers from './EventTriggerPanel';
+import { useDeclaredConversationTypes } from '../../declaredConversationTypes';
 import { useTranslation } from 'react-i18next';
 import {
   MAX_AGENT_DEADLINE_MS,
@@ -60,6 +61,8 @@ import {
   MAX_RING_SECONDS,
   MIN_RING_SECONDS,
   isMeetingAction,
+  isFunctionAction,
+  isRenameAction,
   type VersionProcess,
 } from '../../../../../../backend/lambda/src/lib/event-workflow.ts';
 import { OWNER_DECIDED_STEP_FIELDS, TASK_STEP_ALONGSIDE,
@@ -459,8 +462,9 @@ export const WorkflowSettings: React.FC<{
 }> = ({ name, wf, onPut, classification, assistant }) => {
   const { t: translate } = useTranslation();
   const t = translate as unknown as T;
-  /** The types a workflow on an event may name here: one function per classification, so the trigger section's targets memoize. */
-  const typesFor = useCallback((on: EventWorkflow['on']) => declaredTypesFor(on, classification), [classification]);
+  /** The types a workflow on an event may name here: one function per classification and install, so the trigger section's targets memoize. */
+  const typesInstalled = useDeclaredConversationTypes();
+  const typesFor = useCallback((on: EventWorkflow['on']) => declaredTypesFor(on, classification), [classification, typesInstalled]);
   /** The declared types a workflow on this event may not name here, each with why, said beside the choice of where it runs. */
   const leftOutFor = (on: EventWorkflow['on']) => {
     const leftOut = typesLeftOut(on, classification);
@@ -1164,7 +1168,20 @@ export const StepFields: React.FC<WorkflowOptions & {
           </div>
         );
       })()}
-      {def.action && !isMeetingAction(def.action) && (
+      {/* A STEP THAT CALLS THE DEPLOYMENT'S OWN FUNCTION, or names its conversation: said as what it does; edited as JSON. */}
+      {isFunctionAction(def.action) && (
+        <div className="admin-filter-group" data-testid={`${testId}-function`}>
+          <span className="admin-field-label">{t('admin.workflowEditor.functionCalls', { name: def.action.function })}</span>
+          <span className="admin-field-hint">{t('admin.workflowEditor.functionHelp')}</span>
+        </div>
+      )}
+      {isRenameAction(def.action) && (
+        <div className="admin-filter-group" data-testid={`${testId}-rename`}>
+          <span className="admin-field-label">{t('admin.workflowEditor.renameTo', { name: def.action.name })}</span>
+          <span className="admin-field-hint">{t('admin.workflowEditor.renameHelp')}</span>
+        </div>
+      )}
+      {def.action && !isMeetingAction(def.action) && !isFunctionAction(def.action) && !isRenameAction(def.action) && (
         <div className="admin-filter-group" data-testid={`${testId}-intake`}>
           <span className="admin-field-label">{t('admin.workflowEditor.intakeTo', { who: audienceLabel(audienceKey(def.action.to)) })}</span>
           <span className="admin-field-hint">{t('admin.workflowEditor.intakeHelp')}</span>
@@ -1175,7 +1192,7 @@ export const StepFields: React.FC<WorkflowOptions & {
           <span className="admin-field-label">{t('admin.workflowEditor.stepWhen')}</span>
           <span className="admin-field-hint">{t('admin.workflowEditor.stepWhenHelp')}</span>
           <ConditionBuilder value={def.when} testId={`${testId}-when-builder`} {...conditionProps}
-            selects={def.task ? 'addressed' : def.opening || def.prompt || audienceKey(def.send?.to ?? def.agent?.to ?? (isMeetingAction(def.action) ? 'room' : def.action?.to)) === 'room' ? 'room' : 'addressed'}
+            selects={def.task ? 'addressed' : def.opening || def.prompt || audienceKey(def.send?.to ?? def.agent?.to ?? (!def.action || isMeetingAction(def.action) || isFunctionAction(def.action) || isRenameAction(def.action) ? 'room' : def.action.to)) === 'room' ? 'room' : 'addressed'}
             onChange={(when) => {
               const { when: _old, ...rest } = def;
               update(when === undefined ? rest : { ...rest, when });
@@ -1238,6 +1255,8 @@ const EventWorkflowEditor: React.FC<WorkflowOptions & {
   /** A workflow renamed here, so what else on the version names it (its processes) follows. */
   onRenamed?: (from: string, to: string) => void;
 }> = ({ workflows, onChange, templates, tools, published, variables, versionTools, classification, welcomeContext, initialSelected, onSelect, assistant, startCreating, onCancelCreate, onRenamed }) => {
+  // THE DEPLOYMENT'S DECLARED TYPES, installed beside the core types once read, so the types offered here include them.
+  useDeclaredConversationTypes();
   const { t: translate } = useTranslation();
   const t = translate as unknown as T;
   const names = Object.keys(workflows);

@@ -56,6 +56,7 @@ import { getModelCatalog, INTENT_ROUTE_STRATEGY } from '../../lib/config/model-s
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import { assistantsOf } from '../helpers/assistants';
 import { CLASSIFICATION_TEST_PROPS } from '../helpers/synth';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -299,7 +300,7 @@ describe('clearance decides as the set its holder token grants', () => {
 
   it("the processor and the router read it through the deployment's registry, never from sign-in evidence (source)", () => {
     expect(read('assistant-async-processor.ts')).toMatch(/clearance: clearanceSet\(event\.userClearance, \(t\) => defaultProfileRegistry\.grantsFor\(t\)\)/);
-    expect(read('router-agent-handler.ts')).toMatch(/clearanceSet\(resolved\?\.clearance, \(t\) => profiles\.grantsFor\(t\)\)/);
+    expect(routerSource()).toMatch(/clearanceSet\(resolved\?\.clearance, \(t\) => profiles\.grantsFor\(t\)\)/);
   });
 });
 
@@ -416,7 +417,7 @@ describe('each call site settles what it may read (subjectSettled per call site)
     expect(processor).toMatch(/eventStepCallSite\(subjectSub, eventStepDef\?\.to === 'subject', event\.channelArn\)/);
     expect(processor).toMatch(/personId: sourcePersonId/);
     expect(processor).toMatch(/const callSite = turnSite;/);
-    expect(read('router-agent-handler.ts')).toMatch(/\? welcomeCallSite\(held\.participants\)/);
+    expect(routerSource()).toMatch(/\? welcomeCallSite\(held\.participants\)/);
   });
 });
 
@@ -460,7 +461,7 @@ describe('the processor resolves ctx: values from the sources its turn already r
   });
 
   it('the router reads no catalog: a ctx: source is checked as the least-permitting entry and inserts its fallback (source)', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).not.toMatch(/readPublishedCatalog|context-sources`/);
     // The router's resolver is the shared one the console's welcome preview calls too (`routerHeldVariables`).
     expect(router).toMatch(/return routerHeldVariables\(variables,/);
@@ -532,7 +533,7 @@ describe("a notice's mention renders only for a member (decision 7)", () => {
     const mgmt = read('conversation-management.ts');
     expect(mgmt).toMatch(/people: \{ who: callerArn \}/);
     expect(mgmt).toMatch(/people: \{ name: userArn \}/);
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/noticeMentionsForMembers\(req\.kind, vars, named, members\)/);
     expect(router).toMatch(/if \(!content\.trim\(\)\) return \{ posted: false, reason: 'nothing to say' \};/);
   });

@@ -5,7 +5,9 @@ import { teamAssistant } from './teamScope';
 
 /** A trigger as listed: a team room's, or a watched conversation's with the key's kind and the event's key path (DESIGN-EVENT-TARGETS). */
 /** One attached trigger; `assistant` is the assistant it was attached for, whose version runs its workflow, where one was named. */
-export interface EventTrigger { id: string; workflow: string; ruleArn: string | null; pattern: string | null; kind?: string; keyPath?: string | null; assistant?: string | null }
+/** A watch trigger's declared detail values (DESIGN-EVENT-TARGETS section 4): each field's name and type, fixed at attach. */
+export type TriggerValues = Record<string, { type: string; values?: string[] }>;
+export interface EventTrigger { id: string; workflow: string; ruleArn: string | null; pattern: string | null; kind?: string; keyPath?: string | null; assistant?: string | null; values?: TriggerValues }
 export type EventTriggerChoice = { eventType: string; resourceArn?: string } | { resourceArn: string } | { rule: string } | { platformEvent: { source: string; detailType: string } }
   | { handoff: { classification: string; process: string; name: string } };
 
@@ -58,9 +60,9 @@ export function listEventTriggers(typeKey: string, classification: string): Prom
  * Attach a trigger for the workflow on one assistant's version: the rule records that assistant, so its version runs the
  * workflow and the run speaks as it.
  */
-export function attachEventTrigger(typeKey: string, classification: string, workflow: string, choice: EventTriggerChoice, watched?: { kind: string; keyPath: string; target?: 'watched' | 'named' }, assistant?: string, replaces?: string): Promise<{ id: string; ruleArn: string }> {
+export function attachEventTrigger(typeKey: string, classification: string, workflow: string, choice: EventTriggerChoice, watched?: { kind: string; keyPath: string; target?: 'watched' | 'named' }, assistant?: string, replaces?: string, values?: TriggerValues): Promise<{ id: string; ruleArn: string }> {
   const where = watched ? { target: watched.target ?? 'watched', kind: watched.kind, keyPath: watched.keyPath } : {};
-  return adminRequest('POST', adminUrl('admin-conversations', `/admin/event-triggers/${enc(typeKey)}/${enc(classification)}`), { body: { workflow, ...choice, ...where, ...(assistant ? { assistant } : {}), ...(replaces ? { replaces } : {}) } });
+  return adminRequest('POST', adminUrl('admin-conversations', `/admin/event-triggers/${enc(typeKey)}/${enc(classification)}`), { body: { workflow, ...choice, ...where, ...(assistant ? { assistant } : {}), ...(replaces ? { replaces } : {}), ...(values && watched ? { values } : {}) } });
 }
 
 /**

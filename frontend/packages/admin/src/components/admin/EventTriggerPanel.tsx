@@ -18,20 +18,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ApiError } from '@ae/shared';
-import { CONNECTOR_FACT_SOURCE, CONVERSATION_TYPES, PROCESS_CONVERSATION_PATTERN, classificationAllowedForType, isPatternType, isTeamRoomType, patternVariables } from '../../../../../../backend/lib/config/conversation-types.ts';
+import { CONNECTOR_FACT_SOURCE, CONVERSATION_TYPES, PROCESS_CONVERSATION_PATTERN, classificationAllowedForType, isPatternType, isPersonsOwnType, isTeamRoomType, patternVariables } from '../../../../../../backend/lib/config/conversation-types.ts';
 import { groupSourcedRoles } from '../../../../../../backend/lib/config/participant-roles.ts';
 import { consoleUrlForArn } from '../../services/awsConsole';
 import { useCan } from '../../capabilities';
+import { useDeclaredConversationTypes } from '../../declaredConversationTypes';
 import { ConfirmAction } from './ConfirmAction';
-import { attachEventTrigger, listAccountAlarms, listAccountRules, listDeclaredHandoffs, listEventTriggers, readEventPolicy, removeEventTrigger, type AccountAlarm, type AccountRule, type DeclaredHandoff, type EventTrigger, type EventTriggerChoice } from '../../services/eventTriggerService';
+import { attachEventTrigger, listAccountAlarms, listAccountRules, listAdminNotices, listDeclaredHandoffs, listEventTriggers, readEventPolicy, removeEventTrigger, switchAdminNotice, type AccountAlarm, type AdminNotice, type AccountRule, type DeclaredHandoff, type EventTrigger, type EventTriggerChoice } from '../../services/eventTriggerService';
 import { CLOUDWATCH_SOURCE, watchedKindSources } from '../../../../../../backend/lib/config/event-openers.ts';
-import { MAX_DEADLINE_MINUTES, MIN_DEADLINE_MINUTES, isDeadlineEvent, type EventWorkflow } from '../../../../../../backend/lambda/src/lib/event-workflow.ts';
+import { ADMIN_NOTICE_EVENT, MAX_DEADLINE_MINUTES, MIN_DEADLINE_MINUTES, isDeadlineEvent, type EventWorkflow } from '../../../../../../backend/lambda/src/lib/event-workflow.ts';
+import { ADMIN_NOTICE_TYPES } from '../../../../../../backend/lambda/src/lib/admin-notice-types.ts';
 
 /** Every refusal the trigger routes answer with, each said in the console's own words (`admin.eventTrigger.errors`). */
 export const CODED_REFUSALS: readonly string[] = [
   'TRIGGER_INVALID', 'TRIGGER_OTHER_ASSISTANT', 'TRIGGER_THROTTLED', 'TRIGGER_NOT_FOUND', 'TRIGGERS_OFF', 'TOO_MANY_TRIGGERS',
   'EVENT_TYPE_NOT_ALLOWED', 'NOT_A_TRIGGER_TYPE', 'NO_TEAM_ROOM', 'NO_INSTANCE', 'NO_PROCESS_BUS', 'NO_SUCH_HANDOFF',
-  'HANDOFF_AMBIGUOUS', 'HANDOFF_ONLY', 'HANDOFF_PATTERN', 'HANDOFF_NO_LEAD_ROLE', 'HANDOFF_TOO_LARGE', 'PATTERN_NO_LEAD_ROLE', 'NAMED_TARGET_TYPE',
+  'HANDOFF_AMBIGUOUS', 'HANDOFF_ONLY', 'HANDOFF_PATTERN', 'HANDOFF_NO_LEAD_ROLE', 'HANDOFF_NO_PERSON_FIELD', 'HANDOFF_TOO_LARGE', 'PATTERN_NO_LEAD_ROLE', 'NAMED_TARGET_TYPE',
   'NEEDS_A_CONNECTOR_FACT', 'NO_CONVERSATION_WATCHES_KIND', 'KIND_OF_ANOTHER_SOURCE', 'LIST_INVALID',
 ];
 
@@ -49,10 +51,13 @@ export function triggerErrorText(e: unknown, t: (key: string, opts?: Record<stri
 export const leadRoleOf = (type: string): string | undefined => groupSourcedRoles((k) => k === type).find((r) => r.decl.holders === 'one')?.role;
 
 /** Why the trigger service refuses a pattern type as where an event runs, or undefined where it accepts it. */
-export type PatternRefusal = 'notProcessPattern' | 'noLeadRole' | 'needsConnectorFact';
-export function patternTargetRefusal(type: string, handoff: boolean, source: string | undefined): PatternRefusal | undefined {
+export type PatternRefusal = 'notProcessPattern' | 'noLeadRole' | 'needsConnectorFact' | 'noPersonField';
+export function patternTargetRefusal(type: string, handoff: boolean, source: string | undefined, handoffNamesPerson = false): PatternRefusal | undefined {
   const pattern = CONVERSATION_TYPES[type]?.conversationPattern ?? '';
-  // A HAND-OFF names no person: its conversation is one per process, opened for the type's one-holder role.
+  // A HAND-OFF REACHES A PERSON'S OWN CONVERSATION where it declares the person (a `person` field of type id), which the receiving
+  // router checks against the visit record the platform wrote (DESIGN-PROCESSES section 14.3).
+  if (handoff && isPersonsOwnType(type)) return handoffNamesPerson ? undefined : 'noPersonField';
+  // ANY OTHER HAND-OFF names no person: its conversation is one per process, opened for the type's one-holder role.
   if (handoff) return pattern !== PROCESS_CONVERSATION_PATTERN ? 'notProcessPattern' : leadRoleOf(type) ? undefined : 'noLeadRole';
   // A PERSON IS TRUSTED ONLY FROM A CONNECTOR FACT, whose receiver records them; a pattern without one opens for the lead role.
   if ((patternVariables(pattern) ?? []).includes('person')) return source === CONNECTOR_FACT_SOURCE ? undefined : 'needsConnectorFact';
@@ -263,13 +268,15 @@ type T = (key: string, opts?: Record<string, unknown>) => string;
 /** A workflow event without its deadline and types, so a change of event never carries either across. */
 const bare = (wf: EventWorkflow): EventWorkflow => { const { deadline: _d, types: _t, ...rest } = wf; return rest as EventWorkflow; };
 
-export const WorkflowTriggers: React.FC<WorkflowTriggersProps> = ({ name, wf, onPut, assistant, classification, typesFor, leftOut }) => {
+const EventWorkflowTriggers: React.FC<WorkflowTriggersProps> = ({ name, wf, onPut, assistant, classification, typesFor, leftOut }) => {
   const { t: translate } = useTranslation();
   const t = translate as unknown as T;
   // ATTACHING, EDITING AND REMOVING AN ATTACHED TRIGGER IS AN ADMIN'S (`manage-event-triggers`); a team sees its own assistant's
   // (`view-event-triggers`). The workflow's own event is part of the version, edited wherever the version is.
   const can = useCan();
   const manage = can('manage-event-triggers');
+  // THE DEPLOYMENT'S DECLARED TYPES, installed beside the core types once read, so a declared type is listed here too.
+  const typesInstalled = useDeclaredConversationTypes();
   const attachedType = wf.on === EVENT_RECEIVED ? wf.types?.[0] : undefined;
   /** The classifications an attached trigger of a type is listed and attached at: the assistant's, else each the type permits. */
   const classificationsOf = useCallback((type: string): string[] => {
@@ -339,6 +346,7 @@ export const WorkflowTriggers: React.FC<WorkflowTriggersProps> = ({ name, wf, on
   const handoffParts = isHandoff ? choice.slice('handoff:'.length).split('|') : [];
   const connectorFact = choice.startsWith('platform:ae.connector|');
   const eventSource = sourceOfChoice(choice, rules ?? []);
+  const handoffNamesPerson = chosenHandoff?.fields?.person?.type === 'id';
   // AN ALARM WHOSE NAME A CONVERSATION'S ID CANNOT CARRY is said, and not saved, for a pattern that names `{resource}`.
   const resourceUnusable = where.mode === 'pattern' && (CONVERSATION_TYPES[where.type]?.conversationPattern ?? '').includes('{resource}')
     && choice.startsWith('alarm:') && !/^[A-Za-z0-9:._-]{1,128}$/.test(arnName(choice.slice('alarm:'.length)));
@@ -350,7 +358,7 @@ export const WorkflowTriggers: React.FC<WorkflowTriggersProps> = ({ name, wf, on
     const team = offered.filter((x) => isTeamRoomType(x));
     const patternTypes = offered.filter((x) => isPatternType(x));
     // ONLY A PATTERN TYPE THE SERVICE ACCEPTS FOR THIS EVENT is offered (`patternTargetRefusal`); the rest are said beside it.
-    const pattern = patternTypes.filter((x) => !patternTargetRefusal(x, isHandoff, eventSource));
+    const pattern = patternTypes.filter((x) => !patternTargetRefusal(x, isHandoff, eventSource, handoffNamesPerson));
     const other = offered.filter((x) => !isTeamRoomType(x) && !isPatternType(x));
     const watched = isHandoff ? [] : other.filter((x) => kindsTheEventCanCarry(x, eventSource).length > 0);
     const out: Array<{ mode: WhereMode; types: string[] }> = [
@@ -361,13 +369,13 @@ export const WorkflowTriggers: React.FC<WorkflowTriggersProps> = ({ name, wf, on
       { mode: 'named', types: connectorFact ? [...patternTypes, ...other] : [] },
     ];
     return out.filter((x) => x.types.length > 0);
-  }, [choice, isOwnEvent, fixedType, typesFor, isHandoff, eventSource, connectorFact]);
+  }, [choice, isOwnEvent, fixedType, typesFor, isHandoff, eventSource, connectorFact, typesInstalled, handoffNamesPerson]);
   /** The pattern types this choice may not run in, each with why. */
   const patternLeftOut = useMemo(() => {
     if (!choice || isOwnEvent) return [] as Array<{ type: string; why: PatternRefusal }>;
     const offered = (fixedType ? [fixedType] : typesFor(EVENT_RECEIVED)).filter((x) => isPatternType(x));
-    return offered.flatMap((type) => { const why = patternTargetRefusal(type, isHandoff, eventSource); return why ? [{ type, why }] : []; });
-  }, [choice, isOwnEvent, fixedType, typesFor, isHandoff, eventSource]);
+    return offered.flatMap((type) => { const why = patternTargetRefusal(type, isHandoff, eventSource, handoffNamesPerson); return why ? [{ type, why }] : []; });
+  }, [choice, isOwnEvent, fixedType, typesFor, isHandoff, eventSource, typesInstalled, handoffNamesPerson]);
 
   // AN EDITED HAND-OFF, read from its rule, names no assistant: once the hand-offs are listed, the one declaration it names is chosen.
   useEffect(() => {
@@ -451,7 +459,10 @@ export const WorkflowTriggers: React.FC<WorkflowTriggersProps> = ({ name, wf, on
         if (target && !target.keyPath) { setError(t('admin.triggerForm.needKeyPath')); return; }
         const at = editingAttached ? editingAttached.classification : classificationsOf(where.type)[0];
         if (!where.type || !at) { setError(t('admin.triggerForm.needWhere')); return; }
-        await attachEventTrigger(where.type, at, name, body, target, assistant, editingAttached ? editingAttached.trigger.id : undefined);
+        // AN EDIT KEEPS THE TRIGGER'S DECLARED VALUES: the form does not edit them, and the replacement rule must still carry them.
+        const replaces = editingAttached ? editingAttached.trigger.id : undefined;
+        const keptValues = editingAttached?.trigger.values;
+        await (keptValues ? attachEventTrigger(where.type, at, name, body, target, assistant, replaces, keptValues) : attachEventTrigger(where.type, at, name, body, target, assistant, replaces));
         if (wf.on !== EVENT_RECEIVED || wf.types?.length !== 1 || wf.types[0] !== where.type) onPut({ ...bare(wf), on: EVENT_RECEIVED, types: [where.type] });
       }
       close();
@@ -509,7 +520,9 @@ export const WorkflowTriggers: React.FC<WorkflowTriggersProps> = ({ name, wf, on
       : hn ? t('admin.triggerForm.handoffFrom', { name: hn, process: hp, from: hc })
         : s?.detailTypes.length ? `${s.detailTypes.join(', ')}${s.sources.length ? ` (${s.sources.join(', ')})` : ''}` : x.id;
     const states = s?.states.length ? s.states : alarm ? ['ALARM'] : [];
-    return line(x.id, badge, title, states.length ? t('admin.triggerForm.whenState', { state: states.join(', ') }) : null, standing ? t('admin.triggerForm.keptRunsIn', { where: runsIn(w) }) : runsIn(w),
+    const where = standing ? t('admin.triggerForm.keptRunsIn', { where: runsIn(w) }) : runsIn(w);
+    const valueNames = Object.keys(x.values ?? {});
+    return line(x.id, badge, title, states.length ? t('admin.triggerForm.whenState', { state: states.join(', ') }) : null, valueNames.length ? t('admin.triggerForm.carriesValues', { where, values: valueNames.join(', ') }) : where,
       manage ? { ...(standing ? {} : { edit: () => startEditAttached(l) }), remove: () => { void remove(l); } } : {});
   };
 
@@ -762,5 +775,106 @@ export const WorkflowTriggers: React.FC<WorkflowTriggersProps> = ({ name, wf, on
     </fieldset>
   );
 };
+
+/**
+ * WHY A NOTICE READ OR SWITCH FAILED, in the locale file's words: a coded refusal from the trigger service as the trigger panel
+ * says it, and anything else (a network or SDK failure) as the one line for that action, never the failure's own English.
+ */
+function adminNoticeErrorText(e: unknown, fallbackKey: string, t: (key: string, opts?: Record<string, unknown>) => string): string {
+  return e instanceof ApiError ? triggerErrorText(e, t) : t(fallbackKey);
+}
+
+/**
+ * THE ADMIN NOTICES' STATE (DESIGN-EVENT-TARGETS 13.6): whether each operational notice's rule is on, read once when the view
+ * opens and again from the answer to a switch, never on a timer. A security notice is always on, read from the catalog, so its
+ * line needs no read. The state is listed and switched by an admin alone (`manage-event-triggers`).
+ */
+export function useAdminNotices(): { notices: AdminNotice[] | null; error: string; busy: string; flip: (key: string) => Promise<void> } {
+  const { t } = useTranslation();
+  const can = useCan();
+  const manage = can('manage-event-triggers');
+  const [notices, setNotices] = useState<AdminNotice[] | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  useEffect(() => {
+    if (!manage) return;
+    let live = true;
+    listAdminNotices().then((n) => { if (live) setNotices(n); }).catch((e: unknown) => { if (live) setError(adminNoticeErrorText(e, 'admin.adminNotices.readFailed', t)); });
+    return () => { live = false; };
+  }, [manage]); // eslint-disable-line react-hooks/exhaustive-deps
+  const flip = useCallback(async (key: string) => {
+    const was = notices?.find((n) => n.key === key);
+    setBusy(key);
+    setError('');
+    try {
+      const next = await switchAdminNotice(key, was?.enabled !== true);
+      setNotices((all) => (all ?? []).map((x) => (x.key === key ? { ...x, enabled: next.enabled } : x)));
+    } catch (e) { setError(adminNoticeErrorText(e, 'admin.adminNotices.switchFailed', t)); } finally { setBusy(''); }
+  }, [notices, t]);
+  return { notices, error, busy, flip };
+}
+
+/** The chip a security notice's Always on is said in. */
+const PLATFORM_CHIP = ['admin-chip', 'admin-chip-platform'].join(' ');
+
+/**
+ * ONE ADMIN NOTICE WORKFLOW'S TRIGGER LINE (DESIGN-EVENT-TARGETS 13.6): the notice's name, where it runs (the admin
+ * notifications conversation, fixed by the stack), and Always on for a security notice or an On/Off switch for an operational
+ * one. The rule is the stack's, so the line has no Add, Edit or Remove.
+ */
+export const AdminNoticeTriggerLine: React.FC<{
+  noticeKey: string;
+  state: ReturnType<typeof useAdminNotices>;
+}> = ({ noticeKey, state }) => {
+  const { t } = useTranslation();
+  const can = useCan();
+  const manage = can('manage-event-triggers');
+  const security = ADMIN_NOTICE_TYPES.find((n) => n.key === noticeKey)?.security ?? true;
+  const enabled = state.notices?.find((n) => n.key === noticeKey)?.enabled;
+  return (
+    <li className="admin-event-trigger-row" data-testid={`admin-notice-trigger-${noticeKey}`}>
+      <span data-testid={`admin-notice-trigger-${noticeKey}-name`}>{t(`admin.adminNotices.name.${noticeKey}`, { defaultValue: noticeKey })}</span>
+      <span className="admin-field-hint" data-testid={`admin-notice-trigger-${noticeKey}-runs-in`}>{t('admin.adminNotices.runsIn')}</span>
+      {security
+        ? <span className={PLATFORM_CHIP} data-testid={`admin-notice-trigger-${noticeKey}-always-on`}>{t('admin.adminNotices.alwaysOn')}</span>
+        : (
+          <>
+            <span className="admin-chip" data-testid={`admin-notice-trigger-${noticeKey}-state`}>
+              {enabled === true ? t('admin.adminNotices.on') : enabled === false ? t('admin.adminNotices.off') : t('admin.adminNotices.unknown')}
+            </span>
+            {manage && typeof enabled === 'boolean' && (
+              <button type="button" className={['btn-secondary', 'btn-sm'].join(' ')} role="switch" aria-checked={enabled}
+                data-testid={`admin-notice-trigger-${noticeKey}-switch`} disabled={state.busy !== ''} onClick={() => { void state.flip(noticeKey); }}>
+                {enabled ? t('admin.adminNotices.turnOff') : t('admin.adminNotices.turnOn')}
+              </button>
+            )}
+          </>
+        )}
+    </li>
+  );
+};
+
+/** An admin notice workflow's trigger section in the editor: its one line, and nothing to add, edit or remove. */
+const AdminNoticeTriggers: React.FC<{ noticeKey: string }> = ({ noticeKey }) => {
+  const { t } = useTranslation();
+  const state = useAdminNotices();
+  return (
+    <fieldset className="admin-event-trigger" data-testid="workflow-triggers">
+      <legend className="admin-field-label">{t('admin.triggerForm.title')}</legend>
+      <ul className="admin-event-trigger-list" data-testid="trigger-lines">
+        <AdminNoticeTriggerLine noticeKey={noticeKey} state={state} />
+      </ul>
+      {state.error && <span className="error-message" role="alert" data-testid="trigger-error">{state.error}</span>}
+    </fieldset>
+  );
+};
+
+/**
+ * WHAT STARTS A WORKFLOW: an admin notice workflow's one stack-owned line, or every other workflow's own event and attached
+ * triggers with the form that sets them.
+ */
+export const WorkflowTriggers: React.FC<WorkflowTriggersProps> = (props) => (
+  props.wf.on === ADMIN_NOTICE_EVENT ? <AdminNoticeTriggers noticeKey={props.wf.notice ?? ''} /> : <EventWorkflowTriggers {...props} />
+);
 
 export default WorkflowTriggers;

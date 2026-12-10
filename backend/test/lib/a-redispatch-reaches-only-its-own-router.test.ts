@@ -71,13 +71,13 @@ describe('resolveRouterArn (queue triage, amendments, the stop evaluation)', () 
   });
 
   it('reads the parameter for a turn of its own classification', async () => {
-    expect(await load().resolveRouterArn('premium')).toBe(OWN_ROUTER);
+    expect(await load().resolveRouterArn('premium', 'turns')).toBe(OWN_ROUTER);
   });
 
   it('never answers another classification with its own router', async () => {
     const { resolveRouterArn } = load();
-    expect(await resolveRouterArn('basic')).toBeUndefined();
-    expect(await resolveRouterArn('standard')).toBeUndefined();
+    expect(await resolveRouterArn('basic', 'turns')).toBeUndefined();
+    expect(await resolveRouterArn('standard', 'turns')).toBeUndefined();
     expect(mockSsmSend).not.toHaveBeenCalled();
   });
 
@@ -85,13 +85,13 @@ describe('resolveRouterArn (queue triage, amendments, the stop evaluation)', () 
     delete process.env.CLASSIFICATION;
     delete process.env.ROUTER_ARN_PARAM;
     process.env.STANDARD_ROUTER_ARN = STANDARD_ROUTER;
-    expect(await load().resolveRouterArn('premium')).toBeUndefined();
+    expect(await load().resolveRouterArn('premium', 'turns')).toBeUndefined();
   });
 
   it('an unreadable parameter declines rather than reaching for another router', async () => {
     mockSsmSend.mockRejectedValue(new Error('AccessDenied'));
     process.env.STANDARD_ROUTER_ARN = STANDARD_ROUTER;
-    expect(await load().resolveRouterArn('premium')).toBeUndefined();
+    expect(await load().resolveRouterArn('premium', 'turns')).toBeUndefined();
   });
 });
 

@@ -3,7 +3,7 @@
  *
  * Pure, so the nomination's copy and the run's reading of it are pinned by unit tests.
  */
-import { REPLY_PREFERENCES } from '../../../lib/config/reply-preferences.js';
+import { REPLY_PREFERENCES } from '../../../lib/config/reply-preferences';
 
 /** How many turns before the request an entry keeps, so a follow-up question carries what it refers to. */
 export const GOLDEN_PRECEDING_TURNS = 6;

@@ -27,6 +27,8 @@ import {
 } from '../../lambda/src/lib/task-referent';
 import { taskToolSpecsFor } from '../../lambda/src/lib/task-tools';
 import type { TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const ATLAS = 'atlas-principal-id';
 const NOVA = 'nova-principal-id';
@@ -230,10 +232,7 @@ describe('and it can act on what it decided', () => {
 describe('the task the model named is the one that moves', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const core: string = fs.readFileSync(
-    path.resolve(__dirname, '../..', 'lambda/src/lib/async-processor-core.ts'),
-    'utf8',
-  );
+  const core: string = processorSource();
 
   const check = core.indexOf('(taskContext.referentCandidateIds ?? []).includes(named)');
   const advance = core.indexOf('await handleAdvanceTaskStateTool({');
@@ -336,10 +335,7 @@ describe('a candidate says where it can go', () => {
 describe('the router builds the list from both kinds of work', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const router: string = fs.readFileSync(
-    path.resolve(__dirname, '../..', 'lambda/src/router-agent-handler.ts'),
-    'utf8',
-  );
+  const router: string = routerSource();
 
   it('combines the assignee-held rows with the ones this person OWNS here', () => {
     // WORK IN FLIGHT IS IN THE SET. `heldByPerson` is the assignee partition, and a person is the
@@ -355,7 +351,7 @@ describe('the router builds the list from both kinds of work', () => {
     // which is the layer that makes the owner narrowing a second check rather than the only one
     // (tenet D3). Reaching around it would leave one layer where the tenet asks for two.
     expect(router).toContain('referentCandidatesFor({');
-    expect(router).toMatch(/import \{[^}]*\breferentCandidates as referentCandidatesFor\b[^}]*\} from '\.\/lib\/task-store\.js';/);
+    expect(router).toMatch(/import \{[^}]*\breferentCandidates as referentCandidatesFor\b[^}]*\} from '\.\.\/task-store\.js';/);
   });
 
   it('carries the owner from the speaker rather than composing one', () => {
@@ -402,10 +398,7 @@ describe('the router builds the list from both kinds of work', () => {
 describe('the writable candidate set', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const router: string = fs.readFileSync(
-    path.resolve(__dirname, '../..', 'lambda/src/router-agent-handler.ts'),
-    'utf8',
-  );
+  const router: string = routerSource();
 
   it('excludes chains belonging to another assistant, rather than only ranking them lower', () => {
     // Another assistant's chain is excluded from the room's candidates before anything else holds one back.

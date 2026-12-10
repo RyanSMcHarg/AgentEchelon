@@ -30,8 +30,9 @@ const ISSUERS = [
 ];
 const PROFILE_SERVICE = 'arn:aws:lambda:us-east-1:111122223333:function:profiles';
 
-const statementsOf = (t: Template): any[] => (Object.values(t.findResources('AWS::IAM::Policy')) as any[])
-  .flatMap((p) => p.Properties.PolicyDocument.Statement);
+// INLINE AND MANAGED: a role this stack imports is granted through a managed policy (`importedRoleGrantedByManagedPolicy`).
+const statementsOf = (t: Template): any[] => [...Object.values(t.findResources('AWS::IAM::Policy')), ...Object.values(t.findResources('AWS::IAM::ManagedPolicy'))]
+  .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
 const actionsOf = (s: any): string[] => [].concat(s.Action);
 
 describe('an issuer with the claims directory', () => {

@@ -617,7 +617,7 @@ export interface EvaluateOptions {
 
 async function evaluateMembership(channelArn: string, memberArn: string, adminArn: string, opts: EvaluateOptions = {}): Promise<void> {
   const { kind, sub } = classifyMember(memberArn);
-  if (kind !== 'user' && kind !== 'bot') return; // admin service user, unknown
+  if (kind !== 'user' && kind !== 'bot') return; // admin service user; a transcriber, which its own grant holds to its classification's transcripts; unknown
 
   try {
     if (kind === 'user' && sub) {

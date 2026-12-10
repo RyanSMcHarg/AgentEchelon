@@ -7,7 +7,7 @@
  * for a subject that already has a row; a subject that is somebody else's is never moved; a guest and a host
  * assertion are never linked. The live proof is `scripts/deny-test-upgrade.mjs`.
  */
-import { linkRequestOf, linkSecondIssuer, LinkRefused } from '../../lambda/src/lib/issuer-link';
+import { linkIssuersFromEnv, linkRequestOf, linkSecondIssuer, LinkRefused } from '../../lambda/src/lib/issuer-link';
 import { TokenRefused } from '../../lambda/src/lib/token-verification';
 import { issuerSubjectKey, revokedMarkerKey } from '../../lambda/src/lib/person-identity';
 import type { TrustedIssuer } from '../../lib/config/issuers';
@@ -99,5 +99,12 @@ describe('linking a second issuer', () => {
   it('needs a pinned person: a session naming no AppInstanceUser links nothing', async () => {
     await expect(linkSecondIssuer({ personArn: '', issuer: FIRST }, 't', { doc: store(), identitiesTable: 'ids', verify: verifying(STAFF) }))
       .rejects.toMatchObject({ code: 'LINK_NOT_SUPPORTED' });
+  });
+
+  it('verifies against the registry entry its id names, and links nobody by an id the registry does not hold', () => {
+    const verify = { audience: ['a1'], tokenUse: 'id', algorithm: 'RS256' };
+    const raw = JSON.stringify([{ id: 'staff-pool', verify }, { id: 'unknown', verify }, { id: 'deployment' }]);
+    expect(linkIssuersFromEnv(raw, [FIRST, STAFF])).toEqual([{ ...STAFF, verify }]);
+    expect(linkIssuersFromEnv('not json', [FIRST, STAFF])).toEqual([]);
   });
 });

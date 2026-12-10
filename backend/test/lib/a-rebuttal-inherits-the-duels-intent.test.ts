@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * A REBUTTAL INHERITS THE DUEL'S INTENT, AND DECLARES NOTHING WHEN THERE IS NONE.
  *
@@ -49,10 +50,7 @@ describe('the round-2 dispatch does not invent an intent', () => {
 });
 
 describe('round 1 records the intent for round 2 to inherit', () => {
-  const core = require('fs').readFileSync(
-    require('path').join(__dirname, '../../lambda/src/lib/async-processor-core.ts'),
-    'utf8',
-  ) as string;
+  const core = processorSource();
   const state = require('fs').readFileSync(
     require('path').join(__dirname, '../../lambda/src/lib/battle-state.ts'),
     'utf8',

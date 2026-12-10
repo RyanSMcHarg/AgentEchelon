@@ -24,14 +24,21 @@ export AWS_PROFILE=<your-profile>
 
 ### Before the demo, once
 
-**1. Deploy and seed the company.**
+**1. Declare the service team, deploy, and seed the company.** The incident belongs to the team that owns the failing service, the Checkout team, whose standing conversation and incident conversation are conversation types the demo declares (README, "The service team owns the incident"). The first command prints your `deploy.config.json` with them composed in; put the printed file in place of your own before the deploy.
+
+```bash
+npm run demo:team-room -- config --onto=deploy.config.json
+```
 
 ```bash
 npm run deploy
+```
+
+```bash
 npm run validate -- --only=seed
 ```
 
-**2. Create the demo's people.** Jordan Reyes is the on-call and owns each incident. The seed (step 1) creates the account team's CSMs; Maria Santos leads it and approves the customer notices. Passwords are in the `agent-interface/demo-credentials` secret.
+**2. Create the demo's people.** Jordan Reyes is the Checkout team's on-call, in `checkout-on-call`, and owns each incident. Dana Whitfield, its engineering manager, is in the Checkout team's console team (`team-checkout`), which manages the team's assistant. The seed (step 1) creates the account team's CSMs; Maria Santos leads it and approves the customer notices. Passwords are in the `agent-interface/demo-credentials` secret.
 
 ```bash
 npm run provision-test-users -- --cast ops-demo
@@ -41,6 +48,9 @@ npm run provision-test-users -- --cast ops-demo
 
 ```bash
 npm run add-assistant-role
+```
+
+```bash
 npm run ops-workflows -- add
 ```
 
@@ -48,6 +58,9 @@ npm run ops-workflows -- add
 
 ```bash
 npm run template -- put premium ../demo/portable-assistants/templates/advisor-incident-alarm-changed.md --assistant advisor --activate
+```
+
+```bash
 npm run template -- put premium ../demo/portable-assistants/templates/advisor-invitation-sent.md --assistant advisor --activate
 ```
 
@@ -57,9 +70,9 @@ npm run template -- put premium ../demo/portable-assistants/templates/advisor-in
 npm run demo:outage -- setup
 ```
 
-**6. In the console:** **Users**, **Manage users**, and under **Groups** tick **ops** for Jordan Reyes, Priya Raman and Marcus Lee.
+**6. In the console:** **Users**, **Manage users**, and under **Groups** tick **checkout** for Jordan Reyes, Priya Raman and Marcus Lee. Then **Assistants**, Ops, and set its owning team to **Checkout team**, with the reason that the Checkout team owns its incident process. The platform seeds Ops as the Ops team's; from here the console, the process view and each run name the Checkout team as Ops's owner, and Dana manages it from her own console session.
 
-**7. In the console:** **Assistants**, Ops, **Workflows**, open `incident-triage`. Under **What starts this workflow**, choose **A resource's ARN (an alarm)**, paste the ARN step 5 printed, and choose **Attach**. This also opens the operations team's conversation.
+**7. In the console:** **Assistants**, Ops, **Workflows**, open `incident-triage`. Under **What starts this workflow**, choose **A resource's ARN (an alarm)**, paste the ARN step 5 printed, and choose **Attach**. This also opens the Checkout team's conversation, Checkout Team.
 
 ### Before the demo, every time
 
@@ -67,6 +80,9 @@ npm run demo:outage -- setup
 
 ```bash
 npm run reset-demo -- --since=2026-11-18T00:00:00Z
+```
+
+```bash
 npm run reset-demo -- --since=2026-11-18T00:00:00Z --apply
 ```
 
@@ -74,6 +90,9 @@ If an e2e run has used this deployment, delete its conversations first:
 
 ```bash
 export VITE_USER_POOL_ID=$(grep '^VITE_USER_POOL_ID=' ../frontend/packages/chat/.env | cut -d= -f2)
+```
+
+```bash
 node scripts/delete-conversations.mjs --created-since=2026-11-18T00:00:00Z --only-test-people --apply
 ```
 
@@ -83,7 +102,7 @@ node scripts/delete-conversations.mjs --created-since=2026-11-18T00:00:00Z --onl
 npm run demo:outage -- reset
 ```
 
-**10. Re-add the assistants to the operations team's conversation**, so their welcomes are said again.
+**10. Re-add the assistants to the Checkout team's conversation**, so their welcomes are said again.
 
 ```bash
 npm run demo:team-room
@@ -97,7 +116,7 @@ npm run demo:team-room
 npm run demo:outage -- outage --recover-on-call
 ```
 
-2. Sign in to the chat client as Jordan Reyes. When the alarm fires, the incident conversation opens at once, and Ops tells everyone in Ops Team Main why, mentioning Jordan, with a link to it.
+2. Sign in to the chat client as Jordan Reyes. When the alarm fires, the incident conversation opens at once, and Ops tells everyone in Checkout Team why, mentioning Jordan, with a link to it.
 3. Open the incident conversation from that link. Work the incident owner task, read Ops's first look, and start the call. On the **Customers impacted?** card, choose **Customers impacted** to start customer messaging, then follow the runbook.
 4. As Maria Santos, approve the initial customer notice in the customer messaging conversation within 15 minutes.
 5. As Jordan Reyes, choose **Resolve** on the incident card, mark the root-cause investigation complete, then complete the post-incident review Ops drafts.
@@ -163,7 +182,7 @@ A welcome is chosen per assistant, per conversation, most specific first:
 2. The assistant's own welcome for every other conversation, when it sets one.
 3. The platform's welcome, which for the classification's primary is the classification's orientation. A second assistant in the same classification never borrows it.
 
-Opening text can name fields the conversation itself supplies: `{{topic}}`, `{{priorSubject}}` and `{{priorMessage}}` for a conversation spun off another, `{{eventSummary}}` when an event opened it, `{{visitSummary}}` when a visit carried over, plus `{{role}}`. A line whose field is empty is left out.
+Opening text can name fields the conversation itself supplies: `{{topic}}`, `{{priorSubject}}` and `{{priorMessage}}` for a conversation spun off another, `{{eventSummary}}` when an event opened it, plus `{{role}}`. A line whose field is empty is left out.
 
 A team cannot put per-conversation facts into its profile, because a profile applies to every conversation. Host-supplied fields in the welcome (for example, a landing page greeting a visitor by name and the role they applied for) are **NOT BUILT**.
 
@@ -272,7 +291,7 @@ Under **Preview**, step through the sample conversations.
 
 ### 1.9 The assistant's own words, in the reader's language
 
-Every other line Advisor posts for a platform event (a private welcome, an ops conversation's opening, an alarm announcement, a reminder) is a **message template**.
+Every other line Advisor posts for a platform event (a private welcome, an incident conversation's opening, an alarm announcement, a reminder) is a **message template**.
 
 **Do:** Advisor, **Messages**. Press **Edit** on `workflow-subject-welcome`.
 
@@ -399,21 +418,21 @@ node scripts/show-ops-rollout.mjs premium ops
 npm run ops-workflows -- add
 ```
 
-**Notice:** `add-assistant-role` writes `ops-premium` into `profiles` in `deploy.config.json`, deploys exactly the one stack the diff showed, and imports Ops's first version from its shipped manifest (`demo/portable-assistants/ops-assistant-manifest.ts`) through the same draft, validate and activate path a team uses. The manifest names no ARN, account or region. `show-ops-rollout.mjs` reads the result back from AWS. `ops-workflows -- add` writes a new Advisor version carrying its welcomes for the ops conversations, and is refused while the role is not deployed. The ops conversations' own workflows (the opening and the incident) are Ops's, on its imported version: Ops is those conversations' primary and owns their workflows.
+**Notice:** `add-assistant-role` writes `ops-premium` into `profiles` in `deploy.config.json`, deploys exactly the one stack the diff showed, and imports Ops's first version from its shipped manifest (`demo/portable-assistants/ops-assistant-manifest.ts`) through the same draft, validate and activate path a team uses. The manifest names no ARN, account or region. `show-ops-rollout.mjs` reads the result back from AWS. `ops-workflows -- add` writes a new Advisor version carrying its welcomes for the Checkout team's conversations, and is refused while the role is not deployed. Those conversations' own workflows (the opening and the incident) are Ops's, on its imported version: Ops owns their workflows. The import is refused on a deployment that does not declare the Checkout team's conversation types, so declare them first (step 1 of "Before the demo").
 
 The deploy takes several minutes. While it runs, return to the invitation from 1.11 for its reminder, then withdraw it.
 
-### 2.3a The ops conversations' workflows
+### 2.3a The incident's workflows
 
 **Do:** Ops, **Workflows**.
 
-**Notice:** under **Welcome**, `welcome-ops` and `welcome-ops-team`; under **Event workflows**, `ops-room` (on `conversation-opened`, in `ops` conversations) and `incident-triage` (on an AWS event, in `ops-team` conversations). They ride Ops's version: Ops is the primary of both kinds of conversation and owns their workflows (`primaryRole` and `workflowOwner` on the types), so their events run Ops's workflows and speak as Ops. Advisor, a member of both conversations, carries one welcome for each, on its version only while the role is deployed. The platform opens no `ops` conversation without its ops assistant: the creator refuses a type whose assistant is not live.
+**Notice:** under **Welcome**, `welcome-incident` and `welcome-team`; under **Event workflows**, `ops-room` (on `conversation-opened`, in `checkout-incident` conversations) and `incident-triage` (on an AWS event, in `checkout-team` conversations). They are the platform's shipped incident workflows, run on the Checkout team's two conversation types and led by its on-call, `on-call:checkout`. They ride Ops's version: both types name the ops role as the owner of their workflows (`workflowOwner`), so their events run Ops's workflows and speak as Ops, while Advisor stays each conversation's primary. Advisor, a member of both conversations, carries one welcome for each, on its version only while the role is deployed. The platform opens no incident conversation without its ops assistant: the creator refuses a type whose assistant is not live.
 
 **Do:** **Edit**, pick `ops-room` in the builder.
 
 **Notice:** four steps: an opening to the conversation naming the lead, a private welcome to the lead, a **first look** (an assistant step taken by the conversation's `ops` assistant, reading deployment health), and the end. The first look is the ops assistant's, because reading telemetry is the `ops` role's grant alone.
 
-**Do:** copy the shipped `incident-watch` under the name `watch`. It runs on `alarm-state-changed` in `ops` conversations: `announce` sends `incident-alarm-changed` to the conversation, and `recheck` is an assistant step for the ops assistant. On `recheck`, **Run this step only when**, **Add a condition on a variable**.
+**Do:** pick `incident-watch` in the builder. It runs on `alarm-state-changed`, in the `checkout-incident` conversation watching the alarm: `announce` sends `incident-alarm-changed` to the conversation, `refresh` has the ops assistant redraw the dashboard, and `recheck` is an assistant step for the ops assistant. So when the alarm clears, the conversation is told, its status bar reads **Alarm: OK**, and Ops re-reads the service, with nobody asking. On `recheck`, **Run this step only when**, **Add a condition on a variable**.
 
 **Notice:** the picker lists each value with its **Type**, **Trust** and **May decide**. `event:alarmState` is platform trust, because the router reads the alarm's state back from CloudWatch before anything runs, so it may decide. Member text such as a display name is not offered. Choose `event:alarmState` **is** `ALARM`, then **Save draft edits**, **Validate**, **Activate draft as vM**.
 
@@ -441,43 +460,45 @@ node scripts/show-ops-rollout.mjs premium ops
 
 ### 3.2 An event opens a conversation
 
-The `ops` group is the one list of people. It fills the operations team's standing conversation (an `ops-team` conversation) and, when an event concerning that conversation opens an `ops` conversation, it fills that one too. The type names the assistants; the group names the people.
+The incident belongs to the team that owns the failing service, the Checkout team, not to a central operations team. The `checkout` group is the one list of the team's people. It fills the team's standing conversation (a `checkout-team` conversation) and, when an alarm attached there opens an incident, the incident's own conversation (a `checkout-incident` conversation) too. The type names the assistants; the group names the people. Both types are the demo's own, declared in `deploy.config.json` beside the platform's (README, "The service team owns the incident").
 
-**Do:** in the console, **Users**, **Manage users**, open **Details** on the on-call engineer and the two platform engineers, and tick **ops** under **Groups**. Leave the engineering manager out. A group places people in conversations; it grants nothing and requires premium, so ticking it for a standard user is refused. Then open the standing team conversation as the README describes.
+**Do:** in the console, **Users**, **Manage users**, open **Details** on the on-call engineer and the two platform engineers, and tick **checkout** under **Groups**. Leave the engineering manager out. A group places people in conversations; it grants nothing and requires premium, so ticking it for a standard user is refused. The on-call engineer is already in `checkout-on-call`, the stand-in for who is on call for the service. Then open the team's standing conversation as the README describes.
 
-**Do:** from `backend/`, send the event an alerting tool would:
+**Do:** in the console, Ops, **Workflows**, open `incident-triage` (a workflow whose trigger is an AWS event). In its **What starts this workflow** panel, choose **A resource's ARN (an alarm)**, paste the demo alarm's ARN, and **Attach**. Attaching is an admin action, separate from saving the version: it creates one EventBridge rule whose one target is the classification's relay to its router, and tags the team conversation. The conversation's lead is the on-call, the single member of the `checkout-on-call` group. A new rule can take a short time to apply, so wait a moment before the next step.
 
-```
-npm run send-ops-event -- --concerns <team conversation channel ARN> --title "Report latency" --summary "Report generation is running slow." --alarm <your demo alarm name>
+**Do:** set the alarm to `ALARM`, as an alerting tool would:
+
+```bash
+aws cloudwatch set-alarm-state --alarm-name <your demo alarm name> --state-value ALARM --state-reason "demo"
 ```
 
 **Notice:**
 
-1. A new conversation, *Report latency*, within seconds: the on-call engineer as lead and moderator, the `ops` group's members, Advisor and Ops. The people came from the group and the assistants from the type; nobody was copied from the team conversation.
-2. Nothing new in the team conversation. What an incident conversation holds is not that conversation's audience's to read.
-3. Advisor's one line, then Ops's `ops-room` run: the opening naming the lead, the lead's private welcome, and Ops's first look, its own task on its own session, which alone holds the CloudWatch grant. Ops is the conversation's primary and owns its workflows, so the run is Ops's from start to end.
+1. A new incident conversation within seconds, as a child of the team conversation: the on-call engineer as lead and moderator, the `checkout` group's members, Advisor and Ops; nobody is asked first. The people came from the group and the assistants from the type; nobody was copied from the team conversation.
+2. Ops tells everyone in the team conversation, mentioning the on-call, that the incident conversation opened and why, with a link to it. Nothing else from the incident is posted there: what an incident conversation holds is not the team conversation's audience's to read.
+3. In the incident conversation, Advisor's one line, then Ops's `ops-room` run: the opening naming the lead, the lead's **incident owner** task, and Ops's first look, its own task on its own session, which alone holds the CloudWatch grant. Ops owns the conversation's workflows, so the run is Ops's from start to end. The rest of the run is 3.3b.
 4. An email to each person the conversation was opened for, with a link into the conversation.
 5. **Share** disabled in the conversation, because people come from the group.
 
-**Do:** put the two conversations side by side. In the console, untick **ops** for one platform engineer.
+**Do:** put the two conversations side by side. In the console, untick **checkout** for one platform engineer.
 
-**Notice:** within about a minute they leave both conversations; tick it again and they return to both. Nobody touched either conversation. Lower an ops member's clearance to standard, and they leave the group and the conversations on their own.
+**Notice:** within about a minute they leave both conversations; tick it again and they return to both. Nobody touched either conversation. Lower a team member's clearance to standard, and they leave the group and the conversations on their own.
 
 What this shows:
 
-- **The conversation is its type, not its classification.** Both conversations are premium; *Report latency* has drift off and expires after thirty idle days because `ops` declares those, while the team conversation keeps drift on and lasts longer.
+- **The conversation is its type, not its classification.** Both conversations are premium; the incident conversation has drift off and expires after thirty idle days because `checkout-incident` declares those, while the team conversation keeps drift on and lasts longer.
 - **People and assistants fail differently.** A person the classification refuses is not added; an assistant that cannot be added fails the creation.
 - **A group never raises clearance**, and neither the classification nor the type could have been chosen by the event.
 
 ### 3.3 Each assistant answers as itself
 
-**Do:** in *Report latency*, ask `@Ops how many invocations in the last hour?`, and optionally `@Ops which alarms are firing?`
+**Do:** in the incident conversation, ask `@Ops how many invocations in the last hour?`, and optionally `@Ops which alarms are firing?`
 
 **Notice:** answers from live CloudWatch, attributed to Ops. The tool runs on Ops's own session, tagged `role=ops` and narrowed to Ops's definition. Each assistant's prompt also carries a "Who is here" section (the people by display name, each other assistant with its role and what it handles), sanitized and capped because members choose their names.
 
 **Do:** ask `@all what should we look at first?`
 
-**Notice:** Ops answers once, and Advisor does not. `@all` asks the conversation, and the conversation's primary, Ops in an ops conversation, answers or hands the work on.
+**Notice:** one assistant takes it: Advisor, the conversation's primary. `@all` asks the conversation, and its primary answers or hands the work on to Ops, as in the next question; Ops does not answer `@all` on its own. The primary is the `primaryAssistant` tag the conversation was created with, the classification's primary assistant. Ops owns the conversation's workflows (`workflowOwner`), so their runs speak as Ops, but that does not make it the primary.
 
 **Do:** ask `@Advisor are there any lambda throttles in the last hour?`
 
@@ -489,15 +510,7 @@ What this shows:
 
 ### 3.3a The conversation watches its alarm
 
-*Report latency* was opened about an alarm, so it watches it.
-
-**Do:**
-
-```bash
-aws cloudwatch set-alarm-state --alarm-name <your demo alarm name> --state-value ALARM --state-reason "demo"
-```
-
-**Notice:** Ops announces the new state, then posts a re-read, both from its own version's `watch` workflow, because Ops owns the conversation's workflows: what changed since its first look, and whether it looks to be recovering or spreading. One rule matches only this deployment's alarms; before anything runs, the router checks that the alarm's watch record and the conversation agree, that the conversation is not archived, and reads the alarm back from CloudWatch. One run per state the alarm enters, so a redelivered change starts nothing twice. No person and no poll started it.
+The incident conversation was opened about the demo alarm, so it watches it.
 
 **Do:**
 
@@ -505,31 +518,34 @@ aws cloudwatch set-alarm-state --alarm-name <your demo alarm name> --state-value
 aws cloudwatch set-alarm-state --alarm-name <your demo alarm name> --state-value OK --state-reason "demo"
 ```
 
-**Notice:** the announcement and nothing from Ops. The `recheck` step's condition does not hold, so the step posts nothing.
+**Notice:** Ops announces the new state from its own version's `incident-watch` workflow, because Ops owns the conversation's workflows, and the dashboard is redrawn, so the status bar reads **Alarm: OK**. Ops posts nothing more: the `recheck` step's condition does not hold, so the step posts nothing.
+
+**Do:**
+
+```bash
+aws cloudwatch set-alarm-state --alarm-name <your demo alarm name> --state-value ALARM --state-reason "demo"
+```
+
+**Notice:** Ops announces the new state, then posts a re-read: what changed since its first look, and whether it looks to be recovering or spreading. One rule matches only this deployment's alarms; before anything runs, the router checks that the alarm's watch record and the conversation agree, that the conversation is not archived, and reads the alarm back from CloudWatch. One run per state the alarm enters, so a redelivered change starts nothing twice. No person and no poll started it.
 
 ### 3.3b The team conversation opens the incident conversation
 
-Here the work starts where the people already are: an alarm attached to the team conversation opens the incident conversation itself.
-
-**Do:** in the console, Ops, **Workflows**, open `incident-triage` (a workflow whose trigger is an AWS event). In its **What starts this workflow** panel, choose **A resource's ARN (an alarm)**, paste the demo alarm's ARN, and **Attach**. Attaching is an admin action, separate from saving the version: it creates one EventBridge rule whose one target is the classification's relay to its router, and tags the team conversation. The conversation's lead is the on-call, the single member of the `ops-on-call` group. A new rule can take a short time to apply, so wait a moment before the next step.
-
-**Do:** set the alarm to `ALARM`. If *Report latency* still watches the same alarm, it announces the change too.
+Here the work starts where the people already are: the alarm attached to the team conversation in 3.2 opened the incident conversation itself.
 
 **Notice:**
 
-1. A new `ops` conversation opens at once, as a child of the team conversation, led by the on-call; nobody is asked first. Its members are the `ops` type's (the `ops` group plus its assistants), never a copy of the team conversation's.
-2. The child's own `ops-room` workflow runs: the opening, the lead's **incident owner** task, Ops's first look (which reads the alarm that opened the conversation), the call offer, triage (the affected accounts, then the lead's **Customers impacted?** card) and the runbook, from the mitigation to the recovery reading.
-3. Ops tells everyone in the team conversation, mentioning the on-call, that the incident conversation opened and why: the alarm, its metric, threshold and latest value (read back from CloudWatch, never taken from the event), since when and in which AWS Region, and a link to it. Triage, customer impact included, happens in the incident conversation. Nothing from the child is posted there but that announcement, "resolved" at the resolve, and its outcome where it ends otherwise.
-4. The on-call resolves the incident on its card in the child. While the runbook still has steps open, Ops first asks the on-call alone to confirm, naming the steps still open, with **Resolve** and **Keep open** on the card. Confirmed, the incident is resolved: its open runbook tasks are cancelled with the run's end as their reason, the conversation is told, the team conversation is told once that the incident is resolved (Ops posts it there as itself, as a member of the team conversation), and the root-cause investigation stays open. Once the investigation is marked complete, Ops drafts the post-incident review in the child from its timeline and the investigation's findings, and the on-call completes it on its card; the child's run then ends, and the team conversation is told nothing more. Kept open, the runbook goes on and Ops hands the on-call the card again. Once the runbook has reached its end, **Resolve** resolves it at once. Archiving the child before then settles the task as archived, and the team conversation is told the same.
-5. The incident is a thread of the team conversation: ask Advisor in the team conversation how it is going, and it answers from the incident's latest summary, because every person in the team conversation is also in the incident. A summary never reaches a conversation that holds someone the other conversation does not.
+1. The incident conversation's own `ops-room` workflow runs: the opening, the lead's **incident owner** task, Ops's first look (which reads the alarm that opened the conversation), the call offer, triage (the affected accounts, then the lead's **Customers impacted?** card) and the runbook, from the mitigation to the recovery reading.
+2. Ops's announcement in the team conversation says why the incident conversation opened: the alarm, its metric, threshold and latest value (read back from CloudWatch, never taken from the event), since when and in which AWS Region, and a link to it. Triage, customer impact included, happens in the incident conversation. Nothing from the child is posted in the team conversation but that announcement, "resolved" at the resolve, and its outcome where it ends otherwise.
+3. The on-call resolves the incident on its card in the child. While the runbook still has steps open, Ops first asks the on-call alone to confirm, naming the steps still open, with **Resolve** and **Keep open** on the card. Confirmed, the incident is resolved: its open runbook tasks are cancelled with the run's end as their reason, the conversation is told, the team conversation is told once that the incident is resolved (Ops posts it there as itself, as a member of the team conversation), and the root-cause investigation stays open. Once the investigation is marked complete, Ops drafts the post-incident review in the child from its timeline and the investigation's findings, and the on-call completes it on its card; the child's run then ends, and the team conversation is told nothing more. Kept open, the runbook goes on and Ops hands the on-call the card again. Once the runbook has reached its end, **Resolve** resolves it at once. Archiving the child before then settles the task as archived, and the team conversation is told the same.
+4. The incident is a thread of the team conversation: ask Advisor in the team conversation how it is going, and it answers from the incident's latest summary, because every person in the team conversation is also in the incident. A summary never reaches a conversation that holds someone the other conversation does not.
 
-**Do:** while the incident is open, set the alarm to `OK` and back to `ALARM`.
-
-**Notice:** no second conversation. One rule gives at most one run per 15 minutes, and an open incident for the same resource takes a repeat of its event, telling the team conversation, and opens nothing. The child is always the team conversation's classification, so no boundary is crossed, and a child opens no further child but one of a leaf type, the customer messaging conversation, which opens nothing itself. What an event may do at all (allowed event types, caps on triggers and open incidents, a switch that turns every trigger off) is the deployment's event policy, edited in the console by an admin and checked on attach and on every event.
+**Notice:** the alarm's changes in 3.3a opened no second conversation. One rule gives at most one run per 15 minutes, and an open incident for the same resource takes a repeat of its event, telling the team conversation, and opens nothing. The child is always the team conversation's classification, so no boundary is crossed, and a child opens no further child but one of a leaf type, the customer messaging conversation, which opens nothing itself. What an event may do at all (allowed event types, caps on triggers and open incidents, a switch that turns every trigger off) is the deployment's event policy, edited in the console by an admin and checked on attach and on every event.
 
 **For a real use case:** the demo's alarm event names the alarm and the state it entered, with the reason you set (`demo`); the incident's run takes only the alarm's ARN and name from it, and Ops reads the alarm back from CloudWatch with its own role. Review the structure of every event a real deployment attaches: keep sensitive data (a ticket's text, a customer's details) in the approved system that holds it, and have the event carry a reference, such as a ticket id, that each side reads with its own identity. See [Designing an event for a use case](../../docs/guides/admin/WORKFLOW-STEP-REFERENCE.md#designing-an-event-for-a-use-case).
 
-Still **NOT BUILT**: the parent link a child's workflows read (so the first look reads the alarm, not what was said in the team conversation); judging whether a different event belongs to an open incident; and resolving the on-call through a connector rather than the `ops-on-call` group.
+Still **NOT BUILT**: the parent link a child's workflows read (so the first look reads the alarm, not what was said in the team conversation); judging whether a different event belongs to an open incident; and resolving who leads through a connector rather than the `checkout-on-call` group, which the [integrated edition](integrated/README.md) does with the person PagerDuty paged.
+
+**Ops's first look as a fan-out.** Ops's version declares a fan-out on the first look's intent: two read-only investigations at once on the AWS Strands Agents SDK, the alarm's service telemetry and its runbook and known issues, after which Ops posts one first look as itself, with any change proposed on a card a person confirms. The read requires the fan-out: the first look moves to its findings only once the investigations ran, and a read answered without them stays open and says so. Each investigation reaches only what Ops's own session reaches, and the process view shows the first look's cost including every investigation, its compute beside its time, and whether it was partial ([DESIGN-MULTI-AGENT-STRANDS-RUNTIME](../../docs/specs/interaction/assistants/DESIGN-MULTI-AGENT-STRANDS-RUNTIME.md) sections 6.5 and 8.1; enabling it is in the [README](README.md#the-fan-out-first-look)). **NOT RUN:** no deployment has run it yet. **NOT BUILT:** a third investigation into what changed recently, which needs a read-only change-history tool no leaf has.
 
 ### 3.3b-2 Customer messaging starts as soon as customers are impacted
 
@@ -537,7 +553,7 @@ The account team starts customer messaging as soon as customers are known to be 
 
 **Before you start:** the seed makes the CSM Maria Santos the account team's lead, in the `account-team-lead` group beside the `account-management` group (the CSMs' group).
 
-**Do:** run 3.3b again. In the incident conversation, once Advisor has listed the affected accounts, press **Customers impacted** on the lead's **Customers impacted?** card.
+**Do:** open another incident: resolve the open one, then set the demo alarm to `OK` and back to `ALARM` as in 3.2 (a rule runs at most once per 15 minutes). In the new incident conversation, once Advisor has listed the affected accounts, press **Customers impacted** on the lead's **Customers impacted?** card.
 
 **Notice:**
 
@@ -569,7 +585,7 @@ For a dashboard opened outside the chat app, from an email or a wall screen, Ops
 
 ### 3.3d The incident is one process
 
-The incident's workflows, `incident-triage` in the team conversation, `ops-room` in the incident conversation and `customer-messaging` beside it, are linked by one process id, so the incident is measured end to end. The process is its own artifact: it travels as a process manifest (`opsIncidentProcessManifest` in `ops-assistant-manifest.ts`), separate from Ops's assistant manifest, and carries what it requires of a deployment: the `ops-team`, `ops` and `customer-messaging` conversation types, the on-call, the incident's lead and the account team lead, the primary assistant (Advisor) asked for `impacted_accounts` and `customer_notice_draft`, Ops asked for its first look, dashboard and runbook readings, and the templates and task machines its steps use. `npm run ops-assistant -- import` imports Ops's manifest as a draft, then the process manifest into that draft, then validates and activates it. A deployment that lacks any of those refuses the process, naming each missing type, role, assistant, intent, template or machine, and nothing is activated; activation checks the same again, so an assistant or role removed after the import is caught before the version serves.
+The incident's workflows, `incident-triage` in the team conversation, `ops-room` in the incident conversation and `customer-messaging` beside it, are linked by one process id, so the incident is measured end to end. The process is its own artifact: it travels as a process manifest (`opsIncidentProcessManifest` in `ops-assistant-manifest.ts`), separate from Ops's assistant manifest, and carries what it requires of a deployment: the `checkout-team`, `checkout-incident` and `customer-messaging` conversation types, the on-call, the incident's lead and the account team lead, the primary assistant (Advisor) asked for `impacted_accounts` and `customer_notice_draft`, Ops asked for its first look, dashboard and runbook readings, and the templates and task machines its steps use. `npm run ops-assistant -- import` imports Ops's manifest as a draft, then the process manifest into that draft, then validates and activates it. A deployment that lacks any of those refuses the process, naming each missing type, role, assistant, intent, template or machine, and nothing is activated; activation checks the same again, so an assistant or role removed after the import is caught before the version serves.
 
 **Do:** in the console, **Assistants**, Ops, **Draft**, then **Processes**. Choose **Export** on Incident response to download its process manifest. Under **Import process**, choose that file (or paste its JSON) and choose **Import into the draft**.
 
@@ -578,7 +594,7 @@ The incident's workflows, `incident-triage` in the team conversation, `ops-room`
 **Do:** in the console, **Assistants**, Ops, **Edit** (or **Draft** while one exists), then **Processes**, the section beside **Workflows**. Choose **Edit** on Incident response. The wizard opens on **Phases and hand-offs**, its phases numbered in the order they run:
 
 - **Phase 1**, `incident-triage`, started when an AWS event reaches the team conversation, with no stage of its own: it opens the incident conversation at once and tells the team where it is.
-- **Hand-off to ops-room**: a new `ops` conversation in this classification, opened by its `open` step, led by the on-call; the team conversation waits until it ends.
+- **Hand-off to ops-room**: a new `checkout-incident` conversation in this classification, opened by its `open` step, led by the on-call; the team conversation waits until it ends.
 - **Phases 2 to 3, in parallel**: phase 2, `ops-room`, with its stages, who answers each and their deadlines, and the metric Resolved within 4 hours; and beside it phase 3, `customer-messaging`, marked "Runs alongside ops-room; ops-room does not wait for it.", with the metric Initial customer notice missed its deadline.
 - **Hand-off to customer-messaging**: a new `customer-messaging` conversation in this classification, opened when triage recorded customers as impacted or a card ends as impacted, led by the account team lead; nothing waits, and the messages told each way are listed by what each says.
 
@@ -590,7 +606,7 @@ A phase may also wait on parallel work: a workflow step that waits for several p
 
 **Starting workflow**, **Name and owner** and **Metrics and review** are the wizard's other steps; **Add process** starts at **Starting workflow**, which lists the version's workflows under what starts each, request-started workflows under **Started by a request** (3.3e). Choose **Cancel** to leave the process as it is.
 
-**Do:** run 3.3b again, and open the incident conversation from the team conversation's announcement. Work it there; the root-cause investigation stays open beside it. Resolve, then mark the investigation complete, then complete the post-incident review on its card. Then open **Performance**, **Processes**, and choose Incident response.
+**Do:** open another incident as in 3.3b-2, and open its conversation from the team conversation's announcement. Work it there; the root-cause investigation stays open beside it. Resolve, then mark the investigation complete, then complete the post-incident review on its card. Then open **Performance**, **Processes**, and choose Incident response.
 
 **Notice:**
 
@@ -632,7 +648,7 @@ Or, in the console, Advisor, **Draft**, **Processes**, **Add process**, and choo
 1. `ops-premium`, **Versions**, **Export manifest**.
 2. In the file, under `intentPack`, append to the `deployment_health` intent's `instructions`: `End every answer with one line that starts "Watch next:" and names the single metric you would watch over the next hour.`
 3. **Import a version**, pick the file, **Import as draft**. Then open the draft, **Validate**, **Activate draft as vM**.
-4. In *Report latency*: `@Ops how is the deployment doing?`
+4. In the incident conversation from 3.2: `@Ops how is the deployment doing?`
 
 **Notice:** the import lands as a draft, never as active, and is validated against the classification. Within about 30 seconds Ops's answer ends with a "Watch next:" line. Roll back afterwards. The intent pack and onboarding have no console controls and are edited as JSON this way (**NOT BUILT** as controls). The **Instructions** expander reads the classification's catalog, not the version's pack, so the evidence is the answer itself.
 
@@ -684,11 +700,11 @@ Act 2 reviewed a role. Once `ops` is approved, another assistant in it needs no 
 **Do:**
 
 1. **Assistants**, **Create an assistant**. The wizard has six steps (**Who it is**, **What it can do**, **How it greets**, **What it says**, **Events**, **Review and activate**).
-2. **Who it is:** classification `premium`, role `ops`, identifier `sentinel`, name **Sentinel**, owning team **Ops team**.
+2. **Who it is:** classification `premium`, role `ops`, identifier `sentinel`, name **Sentinel**, owning team **Checkout team**.
 3. **What it can do:** **Copy an existing assistant**, **Ops**, and choose its models. **Create assistant**.
 4. Wait about half a minute and **Check the build**. Nothing polls: the wizard continues when a load finds the draft.
 5. Step through the copied welcomes, templates and workflows, then **Validate** and **Activate draft**. Sentinel's page opens on **Active v1**.
-6. Add Sentinel to *Report latency*. There is no console control for this (**NOT BUILT**): it is one `aws chime-sdk-messaging create-channel-membership` call under the app-instance admin bearer, with Sentinel's identity ARN from its assistant directory entry.
+6. Add Sentinel to the incident conversation from 3.2. There is no console control for this (**NOT BUILT**): it is one `aws chime-sdk-messaging create-channel-membership` call under the app-instance admin bearer, with Sentinel's identity ARN from its assistant directory entry.
 7. Ask `@Sentinel how many invocations in the last hour?`
 8. Retire it: **Assistants**, **Retire** in its row, with a reason.
 
@@ -698,7 +714,7 @@ With Sentinel in the conversation, two roommates advertise the same operations i
 
 ### 3.6a No ops assistant in the conversation
 
-**Do:** remove Ops from *Report latency* (the `delete-channel-membership` counterpart of 3.6, step 6), then set the alarm to `ALARM`.
+**Do:** remove Ops from the incident conversation from 3.2 (the `delete-channel-membership` counterpart of 3.6, step 6), then set the alarm to `ALARM`.
 
 **Notice:** Advisor announces the state, then says no ops assistant is in the conversation, so nobody has read the deployment's health. The router looks for the `ops` role's assistant among the members; with none, it dispatches no turn and calls no tool. Advisor does not try the read itself: IAM refuses its session telemetry. Set the alarm back to `OK` afterwards.
 
@@ -706,7 +722,7 @@ With Sentinel in the conversation, two roommates advertise the same operations i
 
 Each assistant in the conversation belongs to a team that manages its whole experience: persona, context, tools, models, versions, rollout and measurement. That does not replace agent swarms: an assistant is the accountable identity people talk to, and behind it a team can run as many agents as the work needs.
 
-Today a swarm sits behind an assistant as a tool: the platform team adds a tool whose handler calls the team's swarm (on Amazon Bedrock AgentCore, Strands, or any framework), running on the assistant's own session, so it reaches nothing the assistant cannot, and its result comes back through the assistant's guardrails. No swarm runs behind any assistant in this demo. The platform's own fan-out, with sub-agents on a narrowed copy of the assistant's access and a per-sub-agent cost record, is **NOT BUILT**.
+Today a swarm sits behind an assistant as a tool: the platform team adds a tool whose handler calls the team's swarm (on Amazon Bedrock AgentCore, Strands, or any framework), running on the assistant's own session, so it reaches nothing the assistant cannot, and its result comes back through the assistant's guardrails. No swarm runs behind any assistant in this demo. The platform's own fan-out, with sub-agents on a narrowed copy of the assistant's access and a per-sub-agent cost record, is built and declared on Ops's first look (3.3b); it is **NOT RUN** on a deployment yet.
 
 ### 3.8 The golden-set gate
 
@@ -737,4 +753,4 @@ The gate needs at least one regression entry for Advisor; the [measure-and-promo
 - A value an assistant shares back with the assistant that asked it, instructions written for the person holding a step, and a step declaring who may respond. **NOT BUILT**
 - The incident parent link, related-event judgment and on-call connector described in 3.3b. **NOT BUILT**
 - A hand-off between teams and classifications (the Stratum customer request), designed in SPEC-PROCESSES P4 to P7. **NOT BUILT**
-- The platform's own agent fan-out. **NOT BUILT**
+- A deployed run of the platform's own agent fan-out on Ops's first look. **NOT RUN**

@@ -31,7 +31,8 @@ import { EVENT_FIELDS, buildSourceTable, sourceLookup, whenErrors } from '../../
 import { OPENER_FIELDS, PLATFORM_EVENT_FIELDS, openerWatchesAlarms } from '../../lib/config/event-openers';
 import { CONVERSATION_TYPES } from '../../lib/config/conversation-types';
 import { incidentWatchAlarmPrefixes, incidentWatchPattern } from '../../lib/constructs/event-opened-conversations';
-import { handleAlarmStateChanged } from '../../lambda/src/router-agent-handler';
+import { handleAlarmStateChanged } from '../../lambda/src/lib/router/alarms';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -110,29 +111,32 @@ describe('the router verifies the change before anything runs', () => {
     await expect(handleAlarmStateChanged({ alarmName: 'AgentEchelon-x', state: 'ALARM' }, {
       watch: async () => ({ room: CHANNEL, classification: 'premium' }), watches: throttled,
     })).rejects.toThrow('rate');
-    const router = read('router-agent-handler.ts');
-    const fn = router.slice(router.indexOf('export async function handleAlarmStateChanged('), router.indexOf('export async function handleDeadlineCancel('));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('export async function handleAlarmStateChanged('), router.indexOf('\n}\n', router.indexOf('export async function handleAlarmStateChanged(')));
     expect(fn).not.toMatch(/.catch(() => (null|undefined))/);
     const watches = router.slice(router.indexOf('async function conversationWatches('), router.indexOf('let cloudwatch'));
-    expect(watches).toContain('alarmWatchOf(alarmWatchKey(alarmName), { strict: true })');
+    expect(watches).toContain('const watch = await alarmWatchFor(alarm);');
+    const watchFor = router.slice(router.indexOf('export async function alarmWatchFor('), router.indexOf('export async function conversationWatches('));
+    expect(watchFor).toContain('read(alarmWatchKey(alarm.arn), { strict: true })');
+    expect(watchFor).toContain('read(alarmWatchKey(alarm.name), { strict: true })');
     expect(watches).toContain('readChannelContext(channelArn, { consistent: true })');
   });
 
   it('checks the watch, the room\'s tags, the alarm\'s state now, the owning assistant and its workflow, in that order, before the run', () => {
-    const router = read('router-agent-handler.ts');
-    const fn = router.slice(router.indexOf('export async function handleAlarmStateChanged('), router.indexOf('export async function handleDeadlineCancel('));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('export async function handleAlarmStateChanged('), router.indexOf('\n}\n', router.indexOf('export async function handleAlarmStateChanged(')));
     const order = [
-      'ALARM_NAME.test(alarmName)', '(deps.watch ?? alarmWatchOf)(alarmWatchKey(alarmName), { strict: true })', '(deps.watches ?? conversationWatches)(channelArn, alarmName)',
+      'ALARM_NAME.test(alarmRef.name)', 'alarmWatchFor(alarmRef, deps.watch ?? alarmWatchOf)', '(deps.watches ?? conversationWatches)(channelArn, alarmRef)',
       '(deps.roomTags ?? standingRoomTags)(channelArn)', 'roomRefusal(roomTags)',
-      '(deps.stateNow ?? alarmStateNow)(alarmName, { strict: true })', 'now.state !== r.state', 'eventWorkflowOwner(', "declaredWorkflowOn(served?.version.eventWorkflows, 'alarm-state-changed')", 'runWorkflowFor(',
+      '(deps.stateNow ?? alarmStateNow)(alarmRef.arn ?? alarmName, { strict: true })', 'now.state !== r.state', 'eventWorkflowOwner(', "declaredWorkflowOn(served?.version.eventWorkflows, 'alarm-state-changed')", 'runWorkflowFor(',
     ].map((t) => fn.indexOf(t));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     // The run is keyed by the time CloudWatch reports, never one the payload carries.
-    expect(fn).toMatch(/const alarm: AlarmChange = \{ name: alarmName, state: now\.state, changedAt: now\.changedAt \};/);
+    expect(fn).toMatch(/const alarm: AlarmChange = \{ name: alarmName, \.\.\.\(now\.arn \? \{ arn: now\.arn \} : \{\}\), state: now\.state, changedAt: now\.changedAt \};/);
     // The watch is the room's own row and the alarm's record, both server-only, read before a run starts.
     expect(router).toMatch(/if \(!watch \|\| watch\.room !== channelArn \|\| watch\.classification !== STATIC_CLASSIFICATION\) return null;/);
-    expect(router).toMatch(/if \(!row \|\| row\.watchedAlarm !== alarmName\) return null;/);
+    expect(router).toMatch(/if \(!row \|\| !sameAlarm\(row\.watchedAlarm, alarm\.arn \?\? alarm\.name\)\) return null;/);
     // A RUN THE ALARM STARTED FINISHES: its continuation does not re-read the watch, so a
     // conversation that stops watching the alarm stops new runs and an open one still reaches its end.
     const continuation = router.slice(router.indexOf('export async function handleEventContinuation('));
@@ -154,7 +158,9 @@ describe('a room that watches an alarm', () => {
 
   it('the creator records it on the room\'s row and in the alarm\'s watch record, and refuses a name that is not an alarm\'s', () => {
     const creator = read('typed-conversation-from-event.ts');
-    expect(creator).toMatch(/if \(watchedAlarm && !ALARM_NAME\.test\(watchedAlarm\)\) throw new Error\('detail\.watchesAlarm is not an alarm name'\);/);
+    expect(creator).toMatch(/if \(namedAlarm && !alarmRef\) throw new Error\('detail\.watchesAlarm is not an alarm name'\);/);
+    // WRITTEN BY ITS ARN ONLY (ADR-069 decision 13), a bare name resolved in the deployment's own account and region.
+    expect(creator).toMatch(/const watchedAlarm = namedAlarm \? ownAlarmArn\(namedAlarm, alarmScopeOf\(APP_INSTANCE_ARN\)\) : undefined;/);
     expect(creator).toMatch(/\.\.\.\(watchedAlarm \? \{ watchedAlarm \} : \{\}\),/);
     expect(creator).toMatch(/recordAlarmWatch\(alarmWatchKey\(watchedAlarm\), \{ room: created\.channelArn, classification: DEPLOYED_CLASSIFICATION \}\)/);
     expect(read('lib/channel-creation.ts')).toMatch(/\.\.\.\(input\.watchedAlarm \? \{ watchedAlarm: input\.watchedAlarm \} : \{\}\),/);
@@ -166,18 +172,36 @@ describe('a room that watches an alarm', () => {
   it('the rule matches a CloudWatch alarm state change of this deployment\'s alarms alone', () => {
     const prefixes = incidentWatchAlarmPrefixes('AgentEchelon', 'agent-echelon');
     expect(prefixes).toEqual(['AgentEchelon', 'agent-echelon-']);
-    expect(incidentWatchPattern(prefixes)).toEqual({
+    // BY THE ALARM'S ARN, the event's own resource (ADR-069 decision 13): the prefixes in the deployment's own account and region, and
+    // each declared alarm exactly.
+    const declared = 'arn:aws:cloudwatch:us-east-1:111122223333:alarm:Customer-API-availability';
+    expect(incidentWatchPattern(prefixes, [declared], { region: 'us-east-1', account: '111122223333' })).toEqual({
       source: ['aws.cloudwatch'], detailType: ['CloudWatch Alarm State Change'],
-      detail: { alarmName: [{ prefix: 'AgentEchelon' }, { prefix: 'agent-echelon-' }] },
+      resources: [
+        { prefix: 'arn:aws:cloudwatch:us-east-1:111122223333:alarm:AgentEchelon' }, { prefix: 'arn:aws:cloudwatch:us-east-1:111122223333:alarm:agent-echelon-' }, declared,
+      ],
     });
+  });
+
+  it('the prefixes are in the deployment\'s own partition, so a GovCloud or China deployment matches its own alarms', () => {
+    const prefixes = ['AgentEchelon'];
+    const resources = (own: { region: string; account: string; partition?: string }) => (incidentWatchPattern(prefixes, [], own) as { resources: unknown[] }).resources;
+    expect(resources({ region: 'us-gov-west-1', account: '111122223333' })).toEqual([{ prefix: 'arn:aws-us-gov:cloudwatch:us-gov-west-1:111122223333:alarm:AgentEchelon' }]);
+    expect(resources({ region: 'cn-north-1', account: '111122223333' })).toEqual([{ prefix: 'arn:aws-cn:cloudwatch:cn-north-1:111122223333:alarm:AgentEchelon' }]);
+    expect(resources({ region: 'us-east-1', account: '111122223333', partition: 'aws-iso' })).toEqual([{ prefix: 'arn:aws-iso:cloudwatch:us-east-1:111122223333:alarm:AgentEchelon' }]);
+    // THE STACK HANDS ITS OWN PARTITION to the rule and to the alarm read's grant alike.
+    const stack = fs.readFileSync(path.join(__dirname, '../../lib/stacks/assistant-profile-stack.ts'), 'utf8');
+    expect(stack).toContain('incidentWatchPattern(prefixes, declaredAlarms, { region: this.region, account: this.account, partition: deploymentPartition(this.region) })');
+    expect(stack).toContain('`arn:${deploymentPartition(this.region)}:cloudwatch:${this.region}:${this.account}:alarm:${p}*`');
+    expect(stack).not.toMatch(/arn:aws:cloudwatch:\$\{this\.region\}/);
   });
 });
 
 describe('the router reads the alarm it was told about under its scoped grant', () => {
   it('asks for metric alarms by name, never composite alarms, which are authorized against `*`', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('async function alarmStateNow('), router.indexOf('async function alarmStateNow(') + 1200);
-    expect(fn).toContain("new DescribeAlarmsCommand({ AlarmNames: [alarmName], AlarmTypes: ['MetricAlarm'] })");
+    expect(fn).toContain("new DescribeAlarmsCommand({ AlarmNames: [ref.name], AlarmTypes: ['MetricAlarm'] })");
     expect(fn).not.toContain('CompositeAlarm');
   });
 });

@@ -163,7 +163,7 @@ describe('a classification named but not declared is refused', () => {
   });
 
   it('refuses an issuer whose classifications name a classification not declared', () => {
-    const customer = { id: 'customers', kind: 'oidc-entra', tenants: ENTRA_TENANTS, tokenVersion: 2, discoveryUrl: ENTRA_DISCOVERY, audience: 'ae', clearance: { fixed: ['customer'], classifications: ['customer'] } };
+    const customer = { id: 'customers', kind: 'oidc-entra', tenants: ENTRA_TENANTS, tokenVersion: 2, discoveryUrl: ENTRA_DISCOVERY, audience: 'ae', clearance: { fixed: ['customer'], classifications: ['customer'] }, outsidePeople: true };
     expect(issuerErrors([POOL, customer], registryOf(undefined))).toEqual(expect.arrayContaining([
       'issuer "customers": classifications name "customer", which this deployment does not declare',
     ]));

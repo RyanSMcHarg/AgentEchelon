@@ -18,7 +18,7 @@ function getIdToken(): string {
   return idToken;
 }
 
-async function post(url: string, body: Record<string, unknown>): Promise<void> {
+async function post(url: string, body: Record<string, unknown>): Promise<any> {
   const response = await fetch(url, {
     method: 'POST',
     headers: {
@@ -31,6 +31,7 @@ async function post(url: string, body: Record<string, unknown>): Promise<void> {
     const detail = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
     throw new Error(detail.error || `Request failed: ${response.status}`);
   }
+  return response.json().catch(() => ({}));
 }
 
 /** Archive a conversation for everyone (moderator only). Read-only + hidden thereafter. */
@@ -46,4 +47,19 @@ export async function removeConversationMember(channelArn: string, memberArn: st
 /** Leave a conversation (any member; removes only the caller's own membership). */
 export async function leaveConversation(channelArn: string): Promise<void> {
   await post(personUrl('/conversations/leave'), { channelArn });
+}
+
+/** One phone participant of the conversation's call, as its host's call view lists it. */
+/** A live leg of the conversation's call, with whether the connector holds it muted now (absent where that could not be read). */
+export interface LiveCallLeg { callSid: string; member: string; consented: boolean; muted?: boolean }
+
+/** The conversation's phone participants (its host alone; the server refuses anyone else). */
+export async function listCallLegs(channelArn: string): Promise<LiveCallLeg[]> {
+  const out = await post(personUrl('/conversations/call-legs'), { channelArn });
+  return Array.isArray(out?.legs) ? out.legs : [];
+}
+
+/** Mute or unmute one phone participant of the conversation's call (its host alone). */
+export async function muteCallLeg(channelArn: string, callSid: string, muted: boolean): Promise<void> {
+  await post(personUrl('/conversations/call-leg-mute'), { channelArn, callSid, muted });
 }

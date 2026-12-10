@@ -31,6 +31,11 @@ const REGISTRY = [
     clearance: { mapping: { claim: 'custom:dept', values: { eng: 'premium' } }, classifications: ['premium'] },
     adminGroups: ['admins'],
   },
+  {
+    id: 'customers', kind: 'cognito-pool', pool: 'us-east-1_Cust', audience: ['cust-client'], displayName: { en: 'Customer sign-in' },
+    clearance: { fixed: ['shared'], classifications: ['shared'] }, outsidePeople: true,
+  },
+  { id: 'no-client-pool', kind: 'cognito-pool', pool: 'us-east-1_Other2', clearance: { fixed: ['basic'], classifications: ['basic'] } },
   { id: 'other-pool', kind: 'cognito-federated', pool: 'us-east-1_Other', providerName: 'X', clearance: { fixed: ['basic'], classifications: ['basic'] } },
   {
     id: 'partner', kind: 'oidc', issuer: 'https://id.partner.example', discoveryUrl: 'https://id.partner.example/.well-known/openid-configuration',
@@ -47,15 +52,21 @@ describe('the registry, projected for the sign-in screen', () => {
   const { entries, skipped } = signInIssuers(REGISTRY, { selfPoolId: SELF_POOL, region: 'us-east-1' });
 
   it('lists the redirect issuers it can offer, and says why it leaves the others out', () => {
-    expect(entries.map((e) => e.id)).toEqual(['corp-sso', 'partner']);
-    expect(skipped.map((s) => s.id)).toEqual(['other-pool', 'entra']);
+    expect(entries.map((e) => e.id)).toEqual(['corp-sso', 'customers', 'partner']);
+    expect(skipped.map((s) => s.id)).toEqual(['no-client-pool', 'other-pool', 'entra']);
+    // ANOTHER COGNITO POOL signs in at its own managed login, under its own one client, as an OIDC issuer does.
+    expect(entries.find((e) => e.id === 'customers')).toEqual({
+      id: 'customers', kind: 'cognito-pool', displayName: { en: 'Customer sign-in' }, admin: false, clientId: 'cust-client',
+      issuer: 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Cust',
+      discoveryUrl: 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Cust/.well-known/openid-configuration',
+    });
     expect(entries[0]).toMatchObject({
       issuer: `https://cognito-idp.us-east-1.amazonaws.com/${SELF_POOL}`,
       discoveryUrl: `https://cognito-idp.us-east-1.amazonaws.com/${SELF_POOL}/.well-known/openid-configuration`,
       providerName: 'CorpSAML',
       admin: true,
     });
-    expect(entries[1]).toMatchObject({ clientId: 'partner-client', admin: false });
+    expect(entries[2]).toMatchObject({ clientId: 'partner-client', admin: false });
   });
 
   it('carries public fields only', () => {
@@ -73,7 +84,7 @@ describe('the registry, projected for the sign-in screen', () => {
       writeFileSync(path.join(dir, '.env'), `VITE_AWS_REGION=us-east-1\n${viteIssuersLine(entries)}\n`);
       const env = loadEnv('production', dir, 'VITE_');
       const parsed = parseSignInIssuers(env.VITE_ISSUERS);
-      expect(parsed.map((i) => i.id)).toEqual(['corp-sso', 'partner']);
+      expect(parsed.map((i) => i.id)).toEqual(['corp-sso', 'customers', 'partner']);
       // The apostrophe and the dollar sign arrive as written: neither ends nor expands the value.
       expect(parsed[0].displayName).toEqual({ en: 'Corp\'s SSO $HOME', fr: 'SSO de l\'entreprise' });
     } finally {

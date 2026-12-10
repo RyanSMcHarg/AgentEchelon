@@ -28,8 +28,8 @@ import { deliversDocument, isQuietStep, withConfirmBrief } from './lib/task-stat
 import { machinesForVersion, machinesOfTask, resolveTaskMachines } from './lib/version-machines.js';
 import { intentRunWorkflows } from './lib/intent-workflow.js';
 import { INTENT_TRIGGER } from './lib/event-workflow.js';
-import { S3Client, ListObjectsV2Command, GetObjectCommand, type ListObjectsV2CommandInput, type GetObjectCommandInput } from '@aws-sdk/client-s3';
-import { TRANSCRIPT_CONTEXT_CHARS, latestTranscriptOf } from './lib/meeting-transcript.js';
+import { S3Client } from '@aws-sdk/client-s3';
+import { latestTranscriptOf } from './lib/transcript-conversation.js';
 import { SSMClient, GetParameterCommand, GetParametersByPathCommand } from '@aws-sdk/client-ssm';
 import {
   AsyncProcessorEvent,
@@ -46,6 +46,7 @@ import {
   isDeliverableDocument,
   getTaskLabel,
   applyInputGuardrail,
+  inputGuardrailVerdict,
   applyOutputGuardrail,
   beginTurnGuardrailFindings,
   takeOutputGuardrailFindings,
@@ -76,6 +77,11 @@ import { seedConversationSummary } from './lib/data-plane-client.js';
 import { deploymentCopyAppliesTo, deploymentCopySkipped } from './lib/deployment-copy-scope.js';
 import { rememberHolderMessage } from './lib/turn-lock.js';
 import { settleTurnLockAtExit } from './lib/turn-handover.js';
+import { fanOutDelegationFor } from './lib/fan-out-dispatch.js';
+import { delegationFor } from './lib/fan-out-delegation.js';
+import { stepHeldBy, tellRequiredFanOutUndeclared } from './lib/required-fan-out-hold.js';
+import { isFanOutSettleEvent, settleFanOutTurn } from './lib/fan-out-settle.js';
+import { takeDeclaredAutoMove } from './lib/declared-move.js';
 import { closeOutAttribution } from './lib/turn-attribution.js';
 import { turnEntryOf } from './lib/turn-declaration.js';
 import { isResumeParkedEvent, type ResumeParkedEvent } from './lib/parked-turn.js';
@@ -113,6 +119,10 @@ import { runWelcomePromptTurn } from './lib/welcome-prompt-turn.js';
 import { ARRIVAL_EVENTS, agentStepIsNarrowed, audienceOf, conferredBy, nothingToRecap, proposalOf, sendValues, stepTakenBy, templatesForPeople, workflowFor } from './lib/event-workflow.js';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { MEETING_INVITES_TOOL, offerMeetingInvites } from './lib/meeting-invite-offer.js';
+import { PERSON_REQUEST_TOOL, offerPersonRequest, personRequestOffered } from './lib/person-request-offer.js';
+import { CALL_REQUEST_TOOL, callRequestOffered, offerCallRequest } from './lib/call-request-offer.js';
+import { linkReaderFor } from './lib/link-reader-offer.js';
+import { meetingSchedulerFor } from './lib/meeting-scheduler-offer.js';
 import { proposalDraft, proposalDraftRefusal, proposalRecordOf, writeProposal, type ProposalAddressee, type ProposalCard } from './lib/proposals.js';
 import { runAgentStep } from './lib/event-agent-step.js';
 import { renderVoice } from './lib/voice-fill.js';
@@ -122,7 +132,6 @@ import { openEventTask } from './lib/event-task.js';
 import { DEFAULT_TASK_STATE_MACHINES } from './lib/task-state-machines.js';
 import { continueEventRunThroughRouter, meetingPlaceThroughRouter, meetingSummaryThroughRouter } from './lib/say-through-router.js';
 import { MEETING_SUMMARY_MAX_TOKENS, runMeetingSummaryTurn, readMeetingSegments } from './lib/meeting-summary-turn.js';
-import { conversationIdOf } from './lib/dashboard-keys.js';
 import { writeMessageAnalytics } from './lib/message-analytics.js';
 
 /**
@@ -175,7 +184,7 @@ import { instructionsForIntent } from './lib/intent-pack.js';
 import { resolveRouterArn } from './lib/turn-triage.js';
 import { renderMessageTemplate } from './lib/message-template.js';
 import { holdMeetingFileLinks, MEETING_FILES_PROMPT } from './lib/meeting-file-links.js';
-import { MEETING_CONVERSATION_TYPE } from '../../lib/config/conversation-types.js';
+import { MEETING_CONVERSATION_TYPE } from '../../lib/config/conversation-types';
 import { evaluateAbuseGate } from './lib/abuse-controls.js';
 import { resolveChannelSize } from './lib/channel-size.js';
 import { readableRelatives, MAX_RELATIVES_NAMED, type RelatedConversation } from './lib/related-conversations.js';
@@ -229,10 +238,12 @@ import { DeliveryOption } from './lib/delivery-options.js';
 import { newRequestIntents } from './lib/new-request-tool.js';
 import { clampResponseMaxTokens, toolsForIntent, hydrateIntentPackFromSsm, getIntentPack, needsOf, turnNeedsImage, knownIntentKeys, type IntentPack } from './lib/intent-pack.js';
 import { documentWrittenOnStep, enteredStepModel, modelTheTurnEndedOn, stepOutputOf, taskIntentOf, type StepModelChoice } from './lib/step-models.js';
-import { classificationAllows } from '../../lib/config/model-availability.js';
+import { classificationAllows } from '../../lib/config/model-availability';
 import { intentDefFor, deliverAsFile, fileForAnswer, answerShapeIssues } from './lib/intent-answer.js';
 import { DRAFT_FILE_VALUE, draftFileValue, revisionNumberOfStep } from './lib/task-documents.js';
-import { abandonRevision, addRevisedDocument } from './lib/task-store.js';
+import { parseConversationFileKey } from './lib/conversation-files.js';
+import { RELAY_FILE_MAX_BYTES, RELAY_FILE_MAX_CHARS, relayFileToRead, untrustedVendorBlock } from './lib/relay-file-read.js';
+import { abandonRevision, addRevisedDocument, recordDocumentText } from './lib/task-store.js';
 import { buildReferentHint } from './lib/task-referent.js';
 import { taskRefHintLine, taskStillOpenLine } from './lib/task-reference.js';
 import { buildOpenWorkSummary } from './lib/open-work-summary.js';
@@ -242,7 +253,7 @@ import { deliveredDocumentReference, type DeliveredDocumentReference, type Docum
 import { checkAgainstTemplate, type TurnTemplates } from './lib/document-template.js';
 import { loadTurnTemplates } from './lib/template-store.js';
 import type { DeclaredTemplate, TurnVariables } from './lib/task-tools.js';
-import { isPrivateVisibility, requestVisibility } from './lib/task-visibility.js';
+import { exchangeIsPublic, isPrivateVisibility, requestVisibility } from './lib/task-visibility.js';
 import {
   acceptCorrection,
   correctionInstruction,
@@ -255,9 +266,10 @@ import {
   stillFailingPackaging,
   templateCheckOutcome,
 } from './lib/deliverable-check.js';
-import { edgeDelivers, templateRefsOfMachine } from './lib/task-state-machines.js';
-import { getModelCatalog } from '../../lib/config/model-strategy.js';
-import { EXTERNAL_MODELS } from '../../lib/config/model-catalog.js';
+import { edgeDelivers, templateRefsOfMachine, ADVANCE_TASK_STATE_TOOL_NAME } from './lib/task-state-machines.js';
+import { stepActionStep } from './lib/state-actions.js';
+import { getModelCatalog } from '../../lib/config/model-strategy';
+import { EXTERNAL_MODELS } from '../../lib/config/model-catalog';
 import { resolveActiveProfile, resolveProfileVersion, resolveFromDefinition, personaAddendumBlock, rememberRuntimeSeed } from './lib/active-profile.js';
 import { versionRouteStrategy } from './lib/model-resolver.js';
 import type { AssistantCopy } from './lib/active-profile.js';
@@ -265,7 +277,7 @@ import { noticeLine } from './lib/assistant-notice.js';
 import { hydrateBodies } from './lib/profile-bodies.js';
 import { triageContractDirective, mayTakeAnotherPass, QUEUED_CLARIFICATION_TASK_TYPE } from './lib/turn-triage-proposal.js';
 import { recallClarifiedMessage } from './lib/queue-drain-task.js';
-import { UTILITY_MODEL_ID } from '../../lib/config/model-strategy.js';
+import { UTILITY_MODEL_ID } from '../../lib/config/model-strategy';
 import { sessionClient, sessionDocumentClient } from './lib/assistant-session.js';
 import { appInstanceArnOf, botIdFromArn, personIdFromArn } from './lib/person-arn.js';
 import { CHIME_METADATA_MAX, sendChannelMessage, sendInParts, splitIntoChunks } from './lib/chime/send.js';
@@ -318,13 +330,13 @@ const proposalsDoc = (): DynamoDBDocumentClient => (proposalsDocClient ??= sessi
  * and the room's role holdings. The assistant's session reads no context row. Undefined where none runs or it is unreadable.
  */
 async function meetingPlaceOf(channelArn: string) {
-  return meetingPlaceThroughRouter((await resolveRouterArn(CLASSIFICATION)) ?? '', channelArn);
+  return meetingPlaceThroughRouter((await resolveRouterArn(CLASSIFICATION, 'turns')) ?? '', channelArn);
 }
 /**
- * WHETHER THIS DEPLOYMENT DECLARES MEETINGS, read from the capability's attach point on this function (`TRANSCRIPT_BUCKET`,
- * set only with the `meetings` capability): absent means off, and a turn asks its router for no meeting place.
+ * WHETHER THIS DEPLOYMENT DECLARES MEETINGS, read from the capability's attach point on this function (`MEETINGS_DECLARED`,
+ * set to `true` only with the `meetings` capability): anything else means off, and a turn asks its router for no meeting place.
  */
-const MEETINGS_ATTACHED = !!process.env.TRANSCRIPT_BUCKET;
+const MEETINGS_ATTACHED = process.env.MEETINGS_DECLARED === 'true';
 /**
  * THE ROLE THIS ASSISTANT HOLDS in its classification (DESIGN-SEPARATE-ASSISTANTS 3.0), stamped by
  * the stack like the classification above.
@@ -343,32 +355,6 @@ const BATTLE_CAPABLE = process.env.BATTLE_CAPABLE === 'true';
 const MODEL_NAME = process.env.MODEL_NAME || 'Claude';
 
 const s3Client = sessionClient(S3Client, { region: AWS_REGION });
-
-/** How many stored transcripts' text a container remembers (`transcriptReader`), the oldest given up first. */
-const TRANSCRIPT_TEXTS_KEPT = 32;
-const transcriptTexts = new Map<string, string>();
-/**
- * THE S3 CALLS A TURN'S TRANSCRIPT GROUNDING MAKES, with each stored transcript's text remembered per object for the
- * container's life: a transcript's key names its meeting and is written once, so a later turn that lists the same newest
- * key reads no object again. The listing is made on every turn as the turn's own session, so which transcript is newest,
- * and whether this turn may read it, is decided afresh each time. Only the tail a turn reads is kept.
- */
-export function transcriptReader(s3: { send(command: unknown): Promise<unknown> }): { send(command: unknown): Promise<unknown> } {
-  const said = (text: string) => ({ Body: { transformToString: async () => text } });
-  return {
-    async send(command: unknown) {
-      if (!(command instanceof GetObjectCommand)) return s3.send(command);
-      const id = `${command.input.Bucket}/${command.input.Key}`;
-      const hit = transcriptTexts.get(id);
-      if (hit !== undefined) return said(hit);
-      const out = await s3.send(command) as { Body?: { transformToString(): Promise<string> } };
-      const text = ((await out.Body?.transformToString()) ?? '').slice(-2 * TRANSCRIPT_CONTEXT_CHARS);
-      transcriptTexts.set(id, text);
-      if (transcriptTexts.size > TRANSCRIPT_TEXTS_KEPT) transcriptTexts.delete(transcriptTexts.keys().next().value as string);
-      return said(text);
-    },
-  };
-}
 
 /**
  * DynamoDB client for `dynamodb-table` context sources, created on FIRST USE.
@@ -459,11 +445,14 @@ function defaultPersonaFor(classification: string): string {
   const declared = defaultProfileRegistry.profileFor(classification)?.defaultPersona;
   return (
     (declared ? declared.split('{model}').join(MODEL_NAME) : '') ||
-    `You are an AI assistant in Agent Echelon, an enterprise conversational AI platform running on ${MODEL_NAME}. ` +
+    // NO MODEL NAME: told it was a platform "running on" its model, an assistant answered that the platform is built on
+    // that model. The model is a per-deployment choice (tenet P3), so the generic persona never names it.
+    `You are an AI assistant in Agent Echelon, an enterprise conversational AI platform. ` +
       `Users interact with you through a chat interface.\n\n` +
       `Guidelines:\n` +
       `- Be direct and helpful; use markdown formatting when it helps readability.\n` +
       `- If asked about "this tool" or "this app", explain that you are part of Agent Echelon, an enterprise AI assistant platform.\n` +
+      `- If asked what you are built on or which AI model you use, say that Agent Echelon runs on AWS services in the deploying organization's own AWS account, and that the AI model behind an assistant is a setting each deployment chooses and can change. Never say the platform is built on a model.\n` +
       `- Answer directly. Do NOT open with disclaimers such as "as an AI assistant" or "I don't have access to..."; never refuse and then comply in the same reply.`
   );
 }
@@ -789,6 +778,27 @@ async function readableRelativesOf(channelArn: string, botArn: string, named: re
   });
 }
 
+/**
+ * THE NAMES OF A MEETING TRANSCRIPT'S SPEAKERS (C.9.1): the people of the child's transcript conversation, by person id,
+ * read as this assistant, so a line is attributed to the name its speaker carries there. A transcript conversation the
+ * assistant is not in is refused by the service, and that is the answer, not a fault. It names lines of the transcript
+ * and renders nothing into the who-is-here section.
+ */
+async function transcriptSpeakersOf(transcriptArn: string, botArn: string): Promise<Map<string, string>> {
+  const size = await resolveChannelSize(messagingClient, transcriptArn, botArn, { refusalExpected: true });
+  return new Map((size.members ?? []).filter((m) => !m.isBot).map((m) => [personIdFromArn(m.arn) ?? '', m.name] as [string, string]));
+}
+
+/**
+ * WHETHER A PROPOSED CALL'S CALLEE IS A PERSON IN THIS CONVERSATION (SPEC-TELEPHONY FR9): the conversation's members, read
+ * as this assistant on the turn that offers the call. A member not listed, or a read that fails, is offered nothing. It
+ * decides the offer and renders nothing into the who-is-here section.
+ */
+async function callTargetIsMember(channelArn: string, botArn: string, memberId: string): Promise<boolean> {
+  const size = await resolveChannelSize(messagingClient, channelArn, botArn).catch(() => undefined);
+  return (size?.members ?? []).some((m) => !m.isBot && m.arn.endsWith(`/user/${memberId}`));
+}
+
 export const handler = async (event: AsyncProcessorEvent, context?: TurnContext): Promise<void> => {
   // The deployment's set, read at runtime from the rows its stacks publish (lib/profile-registry.ts).
   await loadProfileRegistry();
@@ -800,6 +810,8 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
   let redispatchedPass = false;
   // Whether this run won the dedup claim. Only an admitted run may settle the turn lock (`finally`).
   const admission = { admitted: false };
+  // Whether this turn handed its placeholder and its lock to a fan-out's coordinator (`delegate_subtasks`).
+  const fanOut = { handedOff: false };
   const coldStart = containerIsCold;
   containerIsCold = false;
   // OPEN THIS TURN'S GUARDRAIL-FINDINGS SCOPE BEFORE ANY PATH CAN RECORD ONE. The findings are
@@ -813,6 +825,12 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
   // Lambda's own role is bootstrap-only, so nothing below can act as anyone else. Released in the
   // `finally`, so a warm container never lets one turn's identity serve the next.
   await adoptTurnIdentity(event.correlationId, (event as { botArn?: string }).botArn);
+  // A FAN-OUT'S SETTLE (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.1): the coordinator posted the consolidated reply, and
+  // the lock its turn still holds is settled here, as the assistant, the way every turn's is.
+  if (isFanOutSettleEvent(event)) {
+    try { await settleFanOutTurn(event, { doc: proposalsDoc() }); } finally { await endAssistantTurn(); }
+    return;
+  }
   // ── THE ROOM'S OWN ASSISTANT NAMES THE ROOM (`conversation-name.ts`) ─────────────────────────────────────────────
   //
   // Dispatched by the router when a person's message the room is still unnamed for went to an assistant that does not
@@ -885,11 +903,10 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
         intent: event.intent,
         // THE CONVERSATIONS THIS ONE THREADS WITH (DESIGN-WORKFLOWS-AND-TASKS section 6), checked here, off the first frame's path.
         ...(event.channelArn && event.botArn && event.threadRelatives?.length ? { related: () => readableRelativesOf(event.channelArn, event.botArn, event.threadRelatives ?? []) } : {}),
-        // A CHILD'S MEETING TRANSCRIPT, in this classification's transcript family, as the acting role reads it.
-        ...(process.env.TRANSCRIPT_BUCKET ? {
-          transcriptOf: (childArn: string) => latestTranscriptOf(transcriptReader(s3Client), process.env.TRANSCRIPT_BUCKET || '', event.classification, childArn, {
-            list: (input) => new ListObjectsV2Command(input as unknown as ListObjectsV2CommandInput), get: (input) => new GetObjectCommand(input as unknown as GetObjectCommandInput),
-          }),
+        // A CHILD'S MEETING TRANSCRIPT, from its transcript conversation (C.9.1), read as this assistant: one it is not a
+        // member of is refused by the service and reads as none.
+        ...(MEETINGS_ATTACHED && event.botArn ? {
+          transcriptOf: (childArn: string) => latestTranscriptOf(messagingClient, { meetingChannelArn: childArn, bearerArn: event.botArn, classification: event.classification }, (transcriptArn) => transcriptSpeakersOf(transcriptArn, event.botArn)),
         } : {}),
       });
 
@@ -1078,6 +1095,9 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
       context: {
         senderDisplayName: event.senderDisplayName,
         greet,
+        // A STEP OF THIS VERSION'S OWN WORKFLOW IS ASSIGNED WORK: an asked turn answers another assistant's request for one of its
+        // own intents, and is told so by its own prompt.
+        assignedStep: !!event.eventStep && !event.eventStep.asked,
         replyPreferences: event.replyPreferences,
         preferenceTurn: event.preferenceTurn,
         heldQuestion: event.heldQuestion,
@@ -1836,6 +1856,74 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
         },
       };
     };
+    // A PERSON BROUGHT IN (WT28), offered to the person a turn answers, only where the turn's tools allow it and the
+    // conversation's type declares `escalation`. The tool records a proposal addressed to that person alone and posts its card
+    // to them privately; their confirm is their own `/person` message, which the router acts on as on any member's.
+    const personRequestFor = (personArn: string | undefined, tools: readonly string[] | undefined) => {
+      if (!personArn || !event.channelArn || !event.botArn) return {};
+      if (tools !== undefined && !tools.includes(PERSON_REQUEST_TOOL)) return {};
+      if (!personRequestOffered(typeof event.conversationType === 'string' ? event.conversationType : undefined)) return {};
+      return {
+        personRequest: {
+          offer: () => offerPersonRequest({
+            channelArn: event.channelArn, requesterArn: personArn, classification: CLASSIFICATION,
+            correlationId: event.userMessageId || event.correlationId || '',
+          }, {
+            writeProposal: (record) => writeProposal(proposalsDoc(), process.env.TOKENS_TABLE || '', record),
+            // THE CARD'S WORDS ARE A TEMPLATE the assistant can replace (ADR-062); none rendered, nothing is offered.
+            cardText: async () => {
+              const card = await loadNamedTemplate({ classification: CLASSIFICATION, assistant: turnProfileName, name: 'request-person-proposal' }, 'message');
+              const said = card ? localizedTemplate(card, { copy: versionCopy }, 'addressed') : undefined;
+              const rendered = said ? renderMessageTemplate(said, {}, { refusedValue: 'empty' }) : undefined;
+              return rendered?.ok ? (rendered.sections.chat ?? '').trim() : '';
+            },
+            // PRIVATELY, to that one person (ADR-036): the card's handle reaches no one else.
+            postCard: async ({ content, to, card }) => {
+              await sendChannelMessage(messagingClient, {
+                ChannelArn: event.channelArn, Content: content, ChimeBearer: event.botArn,
+                Type: ChannelMessageType.STANDARD, Persistence: ChannelMessagePersistenceType.PERSISTENT,
+                Target: [{ MemberArn: to }],
+                Metadata: { botResponse: true, respPhase: 'final', agentType: turnProfileName, targetedSender: to, proposal: card },
+              });
+            },
+          }),
+        },
+      };
+    };
+    // A CALL PROPOSED (SPEC-TELEPHONY FR9), offered to the person a turn answers, only where the turn's tools allow it and the
+    // conversation's type relays `call`. The tool records a proposal addressed to that person alone and posts its card to them
+    // privately; their confirm is their own message with a `notify.call` directive, which the notification bridge acts on.
+    const callRequestFor = (personArn: string | undefined, tools: readonly string[] | undefined) => {
+      if (!personArn || !event.channelArn || !event.botArn) return {};
+      if (tools !== undefined && !tools.includes(CALL_REQUEST_TOOL)) return {};
+      if (!callRequestOffered(typeof event.conversationType === 'string' ? event.conversationType : undefined)) return {};
+      return {
+        callRequest: {
+          offer: (input: Record<string, unknown>) => offerCallRequest({
+            channelArn: event.channelArn, requesterArn: personArn, classification: CLASSIFICATION,
+            correlationId: event.userMessageId || event.correlationId || '',
+          }, input, {
+            writeProposal: (record) => writeProposal(proposalsDoc(), process.env.TOKENS_TABLE || '', record),
+            // Read as the assistant, as the turn's roster is: a member not listed is offered nothing.
+            isMember: (memberId) => callTargetIsMember(event.channelArn, event.botArn!, memberId),
+            cardText: async () => {
+              const card = await loadNamedTemplate({ classification: CLASSIFICATION, assistant: turnProfileName, name: 'request-call-proposal' }, 'message');
+              const said = card ? localizedTemplate(card, { copy: versionCopy }, 'addressed') : undefined;
+              const rendered = said ? renderMessageTemplate(said, {}, { refusedValue: 'empty' }) : undefined;
+              return rendered?.ok ? (rendered.sections.chat ?? '').trim() : '';
+            },
+            postCard: async ({ content, to, card }) => {
+              await sendChannelMessage(messagingClient, {
+                ChannelArn: event.channelArn, Content: content, ChimeBearer: event.botArn,
+                Type: ChannelMessageType.STANDARD, Persistence: ChannelMessagePersistenceType.PERSISTENT,
+                Target: [{ MemberArn: to }],
+                Metadata: { botResponse: true, respPhase: 'final', agentType: turnProfileName, targetedSender: to, proposal: card },
+              });
+            },
+          }),
+        },
+      };
+    };
     if (event.eventStep) {
       const req = event.eventStep;
       // The served version's own workflow of that name first, then the platform's (ADR-061 decision 1).
@@ -1859,7 +1947,7 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
       if (!wf || !def || wf.on !== req.event) {
         console.warn('[event-step] the dispatch names no agent step of the served version or the platform; nothing runs', { workflow: req.workflow, step: req.step, asked: asked?.intent });
         // AN ASKED INTENT THIS VERSION DOES NOT DECLARE ends the asking step on its failure edge, rather than leaving it waiting.
-        if (asked) await continueEventRunThroughRouter((await resolveRouterArn(CLASSIFICATION)) ?? '', {
+        if (asked) await continueEventRunThroughRouter((await resolveRouterArn(CLASSIFICATION, 'workflows')) ?? '', {
           runKey: req.runKey, workflow: req.workflow, step: req.step, outcome: askedTurnOutcome('refused'), event: req.event,
           channelArn: event.channelArn, botArn: asked.askerBotArn, values: req.values ?? {}, ...identity,
           transitions: req.transitions ?? [],
@@ -1869,7 +1957,7 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
       // THE RUN GOES BACK TO THE ROUTER of the assistant whose version declares it, naming the step's outcome.
       // A FILE THE STEP DELIVERED rides the run on as its draft, so the approval it opens next carries it.
       const delivered: Record<string, string> = {};
-      const handBack = async (outcome: string) => continueEventRunThroughRouter((await resolveRouterArn(CLASSIFICATION)) ?? '', {
+      const handBack = async (outcome: string) => continueEventRunThroughRouter((await resolveRouterArn(CLASSIFICATION, 'workflows')) ?? '', {
         runKey: req.runKey, workflow: req.workflow, step: req.step, outcome: asked ? askedTurnOutcome(outcome) : outcome, event: req.event,
         channelArn: event.channelArn, botArn: asked ? asked.askerBotArn : event.botArn, values: { ...(req.values ?? {}), ...delivered }, ...identity,
         transitions: req.transitions ?? [],
@@ -1980,6 +2068,19 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
       // other step reads the room as context for its own work (the incident watch's re-read) and runs either way.
       const readsRoom = def.reads === 'messages' && !narrowed;
       const roomHistory = readsRoom ? consolidatedHistory : [];
+      // A RELAY FILE THE STEP NAMES (`relayFile`, a Zoom call's transcript): its latest copy in this conversation's relay key family
+      // alone, at this classification, bounded, screened as a person's input is, and wrapped as untrusted vendor content (C13). A
+      // file that cannot be read, is over its bound or is blocked by the guardrail is left out, and the step runs without it.
+      const relayKey = def.relayFile && !narrowed ? relayFileToRead({ classification: CLASSIFICATION, channelArn: event.channelArn, name: def.relayFile }) : null;
+      const relayText = relayKey && process.env.ATTACHMENTS_BUCKET
+        ? await fetchAttachmentBytes(s3Client as never, process.env.ATTACHMENTS_BUCKET, relayKey)
+          .then((b) => (b.byteLength > RELAY_FILE_MAX_BYTES ? '' : new TextDecoder().decode(b)))
+          .catch(() => '')
+        : '';
+      // SCREENED AS INPUT: a block drops it, a mask keeps the masked text (personal data masked, the rest read).
+      const relayScreen = relayText ? await inputGuardrailVerdict(relayText.slice(0, RELAY_FILE_MAX_CHARS), activeProfile.guardrailId).catch(() => ({ blocked: true, text: '' })) : { blocked: true, text: '' };
+      if (relayKey) console.log('[event-step] a relay file', { name: def.relayFile, read: !!relayText, kept: !!relayText && !relayScreen.blocked });
+      const relayBlock = relayText && !relayScreen.blocked && relayScreen.text ? `\n\n${untrustedVendorBlock(relayScreen.text, `the ${def.relayFile} the platform received`)}` : '';
       // A TASK THE RUNTIME OPENS BEFORE THE TURN (`workflow:`, decision 8): an event task in the room, opened once per step
       // of a run (its id follows from the run), owned by this assistant and visible to the room. The turn runs its first
       // step, whose instructions follow the step's own prompt. Opening it is the runtime's act; the model calls nothing.
@@ -1998,7 +2099,7 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
       const revising = asked?.revisionOf;
       const conversationIdHere = event.channelArn.split('/').pop() ?? '';
       const revisedText = revising && process.env.ATTACHMENTS_BUCKET
-        && (revising.fileKey.startsWith(`generated-docs/${conversationIdHere}/`) || revising.fileKey.startsWith(`attachments/${conversationIdHere}/`)) && !revising.fileKey.includes('..')
+        && ((parsedRevision) => !!parsedRevision && parsedRevision.family !== 'image' && parsedRevision.classification === CLASSIFICATION && parsedRevision.conversationId === conversationIdHere)(parseConversationFileKey(revising.fileKey))
         ? await fetchAttachmentBytes(s3Client as never, process.env.ATTACHMENTS_BUCKET, revising.fileKey)
           .then((b) => new TextDecoder().decode(b).slice(0, 12_000))
           .catch((err) => { console.warn('[event-step] the version to revise could not be read', { err: (err as Error)?.name }); return ''; })
@@ -2014,6 +2115,9 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
           })
           : undefined;
         if (!file) return post(content, targetsOf(def.to), 'posted');
+        // THE TEXT THE FILE HOLDS IS RECORDED BY THE TASK SERVICE as it is delivered (DESIGN-PROCESSES section 13), before anyone can
+        // approve it, so a release reads that recorded text and its hash and never the file.
+        await recordDocumentText({ channelArn: event.channelArn, fileKey: file.fileKey, text: content });
         const said = templateLine('step-file-delivered', { copy: versionCopy }, { values: { name: file.name } }) || file.name;
         await post(said, targetsOf(def.to), 'posted', undefined, file);
         delivered[DRAFT_FILE_VALUE] = draftFileValue({ fileKey: file.fileKey, name: file.name, by: `assistant:${turnProfileName}`, ...(actingRole() ? { role: actingRole() } : {}), ...(asked ? { intent: asked.intent } : {}) });
@@ -2037,7 +2141,7 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
           )
           : invokeBedrockWithFallback(
             systemPrompt,
-            consolidateConsecutiveMessages([...roomHistory, { role: 'user', content: withStep(prompt) }]),
+            consolidateConsecutiveMessages([...roomHistory, { role: 'user', content: withStep(prompt) + relayBlock }]),
             { ...invokeConfig, tools: def.tools ?? [], userTurnText: '', ...askedInvites },
             resolution.fallbackModelId,
             { cacheableSystemPrefixLength, enableCompanyContextTool: true },
@@ -2245,12 +2349,10 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
     // over the meeting's transcript, measured against the ended card and handed back to the router, which writes it.
     if (event.meetingSummary) {
       const req = event.meetingSummary;
-      const conversationId = conversationIdOf(req.meetingArn);
       await runMeetingSummaryTurn(req, {
         meter: async () => (await evaluateAbuseGate({ personId: '', rateLimit: 0, isAdmin: false, machineWritten: true })).allowed,
-        segments: () => readMeetingSegments(s3Client, process.env.TRANSCRIPT_BUCKET || '', { classification: event.classification, conversationId, meetingId: req.meetingId }, {
-          list: (input) => new ListObjectsV2Command(input as unknown as ListObjectsV2CommandInput), get: (input) => new GetObjectCommand(input as unknown as GetObjectCommandInput),
-        }),
+        // THE MEETING'S LINES, read from its transcript conversation as this assistant, a member of it (C.9.1).
+        segments: () => readMeetingSegments(messagingClient, { transcriptArn: req.transcriptArn, bearerArn: event.botArn, classification: event.classification, meetingId: req.meetingId }),
         // The summary's instructions and the meeting as data are its one message; no tools, and its own words are not a
         // person's input, so the input guardrail screens nothing (`userTurnText`) and the output guardrail runs.
         invoke: async (prompt) => invokeBedrockWithFallback(
@@ -2275,7 +2377,7 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
             processorEntryMs: startTime,
           },
         }),
-        handBack: async (written) => meetingSummaryThroughRouter((await resolveRouterArn(CLASSIFICATION)) ?? '', {
+        handBack: async (written) => meetingSummaryThroughRouter((await resolveRouterArn(CLASSIFICATION, 'workflows')) ?? '', {
           ...written, meetingArn: req.meetingArn, meetingId: req.meetingId, botArn: event.botArn,
         }),
         record: (outcome, detail) => console.log('[meeting-summary] the turn ended', { outcome, correlationId: event.correlationId, ...detail }),
@@ -2334,6 +2436,17 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
     // work-item edit tools and the task loop - while the read-only context tools stay, because
     // reading cannot execute the work it was only asked to classify.
     const isTriageTurn = !!event.triage?.ids.length;
+    // WHO THE MESSAGE THIS TURN ANSWERS WAS SENT TO: its stored Target, read where the turn names a message. A turn that answers no
+    // person's message (a workflow's agent step) answers the room; a person's turn that names no message reads as private.
+    const inboundVisibility = async (): Promise<'conversation' | 'private'> => (event.userMessageId
+      ? requestVisibility(messagingClient, event.channelArn, event.userMessageId, event.botArn)
+      : (event.senderArn?.includes('/user/') ? 'private' : 'conversation'));
+    // A PRIVATE EXCHANGE IS NEVER FANNED OUT (`exchangeIsPublic`): the coordinator answers in the turn's placeholder, which carries
+    // no Target, so a turn working a private task, or answering a targeted message, answers in place, where finalize targets the
+    // answer. Read only where a delegation block could be offered at all.
+    const fanOutWithheld = !isTriageTurn && !battleOn && !event.stopEvaluation && !!event.channelArn && !!event.botArn
+      && !!delegationFor(active.delegation, event.intent)
+      && !(await exchangeIsPublic(turnTaskRow, inboundVisibility));
 
     const bedrockInvokeConfig = {
       ...invokeConfig,
@@ -2357,6 +2470,56 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
         : {}),
       // PEOPLE FOR THE RUNNING MEETING (SPEC-ASSISTANT-MEETINGS FR42): on a person's turn whose tools allow it.
       ...(!isTriageTurn && !battleOn ? await meetingInvitesFor(proposalAddresseeOf({ channelArn: event.channelArn, senderArn: event.senderArn }), invokeConfig.tools) : {}),
+      // A PERSON BROUGHT IN (WT28): on a person's turn whose tools allow it, in a conversation whose type declares escalation.
+      ...(!isTriageTurn && !battleOn ? personRequestFor(proposalAddresseeOf({ channelArn: event.channelArn, senderArn: event.senderArn }), invokeConfig.tools) : {}),
+      ...(!isTriageTurn && !battleOn ? callRequestFor(proposalAddresseeOf({ channelArn: event.channelArn, senderArn: event.senderArn }), invokeConfig.tools) : {}),
+      // A LINK THE PERSON SENT (DESIGN-URL-FETCH-TOOL): read from their own words this turn, never from an assembled reading
+      // or stop evaluation, and the page is screened by the input guardrail as their message is.
+      ...(!isTriageTurn && !battleOn && !event.stopEvaluation && event.senderArn ? linkReaderFor({
+        personText: event.userContent ?? event.userMessage,
+        personId: personIdFromArn(event.senderArn) || '',
+        tools: invokeConfig.tools,
+        blocked: async (text) => (await applyInputGuardrail(text, active.guardrailId, versionCopy)).blocked,
+      }) : {}),
+      // THE OWNER'S FREE STARTS AND A REQUEST FOR ONE (DESIGN-MEETING-REQUESTS): on a person's own turn whose version lists the tools,
+      // for this person in this conversation, never anyone the model names.
+      ...(!isTriageTurn && !battleOn && !event.stopEvaluation && event.senderArn && event.botArn ? meetingSchedulerFor({
+        personId: personIdFromArn(event.senderArn) || '',
+        assistantArn: event.botArn,
+        channelArn: event.channelArn,
+        classification: CLASSIFICATION,
+        tools: invokeConfig.tools,
+      }) : {}),
+      // A FAN-OUT (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.1): on a person's answering turn of an intent the version
+      // declares a delegation block for, in a classification whose stack runs the coordinator. Not on a reading, a duel
+      // side or a stop evaluation, none of which owns a placeholder the coordinator could answer in, and not on a private exchange.
+      ...(() => {
+        if (isTriageTurn || battleOn || event.stopEvaluation || fanOutWithheld || !event.channelArn || !event.botArn || !event.classification) return {};
+        const delegation = fanOutDelegationFor({
+          correlationId: event.correlationId,
+          classification: event.classification,
+          channelArn: event.channelArn,
+          botArn: event.botArn,
+          assistant: turnProfileName,
+          ...(active.configId ? { configId: active.configId } : {}),
+          intent: event.intent || '',
+          ...(proposalAddresseeOf({ channelArn: event.channelArn, senderArn: event.senderArn }) ? { askerArn: proposalAddresseeOf({ channelArn: event.channelArn, senderArn: event.senderArn }) } : {}),
+          ...(typeof invokeConfig.userTurnText === 'string' ? { userTurnText: invokeConfig.userTurnText } : {}),
+          ...(typeof event.userLanguage === 'string' && event.userLanguage ? { language: event.userLanguage } : {}),
+          ...(invokeConfig.guardrailId ? { guardrailId: invokeConfig.guardrailId } : {}),
+          ...(invokeConfig.tools ? { tools: invokeConfig.tools } : {}),
+          version: { modelKey: (active.profile as { modelKey?: string } | undefined)?.modelKey, models: active.models },
+          ...(active.messages ? { messages: active.messages } : {}),
+          ...(active.variables ? { variables: active.variables } : {}),
+          ...(typeof event.watchedAlarm === 'string' && event.watchedAlarm ? { watchedAlarm: event.watchedAlarm } : {}),
+          ...(turnAssistantRole ? { role: turnAssistantRole } : {}),
+        }, delegationFor(active.delegation, event.intent), {
+          doc: proposalsDoc(),
+          lambda: contextLambdaClient(),
+          placeholder: () => resolveDeliveryMessageId(event.correlationId, event.placeholderMessageId),
+        });
+        return delegation ? { delegation } : {};
+      })(),
       // A NEW REQUEST MID-TASK (ADR-067 G15, WT106): on a person's message to a task already open, the turn may open the
       // message as its own task under another multi-step intent its pack declares. The task is the sender's, holds their
       // message, is as private as that message was (its stored Target, read only when a request opens), and awaits its intent's
@@ -2543,9 +2706,9 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
     const attachmentsBucket = process.env.ATTACHMENTS_BUCKET;
     // Ownership check (mirrors the presigned-url download path): the fileKey comes from user-controlled
     // message Metadata, so verify the object is under the SENDER's own storage prefix IN THIS
-    // CONVERSATION — attachments/<conversationId>/<senderSub>/... — before reading it. Without this a crafted fileKey
-    // could read another user's file (the S3 grant spans the whole attachments/* prefix). S3 keys are
-    // not path-normalized, so a literal '..' cannot traverse out of the sender's segment.
+    // CONVERSATION OF THIS CLASSIFICATION — attachments/<classification>/<conversationId>/<senderSub>/... — before reading it.
+    // The acting role's grant reaches only this classification's uploads; this check keeps the read to the sender's own file
+    // in the conversation being answered.
     const attachmentOwnedBySender = senderOwnsAttachmentKey(event.attachment?.fileKey, event.channelArn, event.senderArn);
     if (!battleOn && event.attachment?.fileKey && attachmentsBucket && attachmentOwnedBySender) {
       try {
@@ -2812,7 +2975,7 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
           ...(context ? { remainingMs: () => context.getRemainingTimeInMillis() } : {}),
         });
         const out = await persistImageGenOutput({
-          images: gen.images, bucket: process.env.ATTACHMENTS_BUCKET || '', channelArn: event.channelArn, modelId: gen.modelId, s3: s3Client,
+          images: gen.images, bucket: process.env.ATTACHMENTS_BUCKET || '', channelArn: event.channelArn, classification: CLASSIFICATION, modelId: gen.modelId, s3: s3Client,
         });
         battleImageCount = out.persisted.length;
         const key = imageGenModelIdToKey(gen.modelId);
@@ -2863,6 +3026,7 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
         images: gen.images,
         bucket: process.env.ATTACHMENTS_BUCKET || '',
         channelArn: event.channelArn,
+        classification: CLASSIFICATION,
         modelId: gen.modelId,
         s3: s3Client,
       });
@@ -3108,6 +3272,18 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
           ...(isTriageTurn ? {} : { taskContext }),
         },
       );
+    }
+
+    // ── HANDED TO A FAN-OUT: THE COORDINATOR ANSWERS (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.1) ─────────────────
+    //
+    // The placeholder, the reply's analytics and the turn lock are the coordinator's now. This run posts nothing more and
+    // settles nothing: the `finally` releases the assistant's session and leaves the lock held for the fan-out.
+    if ((bedrockResult as { handedOffTo?: string }).handedOffTo) {
+      fanOut.handedOff = true;
+      console.log('[AssistantAsyncProcessor] the turn fanned out; the coordinator answers on its placeholder', {
+        correlationId: event.correlationId, fanOutId: (bedrockResult as { handedOffTo?: string }).handedOffTo,
+      });
+      return;
     }
 
     // ── THE MODEL THE TURN ENDED ON (ADR-064 decision B) ────────────────────────────────────────────
@@ -3776,19 +3952,36 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
       // THE STATE'S DECLARED MOVE (ADR-067 decision 2, G39): a task turn of a state that declares `auto` has answered, and the
       // task is still in it, so the runtime takes that declared edge, once per entry (the move ends the entry). A turn that
       // already advanced the task left the state, so nothing is taken twice.
+      // A fan-out's answer takes the same move when its settle arrives (`fan-out-settle.ts`), by the same function.
+      // A STEP WHOSE REQUIRED TOOLS DID NOT RUN KEEPS THE TASK (ADR-064 decision 3), whichever turn answered there: one whose
+      // fan-out was withheld (a private exchange, for example) or whose model answered without the tool. The turn records the
+      // held move among its steps, as a declared rule's refusal (`workflow_refusal`, `required_tool_not_run`), and its answer
+      // says in the assistant's own words that the step is not done (`stepRequirementNotMet`), so it never passes in silence.
       {
         const t = taskContext?.task;
         // The task's own machine, where its row carries one (ADR-067 stage 2), over the turn's.
-        const own = t ? machinesOfTask(t, turnMachines ?? {}) : undefined;
-        const autoTo = t?.taskType && t.taskState ? own?.[t.taskType]?.states?.[t.taskState]?.auto : undefined;
-        // A REQUESTER'S TURN on a task another person holds takes only the requester's moves (WT114), never the holder's.
-        if (t && autoTo && response.trim() && !event.battleContext && !event.requesterMoves?.length) {
-          const moved = await advanceTaskStateTo({
-            task: t, toState: autoTo, by: 'system', reason: 'the state\'s declared automatic move, after its turn answered',
-            machines: own, assistantId: principalIdFromArn(event.botArn),
-          }).catch(() => ({ ok: false as const }));
-          console.log('[AssistantAsyncProcessor] declared automatic move', { taskId: t.taskId, to: autoTo, ok: moved.ok });
-          if (moved.ok) t.taskState = autoTo;
+        const at = new Date().toISOString();
+        const declared = await takeDeclaredAutoMove({
+          task: t, machines: t ? machinesOfTask(t, turnMachines ?? {}) : undefined, botArn: event.botArn,
+          answered: !!response.trim(), battle: !!event.battleContext, requesterTurn: !!event.requesterMoves?.length,
+        });
+        // WHAT HOLDS IT (`stepHeldBy`): this turn, which another ask can finish, or the active version, which declares no delegation
+        // for a fan-out the step requires, so no ask can. Each is said by its own template line, and the version's is told to the
+        // operators once per version, naming the version and the fix.
+        const heldBy = stepHeldBy(declared, !!delegationFor(active.delegation, t?.taskType ?? ''));
+        if (heldBy) {
+          followOnSteps.push(stepActionStep({
+            state: declared.state ?? '', tool: ADVANCE_TASK_STATE_TOOL_NAME, ok: false, errorClass: 'workflow_refusal',
+            refusal: declared.refusal, startedAt: at, endedAt: new Date().toISOString(),
+          }));
+          const notDone = noticeLine(turnCopy, heldBy === 'configuration' ? 'stepRequirementUnconfigured' : 'stepRequirementNotMet');
+          if (notDone) response = `${response}\n\n${notDone}`;
+          if (heldBy === 'configuration') {
+            await tellRequiredFanOutUndeclared({
+              assistant: turnProfileName, ...(active.configId ? { configId: active.configId } : {}), ...(active.version !== undefined ? { version: active.version } : {}),
+              classification: String(event.classification ?? ''), workflow: t?.taskType ?? '', step: declared.state ?? '',
+            });
+          }
         }
       }
 
@@ -3888,7 +4081,13 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
       //
       // Only if that send also fails is the turn lost, and then it is RECORDED for the person's own client
       // (`reply_undeliverable`), never left as silence.
+      //
+      // A PRIVATE EXCHANGE (`exchangeIsPublic`: a private task, or a targeted message) is posted TARGETED AT ITS SENDER, so finalize
+      // answers it in place as the private message it is; with no person to target, nothing is posted.
+      const privateTo = (await exchangeIsPublic(turnTaskRow, inboundVisibility))
+        ? undefined : (event.senderArn?.includes('/user/') ? event.senderArn : null);
       try {
+        if (privateTo === null) throw new Error('a private exchange with no person to target is not posted');
         const posted = await sendChannelMessage(messagingClient, {
           ChannelArn: event.channelArn,
           // The answer's FIRST PART: delivery below updates this message and posts the rest as its continuations, as it
@@ -3897,7 +4096,8 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
           Type: ChannelMessageType.STANDARD,
           Persistence: ChannelMessagePersistenceType.PERSISTENT,
           ChimeBearer: event.botArn,
-          Metadata: JSON.stringify({ botResponse: true, respPhase: 'interim' }),
+          ...(privateTo ? { Target: [{ MemberArn: privateTo }] } : {}),
+          Metadata: JSON.stringify({ botResponse: true, respPhase: 'interim', ...(privateTo ? { targetedSender: privateTo } : {}) }),
         });
         deliverMessageId = posted.MessageId ?? null;
         console.warn('[AssistantAsyncProcessor] no placeholder; the answer was posted as a new message', {
@@ -3974,12 +4174,12 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
     // reached a terminal state adds nothing either, because then the work really is done.
     //
     // AND ONLY WHEN IT ADVANCED *THIS* ITEM. A transition carries `taskId` when the model redirected
-    // and moved a DIFFERENT item (`async-processor-core.ts:2587`); that path updates only the target's
+    // and moved a DIFFERENT item (`turn-guardrails.ts:93`); that path updates only the target's
     // state and leaves `taskContext.task` exactly as it was read. Counting those made a redirected
     // turn report the active item's stale state as though this turn had just moved it - the same
     // "claimed something that did not happen" this line exists to prevent, pointing at a second item.
     // The three other readers of `transitions` already filter the same way (`:2327`, `:2361`,
-    // `async-processor-core.ts:4419`); this one did not, and a code review caught it.
+    // `async-processor-core.ts:1444`); this one did not, and a code review caught it.
     const advancedThisTask = taskContext?.transitions?.some((t) => !t.taskId) ?? false;
     if (taskContext?.task && advancedThisTask && !event.triage && !event.battleContext) {
       try {
@@ -4248,7 +4448,9 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
       // ONLY THE ADMITTED RUN SETTLES IT. A duplicate delivery carries this same correlation id, so it
       // would pass the release condition and free the lock under the run still answering; the
       // reasoning, and how a killed run is still released, is on `settleTurnLockAtExit`.
-      await settleTurnLockAtExit({
+      // A TURN THAT HANDED ITS PLACEHOLDER TO A FAN-OUT KEEPS THE LOCK: the fan-out is the turn, and the coordinator
+      // settles it through this same function once the consolidated reply is posted (DESIGN-MULTI-AGENT-STRANDS-RUNTIME 6.1).
+      if (!fanOut.handedOff) await settleTurnLockAtExit({
         admitted: admission.admitted,
         redispatchedPass,
         channelArn: event.channelArn,

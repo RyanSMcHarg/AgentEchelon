@@ -134,3 +134,39 @@ describe('DENY: nesting stops one leaf below a child, whichever way the open was
     expect(mockCreate).toHaveBeenCalledTimes(1);
   });
 });
+
+/**
+ * A TYPE ANOTHER TYPE'S WORKFLOW OPENS (`openedByWorkflow`) IS OPENED FROM ONE OF ITS `from` TYPES ALONE, by the concerned
+ * conversation's own row, whoever asked the creator: the workflow validator holds a published step, and the creator holds every open.
+ */
+describe('DENY: a type another type\'s workflow opens is opened from its from types alone', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const types = require('../../lib/config/conversation-types').CONVERSATION_TYPES as Record<string, Record<string, unknown>>;
+  let saved: Record<string, unknown>;
+  beforeAll(() => { saved = types.ops; types.ops = { ...saved, openedByWorkflow: { from: ['ops-team'] } }; });
+  afterAll(() => { types.ops = saved; });
+
+  it('opens it from a conversation of a from type', async () => {
+    mockRows[CONCERNED] = { conversationType: 'ops-team' };
+    expect((await handler(event)).ok).toBe(true);
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a conversation of another type', { conversationType: 'general' }],
+    ['a conversation whose row names no type', {}],
+    ['a conversation with no row', undefined],
+  ])('refuses it from %s, and creates nothing', async (_why, row) => {
+    if (row) mockRows[CONCERNED] = row;
+    const result = await handler(event);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/is opened from a ops-team conversation alone/);
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it('refuses it with no concerned conversation, and creates nothing', async () => {
+    const result = await handler({ detail: { ...event.detail, concernedChannelArn: undefined } });
+    expect(result.ok).toBe(false);
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+});

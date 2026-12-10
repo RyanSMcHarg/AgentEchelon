@@ -33,7 +33,7 @@ import { chimeIdentityClient } from './lib/chime/clients.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 import { parseTemplate, TemplateParseError, TEMPLATE_NAME } from './lib/document-template.js';
 import { shippedMessageTemplates, voiceAllowed } from './lib/shipped-message-templates.js';
-import { declaredLanguageEntries } from '../../lib/config/languages.js';
+import { declaredLanguageEntries } from '../../lib/config/languages';
 import { storedTemplateMisfit } from './lib/message-template-selection.js';
 import { buildSourceTable, sourceLookup, withUnreadCatalog, VARIABLE_NAME, type SourceLookup } from './lib/variables.js';
 import {

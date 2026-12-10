@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * INVARIANT C (ADR-033): the assistant never claims something happened that did not.
  *
@@ -81,10 +82,9 @@ describe('a split that did not happen is not reported as one', () => {
 
 describe('an answer is not half-delivered and then called stopped', () => {
   const fs = require('fs');
-  const CORE = path.resolve(ROOT, 'lambda/src/lib/async-processor-core.ts');
 
   it('asks about the stop before anything is delivered', () => {
-    const src: string = fs.readFileSync(CORE, 'utf8');
+    const src: string = processorSource();
     // The check now sits ABOVE the delivery and is passed into it. Previously it ran after
     // handleLongResponse had already posted chunks 2..N as separate persistent messages, so a
     // mid-turn /stop left "Stopped - I did not finish that." with the rest of the answer beneath it.
@@ -104,13 +104,12 @@ describe('an answer is not half-delivered and then called stopped', () => {
 
 describe('a privacy write that failed says so', () => {
   const fs = require('fs');
-  const CORE = path.resolve(ROOT, 'lambda/src/lib/async-processor-core.ts');
 
   it('does not report a failed markTaskPrivate as an untargeted reply', () => {
     // It sat inside the placeholder read's try, so a task-store failure logged "treating the reply as
     // untargeted" - false, replyIsTargeted is already set - and the task kept absent visibility,
     // which reads as conversation-visible. The label then surfaced in the room's task hints.
-    const src: string = fs.readFileSync(CORE, 'utf8');
+    const src: string = processorSource();
     expect(src).toContain('the task could not be marked private; its label may be visible in the room');
   });
 });
@@ -120,9 +119,7 @@ describe('a queue that could not be read is not reported as empty', () => {
   const fs = require('fs');
   // eslint-disable-next-line @typescript-eslint/no-var-requires, global-require
   const path = require('path');
-  const CORE_SRC: string = fs.readFileSync(
-    path.join(ROOT, 'lambda/src/lib/async-processor-core.ts'), 'utf8',
-  );
+  const CORE_SRC: string = processorSource();
 
   /**
    * `readTurnState` RETURNS `unreadable: true` FOR EXACTLY THIS DISTINCTION, and the caller threw it
@@ -154,9 +151,7 @@ describe('a reading is parsed, so it is never chunked into the conversation', ()
   const fs = require('fs');
   // eslint-disable-next-line @typescript-eslint/no-var-requires, global-require
   const path = require('path');
-  const CORE_SRC: string = fs.readFileSync(
-    path.join(ROOT, 'lambda/src/lib/async-processor-core.ts'), 'utf8',
-  );
+  const CORE_SRC: string = processorSource();
 
   /**
    * `handleLongResponse` updates the placeholder with the first chunk and SENDS the rest as their own
@@ -181,7 +176,7 @@ describe('a reading is parsed, so it is never chunked into the conversation', ()
 /**
  * A TASK REPORTED CLOSED THAT THE TOOL SAID WAS NOT.
  *
- * Measured live on `conv-1790010890868-807ae3b58087`: a `data_extraction` task was told to the person
+ * Measured live on `conv-1800000000105-0000000000a5`: a `data_extraction` task was told to the person
  * as closed twice, and the row sat at `formatting`, one step short of `completed`. The task's own
  * `stateHistory` shows `advance_task_state` called three times, every call succeeding, every call
  * moving ONE step, and every reason saying the model meant to close it.
@@ -268,7 +263,7 @@ describe('and the item states its own condition, whatever the reply said', () =>
 
   it('speaks only for the item THIS turn moved, not one it redirected to', () => {
     // A transition carries `taskId` when the model redirected and advanced a DIFFERENT item
-    // (`async-processor-core.ts:2587`). That path updates the target's state and leaves
+    // (`turn-guardrails.ts:93`). That path updates the target's state and leaves
     // `taskContext.task` untouched, so counting those made a redirected turn report the ACTIVE item's
     // stale state as though this turn had just moved it - the same false claim, aimed at a second item.
     //
@@ -279,9 +274,7 @@ describe('and the item states its own condition, whatever the reply said', () =>
 
     // And the three readers that always filtered still do, so this is one rule rather than four.
     expect(PROCESSOR_SRC).toContain('(taskContext?.transitions ?? []).filter((t) => !t.taskId)');
-    const core: string = fs.readFileSync(
-      path.join(ROOT, 'lambda/src/lib/async-processor-core.ts'), 'utf8',
-    );
+    const core: string = processorSource();
     expect(core).toContain("params.taskContext?.transitions?.filter((t) => !t.taskId)");
     // Non-vacuity: the tag this all turns on is really written, so the filters are not sorting on a
     // field nothing sets.

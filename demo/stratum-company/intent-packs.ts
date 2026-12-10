@@ -449,8 +449,20 @@ export const OPS_INLINE_INTENTS: InlineIntent[] = [
       + 'is running, with no incident in view, is deployment_health.',
     keywords: ['first look', 'read the health again', 'another read'],
     delivery: 'TASK_MULTI_STEP',
-    // It may publish the room's dashboard as part of the look (DESIGN-CONVERSATION-DASHBOARDS): the model chooses.
-    tools: ['read_deployment_health', 'publish_dashboard'],
+    // THE FIRST LOOK FANS OUT (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.5): the Ops version's `delegation` block for this
+    // intent (`opsDelegation`, demo/portable-assistants/ops-assistant-manifest.ts) offers `delegate_subtasks` on its turns,
+    // and these say when to use it. The read's step requires it (`incident_first_look.reading_health`, `requiresTool`), so a
+    // read is left only once its investigations ran. A leaf reads with the turn's tools, never more.
+    instructions:
+      'Every read of the incident\'s health, the first look and any later read, runs two investigations in parallel with '
+      + "delegate_subtasks, then answers once: one subtask reads the deployment's telemetry for the alarm's service "
+      + "(read_deployment_health), and one reads the runbook and known issues for that service from the company's processes "
+      + '(load_company_context). Name the service and the alarm in each subtask. Each comes back as a summary and, where a '
+      + 'change is called for, a typed proposal that a person confirms on a card; nothing is changed until they do. A short '
+      + 'question about a figure already posted is answered directly, without a new read.',
+    // It may publish the room's dashboard as part of the look (DESIGN-CONVERSATION-DASHBOARDS): the model chooses. The
+    // company context is the runbook leaf's: a leaf runs only tools its turn holds.
+    tools: ['read_deployment_health', 'publish_dashboard', 'load_company_context'],
   },
   // A REFRESH ANOTHER ASSISTANT'S WORKFLOW REQUIRES (DESIGN-CONVERSATION-DASHBOARDS section 5): the incident watch asks for it by
   // this key on every alarm change, and Ops runs `dashboard_refresh`, whose one step publishes on entry. No model decides.
@@ -590,4 +602,140 @@ const PREMIUM_REPORT_WORKFLOW = withTemplateChoice('report_generation', PREMIUM_
  */
 export function opsIntentPack(): StoredIntentPack {
   return { intents: [...OPS_INLINE_INTENTS] };
+}
+
+// ── THE FIELD-SERVICE LINE (demo/field-service/) ─────────────────────────────────────────────────────
+//
+// Each assistant's pack, keyed by its profile name as the ops pack is. The dispatch role answers nothing a person
+// asks: its notices are workflows on its version (`demo/field-service/visit-workflows.ts`), so its pack holds the
+// one intent that says who answers, so every other request falls to "a person will answer". No `extends`, for the reason every
+// pack here declines it.
+export const FIELD_SERVICE_INLINE_INTENTS: Record<'visit-desk' | 'dispatch-shared' | 'field-assist' | 'support-desk', InlineIntent[]> = {
+  'visit-desk': [
+    {
+      key: 'visit_status',
+      summary: 'ask about your service visit and I will tell you what this conversation says about it',
+      description:
+        'A customer asks about their service visit: when the technician arrives, what happens next, what was done '
+        + '(e.g. "when will the technician get here?", "what did they fix?"). Answered from this conversation\'s notices.',
+      keywords: ['technician', 'visit', 'arrive', 'appointment'],
+      delivery: 'PLACEHOLDER_UPDATE',
+      instructions:
+        'Answer from the visit\'s notices in this conversation. Give the latest stage and stop. Never estimate a time '
+        + 'the notices do not give: say the next notice will.',
+      verbosity: 'tight',
+    },
+    {
+      key: 'gateway_help',
+      summary: 'ask how to use your Edge Gateway and I will answer from the customer guide',
+      description:
+        'A customer asks how to use or check their Stratum Edge Gateway (e.g. "what does the amber light mean?"). '
+        + 'Not a repair: a repair is a technician\'s.',
+      keywords: ['gateway', 'light', 'led', 'reset'],
+      delivery: 'PLACEHOLDER_UPDATE',
+      instructions:
+        'Answer from the customer guide and name the section. If the answer would mean opening the device or a repair, '
+        + 'say a technician will handle it and offer the "get a person" button.',
+      tools: ['load_company_context'],
+      verbosity: 'tight',
+    },
+    {
+      key: 'talk_to_person',
+      summary: 'ask for a person and I will offer to bring Stratum support into this conversation',
+      description:
+        'A customer asks for a person, a human, support or someone at Stratum, or is unhappy with the visit or the answers '
+        + '(e.g. "can I talk to someone?", "this is not fixed").',
+      keywords: ['person', 'human', 'someone', 'support', 'complaint'],
+      delivery: 'PLACEHOLDER_UPDATE',
+      instructions:
+        'Offer to bring Stratum support into this conversation, where the history already is, and say the card below '
+        + 'does it, as the "Get a person" button does. One sentence. Never promise when support will answer.',
+      tools: ['propose_person'],
+      verbosity: 'tight',
+    },
+  ],
+  'dispatch-shared': [
+    {
+      key: 'ask_dispatch',
+      summary: 'ask me anything about the visit and I will tell you who answers it',
+      description:
+        'Anyone in the visit asks the dispatch assistant a question or for anything beyond the notices it posts '
+        + '(e.g. "can you move my appointment?", "what is wrong with it?").',
+      keywords: ['dispatch', 'appointment', 'reschedule'],
+      delivery: 'PLACEHOLDER_UPDATE',
+      instructions:
+        'Say that the technician or Stratum support will answer, and that the "Get a person" button brings support in. '
+        + 'One sentence. Never answer the question yourself.',
+      verbosity: 'tight',
+    },
+  ],
+  'field-assist': [
+    {
+      key: 'read_device_photo',
+      summary: 'post a photo of a nameplate or an error display and I will read it and give the next step',
+      description:
+        'A technician posts a photo of a gateway nameplate, its LEDs or an error display and asks what it says or what to '
+        + 'do next.',
+      keywords: ['photo', 'nameplate', 'error code', 'serial'],
+      // It opens a task from its workflow, so the request is multi-step.
+      delivery: 'TASK_MULTI_STEP',
+      instructions:
+        'Read the photo: model, serial, error code, readings, each with how sure you are. If any is unclear, ask for '
+        + 'another photo and stop. Otherwise give one next step from the manual, citing its section. Before a step on the '
+        + 'hazardous list, ask the technician to confirm it is safe to go on.',
+      tools: ['load_company_context'],
+      verbosity: 'tight',
+    },
+    {
+      key: 'next_step',
+      summary: 'tell me what you tried and I will give the next troubleshooting step with its manual section',
+      description: 'A technician describes what they did or saw and asks for the next step.',
+      keywords: ['next step', 'tried', 'still'],
+      delivery: 'PLACEHOLDER_UPDATE',
+      instructions:
+        'Give one next step from the manual, citing its section. If no section matches, say so and suggest calling the '
+        + 'help center.',
+      tools: ['load_company_context'],
+      verbosity: 'tight',
+    },
+    {
+      key: 'call_help_center',
+      summary: 'ask to call the help center and I will offer you the call; the specialist on duty joins this workspace for it',
+      description: 'The technician asks to call, phone or bring in the help center or a specialist for this visit.',
+      keywords: ['help center', 'specialist', 'call'],
+      // It opens a task from its workflow, so the request is multi-step.
+      delivery: 'TASK_MULTI_STEP',
+      instructions: 'Say the call is offered on the card. Nothing else: the card starts it.',
+      verbosity: 'tight',
+    },
+    {
+      key: 'request_still',
+      summary: 'during a call, ask for a still and I will ask the technician to post one',
+      description: 'The help center specialist, in a call, asks the technician for a still photo of the device.',
+      keywords: ['still', 'snapshot', 'picture'],
+      delivery: 'PLACEHOLDER_UPDATE',
+      instructions: 'Say the technician was asked for a still. Nothing else.',
+      verbosity: 'tight',
+    },
+  ],
+  'support-desk': [
+    {
+      key: 'case_summary',
+      summary: 'ask about a customer case and I will summarize what the conversation and our processes say',
+      description: 'A support employee asks for a summary of a customer case or service visit, or how a process applies.',
+      keywords: ['case', 'customer', 'summary', 'process'],
+      delivery: 'PLACEHOLDER_UPDATE',
+      instructions:
+        'Summarize from the conversation and the internal processes, naming what you could not find. A draft for the '
+        + 'customer is marked as a draft.',
+      tools: ['load_company_context'],
+    },
+  ],
+};
+
+/** A field-service assistant's pack, by profile name. */
+export function fieldServiceIntentPack(profile: keyof typeof FIELD_SERVICE_INLINE_INTENTS): StoredIntentPack {
+  // NO FIELD-SERVICE ASSISTANT TAKES WORK FROM A REQUEST: its tasks are its workflows' (the photo reading, the call, the
+  // callback), so each pack says so rather than carrying the platform's work-management intent.
+  return { intents: [...FIELD_SERVICE_INLINE_INTENTS[profile]], workManagement: false };
 }

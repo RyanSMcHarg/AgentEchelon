@@ -23,7 +23,7 @@
  *     markers above. See `stripGuardrailMaskTokens`.
  */
 
-import { GUARDRAIL_MASK_TOKEN_PATTERNS } from '../../../lib/config/guardrail-masks.js';
+import { GUARDRAIL_MASK_TOKEN_PATTERNS } from '../../../lib/config/guardrail-masks';
 
 /** Every internal control marker, as a deterministic pattern. */
 export const MESSAGE_MARKER_PATTERNS: RegExp[] = [

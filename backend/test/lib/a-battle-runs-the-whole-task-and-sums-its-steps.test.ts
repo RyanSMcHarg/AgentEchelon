@@ -10,6 +10,7 @@ import * as path from 'path';
 import { battleImageRefusal } from '../../lambda/src/manage-profiles';
 import { summedStepCostUsd } from '../../lambda/src/lib/analytics-metadata';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
+import { processorSource } from '../helpers/processor-source';
 
 const battle = { battleEnabled: true, experimentType: 'intent', intent: 'image_generation' };
 const withImage = { byIntent: { image_generation: { image: { primary: 'stability_image_core' } } } };
@@ -44,7 +45,7 @@ describe('a side\'s cost is its steps summed', () => {
     expect(summedStepCostUsd([])).toBeNull();
   });
   it('the scorecard reads the summed cost before the single-model estimate', () => {
-    const core = fs.readFileSync(path.join(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     expect(core).toMatch(/const battleCost = summedStepCostUsd\(params\.steps\) \?\? estimateStepCostUsd\(/);
   });
 });

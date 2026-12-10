@@ -32,11 +32,13 @@ import {
   unwrapLexEnvelope,
   isEmptyLexEnvelope,
   isAssistantArn,
+  isTranscriberArn,
 } from '@ae/shared';
-import { liftTurnStateFields } from './turnStateFields';
+import { liftTurnStateFields } from '@ae/shared/services/turnStateFields.ts';
 import { proposalFromMetadata } from './proposalService';
 import { taskCardFromMetadata } from './taskCardService';
-import { meetingCardFromMetadata } from './meetingService';
+import { meetingCardFromMetadata, photoAskFromMetadata } from '@ae/shared/meeting/services/meetingService.ts';
+import { relayedLineFromMetadata, transcriptLineFromMetadata } from '../utils/transcriptLine';
 import { dashboardFromMetadata } from './dashboardService';
 
 export interface ShareConversationResult {
@@ -84,6 +86,40 @@ export function meetingOfFromMetadata(metadata: Record<string, unknown>): { meet
 }
 
 /**
+ * The transports the conversation relays (its type's `relays` the deployment carries, stamped at creation), as Metadata names
+ * them, or nothing. A DISPLAY HINT only: it shows a button. Any transport name is kept, so a connector's new transport needs no
+ * client change.
+ */
+export function relaysFromMetadata(metadata: Record<string, unknown>): { relays: string[] } | Record<string, never> {
+  const r = metadata.relays;
+  const relays = Array.isArray(r) ? r.filter((v): v is string => typeof v === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(v)) : [];
+  return relays.length ? { relays } : {};
+}
+
+/** Whether the conversation's type brings a person in on request (`escalation`), as Metadata says. A DISPLAY HINT only: it shows "Get a person". */
+export function escalationFromMetadata(metadata: Record<string, unknown>): { escalation: true } | Record<string, never> {
+  return metadata.escalation === true ? { escalation: true } : {};
+}
+
+/**
+ * The manual stages the conversation's type declares, the labels it gives them and who may send them, by AppInstanceUser id, as
+ * Metadata names them, or nothing. A DISPLAY HINT only: it shows a button per stage, carrying the stage's label where the
+ * declaration gives one. A stage is a command name, a label one short line for a listed stage; anything else is dropped.
+ */
+export function manualStagesFromMetadata(metadata: Record<string, unknown>): { manualStages: string[]; manualStagesFor: string[]; manualStageLabels?: Record<string, string> } | Record<string, never> {
+  const rawIds = metadata.manualStagesFor;
+  const ids = Array.isArray(rawIds) ? rawIds.filter((v): v is string => typeof v === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(v)) : [];
+  const rawStages = metadata.manualStages;
+  const stages = Array.isArray(rawStages) ? rawStages.filter((v): v is string => typeof v === 'string' && /^[a-z][a-z-]{0,23}$/.test(v)) : [];
+  if (!ids.length || !stages.length) return {};
+  const rawLabels = metadata.manualStageLabels;
+  const labels = rawLabels && typeof rawLabels === 'object' && !Array.isArray(rawLabels)
+    ? Object.fromEntries(Object.entries(rawLabels as Record<string, unknown>).filter((e): e is [string, string] => stages.includes(e[0]) && typeof e[1] === 'string' && !!e[1].trim() && e[1].length <= 24 && !/[\r\n]/.test(e[1])))
+    : {};
+  return { manualStages: stages, manualStagesFor: ids, ...(Object.keys(labels).length ? { manualStageLabels: labels } : {}) };
+}
+
+/**
  * One membership summary as the Conversation the sidebar renders, or null when the row carries no channel.
  *
  * Extracted from `listConversations` so a page can be converted the moment it arrives rather than after
@@ -126,6 +162,9 @@ function toConversation(membership: ChannelMembershipForAppInstanceUserSummary):
     ...(typeof metadata.membershipSource === 'string' && metadata.membershipSource
       ? { membershipSource: metadata.membershipSource as string } : {}),
     ...meetingOfFromMetadata(metadata),
+    ...relaysFromMetadata(metadata),
+    ...manualStagesFromMetadata(metadata),
+    ...escalationFromMetadata(metadata),
   };
 }
 
@@ -412,6 +451,9 @@ class ChimeService {
         ...(typeof metadata.membershipSource === 'string' && metadata.membershipSource
           ? { membershipSource: metadata.membershipSource } : {}),
         ...meetingOfFromMetadata(metadata),
+        ...relaysFromMetadata(metadata),
+        ...manualStagesFromMetadata(metadata),
+    ...escalationFromMetadata(metadata),
       };
     } catch (error) {
       console.warn(`getConversation: could not describe channel ${channelArn}:`, error);
@@ -628,6 +670,12 @@ class ChimeService {
           taskCard: taskCardFromMetadata(metadata),
           // A meeting's started or ended card, by the function the live path uses too, only from an assistant.
           meetingCard: meetingCardFromMetadata(metadata, msg.Sender?.Arn),
+          // A photo an assistant asked this person for, by the function the live path uses too.
+          asksPhoto: photoAskFromMetadata(metadata, msg.Sender?.Arn, !!targetedToUser),
+          // A meeting's transcript line, by the function the live path uses too, only from a transcriber.
+          transcriptLine: transcriptLineFromMetadata(metadata, msg.Sender?.Arn),
+          // A relayed message (a text, an email reply, a call's line), by the function the live path uses too, only from a relay.
+          relayedLine: relayedLineFromMetadata(metadata, msg.Sender?.Arn),
           dashboard: dashboardFromMetadata(metadata, msg.Sender?.Arn ?? ''),
           feedback: parseMessageFeedbackFromMetadata(metadata),
           status: 'sent',
@@ -686,7 +734,8 @@ class ChimeService {
         })
       );
 
-      return (response.ChannelMemberships || []).map((m) => ({
+      // A CLASSIFICATION'S TRANSCRIBER is no member: it posts a meeting's lines, and the roster lists people and assistants.
+      return (response.ChannelMemberships || []).filter((m) => !isTranscriberArn(m.Member?.Arn)).map((m) => ({
         userArn: m.Member?.Arn || '',
         name: m.Member?.Name || 'Unknown',
         isBot: isAssistantArn(m.Member?.Arn),

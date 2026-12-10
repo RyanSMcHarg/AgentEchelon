@@ -14,7 +14,7 @@
  * A record whose `status` is anything but `active` reads as absent everywhere, so retiring an assistant
  * stops it being admitted within the readers' cache window. An absent status is active.
  */
-import type { AssistantProfile } from '../../../lib/config/profiles.js';
+import type { AssistantProfile } from '../../../lib/config/profiles';
 import { ASSISTANT_ID_PATTERN } from './assistant-acting-policy.js';
 
 export type RuntimeAssistantStatus = 'provisioning' | 'active' | 'retiring' | 'retired';

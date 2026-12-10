@@ -11,6 +11,7 @@
  * backstop, so a demoted user loses cross-channel authority even if their last
  * exchange did not drop the elevation).
  */
+import { principalFromArn } from './lib/person-arn.js';
 import { ChimeSDKMessagingClient } from '@aws-sdk/client-chime-sdk-messaging';
 import { reconcileHumans } from './lib/membership-reconcile.js';
 import {
@@ -20,7 +21,7 @@ import {
   DeleteAppInstanceUserCommand,
 } from '@aws-sdk/client-chime-sdk-identity';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
-import { ADMIN_ROLE_GROUP, rolesNeedingAdministrationIdentity } from '../../lib/config/admin-capabilities.js';
+import { ADMIN_ROLE_GROUP, rolesNeedingAdministrationIdentity } from '../../lib/config/admin-capabilities';
 import { defaultDirectory } from './lib/membership-source.js';
 import { chimeMessagingClient, chimeIdentityClient, appInstanceAdminBearer } from './lib/chime/clients.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
@@ -118,7 +119,7 @@ async function deprovisionDemotedAdmins(adminArns: Set<string>): Promise<void> {
     const res = await identity.send(new ListAppInstanceAdminsCommand({ AppInstanceArn: APP_INSTANCE_ARN, NextToken }));
     for (const a of res.AppInstanceAdmins || []) {
       const arn = a.Admin?.Arn || '';
-      if (!arn.includes('/user/') || arn === serviceAdmin) continue; // bots aside; keep the service admin
+      if (!arn.includes('/user/') || arn === serviceAdmin || principalFromArn(arn)?.kind === 'transcriber') continue; // bots and transcribers aside; keep the service admin
       const isAdminIdentity = arn.endsWith(ADMIN_SUFFIX);
       // The human this elevation belongs to, as their CHAT identity ARN.
       const humanArn = isAdminIdentity ? arn.slice(0, -ADMIN_SUFFIX.length) : arn;

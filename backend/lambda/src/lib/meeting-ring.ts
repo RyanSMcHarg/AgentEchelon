@@ -8,7 +8,7 @@
  * many seconds and then stops on its own; `ae:ring:off` stops it sooner, when the meeting ends while it rings. An app
  * reads a ring outside the bounds as no ring at all, whoever sent it, so no member can make a room ring for longer.
  *
- * The chat app reads the same shape (`frontend/packages/chat/src/services/meetingRing.ts`), and a test holds the two
+ * The chat app reads the same shape (`frontend/packages/shared/src/meeting/services/meetingRing.ts`), and a test holds the two
  * to one another.
  */
 

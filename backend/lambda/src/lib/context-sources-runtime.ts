@@ -16,7 +16,7 @@
  */
 import { stripMessageMarkers } from './message-markers.js';
 import { onboardingApplies, type ParticipantContext } from './participant-shape.js';
-import { entryFenceTrust } from '../../../lib/config/context-source-trust.js';
+import { entryFenceTrust } from '../../../lib/config/context-source-trust';
 import { catalogAvailability, sourceSettled } from './variables.js';
 import { holdSessionFor } from './assistant-session.js';
 import {

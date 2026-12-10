@@ -49,6 +49,21 @@ export interface Conversation {
   /** A meeting's own conversation: the id of the room it belongs to. A DISPLAY HINT from channel Metadata, read only
    *  to list the conversation with its room's meetings rather than among ordinary conversations. */
   meetingOf?: string;
+  /** What the conversation's type relays (`email`, `sms`, `call`). A DISPLAY HINT from channel Metadata: it shows the call
+   *  button; the server places a call only where the type it stamped relays `call`. */
+  relays?: string[];
+  /** The manual stages the conversation's type declares (`arrived`, sent as `/arrived`). A DISPLAY HINT from channel Metadata:
+   *  it shows a button per stage; the router sends a stage only where the type it stamped declares it. */
+  manualStages?: string[];
+  /** The words on each stage's button, by stage, where the type's declaration gives them. A DISPLAY HINT from channel Metadata;
+   *  a stage with none is labeled by its command. */
+  manualStageLabels?: Record<string, string>;
+  /** Who may send the manual stages here, by AppInstanceUser id: the declared role's holders. A DISPLAY HINT from channel
+   *  Metadata: it shows the buttons; the router sends a stage only for the holder its own record names. */
+  manualStagesFor?: string[];
+  /** Whether the conversation's type brings a person in on request (`escalation`). A DISPLAY HINT from channel Metadata: it
+   *  shows "Get a person"; the router brings the role in only where the type it stamped declares `escalation`. */
+  escalation?: boolean;
 }
 
 export interface MessageSender {
@@ -106,13 +121,27 @@ export interface Message {
    * choices it offers, carried on the targeted message's Metadata and drawn as a task card.
    */
   taskCard?: { id: string; state: string; choices: string[]; expiresAt?: number; documents?: boolean; pinned?: boolean };
+  /** AN ASSISTANT ASKED THIS PERSON FOR A PHOTO (`photoAskFromMetadata`): the composer offers the camera while it is the latest ask. */
+  asksPhoto?: true;
   /**
    * A CONVERSATION'S MEETING CARD (the `meetings` capability): the platform's message that its meeting started or ended,
    * which tells a person already looking at the conversation without a read of their own. `conversationId` is the
    * meeting's own conversation, where it is held.
    */
-  /** A meeting's card; an ended one names its hosts by person id, whose transcript and recording they alone are offered. */
-  meetingCard?: { event: 'meeting-started' | 'meeting-ended'; meetingId: string; conversationId?: string; hosts?: string[] };
+  /**
+   * A MEETING'S TRANSCRIPT LINE (DESIGN-ASSISTANT-MEETINGS C.9.1): posted by the transcriber of `classification`, with the
+   * platform's marker naming its speaker by AppInstanceUser id. Shown under the speaker only in a conversation of that
+   * classification (`utils/transcriptLine.ts`).
+   */
+  transcriptLine?: { speaker: string; classification: string };
+  /**
+   * A RELAYED MESSAGE (tenet D1): what a member said elsewhere (a text, an email reply, a call's line), posted by the relay of
+   * `classification` with the platform's marker naming the member by AppInstanceUser id and how it arrived. Shown under the member
+   * only in a conversation of that classification (`utils/transcriptLine.ts`).
+   */
+  relayedLine?: { speaker: string; classification: string; via: string };
+  /** A meeting's card; an ended one names its hosts by person id, whose recording they alone are offered. */
+  meetingCard?: { event: 'meeting-started' | 'meeting-ended'; meetingId: string; conversationId?: string; hosts?: string[]; call?: true };
   /**
    * A CONVERSATION'S DASHBOARD (DESIGN-CONVERSATION-DASHBOARDS): which kind, which conversation, when it was updated and
    * the alarm's state. References only; the figures are read with the member's own credentials when it is opened.

@@ -9,13 +9,12 @@
  *  - `{{assistantName}}` is an opening field, filled from the name the serving version gives the assistant, and the
  *    router passes that name where it composes the opening.
  */
-import * as fs from 'fs';
-import * as path from 'path';
 import { PutParameterCommand } from '@aws-sdk/client-ssm';
 import { classificationCatalog } from '../../lambda/src/lib/classification-catalog';
 import { composeOpening, renderWelcomeTemplate, withDeploymentOpening, WELCOME_FIELDS, WELCOME_TOKENS } from '../../lambda/src/lib/welcome-orientation';
 import { getModelCatalog } from '../../lib/config/model-strategy';
 import { fakeSsmStore } from '../helpers/fake-ssm-store';
+import { routerSource } from '../helpers/router-source';
 import { noticeTemplateName } from '../../lambda/src/lib/shipped-message-templates';
 
 const ROOT = '/agent-echelon';
@@ -64,7 +63,7 @@ describe('the assistant\'s own name is an opening field', () => {
   });
 
   it('the router passes the serving version\'s name where it composes the opening', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     // The name the room shows: the serving version's, else the provisioned one, so an inherited name still fills the field.
     expect(router).toContain('const welcomeAssistantName = loaded.served?.version.displayName?.trim()');
     expect(router).toContain('|| profiles.displayNameFor(turnProfile.name);');
@@ -88,7 +87,7 @@ describe('an opening\'s own fields layer over the deployment\'s, field by field'
   });
 
   it('the router layers the opening over the deployment\'s copy for the primary, through the same function', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toContain('orientation: withDeploymentOpening(own.orientation, deployment?.orientation),');
     expect(router).toContain('const deployment = primary ? await loadWelcomeOrientation() : undefined;');
   });
@@ -123,7 +122,7 @@ describe('the catalog serves the deployment line a message is said from', () => 
 
 describe("the router resolves a welcome's variables through the function the console's preview calls", () => {
   it('builds what it holds with routerHeldVariables', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toContain('return routerHeldVariables(variables, { ...(STATIC_CLASSIFICATION ? { classification: STATIC_CLASSIFICATION } : {}), ...held });');
   });
 });

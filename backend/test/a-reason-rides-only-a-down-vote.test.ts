@@ -23,6 +23,11 @@ jest.mock('@aws-sdk/lib-dynamodb', () => ({
 jest.mock('../lambda/src/lib/conversation-access', () => ({
   callerReachesConversation: async (_e: unknown, channelArn: string) => ({ ok: true, channelArn, classification: 'premium' }),
 }));
+// THE VOTED MESSAGE IS AN ASSISTANT'S, so these tests exercise the reason. Where attribution comes from is proven in
+// `a-vote-counts-toward-what-served-the-message.test.ts`.
+jest.mock('../lambda/src/lib/vote-attribution', () => ({
+  votedAssistantMessage: async () => ({ ok: true, attribution: { modelId: null, intent: null, experimentId: null, variantId: null, assignmentMode: null } }),
+}));
 
 process.env.FEEDBACK_TABLE = 'test-feedback';
 import { handler } from '../lambda/src/user-feedback';

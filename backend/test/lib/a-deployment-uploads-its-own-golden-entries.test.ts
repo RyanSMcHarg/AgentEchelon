@@ -120,11 +120,11 @@ describe('readGoldenUpload: the file', () => {
     expect(read).toEqual({
       ok: true,
       entries: [
-        { line: 1, intent: 'report_generation', request: 'Summarize Q3 travel spend', reference: 'Q3 travel spend was flat.', precedingTurns: [], replyPreferences: null },
+        { line: 1, intent: 'report_generation', request: 'Summarize Q3 travel spend', reference: 'Q3 travel spend was flat.', precedingTurns: [], replyPreferences: null, image: null },
         {
           line: 3, intent: 'data_extraction', request: 'And by region?', reference: null,
           precedingTurns: [{ role: 'user', text: 'Show Q3 spend' }, { role: 'assistant', text: 'Here it is.' }],
-          replyPreferences: { answerStyle: 'brief' },
+          replyPreferences: { answerStyle: 'brief' }, image: null,
         },
       ],
     });
@@ -221,7 +221,7 @@ describe('the sample files read as their README says', () => {
 });
 
 const entry = (line: number, over: Partial<UploadedEntry> = {}): UploadedEntry => ({
-  line, intent: 'report_generation', request: `Email jo@example.com about item ${line}`, reference: null, precedingTurns: [], replyPreferences: null, ...over,
+  line, intent: 'report_generation', request: `Email jo@example.com about item ${line}`, reference: null, precedingTurns: [], replyPreferences: null, image: null, ...over,
 });
 const mask = async (texts: string[]) => texts.map((t) => t.replace(/\S+@\S+/g, '[an email address removed]'));
 const insertCalls = () => mockClientQuery.mock.calls.filter(([q]) => String(q).includes('INSERT INTO golden_set_entries'));

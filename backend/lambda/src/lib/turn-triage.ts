@@ -44,14 +44,14 @@ import type { MessageAttachment } from './battle-attachment.js';
 import { LambdaClient, InvokeCommand, InvocationType } from '@aws-sdk/client-lambda';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { stripMessageMarkers } from './message-markers.js';
-import { resolveRouterArn as resolveRouterArnByName } from './router-arn.js';
+import { resolveRouterArn as resolveRouterArnByName, routerArnParamFor, type RouterFunction } from './router-arn.js';
 import {
   buildTriagePrompt,
   mayTakeAnotherPass,
 } from './turn-triage-proposal.js';
 import { recordQueueWait } from './turn-queue-metrics.js';
 import type { TaskVisibility } from './task-tracking.js';
-import type { TurnRequest } from '../router-agent-handler.js';
+import type { TurnRequest } from './router/turn-request.js';
 import { BOUNDED_REQUEST_HANDLER } from './bounded-request-handler.js';
 import { sessionClient } from './assistant-session.js';
 
@@ -236,24 +236,25 @@ export async function triageQueuedMessages(args: {
  * it only for a turn of that classification; a cross-stack dispatcher carries the per-classification
  * router variables instead and resolves through `routerArnForClassification`.
  */
-let cachedRouterArn: string | undefined | null = null;
-async function routerArnFromParameter(): Promise<string | undefined> {
-  if (cachedRouterArn !== null) return cachedRouterArn;
-  const name = process.env.ROUTER_ARN_PARAM;
-  if (!name) {
-    cachedRouterArn = undefined;
+const cachedRouterArn = new Map<RouterFunction, string | undefined>();
+async function routerArnFromParameter(fn: RouterFunction): Promise<string | undefined> {
+  if (cachedRouterArn.has(fn)) return cachedRouterArn.get(fn);
+  const turns = process.env.ROUTER_ARN_PARAM;
+  if (!turns) {
+    cachedRouterArn.set(fn, undefined);
     return undefined;
   }
+  const name = routerArnParamFor(turns, fn);
   try {
     const res = await ssmClient.send(new GetParameterCommand({ Name: name }));
-    cachedRouterArn = res.Parameter?.Value || undefined;
+    cachedRouterArn.set(fn, res.Parameter?.Value || undefined);
   } catch (err) {
     console.error('[turn-triage] could not read the router parameter; the queue stays untriaged', {
       name, err: (err as Error)?.message,
     });
-    cachedRouterArn = undefined;
+    cachedRouterArn.set(fn, undefined);
   }
-  return cachedRouterArn;
+  return cachedRouterArn.get(fn);
 }
 
 /**
@@ -286,13 +287,13 @@ async function routerArnFromParameter(): Promise<string | undefined> {
  * resolver would be a second place for the per-classification table to drift. The caching in
  * `routerArnFromParameter` is per container, so a caller that never triages still never pays it.
  */
-export async function resolveRouterArn(classification: string): Promise<string | undefined> {
+export async function resolveRouterArn(classification: string, fn: RouterFunction): Promise<string | undefined> {
   const own = (process.env.CLASSIFICATION || '').trim();
   if (own && classification === own) {
-    const fromParameter = await routerArnFromParameter();
+    const fromParameter = await routerArnFromParameter(fn);
     if (fromParameter) return fromParameter;
   }
-  return resolveRouterArnByName(classification);
+  return resolveRouterArnByName(classification, fn);
 }
 
 /**
@@ -358,7 +359,7 @@ export async function dispatchAmendedTurn(args: {
     return false;
   }
 
-  const routerArn = await resolveRouterArn(classification);
+  const routerArn = await resolveRouterArn(classification, 'turns');
   if (!routerArn) {
     console.error('[turn-triage] no router for this classification; the amendment cannot be folded', {
       classification, count: amendments.length,
@@ -454,7 +455,7 @@ export async function dispatchTriageTurn(args: {
 
   const pass = args.pass && args.pass >= 1 ? Math.floor(args.pass) : 1;
 
-  const routerArn = await resolveRouterArn(classification);
+  const routerArn = await resolveRouterArn(classification, 'turns');
   if (!routerArn) {
     // Loud, because the messages are still queued and nothing else will look at them until somebody
     // speaks again. An unroutable classification means a person waited and was not answered.

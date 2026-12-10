@@ -35,6 +35,16 @@ export interface SendMessageOptions {
   mentionBotArn?: string;
   mentionArns?: string[];
   taskId?: string;
+  /**
+   * ASK FOR A CALL to the one member the message mentions (`notify.call` on its Metadata, SPEC-TELEPHONY FR1, FR9): the person's
+   * own message, which the notification bridge acts on. The server checks membership, the type's relays and both parties' consent.
+   */
+  notifyCall?: boolean;
+  /**
+   * ASK FOR A TEXT to the members the message mentions (`notify.sms` on its Metadata, DESIGN-TELEPHONY): the person's own words,
+   * which the notification bridge texts after its own checks (membership, the type's relays, each recipient's consent).
+   */
+  notifySms?: boolean;
 }
 
 interface ConversationContextType {
@@ -955,7 +965,7 @@ export function ConversationProvider({ children }: { children: ReactNode }) {
     options?: SendMessageOptions,
     writtenIn?: { id: string; conversationArn: string },
   ): Promise<{ queued: boolean } | void> => {
-    const { taskId, ...sendOptions } = options ?? {};
+    const { taskId, notifyCall, notifySms, ...sendOptions } = options ?? {};
     const conversation = writtenIn ?? activeConversationRef.current;
     if (!conversation || !user) return;
     /** The conversation the message goes to is still the one open, so it is shown there as it is sent. */
@@ -968,7 +978,7 @@ export function ConversationProvider({ children }: { children: ReactNode }) {
       conversationId: conversation.id,
       channelArn: conversation.conversationArn,
       content,
-      ...(attachment || taskId ? { metadata: { ...(attachment ? { attachment } : {}), ...(taskId ? { task: { id: taskId } } : {}) } } : {}),
+      ...(attachment || taskId || notifyCall || notifySms ? { metadata: { ...(attachment ? { attachment } : {}), ...(taskId ? { task: { id: taskId } } : {}), ...(notifyCall || notifySms ? { notify: { ...(notifyCall ? { call: true } : {}), ...(notifySms ? { sms: true } : {}) } } : {}) } } : {}),
       ...(Object.keys(sendOptions).length ? { options: sendOptions } : {}),
       createdAt: Date.now(),
     };

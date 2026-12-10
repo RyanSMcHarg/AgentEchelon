@@ -5,7 +5,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { CONVERSATION_TYPES, eventReachesType, eventUnreachableReason, isTeamRoomType } from '../../lib/config/conversation-types';
+import { CONVERSATION_TYPES, eventReachesType, eventUnreachableReason, isPatternType, isTeamRoomType } from '../../lib/config/conversation-types';
 import { eventWorkflowErrors } from '../../lambda/src/lib/event-workflow';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
@@ -20,7 +20,7 @@ describe('the types an AWS event reaches', () => {
     expect(eventUnreachableReason('general')).toBe('noWatchedKey');
     expect(eventUnreachableReason('no-such-type')).toBe('undeclared');
     for (const [key, config] of Object.entries(CONVERSATION_TYPES)) {
-      const reached = isTeamRoomType(key) || (!config.meeting && (config.openedBy ?? []).some((o) => !!o.watches));
+      const reached = !config.meeting && (isTeamRoomType(key) || isPatternType(key) || (config.openedBy ?? []).some((o) => !!o.watches));
       expect({ key, reached: eventReachesType(key) }).toEqual({ key, reached });
     }
   });

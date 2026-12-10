@@ -3,7 +3,8 @@
  * created during the demo and leaves everything the deployment declares exactly as the deploy made it.
  */
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { assistantsToRetire, parseResetArgs, isTeamRoom, teamRoomClearing } = require('../scripts/lib/reset-demo.cjs');
+const { assistantsToRetire, parseResetArgs, isTeamRoom, teamRoomClearing, peopleAmong } = require('../scripts/lib/reset-demo.cjs');
+import { transcriberArnFor } from '../lambda/src/lib/meeting-transcriber';
 import { TERMINAL_TASK_STATUS } from '../lambda/src/lib/task-tracking';
 
 const SINCE = new Date('2026-10-27T09:00:00Z');
@@ -38,6 +39,21 @@ describe('which assistants a demo reset retires', () => {
 
   it('treats an entry with no recorded origin as console-created, as the console does', () => {
     expect(assistantsToRetire([['legacy', entry({ origin: undefined })]], SINCE)).toHaveLength(1);
+  });
+});
+
+describe('who counts as a person in a room a reset may delete', () => {
+  const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/app';
+  const ADMIN = `${APP}/user/service-admin`;
+
+  it("a classification's transcriber is not a person, so a room that held a meeting is cleared with the cast's others", () => {
+    // An incident room that held a meeting has the premium transcriber as a member; counted as a person, it kept every such room.
+    const members = [`${APP}/user/jordan`, `${APP}/bot/ops`, ADMIN, transcriberArnFor(APP, 'premium')];
+    expect(peopleAmong(members, ADMIN)).toEqual([`${APP}/user/jordan`]);
+  });
+
+  it('a person outside the cast is still a person, so their room is kept', () => {
+    expect(peopleAmong([`${APP}/user/jordan`, `${APP}/user/someone-else`], ADMIN)).toEqual([`${APP}/user/jordan`, `${APP}/user/someone-else`]);
   });
 });
 
@@ -193,5 +209,42 @@ describe('a deleted conversation leaves nothing that names it', () => {
   it('DENY: keeps every record naming a conversation that stands', () => {
     expect(recordsNamingDeleted(rows, [])).toEqual({ children: [], watches: [] });
     expect(recordsNamingDeleted(rows, [`${APP}/channel/other`])).toEqual({ children: [], watches: [] });
+  });
+});
+
+describe('a reset leaves no workflow run waiting and no timer to fire for what it deleted', () => {
+  const { teamRoomRunsToClear, deadlineTimersToDelete, deadlineRecordKey } = require('../scripts/lib/reset-demo.cjs');
+  const since = new Date('2026-12-01T00:00:00Z');
+  const team = 'arn:aws:chime:us-east-1:111122223333:app-instance/i/channel/team-checkout-team-premium';
+  const incident = 'arn:aws:chime:us-east-1:111122223333:app-instance/i/channel/conv-checkout-incident-1';
+  const runRows = [
+    { taskId: 'event-run#event-received#fact-r1#ops-premium', createdAt: '2026-12-08T17:46:05Z' },
+    { taskId: 'event-run#wait#wait-child-a', createdAt: '2026-12-08T17:46:33Z' },
+    { taskId: 'event-run#wait#wait-child-old', createdAt: '2026-11-20T10:00:00Z' },
+  ];
+
+  it("a team room's workflow runs from the window go where only the test users are in it", () => {
+    expect(teamRoomRunsToClear(runRows, since, { onlyCastInRoom: true })).toEqual(['event-run#event-received#fact-r1#ops-premium', 'event-run#wait#wait-child-a']);
+  });
+
+  it('DENY: a team room a real person is in keeps its workflow runs, as it keeps its tasks', () => {
+    expect(teamRoomRunsToClear(runRows, since, { onlyCastInRoom: false })).toEqual([]);
+  });
+
+  it("a timer goes with the conversation or the record it was for, a run's wait by its own record", () => {
+    expect(deadlineRecordKey({ kind: 'wait', channelArn: team, taskId: 'wait-child-a' })).toBe(`${team}\u0000event-run#wait#wait-child-a`);
+    const timers = [
+      { name: 'held-triage', kind: 'wait', channelArn: team, taskId: 'wait-child-a' },
+      { name: 'incident-task', kind: 'task', channelArn: incident, taskId: 'evt-1' },
+      { name: 'other-wait', kind: 'wait', channelArn: team, taskId: 'wait-child-kept' },
+      { name: 'other-room', kind: 'task', channelArn: 'arn:aws:chime:us-east-1:111122223333:app-instance/i/channel/kept', taskId: 'evt-2' },
+      { name: 'not-a-deadline' },
+    ];
+    const going = deadlineTimersToDelete(timers, { goneChannels: new Set([incident]), goneRecords: new Set([`${team}\u0000event-run#wait#wait-child-a`]) });
+    expect(going.map((t: { name: string }) => t.name)).toEqual(['held-triage', 'incident-task']);
+  });
+
+  it('DENY: a reset that deleted nothing deletes no timer', () => {
+    expect(deadlineTimersToDelete([{ name: 't', kind: 'wait', channelArn: team, taskId: 'w' }], {})).toEqual([]);
   });
 });

@@ -8,6 +8,12 @@
 
 **Site section:** Interaction layer, assistants.
 
+---
+
+## Problem
+
+On a multi-classification platform where different assistants hold different output grants, a person who asks for a capability their conversation cannot produce (such as a generated document or image) should not receive a confusing error or an improvised prompt-level excuse that drifts from real permissions. While IAM remains the hard enforcement boundary, the user experience still needs deterministic, honest refusals that point cleared users to an option they can actually reach. This design drives refusal directly from declared classification outputs, intent requirements, and caller clearance.
+
 ## 1. The shape
 
 Whether a turn is refused is decided by **absence**: the turn is classified as a platform intent the assistant's pack does not declare. Where the refusal points the person is decided by three declared facts: what a classification **produces**, what an intent **needs**, and what the person's clearance **reaches**. The router does both after classification and before it claims the turn.

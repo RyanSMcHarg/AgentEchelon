@@ -73,8 +73,8 @@ import {
   KidNotFoundInJwksError,
   WaitPeriodNotYetEndedJwkError,
 } from 'aws-jwt-verify/error';
-import { issuerForClaims, type TrustedIssuer } from '../../../lib/config/issuers.js';
-import { MAX_CLOCK_SKEW_SECONDS, type EdgeIssuer, type EdgeVerification } from '../../../lib/config/edge-verification.js';
+import { issuerForClaims, type TrustedIssuer } from '../../../lib/config/issuers';
+import { MAX_CLOCK_SKEW_SECONDS, type EdgeIssuer, type EdgeVerification } from '../../../lib/config/edge-verification';
 import { trustedIssuers } from './trusted-issuers.js';
 import { GUEST_TOKEN_USE, guestPublicKey } from './guest-token.js';
 

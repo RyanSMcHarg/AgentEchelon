@@ -27,10 +27,11 @@
  * session. The access log is the record every `Identities` write already goes to, so no new store.
  */
 import { GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
-import { isGuestIssuer, isProvisionedOnly, subjectOf, type TrustedIssuer } from '../../../lib/config/issuers.js';
-import type { EdgeIssuer } from '../../../lib/config/edge-verification.js';
+import { isGuestIssuer, isProvisionedOnly, subjectOf, type TrustedIssuer } from '../../../lib/config/issuers';
+import type { EdgeIssuer } from '../../../lib/config/edge-verification';
 import { IDENTITIES_BY_PERSON, issuerSubjectKey, parseIssuerSubjectKey, revokedMarkerKey, type IdentityRow } from './person-identity.js';
 import { TokenRefused, verifyToken, type VerifiedToken } from './token-verification.js';
+import { trustedIssuers } from './trusted-issuers.js';
 import { recordAccess, type AccessAuditLine } from './access-log.js';
 import { personIdFromArn } from './person-arn.js';
 
@@ -63,12 +64,25 @@ export function linkRequestOf(body: unknown): { token: string } | null | 'malfor
   return { token: l.token };
 }
 
-/** The registry, with what the edge verifies each issuer by, as this function was deployed with it. */
-export function linkIssuersFromEnv(raw: string | undefined = process.env.LINK_ISSUERS): EdgeIssuer[] {
+/**
+ * The linkable issuers, with what the edge verifies each by, as this function was deployed with them.
+ *
+ * `LINK_ISSUERS` names each issuer by id with its checks, and the entry is this function's registry
+ * (`TRUSTED_ISSUERS`), joined by id: an id the registry does not hold, or one with no checks, links nobody.
+ */
+export function linkIssuersFromEnv(
+  raw: string | undefined = process.env.LINK_ISSUERS,
+  registry: readonly TrustedIssuer[] = trustedIssuers(),
+): EdgeIssuer[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed as EdgeIssuer[] : [];
+    if (!Array.isArray(parsed)) return [];
+    const byId = new Map(registry.map((t) => [t.id, t]));
+    return parsed.flatMap((l: { id?: unknown; verify?: EdgeIssuer['verify'] }) => {
+      const entry = typeof l?.id === 'string' ? byId.get(l.id) : undefined;
+      return entry && l.verify && typeof l.verify === 'object' ? [{ ...entry, verify: l.verify }] : [];
+    });
   } catch {
     console.error('[IssuerLink][SecurityEvent] LINK_ISSUERS is not readable; no second issuer can be linked');
     return [];

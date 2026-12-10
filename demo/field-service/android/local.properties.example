@@ -1,0 +1,18 @@
+## Copy to local.properties (gitignored) and fill in for your deployment.
+## Nothing here is compiled into the source tree; the build reads it into BuildConfig.
+
+# Android SDK location on this machine (Android Studio writes this line for you).
+sdk.dir=/path/to/Android/Sdk
+
+# The OIDC issuer's discovery document. Its authorization_endpoint and token_endpoint are used.
+fieldtech.discoveryUrl=https://issuer.example.com/.well-known/openid-configuration
+# The issuer's public app client (no secret; PKCE). Register dev.agentechelon.fieldtech://oauth2/callback as a callback URL on it.
+fieldtech.clientId=your-public-client-id
+# Optional: requested scopes (default "openid email profile"). Some issuers need offline_access for a refresh token.
+# fieldtech.scopes=openid email profile
+
+# The deployment's person API base URL (the one the chat app posts /exchange-credentials to).
+fieldtech.personApiUrl=https://abc123.execute-api.us-east-1.amazonaws.com/prod
+# AWS region and Amazon Location tracker that receive positions.
+fieldtech.region=us-east-1
+fieldtech.trackerName=your-tracker-name

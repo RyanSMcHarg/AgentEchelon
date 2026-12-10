@@ -17,7 +17,7 @@ import { render, screen, act } from '@testing-library/react';
 import type { AudioVideoObserver, TranscriptEvent } from 'amazon-chime-sdk-js';
 import '@ae/shared/i18n';
 import { endSessionEpoch } from '@ae/shared/services/sessionEpoch.ts';
-import { MeetingProvider, useMeeting, useMeetingCaptions, type MeetingContextValue } from './MeetingProvider';
+import { MeetingProvider, useMeeting, useMeetingCaptions, type MeetingContextValue } from '@ae/shared/meeting/providers/MeetingProvider.tsx';
 
 interface FakeSession {
   observers: AudioVideoObserver[];
@@ -92,7 +92,7 @@ const joinMeeting = vi.fn();
 const statusRead = vi.fn();
 const reportTranscript = vi.fn();
 const setTranscription = vi.fn();
-vi.mock('../services/meetingService', () => ({
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({
   meetingService: {
     joinMeeting: (a: string) => joinMeeting(a),
     status: (a: string) => statusRead(a),
@@ -104,7 +104,7 @@ vi.mock('../services/meetingService', () => ({
 }));
 vi.mock('../services/chimeService', () => ({ chimeService: { sendRing: () => Promise.resolve() } }));
 const keepaliveStop = vi.fn();
-vi.mock('./meetingKeepalive', () => ({ startKeepalive: () => Promise.resolve({ stop: keepaliveStop, resume: vi.fn() }) }));
+vi.mock('@ae/shared/meeting/providers/meetingKeepalive.ts', () => ({ startKeepalive: () => Promise.resolve({ stop: keepaliveStop, resume: vi.fn() }) }));
 
 const CHANNEL = 'arn:aws:chime:us-east-1:111122223333:app-instance/abc/channel/c1';
 const JOIN = {

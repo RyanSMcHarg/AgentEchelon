@@ -48,6 +48,11 @@ export interface TurnRouting {
    */
   threadRelatives?: string[];
   /**
+   * THE PERSON THE TURN ANSWERS (`SESSION_TAG.requester`): the AppInstanceUser id of the person whose message the router
+   * dispatched. The vend tags the session with it, and a per-person context source is read at that key alone.
+   */
+  requester?: string;
+  /**
    * What a running experiment or battle variant adds to this turn: its model, image model, and for a
    * `profileRef` variant its whole definition. The vend narrows the session to the variant's reach
    * rather than the assistant's, because the variant is what the turn serves (`assistant-grant.ts`).
@@ -61,7 +66,7 @@ export interface TurnRouting {
 export async function recordTurnRouting(
   client: Pick<DynamoDBClient, 'send'>,
   tableName: string,
-  input: { correlationId: string; botArn: string; classification: string; channelArn?: string; threadRelatives?: string[]; variant?: GrantVariant; now?: number },
+  input: { correlationId: string; botArn: string; classification: string; channelArn?: string; threadRelatives?: string[]; requester?: string; variant?: GrantVariant; now?: number },
 ): Promise<void> {
   if (!tableName) throw new Error('recordTurnRouting: no routing table configured');
   if (!input.correlationId || !input.botArn || !input.classification) {
@@ -78,6 +83,7 @@ export async function recordTurnRouting(
         ...(input.channelArn ? { channelArn: { S: input.channelArn } } : {}),
         ...(input.threadRelatives?.length ? { threadRelatives: { SS: [...new Set(input.threadRelatives)] } } : {}),
         ...(input.variant ? { variant: { S: JSON.stringify(input.variant) } } : {}),
+        ...(input.requester ? { requester: { S: input.requester } } : {}),
         createdAt: { S: new Date(now).toISOString() },
         expiresAt: { N: String(Math.floor(now / 1000) + TURN_ROUTING_TTL_SECONDS) },
       },
@@ -119,6 +125,7 @@ export async function readTurnRouting(
     ...(item.channelArn?.S ? { channelArn: item.channelArn.S } : {}),
     ...(item.threadRelatives?.SS?.length ? { threadRelatives: item.threadRelatives.SS } : {}),
     ...(item.variant?.S ? { variant: parseVariant(item.variant.S) } : {}),
+    ...(item.requester?.S ? { requester: item.requester.S } : {}),
     createdAt: item.createdAt?.S || '',
     expiresAt,
   };

@@ -26,10 +26,11 @@ import { conversationClosedTo } from '../../lambda/src/lib/channel-classificatio
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 import { EVENT_FIELDS } from '../../lambda/src/lib/variables';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
-const router = read('lambda/src/router-agent-handler.ts');
+const router = routerSource();
 /** One function of the router's source, from its declaration to the next top-level function. */
 const fnOf = (name: string): string => {
   const start = router.search(new RegExp(`\\n(export )?(async )?function ${name}[(<]`));
@@ -167,11 +168,13 @@ describe('the handoff decides nothing', () => {
     const fn = fnOf('handleMeetingLifecycle');
     expect(fn).toContain("if (await meetingRunsNow(h.meetingId)) return refuse('the meeting is still running');");
     // Once the service confirms the end, the conversation's record of that meeting, and no newer one, is released.
-    expect(fn.indexOf('meetingRunsNow(h.meetingId)')).toBeLessThan(fn.indexOf('await releaseActiveMeeting(h.channelArn, h.meetingId, serviceEnd) === '));
-    expect(fn.indexOf('await releaseActiveMeeting(h.channelArn, h.meetingId, serviceEnd) === ')).toBeGreaterThan(-1);
+    // The release is written by the meetings function's run entry (`releaseFromRun`), which the router asks.
+    expect(fn.indexOf('meetingRunsNow(h.meetingId)')).toBeLessThan(fn.indexOf('await releaseConversationMeeting(runFn, h.channelArn, h.meetingId, serviceEnd)'));
+    expect(fn.indexOf('await releaseConversationMeeting(runFn, h.channelArn, h.meetingId, serviceEnd)')).toBeGreaterThan(-1);
     // WHEN IT ENDED is the service's own time, written by the release itself, and put over a reader's earlier stamp.
     expect(fn).toContain('const serviceEnd = endedAt(h.at, last.createdAt);');
-    expect(fn).toContain('await recordMeetingFact(h.channelArn, h.meetingId, { endedAt: serviceEnd });');
+    const release = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'meeting-api.ts'), 'utf8') as string;
+    expect(release).toContain("if (released === 'superseded') await recordMeetingFact(channelArn, event.meetingId, { endedAt: event.endedAt });");
   });
 
   it('holds the reported end between the meeting\'s recorded start and now', () => {
@@ -222,7 +225,7 @@ describe('every meeting card is said one way', () => {
   it('an ended card naming many hosts still fits, giving up its last hosts, and every post and rewrite is held to the cap', () => {
     const hosts = Array.from({ length: 30 }, (_, i) => `${String(i).padStart(4, '0')}aaaa-bbbb-cccc-dddd-eeeeeeeeeeee`);
     const meta = {
-      meetingCard: { event: 'meeting-ended', meetingId: M, conversationId: 'meet-room-1', durationMinutes: 42, summarized: true, transcriptKey: `transcripts/premium/c/${M}/t.md`, hosts },
+      meetingCard: { event: 'meeting-ended', meetingId: M, conversationId: 'meet-room-1', durationMinutes: 42, summarized: true, hosts, roomConversationId: 'room-1', ringUntil: '2026-11-14T10:00:00.000Z' },
       turnKind: 'meeting_summary', trigger: 'meeting_summary',
     };
     expect(encodeURIComponent(JSON.stringify(meta)).length).toBeGreaterThan(1024);
@@ -248,7 +251,7 @@ describe('a meeting started by a workflow', () => {
   });
 
   it('is never welcomed into its own conversation', () => {
-    expect(router).toContain('if (channelArn && meetingSettingsOf(welcomeTypeKey)) return formatLexNothingToPost(event);');
+    expect(router).toContain('if (channelArn && (meetingSettingsOf(welcomeTypeKey) || isMeetingTranscriptType(welcomeTypeKey))) return formatLexNothingToPost(event);');
   });
 });
 
@@ -257,7 +260,7 @@ describe('one meeting id, one room rule', () => {
     expect(isMeetingId(M)).toBe(true);
     expect(isMeetingId("m'1")).toBe(false);
     expect(isMeetingId('a'.repeat(65))).toBe(false);
-    const chat = fs.readFileSync(path.join(SRC, '..', 'frontend', 'packages', 'chat', 'src', 'services', 'meetingService.ts'), 'utf8');
+    const chat = fs.readFileSync(path.join(SRC, '..', 'frontend', 'packages', 'shared', 'src', 'meeting', 'services', 'meetingService.ts'), 'utf8');
     expect(chat).toContain(`export const MEETING_ID = ${MEETING_ID.toString()};`);
     for (const f of ['lambda/src/meeting-summary.ts', 'lambda/src/admin-meetings.ts', 'lambda/src/lib/event-deadlines.ts', 'lambda/src/lib/meeting-event-reader.ts', 'lambda/src/lib/event-natural-key.ts']) {
       expect(read(f)).toContain('isMeetingId(');
@@ -292,7 +295,7 @@ describe('a long run\'s card still fits the service\'s Metadata cap', () => {
     botResponse: true, targetedSender: 'arn:aws:chime:us-east-1:111122223333:app-instance/inst/user/person',
     task: { id: 'evt-0123456789abcdef01234567', machine: 'approval', state: 'pending', choices: ['approved', 'declined'] },
     eventStep: { workflow: 'ops-room', step: 'runbook-decide', event: 'conversation-opened', outcome: 'posted' },
-    eventRun: { runKey: 'conversation-opened#conv-ops-1794633726098-f7e408140793#ops-premium', transitions: Array.from({ length: moves }, (_, i) => ({ step: `step-number-${i}`, outcome: 'success' })) },
+    eventRun: { runKey: 'conversation-opened#conv-ops-1800000000110-0000000000b0#ops-premium', transitions: Array.from({ length: moves }, (_, i) => ({ step: `step-number-${i}`, outcome: 'success' })) },
     notify: { email: true }, notifySubject: 'Runbook decision', notifyTargets: ['person'], notifyKind: 'task',
   });
 

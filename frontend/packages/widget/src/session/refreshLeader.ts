@@ -18,8 +18,11 @@
  * the backstop for the moments this cannot cover: a leader that closed mid-rotation, a browser with no
  * Web Locks (where each tab refreshes for itself), or a follower whose leader did not answer in time.
  *
- * The record is also kept in this tab's `sessionStorage`, bounded by the visit's end, so a reload keeps
- * the conversation. It is never in `localStorage` and never outlives the visit.
+ * The record is also kept in the frame's own `localStorage`, bounded by the visit's end, so a reload, another tab and a
+ * visitor who comes back another day all keep the conversation, as long as its refresh credential has not lapsed. The
+ * frame is served from the widget's own origin, so the host page cannot read it; the credential is single-use and
+ * rotated on every refresh, and a used one presented again revokes the whole visit. It never outlives the visit: a
+ * record past the visit's end is removed when read, and an ended visit removes it in every tab.
  */
 import { WidgetRefusal, type GuestTokens, type RefusalCode } from './personApi';
 
@@ -58,7 +61,7 @@ export interface RefreshLeaderDeps {
   channel?: TabChannel | null;
   /** Default: `navigator.locks`, when the browser has it. */
   locks?: TabLocks | null;
-  /** Default: `sessionStorage`. */
+  /** Default: the frame origin's `localStorage`. */
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
   now?: () => number;
   followerWaitMs?: number;
@@ -78,7 +81,7 @@ function defaultLocks(): TabLocks | null {
 
 function defaultStorage(): RefreshLeaderDeps['storage'] {
   try {
-    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+    return typeof localStorage !== 'undefined' ? localStorage : null;
   } catch {
     return null;
   }

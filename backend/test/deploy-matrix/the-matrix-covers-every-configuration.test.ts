@@ -48,9 +48,9 @@ describe('the deploy matrix covers every configuration', () => {
   });
 
 
-  it('names C0 to C7, headless C1 alone and with each layer, the example configuration, C0 + admin, C1-custom + enterprise and C7-custom + research, and leaves none out', () => {
+  it('names C0 to C7 and C6b, headless C1 alone and with each layer, the example configuration alone, with an Okta org, with the integrated incident edition and with field-service composed on it, C0 + admin, C1-custom + enterprise and C7-custom + research, and leaves none out', () => {
     const ids = [...CONFIGURATIONS.map((c) => c.id), ...ABSENT_CONFIGURATIONS.map((c) => c.id)].sort();
-    expect(ids).toEqual(['C0', 'C0+admin', 'C1', 'C1-custom', 'C1-custom+enterprise', 'C1-headless', 'C1-headless+chat', 'C1-headless+admin', 'C1-headless+chat+admin', 'C1-headless+experiments', 'C1-headless+duels', 'C-example', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C7-custom', 'C7-custom+research'].sort());
+    expect(ids).toEqual(['C0', 'C0+admin', 'C1', 'C1-custom', 'C1-custom+enterprise', 'C1-headless', 'C1-headless+chat', 'C1-headless+admin', 'C1-headless+chat+admin', 'C1-headless+experiments', 'C1-headless+duels', 'C-example', 'C-example+okta', 'C-integrated', 'C-integrated+field', 'C2', 'C3', 'C4', 'C5', 'C6', 'C6b', 'C7', 'C7-custom', 'C7-custom+research'].sort());
     for (const absent of ABSENT_CONFIGURATIONS) expect(absent.reason.length).toBeGreaterThan(40);
     expect(ABSENT_CONFIGURATIONS).toEqual([]);
     expect(configuration('C4').capabilities).toContain('meetings');
@@ -259,7 +259,10 @@ describe('additivity refuses each change outside an attach point', () => {
     expect(attachKindOf('Assistants-guest')).toBe('env-and-add');
     expect(attachKindOf('ChannelFlow')).toBe('env-only');
     expect(attachKindOf('Conversations')).toBe('env-only');
-    expect(attachKindOf('Archive')).toBe('none');
+    expect(attachKindOf('Archive')).toBe('env-only');
+    expect(attachKindOf('Messaging')).toBe('env-only');
+    expect(attachKindOf('Notifications')).toBe('add-only');
+    expect(attachKindOf('Battle')).toBe('none');
   });
 
   it('passes an environment change in an assistant stack and an added issuer resource in Identity', () => {
@@ -278,16 +281,16 @@ describe('additivity refuses each change outside an attach point', () => {
     expect(owningStackOf('AdminServicesAnalytics24C58F9D.nested', stacks)).toBe('AdminServices');
     expect(owningStackOf('Archive', stacks)).toBe('Archive');
     expect(owningStackOf('OrphanABCDEF12.nested', stacks)).toBe('OrphanABCDEF12.nested');
-    // A nested stack of an add-only parent may gain a grant on an existing role; one of a none parent may not.
+    // A nested stack of an add-only parent may gain a grant on an existing role; one of an env-only parent may not.
     const nestedBefore = app({ AdminServices: [], 'AdminServicesAnalytics24C58F9D.nested': [], Archive: [], 'ArchiveInner12345678.nested': [] }, {
       'AdminServicesAnalytics24C58F9D.nested': { Resources: { Fn: lambda({}) } },
       'ArchiveInner12345678.nested': { Resources: { Fn: lambda({}) } },
     });
     const nestedAfter = app({ AdminServices: [], 'AdminServicesAnalytics24C58F9D.nested': [], Archive: [], 'ArchiveInner12345678.nested': [] }, {
       'AdminServicesAnalytics24C58F9D.nested': { Resources: { Fn: lambda({ EXPERIMENTS_TABLE: 'x' }), Grant: { Type: 'AWS::IAM::Policy' } } },
-      'ArchiveInner12345678.nested': { Resources: { Fn: lambda({ EXPERIMENTS_TABLE: 'x' }) } },
+      'ArchiveInner12345678.nested': { Resources: { Fn: lambda({ EXPERIMENTS_TABLE: 'x' }), Grant: { Type: 'AWS::IAM::Policy' } } },
     });
-    expect(additivityViolations(nestedBefore, nestedAfter)).toEqual(['ArchiveInner12345678.nested changed, and it is not an attach point']);
+    expect(additivityViolations(nestedBefore, nestedAfter)).toEqual(['ArchiveInner12345678.nested: Grant (AWS::IAM::Policy) is added, and this stack may change only its environment']);
   });
 
   it('refuses a change to a stack that is not an attach point, a grant in an env-only stack, a changed resource in the stack of a classification, and a removed stack', () => {
@@ -297,7 +300,7 @@ describe('additivity refuses each change outside an attach point', () => {
       ChannelFlow: { Resources: { Flow: lambda({}), Grant: { Type: 'AWS::IAM::Policy' } } },
     });
     expect(additivityViolations(before, after)).toEqual([
-      'Archive changed, and it is not an attach point',
+      'Archive: Table (AWS::DynamoDB::Table) changes beyond its environment',
       'Assistants-basic: Role (AWS::IAM::Role) changes beyond its environment',
       'Identity is gone: a capability added must never remove a stack',
       'ChannelFlow: Grant (AWS::IAM::Policy) is added, and this stack may change only its environment',

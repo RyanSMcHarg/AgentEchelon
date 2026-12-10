@@ -36,6 +36,8 @@ import { ownWords } from '../helpers/own-templates';
 import {
   parseTaskReference, findReferencedTask, formatReferenceNotFound, taskRefHintLine,
 } from '../../lambda/src/lib/task-reference';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 describe('the reference a person types', () => {
   it('is read at the start of a message, after mentions, and after re', () => {
@@ -167,7 +169,7 @@ describe('allocating references', () => {
 });
 
 describe('the router resolves a reference before ranking', () => {
-  const router = src('router-agent-handler.ts');
+  const router = routerSource();
   const at = router.indexOf('const reference = !isAmendmentFold(event) ? parseTaskReference(userMessage) : null;');
   const block = router.slice(at, router.indexOf('let answered = referenced', at));
 
@@ -195,7 +197,7 @@ describe('the router resolves a reference before ranking', () => {
     // The details go only to the person, which the delivery planner enforces for
     // every turn on private work. See a-reply-goes-where-the-work-lives.test.ts.
     expect(block).not.toContain("referenced.visibility === 'private' && isFlowEntry(event)");
-    expect(src('lib/async-processor-core.ts')).toContain('taskIsPrivate: !!params.taskContext?.task && isPrivateVisibility(params.taskContext.task.visibility),');
+    expect(processorSource()).toContain('taskIsPrivate: !!params.taskContext?.task && isPrivateVisibility(params.taskContext.task.visibility),');
   });
 
   it('fixes the item: no candidates travel for the model to redirect to', () => {
@@ -214,7 +216,7 @@ describe('the router resolves a reference before ranking', () => {
 
   it('records how the item was decided on the turn it dispatches', () => {
     expect(router).toContain('...(taskResolution ? { taskResolution } : {}),');
-    expect(src('lib/async-processor-core.ts')).toContain('...(event.taskResolution && { taskResolution: event.taskResolution }),');
+    expect(processorSource()).toContain('...(event.taskResolution && { taskResolution: event.taskResolution }),');
   });
 });
 
@@ -314,7 +316,7 @@ describe('the channel flow routes a bare reference only when the sender may answ
   // THE ROUTER DOES NOT TRUST THE FLOW'S CHECK. A declared id is intersected with the rows this
   // person holds or owns, so a stale or forged one narrows to nothing rather than widening.
   it('a declared task id is intersected with what the sender may answer', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toContain('answerable.find((t) => t.taskId === declaredTaskId)');
     expect(router).toContain("taskResolution = declaredTaskId ? 'id' : 'reference';");
   });

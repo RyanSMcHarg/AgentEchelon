@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { RING_OFF, configuredRingSeconds, isRingOff, nextRing, parseRing, ringContent, ringEndsAt } from './meetingRing';
+import { RING_OFF, configuredRingSeconds, isRingOff, nextRing, parseRing, ringContent, ringEndsAt } from '@ae/shared/meeting/services/meetingRing.ts';
 
 describe('a meeting ring', () => {
   it('reads back what it writes, and nothing else', () => {

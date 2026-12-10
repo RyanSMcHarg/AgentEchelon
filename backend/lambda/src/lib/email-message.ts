@@ -25,6 +25,15 @@ export interface EmailMessage {
   replyTo?: string;
   /** The one-click unsubscribe URL. Absent on a transactional mail, which carries neither header. */
   unsubscribeUrl?: string;
+  /** Files the mail carries, such as a meeting's calendar invitation. */
+  attachments?: EmailAttachment[];
+}
+
+/** A file an email carries: its name, its type, and its text. */
+export interface EmailAttachment {
+  fileName: string;
+  contentType: string;
+  content: string;
 }
 
 const oneLine = (v: string): string => String(v ?? '').replace(/[\r\n]+/g, ' ').trim();
@@ -64,6 +73,14 @@ export function sendEmailInput(m: EmailMessage): SendEmailCommandInput {
           Html: { Data: m.html, Charset: 'UTF-8' },
         },
         ...(headers.length ? { Headers: headers.map(([Name, Value]) => ({ Name, Value })) } : {}),
+        ...(m.attachments?.length ? {
+          Attachments: m.attachments.map((a) => ({
+            FileName: oneLine(a.fileName).replace(/[^A-Za-z0-9._-]/g, '_'),
+            ContentType: oneLine(a.contentType),
+            ContentDisposition: 'ATTACHMENT' as const,
+            RawContent: Buffer.from(a.content, 'utf8'),
+          })),
+        } : {}),
       },
     },
   };

@@ -14,7 +14,7 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Message } from '@ae/shared';
 import { openMeetingWindow } from '../../utils/meetingWindow';
-import './MeetingRoom.css';
+import '@ae/shared/meeting/components/meeting/MeetingRoom.css';
 import './MeetingStartedCard.css';
 
 /** Room addresses at the front of the card's text, which only route it. */

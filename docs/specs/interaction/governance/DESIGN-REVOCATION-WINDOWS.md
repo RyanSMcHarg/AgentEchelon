@@ -12,6 +12,10 @@
 
 ---
 
+## Problem
+
+Because short-lived credentials and edge tokens are revoked primarily through expiration rather than active recall, a platform cannot truthfully claim immediate access revocation without bounding every staleness window. When a person is removed from a conversation, downgraded in clearance, or disabled in their identity provider, operators and auditors need a concrete, proven answer to how long stale access can persist. This design inventories every credential lifetime, adds live rechecks where windows are too wide, and verifies the bounds with deployed tests.
+
 Every credential in the platform expires, every vended one is bearer-pinned (D1), and expiry is how most of them are revoked: nothing is recalled, the credential expires. That makes the lifetime, and what is rechecked before it ends, the actual answer to "how long can a removed or downgraded person keep acting". This document states that answer per credential, closes the windows that are longer than they need to be, and requires a deployed test to prove the stated window rather than a reading of the configuration (P4).
 
 Three changes a person can undergo, each with its own path:
@@ -62,7 +66,8 @@ Worst case, from the change to the last accepted use. "Removed" assumes the pers
 | Team console session | `TEAM_CONSOLE_SESSION_SECONDS`, 900 | reach (assistants, clearance) is a snapshot at issue; `teamAttachmentVend` checks account state | n/a | `T + 900` | 900 |
 | Guest token and session (`guest-session.ts`) | token `tokenMinutes`, default 10, at most `GUEST_TOKEN_MAX_MINUTES` 15; refresh credential `refreshMinutes`, default 60; session `GUEST_SESSION_SECONDS`, 900; visitor `GUEST_LIFETIME_HOURS`, 24 (`lib/config/issuers.ts`) | Amazon Chime SDK membership per call | 0 on the chat plane | n/a | n/a |
 | Invitation link session (`lib/invitation-redemption.ts`) | `sessionMinutes`, default and maximum `LINK_SESSION_MAX_MINUTES`, 15 | Amazon Chime SDK membership per call; revoking removes the membership (`revokeRecord`, `invitations.ts`) | 0 | n/a | n/a |
-| Email reply token (`email-reply.ts`) | `REPLY_TOKEN_TTL_SECONDS`, 14 days (`lib/reply-tokens.ts`); each post on a 900 s pinned session | `decideReply`: From equals the address the issuer holds now; membership via the pinned send. The `restricted` role carries no classification condition (`exchangeVendStatements`) | 0 | 14 days | 14 days: `decideReply` does not read account state |
+| Email reply token (`email-reply.ts`) | `REPLY_TOKEN_TTL_SECONDS`, 14 days (`lib/reply-tokens.ts`); each post is the relay's, holding no session | `decideReply`: From equals the address the issuer holds now; membership read now, bearing the relay (`relayMembership`) | 0 | 14 days | 14 days: `decideReply` does not read account state |
+| Location read session (proposed, [DESIGN-LOCATION-DATA](./DESIGN-LOCATION-DATA.md) section 4.3) | 900 seconds | on-duty group, reader role and open visit, all live on every read | 0 | 0 for on duty; 900 for the reader role between reads | 0 |
 | Proposal (`proposals-api.ts`) | `PROPOSAL_TTL_SECONDS`, 3 days (`lib/proposals.ts`) | addressee, membership and held role at apply | 0 | 3 days where clearance is not read at apply (R4) | `T + C` |
 
 The guest and link rows need nothing: both are bounded by membership, and revoking either removes it. The rows this design shortens are the downgraded column, the disabled column on person routes and the admin console.

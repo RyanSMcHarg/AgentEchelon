@@ -13,6 +13,7 @@ import { resolve } from 'path';
 import { inCurrentForm, workflowInCurrentForm } from '../../lambda/src/lib/retired-fields';
 import { eventWorkflowErrors, SHIPPED_EVENT_WORKFLOWS, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
 import { AGENT_STEP_OPS_ROOM } from '../helpers/agent-step-ops-room';
+import { routerSource } from '../helpers/router-source';
 
 describe('an agent step that opened a task is rewritten as a task step', () => {
   const { workflow, rewritten } = workflowInCurrentForm(AGENT_STEP_OPS_ROOM as EventWorkflow);
@@ -59,7 +60,7 @@ describe('the retired field', () => {
     expect(lifecycle).toMatch(/const current = inCurrentForm\(started, needsPack \? \{ pack: await classificationPackOf\(ssm, ssmRoot, profileName\) \} : \{\}\);/);
     const manifest = readFileSync(resolve(__dirname, '../../lambda/src/lib/profile-manifest.ts'), 'utf8');
     expect(manifest).toMatch(/inCurrentForm\(bodyFrom\(m\.body as Partial<ProfileDefinitionBody>\)\)\.body/);
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).not.toMatch(/inCurrentForm/);
   });
 });

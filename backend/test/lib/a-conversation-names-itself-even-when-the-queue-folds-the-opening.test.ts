@@ -1,3 +1,5 @@
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 /**
  * A CONVERSATION NAMES ITSELF, INCLUDING WHEN ITS OPENING WAS QUEUED.
  *
@@ -136,10 +138,7 @@ describe('the rename decides from the channel name, not from what has been said'
 describe('the caller does not gate the rename on a turn ordinal', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const core: string = fs.readFileSync(
-    path.resolve(__dirname, '../..', 'lambda/src/lib/async-processor-core.ts'),
-    'utf8',
-  );
+  const core: string = processorSource();
 
   it('starts the rename on a bound that a queued burst survives', () => {
     // A SOURCE GUARD, because the gate is inside a long function whose other 30 dependencies are not
@@ -175,7 +174,7 @@ describe('the caller does not gate the rename on a turn ordinal', () => {
   });
 
   it('marks only the room\'s own side of a round-one duel as the one that names the conversation', () => {
-    const router: string = fs.readFileSync(path.resolve(__dirname, '../..', 'lambda/src/router-agent-handler.ts'), 'utf8');
+    const router: string = routerSource();
     expect(router).toContain('...(battleCtx.round === 1 && !altBotArns.has(battleCtx.selfBotArn) && { namesConversation: true })');
   });
 

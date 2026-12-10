@@ -14,6 +14,8 @@
  * writes nothing. An active version that differs (a team edited it in the console) is left alone and its differing
  * fields are named; `replace` imports over it (and over an open draft, which is otherwise refused too), and `npm run assistant -- rollback ops-premium --version <n>` undoes that.
  *
+ * `edition: 'integrated'` imports the integrated incident edition's version instead, the client edition's with its delta.
+ *
  * Reads the compiled `demo/ops-assistant-manifest.js`, so the caller builds first (both npm scripts do). Returns what
  * it did and never exits the process: each caller decides its own exit.
  */
@@ -38,7 +40,7 @@ export function importPreview(assistant) {
  *
  * @returns {Promise<{ outcome: 'imported' | 'unchanged' | 'refused' | 'dry-run', version?: number, configId?: string, reason?: string }>}
  */
-export async function importOpsAssistant({ env = process.env, dryRun = false, replace = false, log = console.log, error = console.error } = {}) {
+export async function importOpsAssistant({ env = process.env, dryRun = false, replace = false, edition = 'client', log = console.log, error = console.error } = {}) {
   const {
     opsAssistantManifest, opsIncidentProcessManifest, opsProcessIsCurrent, withoutProcesses, opsImportPlan, differingBodyKeys, OPS_ASSISTANT,
   } = await import('../../../demo/portable-assistants/ops-assistant-manifest.js');
@@ -61,8 +63,10 @@ export async function importOpsAssistant({ env = process.env, dryRun = false, re
 
   const { call } = await profileApiClient({ env, region });
 
-  const manifest = opsAssistantManifest();
-  const processManifest = opsIncidentProcessManifest();
+  // THE EDITION'S VERSION: the client edition's manifest, or the integrated edition's delta on it (demo/portable-assistants/integrated).
+  const integrated = edition === 'integrated' ? await import('../../../demo/portable-assistants/integrated/integrated-workflows.js') : null;
+  const manifest = integrated ? integrated.integratedOpsAssistantManifest() : opsAssistantManifest();
+  const processManifest = integrated ? integrated.integratedOpsIncidentProcessManifest() : opsIncidentProcessManifest();
   // THE PROFILE API LEARNS A NEW ASSISTANT FROM THE REGISTRY ROW THE DEPLOY PUBLISHES, through a cache, so right after
   // `add-assistant-role` deploys the role it can still answer "unknown or missing profileName" for a few minutes.
   // Wait that out, up to five minutes, rather than fail the import the role command runs.

@@ -6,11 +6,13 @@
 
 **Site section:** Interaction layer, conversation.
 
-**Problem and who it is for:** A person mid-conversation sends a second message before the first is answered, because that is what people do. They need to keep sending, to be able to redirect the work while it is still running rather than after it finishes, to see what the assistant understood, and to wait as little as possible for any of it. Separately, an operator running the platform needs to see and unblock an item when one stalls. A store holding that work reachable only by the assistants themselves has no boundary an auditor can point at and no operator path at all, so an operator who sees a stalled item acts on the analytics copy instead, which lags exactly when it matters.
-
 **References:** SPEC-TURN-QUEUE (the requirements and what each phase delivers), [ADR-024](../../../design/decisions/024-task-ownership.md) (task ownership), [ADR-033](../../../design/decisions/033-a-conversation-answers-one-turn-at-a-time.md) (one turn at a time), SPEC-CONVERSATION-SECURITY, SPEC-TASK-STATE-TRANSITIONS, MESSAGE-FLOW, LATENCY-TARGETS. This document is the mechanism only; what is delivered belongs to the spec's requirement table.
 
 ---
+
+## Problem
+
+A person mid-conversation sends a second message before the first is answered, because that is what people do. They need to keep sending, to be able to redirect the work while it is still running rather than after it finishes, to see what the assistant understood, and to wait as little as possible for any of it. Separately, an operator running the platform needs to see and unblock an item when one stalls. A store holding that work reachable only by the assistants themselves has no boundary an auditor can point at and no operator path at all, so an operator who sees a stalled item acts on the analytics copy instead, which lags exactly when it matters.
 
 ## 1. What the person needs, and how the design meets it
 

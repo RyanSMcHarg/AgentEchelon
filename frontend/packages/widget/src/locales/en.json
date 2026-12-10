@@ -11,7 +11,33 @@
     "composer": {
       "label": "Message",
       "placeholder": "Type a message",
-      "send": "Send"
+      "send": "Send",
+      "placeholderTo": "Message {{name}}",
+      "members": "Members",
+      "everyone": "Everyone",
+      "assistantBadge": "Assistant",
+      "allBadge": "All",
+      "replyingTo": "Replying to",
+      "clearReply": "Stop replying to this member",
+      "privateTo": "Private to {{name}}",
+      "attach": "Attach a file",
+      "removeFile": "Remove {{name}}",
+      "attachedPrefix": "Attached: {{name}}",
+      "mentionError": {
+        "multiple_bots": "Pick one assistant: only one can be mentioned in a message.",
+        "all_with_member": "Use either @all or specific mentions, not both.",
+        "private_with_mention": "A private message goes to one member only. Remove the @ mention, or remove the dot to send it to everyone."
+      },
+      "uploadError": {
+        "too_large": "That file is over the 10 MB limit.",
+        "empty": "That file is empty.",
+        "unsupported_type": "That kind of file is not supported.",
+        "not_authenticated": "Sign in again to attach a file.",
+        "turned_off": "Files cannot be attached in this kind of conversation.",
+        "upload_url_failed": "The file could not be sent. Try again.",
+        "upload_failed": "The file could not be sent. Try again.",
+        "download_url_failed": "The file could not be opened. Try again."
+      }
     },
     "status": {
       "connecting": "Connecting",
@@ -21,10 +47,10 @@
     "notice": {
       "heading": "Before you start",
       "body": "Sample notice: this conversation is kept for one day after its last message and is used to answer your questions. Replace this text with the deployment's own privacy notice.",
-      "version": "Notice {{version}}",
       "accept": "Start the conversation"
     },
     "starting": "Starting the conversation",
+    "startingCheck": "If a check appears below, complete it to continue.",
     "refused": {
       "paused": {
         "title": "The assistant is paused",
@@ -85,23 +111,26 @@
     "carry": {
       "label": "Continue from your own account",
       "signIn": "Sign in",
-      "signInHint": "New here? Signing in for the first time makes this conversation part of your account.",
+      "signInHint": "New here? Signing in for the first time creates your account, and this visit continues as your onboarding there. Signing in to an account you already have starts fresh, and this visit is not kept.",
       "back": "Back to the conversation",
       "register": {
         "title": "Leave your details",
-        "body": "We will email you a sign-in link. Signing in from it continues this conversation in your account.",
+        "body": "We will email you a sign-in link. Signing in from it creates your account, and this visit continues as your onboarding there.",
         "name": "Name",
         "email": "Email",
+        "phone": "Phone (optional)",
         "company": "Company (optional)",
         "role": "Role (optional)",
         "note": "Anything we should know (optional)",
         "submit": "Send my link",
         "submitting": "Saving your details",
-        "sent": "We emailed a sign-in link to {{email}}. Sign in from it and this conversation continues in your account.",
+        "sent": "We emailed a sign-in link to {{email}}. Sign in from it to create your account, and this visit continues as your onboarding there.",
         "awaiting": "Thank you. Once your details are reviewed, we will email a sign-in link to {{email}}.",
         "refused": {
           "invalid": "Add your name and an email address to continue.",
+          "phone": "Check the phone number. This site may not accept numbers from every country.",
           "claimed": "This conversation was already carried into an account.",
+          "rejected": "This registration was declined, so this conversation cannot register again.",
           "refused": "Your details could not be saved from here. Reload the page and try again.",
           "unavailable": "Your details could not be saved right now. Try again in a few minutes.",
           "unsent": "Your details are saved, and the email could not be sent. Send them again to get your link.",
@@ -110,11 +139,126 @@
       },
       "continued": {
         "title": "Continue in the new tab",
-        "body": "Sign in there and this conversation continues in your account. If no tab opened, open the sign-in page below.",
+        "body": "Sign in there. A new account continues this visit as your onboarding; an account you already have starts fresh. If no tab opened, open the sign-in page below.",
         "open": "Open the sign-in page"
       }
     },
-    "jumpToNewest": "Jump to the newest message"
+    "jumpToNewest": "Jump to the newest message",
+    "launcherUnread": "Open the assistant, you have unread messages",
+    "launcherInMeeting": "Open the assistant, you are in a meeting",
+    "launcherRinging": "Open the assistant, a meeting is calling you",
+    "minimize": "Minimize",
+    "back": "Back to conversations",
+    "typing": "{{name}} is typing",
+    "today": "Today",
+    "yesterday": "Yesterday",
+    "newMessages": "New messages",
+    "older": {
+      "load": "Load earlier messages",
+      "loading": "Loading earlier messages"
+    },
+    "window": {
+      "expand": "Expand the window",
+      "shrink": "Shrink the window",
+      "popOut": "Pop out to its own window",
+      "return": "Return to the widget",
+      "poppedTitle": "Open in its own window",
+      "poppedBody": "This conversation continues in the other window.",
+      "bringBack": "Bring it back here",
+      "lostTitle": "Your conversation is in another window",
+      "lostBody": "It kept going while this page loaded. Reconnect to pick it up from here.",
+      "reconnect": "Reconnect",
+      "openerGone": "The page this window came from has moved on. Open the assistant on that site and choose Reconnect."
+    },
+    "tabs": {
+      "label": "Views",
+      "conversations": "Conversations",
+      "all": "All memberships"
+    },
+    "list": {
+      "label": "Conversations",
+      "loading": "Loading conversations",
+      "error": "Your conversations could not be loaded. Reopen the panel to try again.",
+      "empty": "No conversations yet.",
+      "start": "Start a conversation",
+      "startUnavailable": "Start a conversation from the app, and it appears here.",
+      "untitled": "Conversation",
+      "unread": "unread",
+      "truncated": "Some older conversations are not shown here.",
+      "category": {
+        "conversations": "Conversations"
+      }
+    },
+    "all": {
+      "subtitle": "Every conversation you are a member of ({{count}})"
+    },
+    "message": {
+      "private": "Only visible to you",
+      "sending": "Sending",
+      "failed": "Not sent.",
+      "retry": "Try again",
+      "working": "Working on it",
+      "helpful": "Helpful",
+      "notHelpful": "Not helpful",
+      "votedUp": "You marked this helpful",
+      "votedDown": "You marked this not helpful",
+      "voteNotRecorded": "Your feedback could not be recorded here.",
+      "edit": "Edit",
+      "delete": "Delete",
+      "editLabel": "Edit your message",
+      "save": "Save",
+      "cancel": "Cancel",
+      "editFailed": "Your edit could not be saved.",
+      "deleteFailed": "This message could not be deleted."
+    },
+    "attachment": {
+      "open": "Open {{name}}",
+      "failed": "This file could not be opened. Try again."
+    },
+    "contact": {
+      "title": "Your details",
+      "name": "Full name",
+      "role": "Your title or role",
+      "email": "Email address",
+      "phone": "Phone number",
+      "company": "Company",
+      "note": "What brings you here?",
+      "submit": "Submit",
+      "submitting": "Sending your details",
+      "errors": {
+        "name": "Your name is required.",
+        "email": "Your email address is required.",
+        "emailFormat": "Enter a valid email address.",
+        "phone": "Your phone number is required.",
+        "role": "Your title or role is required.",
+        "company": "Your company is required.",
+        "note": "Tell us what you need help with."
+      }
+    },
+    "approval": {
+      "approve": "Approve",
+      "busy": "Approving",
+      "done": "Approved",
+      "unavailable": "Approve this registration from the admin console."
+    },
+    "taskCard": {
+      "label": "Choices for you",
+      "orWrite": "Or answer by writing here.",
+      "writeInstead": "Answer this by writing here.",
+      "done": "You chose {{choice}}.",
+      "expired": "This has expired.",
+      "closed": "This is no longer open for you.",
+      "unavailable": "That did not go through. Try again, or answer by writing here."
+    },
+    "meeting": {
+      "open": "Meeting",
+      "minimize": "Back to conversations",
+      "inMeeting": "You are in a meeting.",
+      "return": "Return to the meeting",
+      "fullScreen": "Full screen",
+      "exitFullScreen": "Exit full screen",
+      "ringing": "A meeting you are in has started."
+    }
   },
   "invitation": {
     "pageTitle": "Invitation",

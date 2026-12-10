@@ -35,7 +35,7 @@ It is the **operator-plane twin** of [IDENTITY-PROVIDER-GUIDE.md](../user/IDENTI
 
 `adminGroups` on the `deployment` entry of the trusted-issuer registry (`issuers` in `deploy.config.json`, `backend/lib/config/issuers.ts`) sets `ADMIN_GROUP_NAMES` on the admin Lambdas (`adminAuthEnv` in `backend/lib/constructs/admin-auth-mode.ts`); the entry must also declare `admin: true`. Its scope is narrower than the name suggests:
 
-- The handler names these groups in the claims it builds for a trusted IAM-signed call (`iamPrincipalClaims` in `auth.ts`). Its token-claim check also reads them, but that check binds only on a call the edge authorizer admitted, which no IAM-authorized admin route is.
+- The handler names these groups in the claims it builds for a trusted IAM-signed call (`iamPrincipalClaims` in `auth.ts`), except a team console session on its team route: its claims name no admin group, carry `admin: false` and the clearance the exchange vended the session at, and its handler binds it to the assistant its team owns (`requireOwnedAssistant`). Its token-claim check also reads them, but that check binds only on a call the edge authorizer admitted, which no IAM-authorized admin route is.
 - The admin notification channel and the admin conversation sync read its first entry as the group whose members they sync.
 - It does **not** change who receives a console session. That comes from the groups the deployment's classification config maps to its admin-plane classification (`admins` in the sample config) and from the `team-members` group (`ADMIN_ROLE_GROUP`).
 

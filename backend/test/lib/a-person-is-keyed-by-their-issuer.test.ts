@@ -56,6 +56,8 @@ const POOL = 'us-east-1_Deployment';
 const POOL_ISS = `https://cognito-idp.us-east-1.amazonaws.com/${POOL}`;
 const HOST_POOL = 'us-east-1_HostApp';
 const HOST_ISS = `https://cognito-idp.us-east-1.amazonaws.com/${HOST_POOL}`;
+const SITE_POOL = 'us-east-1_SiteApp';
+const SITE_ISS = `https://cognito-idp.us-east-1.amazonaws.com/${SITE_POOL}`;
 const TENANT = '11111111-2222-3333-4444-555555555555';
 const OIDC_ISS = 'https://idp.example.com';
 const ALL = ['basic', 'standard', 'premium', 'admin'];
@@ -66,6 +68,8 @@ const REGISTRY: TrustedIssuer[] = [
   { id: 'host', kind: 'cognito-pool', pool: HOST_POOL, iss: HOST_ISS, subject: ['sub'], clearance: { fixed: ['basic'], classifications: ['basic'] }, admin: false, groupsClaim: 'cognito:groups', directory: 'cognito' },
   { id: 'okta', kind: 'oidc', iss: OIDC_ISS, subject: ['sub'], clearance: { groups: { map: { 'ae-admin': 'admins', viewer: 'basic' } }, classifications: ALL }, admin: true, groupsClaim: 'roles', directory: 'none' },
   { id: 'entra', kind: 'oidc-entra', tenants: [TENANT], tokenVersion: 2, subject: ['tid', 'oid'], clearance: { fixed: ['basic'], classifications: ['basic'] }, admin: false, groupsClaim: 'groups', directory: 'none' },
+  // Another pool whose people sign up through LinkedIn on it (`signIn.providers`).
+  { id: 'site', kind: 'cognito-pool', pool: SITE_POOL, iss: SITE_ISS, providers: ['LinkedIn'], subject: ['sub'], clearance: { fixed: ['basic'], classifications: ['basic'] }, admin: false, groupsClaim: 'cognito:groups', directory: 'cognito' },
 ];
 
 describe('each kind matches its own tokens and no other (a unit table)', () => {
@@ -75,6 +79,11 @@ describe('each kind matches its own tokens and no other (a unit table)', () => {
     ['a pool user federated through a declared provider', { iss: POOL_ISS, sub: 's', identities: okta }, 'okta-saml'],
     ['a pool user federated through an undeclared provider', { iss: POOL_ISS, sub: 's', identities: [{ providerName: 'Ping' }] }, null],
     ['a host pool token', { iss: HOST_ISS, sub: 's' }, 'host'],
+    ['a host pool user federated through a provider the entry does not declare', { iss: HOST_ISS, sub: 's', identities: [{ providerName: 'LinkedIn' }] }, null],
+    ['a password account of another pool', { iss: SITE_ISS, sub: 's' }, 'site'],
+    ['a user of another pool signed in through a provider its signIn declares', { iss: SITE_ISS, sub: 's', identities: JSON.stringify([{ providerName: 'LinkedIn', userId: 'x' }]) }, 'site'],
+    ['a user of another pool signed in through a provider its signIn does not declare', { iss: SITE_ISS, sub: 's', identities: [{ providerName: 'Google' }] }, null],
+    ['a user of another pool linked to a declared and an undeclared provider', { iss: SITE_ISS, sub: 's', identities: [{ providerName: 'LinkedIn' }, { providerName: 'Google' }] }, null],
     ['an exact oidc issuer', { iss: OIDC_ISS, sub: 's' }, 'okta'],
     ['an oidc issuer with a trailing slash', { iss: `${OIDC_ISS}/`, sub: 's' }, null],
     ['an Entra v2 token from an allowed tenant', { iss: `https://login.microsoftonline.com/${TENANT}/v2.0`, tid: TENANT, oid: 'o' }, 'entra'],

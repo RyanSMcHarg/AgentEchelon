@@ -13,6 +13,7 @@
  * as bearer (`callerReachesConversation`), by the function they called; the creator acts only for the conversation that
  * proof was made against.
  */
+import { isPersonArn } from './person-arn.js';
 import { meetingSettingsOf } from '../../../lib/config/conversation-types';
 import type { ChannelContext } from './channel-context-client.js';
 
@@ -78,7 +79,7 @@ export async function carryRoomPeople(
   const out: RoomPeopleOutcome = { added: [], notCleared: [], failed: [] };
   let people: string[];
   try {
-    people = [...new Set(await deps.peopleOf(roomArn))].filter((arn) => arn.includes('/user/') && !skip.includes(arn));
+    people = [...new Set(await deps.peopleOf(roomArn))].filter((arn) => isPersonArn(arn) && !skip.includes(arn));
   } catch (err) {
     console.warn('[meeting-admission] the parent conversation\'s people could not be read; each enters the meeting by joining', { err: (err as Error)?.name });
     return { ...out, unread: true };

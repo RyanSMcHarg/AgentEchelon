@@ -1,3 +1,4 @@
+import { routerSource } from '../helpers/router-source';
 /**
  * THE GUARDRAIL SCREENS WHAT A PERSON WROTE, NOT THE PROMPT WE WRAPPED AROUND IT.
  *
@@ -108,7 +109,7 @@ describe('the processor screens that, and not the assembled prompt', () => {
 describe('an amendment fold screens the person, not the instructions wrapped around them', () => {
   const triage = read('lambda/src/lib/turn-triage.ts');
   const handler = read('lambda/src/assistant-async-processor.ts');
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
 
   it('sends the person`s words beside the contract, not instead of it', () => {
     // `userMessage` stays the assembled prompt: it is what the model must actually read.

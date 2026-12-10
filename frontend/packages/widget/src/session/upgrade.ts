@@ -23,16 +23,21 @@
  */
 import { personUrl } from '@ae/shared/platform/config.ts';
 
-/** What a visitor may register: a name, and three bounded optional fields (`registrationFieldsOf`). */
+/**
+ * What a visitor may register: a name and bounded optional fields (`registrationFieldsOf`). `kind` is the contact form's
+ * declared kind and `reason` why they reached out. A phone number is never a field: it travels beside the address.
+ */
 export interface RegistrationFields {
   name: string;
   company?: string;
   role?: string;
   note?: string;
+  kind?: string;
+  reason?: string;
 }
 
 /** Why a registration was refused, as the widget shows it. */
-export type RegistrationRefusalCode = 'invalid' | 'claimed' | 'refused' | 'unavailable' | 'unsent' | 'network';
+export type RegistrationRefusalCode = 'invalid' | 'phone' | 'claimed' | 'rejected' | 'refused' | 'unavailable' | 'unsent' | 'network';
 
 export class RegistrationRefusal extends Error {
   readonly code: RegistrationRefusalCode;
@@ -47,21 +52,26 @@ export class RegistrationRefusal extends Error {
 export type RegistrationOutcome = 'sent' | 'awaiting-approval';
 
 /** Register the visit: the fields, and the address its sign-in link goes to. */
-export async function registerGuest(guestToken: string, fields: RegistrationFields, email: string): Promise<{ status: RegistrationOutcome }> {
+/** The channels a visitor ticked beside their number, and the version of the words they were shown. */
+export interface RegistrationConsent { routes: Array<'sms' | 'call'>; version: string }
+
+export async function registerGuest(guestToken: string, fields: RegistrationFields, email: string, phone?: string, phoneConsent?: RegistrationConsent): Promise<{ status: RegistrationOutcome }> {
   let resp: Response;
   try {
     resp = await fetch(personUrl('/guest/register'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${guestToken}` },
-      body: JSON.stringify({ fields, email }),
+      body: JSON.stringify({ fields, email, ...(phone ? { phone } : {}), ...(phone && phoneConsent?.routes.length ? { phoneConsent } : {}) }),
     });
   } catch {
     throw new RegistrationRefusal('network');
   }
   if (!resp.ok) {
     const body = (await resp.json().catch(() => ({}))) as { code?: unknown };
+    if (body.code === 'REGISTRATION_PHONE_INVALID') throw new RegistrationRefusal('phone');
     if (body.code === 'REGISTRATION_INVALID') throw new RegistrationRefusal('invalid');
     if (body.code === 'REGISTRATION_CLAIMED') throw new RegistrationRefusal('claimed');
+    if (body.code === 'REGISTRATION_REJECTED') throw new RegistrationRefusal('rejected');
     if (body.code === 'CLAIM_EMAIL_UNSENT') throw new RegistrationRefusal('unsent');
     throw new RegistrationRefusal(resp.status >= 500 ? 'unavailable' : 'refused');
   }

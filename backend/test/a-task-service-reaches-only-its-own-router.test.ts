@@ -51,7 +51,7 @@ describe('a task service reaches only its own router (ADR-063, deny tests)', () 
     it(`DENY: ${classification}'s task service invokes only its own classification's router, of this instance`, () => {
       const invokes = st.filter((s) => s.Effect !== 'Deny' && list(s.Action).some((a) => /^lambda:Invoke/.test(String(a))));
       expect(invokes).toHaveLength(1);
-      expect(text(invokes[0].Resource)).toMatch(/-AgentHandler\*/);
+      expect(text(invokes[0].Resource)).toMatch(/-RouterWorkflows\*/);
       expect(admits(invokes[0].Condition, { Instance: INSTANCE_NAME, classification })).toBe(true);
       expect(admits(invokes[0].Condition, { Instance: INSTANCE_NAME, classification: other })).toBe(false);
       expect(admits(invokes[0].Condition, { Instance: `${INSTANCE_NAME}-another`, classification })).toBe(false);
@@ -67,7 +67,7 @@ describe('a task service reaches only its own router (ADR-063, deny tests)', () 
         expect(res).not.toContain(`/${other}`);
         expect(res).not.toMatch(/assistant-assignments\/\*|assistant\/\*\//);
       }
-      expect(resources.some((r) => r.includes(`${SSM_ROOT}/assistant/${classification}/router-arn`))).toBe(true);
+      expect(resources.some((r) => r.includes(`${SSM_ROOT}/assistant/${classification}/router-workflows-arn`))).toBe(true);
       expect(resources.some((r) => r.includes(`assistant-assignments/${classification}`))).toBe(true);
     });
   }

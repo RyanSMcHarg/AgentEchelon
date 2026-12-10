@@ -14,8 +14,8 @@
 import { SSMClient, GetParameterCommand, GetParametersByPathCommand } from '@aws-sdk/client-ssm';
 import { LambdaClient, GetFunctionConfigurationCommand } from '@aws-sdk/client-lambda';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
-import { modelFits } from '../../../lib/config/model-availability.js';
-import { modelKindOf } from '../../../lib/config/model-catalog.js';
+import { modelFits } from '../../../lib/config/model-availability';
+import { modelKindOf } from '../../../lib/config/model-catalog';
 import { IMAGE_GEN_MODELS } from './image-gen-models.js';
 import { answersThroughGeneral, parseIntentPack, resolvePackParameterValue, taskStateMachines, UNIVERSAL_INTENT_KEYS } from './intent-pack.js';
 import { catalogIntentOf, type CatalogIntent, type StoredIntentPack } from './intent-pack-taxonomy.js';

@@ -19,14 +19,15 @@ import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { BOUNDED_REQUEST_HANDLER } from '../../lambda/src/lib/bounded-request-handler';
+import { routerSource, routerSourceFiles } from '../helpers/router-source';
 
 const SRC = path.resolve(__dirname, '../../lambda/src');
 
 // The modules whose clients serve the router's pre-reply path (traced from
-// router-agent-handler.ts's imports). Synchronous Lambda invokes and Bedrock are deliberately absent:
+// router-agent-handler.ts's imports), the router's own modules first. Synchronous Lambda invokes and Bedrock are deliberately absent:
 // they legitimately run longer than the bound and carry their own.
 const ROUTER_PATH_MODULES = [
-  'router-agent-handler.ts',
+  ...routerSourceFiles(),
   'lib/intent-pack.ts', 'lib/profile-bodies.ts', 'lib/task-tracking.ts', 'lib/turn-triage.ts',
   'lib/turn-lock.ts', 'lib/battle-state.ts', 'lib/abuse-controls.ts', 'lib/assistant-advertisement.ts',
   'lib/default-agents.ts', 'lib/clearance-source.ts', 'lib/channel-context-client.ts',
@@ -79,10 +80,19 @@ describe('a stalled request fails instead of hanging the turn', () => {
     expect(unbounded).toEqual([]);
   });
 
-  it("the router's own Lambda client is bounded, because it only fires asynchronous invokes", () => {
-    const src = readFileSync(path.join(SRC, 'router-agent-handler.ts'), 'utf8');
-    expect(src).toMatch(/new LambdaClient\(\{[^)]*BOUNDED_REQUEST_HANDLER/);
-    // If a synchronous invoke is ever added, the bound is wrong for it: revisit, do not just delete this.
-    expect(src).not.toMatch(/InvocationType\.RequestResponse/);
+  it("the router's own Lambda client is bounded for asynchronous invokes, and its one synchronous invoke has its own bound", () => {
+    const src = routerSource();
+    expect(src).toMatch(/const lambdaClient = new LambdaClient\(\{[^)]*BOUNDED_REQUEST_HANDLER/);
+    // The 5 s bound is wrong for a synchronous invoke. The router's one (a call's transcript conversation, which the creator
+    // creates and fills) goes through its own client, bounded inside the router's 30 s with one attempt, and no other does.
+    expect(src.split('InvocationType.RequestResponse').length - 1).toBe(1);
+    const ask = src.slice(src.indexOf('async function askCallTranscript('));
+    const body = ask.slice(0, ask.indexOf('\n}\n'));
+    expect(body).toContain('await callTranscriptLambda.send(');
+    expect(body).toContain('InvocationType.RequestResponse');
+    const client = src.slice(src.indexOf('const callTranscriptLambda = new LambdaClient({'));
+    const config = client.slice(0, client.indexOf('});'));
+    expect(config).toMatch(/requestTimeout: 25_000, throwOnRequestTimeout: true/);
+    expect(config).toMatch(/maxAttempts: 1/);
   });
 });

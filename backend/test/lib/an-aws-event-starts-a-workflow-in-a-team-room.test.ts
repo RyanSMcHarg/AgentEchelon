@@ -13,6 +13,7 @@ import {
 } from '../../lambda/src/lib/event-triggers';
 import { SHIPPED_EVENT_WORKFLOWS, eventWorkflowErrors } from '../../lambda/src/lib/event-workflow';
 import { eventNaturalKey } from '../../lambda/src/lib/event-natural-key';
+import { routerSource } from '../helpers/router-source';
 
 const channelArn = 'arn:aws:chime:us-east-1:1:app-instance/ai/channel/team-ops-team-premium';
 const alarmArn = 'arn:aws:cloudwatch:us-east-1:123456789012:alarm:api-latency';
@@ -131,8 +132,8 @@ describe('the workflow runs in one team room\'s type and no other', () => {
 describe('what may reach what', () => {
   const stack = readFileSync(resolve(__dirname, '../../lib/stacks/admin-services-stack.ts'), 'utf8');
   const profile = readFileSync(resolve(__dirname, '../../lib/stacks/assistant-profile-stack.ts'), 'utf8');
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
-  const handler = router.slice(router.indexOf('export async function handleRuleEvent'), router.indexOf('DELETE THE DEADLINE SCHEDULES'));
+  const router = routerSource();
+  const handler = router.slice(router.indexOf('export async function handleRuleEvent'), router.indexOf('\n}\n', router.indexOf('export async function handleRuleEvent')));
 
   // The first look is an agent step, which the router dispatches without the host grounding a person's turn carries, and a
   // multi-step intent the assistant takes up as task turns. Both carry the room's watched alarm, so `read_deployment_health`
@@ -167,7 +168,7 @@ describe('what may reach what', () => {
   it('only a rule under this classification\'s prefix, on the default bus, may invoke the relay, and the relay only this router', () => {
     expect(profile).toMatch(/eventTriggerRelay\.addPermission\('EventTriggerRules', \{\s*principal: new iam\.ServicePrincipal\('events\.amazonaws\.com'\),\s*sourceArn: `arn:aws:events:\$\{this\.region\}:\$\{this\.account\}:rule\/\$\{eventTriggerRulePrefix\(classification\)\}\*`/);
     expect(profile).not.toContain('EventTriggerBusRules');
-    expect(profile).toMatch(/agentHandler\.grantInvoke\(eventTriggerRelay\)/);
+    expect(profile).toMatch(/grantUnqualifiedInvoke\(routerWorkflows, eventTriggerRelay\)/);
     expect(profile).toMatch(/eventTriggerRulePrefix\(classification\)/);
     // A separator after the instance prefix, so a look-alike instance (`AgentEchelonTwo`) is outside the grant and the count.
     expect(stack).toContain('rule/${STACK_PREFIX}-*-trigger-*`');

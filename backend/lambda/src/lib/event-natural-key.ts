@@ -40,14 +40,24 @@ export function eventNaturalKey(event: WorkflowEvent, channelArn: string, eventP
   if (event === 'subject-changed') return subjectMessageId && /^[A-Za-z0-9-]{1,128}$/.test(subjectMessageId) ? `subject-${subjectMessageId}` : undefined;
   // ONE RUN PER RULE PER WINDOW, so a redelivery and a storm of events are one run.
   // A WATCHED CONVERSATION'S: one run per rule, key and window (DESIGN-EVENT-TARGETS section 4), the key hashed to a fixed shape.
+  // A CONFIRMED CONNECTOR FACT AT ITS CONNECTOR'S KEY is one run per vendor event as well (ADR-069 decision 10), so two facts about
+  // one record inside a window are two runs and a replayed fact is the run it started.
   if (event === 'event-received' && ruleEvent?.watch) {
+    const vendorEvent = ruleEvent.fact?.eventId;
     return /^[a-f0-9]{12}$/.test(ruleEvent.rule) && Number.isInteger(ruleEvent.window) && ruleEvent.watch.kind && ruleEvent.watch.key
-      ? `watch-${ruleEvent.rule}-${contentHash12({ kind: ruleEvent.watch.kind, key: ruleEvent.watch.key })}-${ruleEvent.window}` : undefined;
+      ? `watch-${ruleEvent.rule}-${contentHash12({ kind: ruleEvent.watch.kind, key: ruleEvent.watch.key, ...(vendorEvent ? { event: vendorEvent } : {}) })}-${ruleEvent.window}` : undefined;
+  }
+  // A CONFIRMED CONNECTOR FACT'S: one run per rule, external record and window, so two vendor incidents in one window are two runs.
+  if (event === 'event-received' && ruleEvent?.fact) {
+    return /^[a-f0-9]{12}$/.test(ruleEvent.rule) && Number.isInteger(ruleEvent.window) && ruleEvent.fact.connector && ruleEvent.fact.record
+      ? `fact-${ruleEvent.rule}-${contentHash12({ connector: ruleEvent.fact.connector, record: ruleEvent.fact.record })}-${ruleEvent.window}` : undefined;
   }
   if (event === 'event-received') return ruleEvent && /^[a-f0-9]{12}$/.test(ruleEvent.rule) && Number.isInteger(ruleEvent.window) ? `rule-${ruleEvent.rule}-${ruleEvent.window}` : undefined;
   if (isInvitationEvent(event)) return invitationId && INVITATION_ID.test(invitationId) ? `invitation-${invitationId}` : undefined;
   // ONE RUN PER REOPEN of a task, the nth taking the task back from an ending.
   if (event === 'task-reopened') return reopened?.taskId && Number.isInteger(reopened.n) && reopened.n > 0 ? `reopen-${reopened.taskId}-${reopened.n}` : undefined;
+  // ONE RUN PER PRESS INTO A STATE, the nth entry of that state (`reopened` names the task and the entry).
+  if (event === 'task-pressed') return reopened?.taskId && Number.isInteger(reopened.n) && reopened.n > 0 ? `pressed-${reopened.taskId}-${reopened.n}` : undefined;
   if (event === INTENT_TRIGGER) return undefined;
   // ONE RUN PER MEETING, per event, so a redelivered start or end runs nothing twice.
   if (isMeetingEvent(event)) return isMeetingId(meetingId) ? `meeting-${meetingId}` : undefined;

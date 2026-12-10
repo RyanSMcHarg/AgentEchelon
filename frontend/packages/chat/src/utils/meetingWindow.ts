@@ -20,10 +20,10 @@ export function meetingWindowHref(conversationId: string): string {
   return `?${QUERY}=${encodeURIComponent(conversationId)}`;
 }
 
+import { conversationIdOf } from '@ae/shared/meeting/conversationId.ts';
+
 /** A conversation id or channel ARN as the id the window names. */
-export function conversationIdOf(conversation: string): string {
-  return conversation.split('/').pop() || conversation;
-}
+export { conversationIdOf };
 
 /** The window name a meeting's window goes by: the meeting's own conversation where it is known. */
 export function meetingWindowName(conversation: string): string {

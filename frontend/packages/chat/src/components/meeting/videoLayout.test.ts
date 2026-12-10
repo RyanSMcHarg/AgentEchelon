@@ -3,7 +3,7 @@
  * initials of a tile with no video.
  */
 import { describe, it, expect } from 'vitest';
-import { baseAttendeeOf, initialsOf, pageOf, videoPreferencesFor } from './videoLayout';
+import { baseAttendeeOf, initialsOf, pageOf, videoPreferencesFor } from '@ae/shared/meeting/components/meeting/videoLayout.ts';
 
 describe('the videos subscribed', () => {
   it('takes every share first, the featured next at high resolution, the rest in view after, and nothing out of view', () => {

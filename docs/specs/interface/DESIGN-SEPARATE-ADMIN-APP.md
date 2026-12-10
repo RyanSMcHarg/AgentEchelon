@@ -10,6 +10,10 @@
 
 ---
 
+## Problem
+
+Shipping operator views and admin endpoint URLs inside the same frontend bundle that external visitors and everyday users load unnecessarily widens the public attack surface and couples operator releases to end-user app deployments. Organizations need the privileged admin console to deploy, harden, update, or be omitted independently of the chat surface while sharing core UI primitives. This design splits `@ae/admin` and `@ae/chat` into separate builds and origins enforced by a build-time import-graph guard.
+
 The privileged admin surface - its code and its endpoint URLs - stays out of the public chat app that any visitor loads, and deploys, hardens, is replaced or is omitted on its own schedule. The admin console is therefore its own npm-workspace package (`@ae/admin`), built and deployed to its own CloudFront origin, sharing `@ae/shared` with the chat app (`@ae/chat`), with a build-time import-graph assertion keeping admin code out of the public chat bundle.
 
 ## Three packages, and what may import what

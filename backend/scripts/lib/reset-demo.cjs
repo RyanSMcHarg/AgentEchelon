@@ -33,6 +33,15 @@ function assistantsToRetire(directory, since) {
 }
 
 /** A standing team room: one per type and classification, its id fixed (`teamRoomChannelId`, lambda/src/lib/event-triggers.ts). */
+/**
+ * THE PEOPLE OF A ROOM, from its members' ARNs: an assistant (`/bot/`), the service admin and a classification's transcriber
+ * (the platform's own member of every room that held a meeting) are not people.
+ */
+function peopleAmong(memberArns, adminArn) {
+  const { isTranscriberArn } = require('../../lambda/src/lib/meeting-transcriber.js');
+  return memberArns.filter((a) => String(a).includes('/user/') && a !== adminArn && !isTranscriberArn(a));
+}
+
 function isTeamRoom(channelArn) {
   return /\/channel\/team-[A-Za-z0-9-]+$/.test(String(channelArn || ''));
 }
@@ -157,4 +166,29 @@ function recordsNamingDeleted(rows, deletedArns) {
   return { children, watches };
 }
 
-module.exports = { recordsNamingDeleted, assistantsToRetire, parseResetArgs, isTeamRoom, teamRoomClearing, authorKind, seededAccountTeamEmails, ACCOUNT_TEAM_GROUP, DEMO_DEFAULT_EMAIL_DOMAIN, RETIRABLE_STATUS };
+/**
+ * A WORKFLOW RUN'S OWN RECORDS IN A TEAM ROOM (`event-run#...`, lambda/src/lib/event-run-store.ts): a run, its steps and its waits.
+ * They carry no `updatedAt`, so the room's channel index never lists them, and their status is the run's own, never a task's. A
+ * window's runs go with the window where only the test users are in the room, as its tasks do; a run that holds for an incident
+ * conversation the reset deletes would otherwise wait for it until its deadline fires into the room.
+ */
+function teamRoomRunsToClear(runRows, since, { onlyCastInRoom = false } = {}) {
+  if (!onlyCastInRoom) return [];
+  return [...new Set(runRows.filter((r) => atOrAfter(r.createdAt, since)).map((r) => r.taskId))];
+}
+
+/** The record a deadline timer is for: a run's wait is a record of its own (`event-run#wait#<id>`), a task's deadline its task row. */
+function deadlineRecordKey(timer) {
+  const taskId = timer.kind === 'wait' ? `event-run#wait#${timer.taskId}` : timer.taskId;
+  return `${timer.channelArn} ${taskId}`;
+}
+
+/**
+ * THE DEADLINE TIMERS A RESET LEAVES WITH NOTHING TO FIRE FOR: each names its conversation and record (`aeDeadline`), and one goes
+ * when the reset deleted that conversation or that record. A timer of any conversation or record the reset kept is kept.
+ */
+function deadlineTimersToDelete(timers, { goneChannels = new Set(), goneRecords = new Set() } = {}) {
+  return timers.filter((t) => t && t.channelArn && t.taskId && (goneChannels.has(t.channelArn) || goneRecords.has(deadlineRecordKey(t))));
+}
+
+module.exports = { teamRoomRunsToClear, deadlineRecordKey, deadlineTimersToDelete, peopleAmong, recordsNamingDeleted, assistantsToRetire, parseResetArgs, isTeamRoom, teamRoomClearing, authorKind, seededAccountTeamEmails, ACCOUNT_TEAM_GROUP, DEMO_DEFAULT_EMAIL_DOMAIN, RETIRABLE_STATUS };

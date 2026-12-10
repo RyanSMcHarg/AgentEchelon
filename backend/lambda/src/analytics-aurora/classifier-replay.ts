@@ -33,8 +33,8 @@ import { ARCHIVAL_SUFFIX_SQL } from './update-events.js';
 import { classifyIntent, fastPathIntent } from '../lib/intent-classifier.js';
 import type { IntentPack } from '../lib/intent-pack.js';
 import { validateReplayInput, DEFAULT_LIMIT, MAX_LIMIT } from '../lib/classifier-replay-input.js';
-import { getModelCatalog, bedrockInvokeId } from '../../../lib/config/model-strategy.js';
-import { modelFits } from '../../../lib/config/model-availability.js';
+import { getModelCatalog, bedrockInvokeId } from '../../../lib/config/model-strategy';
+import { modelFits } from '../../../lib/config/model-availability';
 import { mapLimited } from '../lib/map-limited.js';
 
 /**

@@ -95,7 +95,7 @@ describe('one connectivity reading per attendee per interval', () => {
     const fs = require('fs') as typeof import('fs');
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const path = require('path') as typeof import('path');
-    const client = fs.readFileSync(path.join(__dirname, '../../../frontend/packages/chat/src/services/meetingEventNames.ts'), 'utf8');
+    const client = fs.readFileSync(path.join(__dirname, '../../../frontend/packages/shared/src/meeting/services/meetingEventNames.ts'), 'utf8');
     expect(client).toContain(`CONNECTIVITY_SAMPLE_INTERVAL_MS = ${CONNECTIVITY_SAMPLE_INTERVAL_MS.toLocaleString('en-US').replace(/,/g, '_')}`);
   });
 });

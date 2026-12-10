@@ -29,6 +29,7 @@
  * The on-channel message stays in the conversation (the in-app surface); this just adds the
  * out-of-band transport for members who aren't watching it.
  */
+import type { EmailAttachment } from './email-message.js';
 import { ChimeSDKMessagingClient, DescribeChannelCommand, ListChannelMembershipsCommand } from '@aws-sdk/client-chime-sdk-messaging';
 import { sendEmailNotifications, escapeHtml, type EmailRecipient, type NotificationResult } from './notification.js';
 import { isAdminNotificationChannel } from './admin-channel-kind.js';
@@ -38,11 +39,13 @@ import { addressesTheRoom, delimitedMentionTokens, stripRoomAddress } from './fl
 import { appInstanceArnOf, isPersonArn, personIdFromArn, rosterOf, userArnFor } from './person-arn.js';
 import { defaultDirectory, type Directory } from './membership-source.js';
 import { conversationDeepLink, isDirectiveNoticeKind, meetingDeepLink, notifyDirective, type DirectiveLink, type DirectiveNoticeKind } from './notify-directive.js';
+import { vendorJoinLink } from './connectors/vendors.js';
 import { randomUUID } from 'crypto';
 import { isTransactional, mayNotify, type NoticeKind } from './notice-preferences.js';
 import { defaultEmailConsent, type EmailConsent } from './email-consent.js';
 import { defaultEmailVoice, emailLine, emailVoiceForRoom, type EmailVoice } from './email-copy.js';
 import { conversationClassificationOf, personReaches } from './email-clearance.js';
+import { relayMembership } from './relayed-message.js';
 
 export { conversationDeepLink, notifyDirective };
 
@@ -52,6 +55,10 @@ const APP_URL = process.env.APP_URL || '';
 
 export interface NotifyOptions {
   email?: boolean;
+  /** Text the members a person's own message mentions (`textChannelNotification`). */
+  sms?: boolean;
+  /** Call the one member a person's own message mentions (`callChannelNotification`). */
+  call?: boolean;
 }
 
 /**
@@ -81,8 +88,10 @@ export interface NotifyDirective {
   conversationId?: string;
   /** The kind an addressed email is sent as (`notifyKind`), read with `targets` only; absent is `conversation`. */
   kind?: DirectiveNoticeKind;
-  /** Where the email's button leads (`notifyLink`), with `conversationId`: the conversation's meeting window. */
+  /** Where the email's button leads (`notifyLink`), with `conversationId`: the conversation's meeting window, or a call's join link. */
   link?: DirectiveLink;
+  /** The call's join link a `join` button opens (`notifyJoinUrl`), of a vendor's join-link shape alone (`vendorJoinLink`). */
+  joinUrl?: string;
   /** People a membership-wide email leaves out (`notifyExclude`), by AppInstanceUser id: it only ever narrows who is emailed. */
   exclude?: string[];
 }
@@ -96,8 +105,8 @@ export function parseNotifyDirective(metadata?: string): NotifyDirective | null 
   if (!metadata) return null;
   try {
     const m = JSON.parse(metadata) as Record<string, unknown>;
-    const n = m.notify as { email?: unknown } | undefined;
-    if (!n || !n.email) return null;
+    const n = m.notify as { email?: unknown; sms?: unknown; call?: unknown } | undefined;
+    if (!n || (!n.email && n.sms !== true && n.call !== true)) return null;
     // notifyTargets = [{person}], each a person ARN (or a bare person id in the channel's instance).
     let targets: NotifyTarget[] | undefined;
     if (Array.isArray(m.notifyTargets)) {
@@ -107,7 +116,7 @@ export function parseNotifyDirective(metadata?: string): NotifyDirective | null 
         .map((t) => ({ person: t.person as string }));
     }
     return {
-      notify: { email: true },
+      notify: { email: !!n.email, ...(n.sms === true ? { sms: true } : {}), ...(n.call === true ? { call: true } : {}) },
       subject: typeof m.notifySubject === 'string' ? (m.notifySubject as string) : undefined,
       ...(typeof m.notifyBody === 'string' && m.notifyBody.trim() ? { body: m.notifyBody } : {}),
       ...(targets && targets.length ? { targets } : {}),
@@ -117,6 +126,8 @@ export function parseNotifyDirective(metadata?: string): NotifyDirective | null 
       ...(targets && targets.length && isDirectiveNoticeKind(m.notifyKind) ? { kind: m.notifyKind } : {}),
       // A link outside the directive's set is ignored: the email opens the conversation.
       ...(m.notifyLink === 'meeting' ? { link: 'meeting' as const } : {}),
+      // A CALL'S JOIN LINK is admitted only of a vendor's join-link shape: any other URL is ignored, and the email opens the conversation.
+      ...(m.notifyLink === 'join' && vendorJoinLink(m.notifyJoinUrl) ? { link: 'join' as const, joinUrl: m.notifyJoinUrl as string } : {}),
       ...(Array.isArray(m.notifyExclude) && m.notifyExclude.some((p) => typeof p === 'string' && p)
         ? { exclude: (m.notifyExclude as unknown[]).filter((p): p is string => typeof p === 'string' && !!p).slice(0, 50) } : {}),
     };
@@ -219,14 +230,18 @@ export async function emailPeople(args: {
   bodyHtml?: string;
   /** A conversation to link into, by channel id; the link is built from this deployment's origin. */
   conversationId?: string;
-  /** Link into the conversation's meeting window rather than the conversation. */
+  /** Link into the conversation's meeting window, or a call's join link (`joinUrl`), rather than the conversation. */
   link?: DirectiveLink;
+  /** The call's join link a `join` button opens, of a vendor's join-link shape (`vendorJoinLink`); without one the mail opens the conversation. */
+  joinUrl?: string;
   /** The conversation the mail is about, for its reply address and its assistant's voice. */
   channelArn?: string;
   appUrl?: string;
   /** Whose words wrap the mail. Default: the voice of `channelArn`'s assistant, or the stand-in copy. */
   voice?: EmailVoice;
-  deps?: { directory?: Directory; send?: typeof sendEmailNotifications; consent?: EmailConsent };
+  /** Files every recipient's mail carries, such as a meeting's calendar invitation. */
+  attachments?: EmailAttachment[];
+  deps?: { directory?: Directory; send?: typeof sendEmailNotifications; consent?: EmailConsent; surfaceLink?: SurfaceLinkFor };
 }): Promise<{ emailed: string[]; skipped: string[]; failed: string[]; muted: string[]; notSentBecause?: string }> {
   const directory = args.deps?.directory ?? defaultDirectory();
   const send = args.deps?.send ?? sendEmailNotifications;
@@ -236,6 +251,7 @@ export async function emailPeople(args: {
   const transactional = isTransactional(args.kind);
   const noticeId = randomUUID();
   const toSend: EmailRecipient[] = [];
+  const toSendArns: string[] = [];
   const skipped: string[] = [];
   const muted: string[] = [];
   const seen = new Set<string>();
@@ -271,28 +287,59 @@ export async function emailPeople(args: {
       ...(replyTo ? { replyTo } : {}),
       ...(unsubscribeUrl ? { unsubscribeUrl } : {}),
     });
+    toSendArns.push(arn);
   }
   if (!toSend.length) return { emailed: [], skipped, failed: [], muted };
 
+  // THE CONVERSATION'S SURFACE CHANNEL, FOR A PERSON WHO WORKS THERE (integrated edition PLAN, "Where a participant still leaves
+  // Slack", item 7): where the conversation is bound to a surface channel and this person has linked their account on that surface,
+  // their email opens the channel instead of the chat app, its words the template's (`openOnSurface`, `viewItOnSurface`). The URL is
+  // the surface's own, built from the conversation's own binding (`SurfaceLinkFor`), never from the message. Anyone else, or a read
+  // that fails, gets the chat app's link. One send: each recipient's mail carries where it opens.
+  if (args.deps?.surfaceLink && args.conversationId && args.link === undefined) {
+    for (const [i, arn] of toSendArns.entries()) {
+      const s = await args.deps.surfaceLink(arn, args.conversationId).catch(() => null);
+      // THE LINK'S SHAPE IS THE ADAPTER'S, held by `surfaceLinkFor`; a mail's button opens an https URL alone, whatever names it.
+      if (!s?.surface || !/^https:\/\/[^\s<>"']+$/.test(s.url)) continue;
+      toSend[i] = { ...toSend[i], open: { url: s.url, label: emailLine(voice, 'openOnSurface', { surface: s.surface }), line: emailLine(voice, 'viewItOnSurface', { link: s.url, surface: s.surface }) } };
+    }
+  }
+  const once = await sendOnce(args, toSend, voice, send);
+  return { emailed: once.emailed, skipped, failed: once.failed, muted, ...(once.notSentBecause ? { notSentBecause: once.notSentBecause } : {}) };
+}
+
+/**
+ * A conversation's surface channel link for one person, where they work there: the URL is the surface's own link to the channel the
+ * conversation is bound to, and `surface` the surface's product name. Null where it is not bound, or they have no linked account there.
+ */
+export type SurfaceLinkFor = (personArn: string, conversationId: string) => Promise<{ url: string; surface: string } | null>;
+
+/** One send of one email to its recipients, opening the chat app's conversation or its meeting window, or where a recipient's own mail opens. */
+async function sendOnce(
+  args: { subject: string; bodyText: string; bodyHtml?: string; conversationId?: string; link?: DirectiveLink; joinUrl?: string; appUrl?: string; attachments?: EmailAttachment[] },
+  toSend: EmailRecipient[], voice: EmailVoice, send: typeof sendEmailNotifications,
+): Promise<{ emailed: string[]; failed: string[]; notSentBecause?: string }> {
+  const { copy } = voice;
+
   // THE DEEP LINK, when the caller names a conversation and the deployment knows its own origin. One
   // link, worded and styled the same, everywhere an email opens a conversation.
-  const link = (args.link === 'meeting' ? meetingDeepLink : conversationDeepLink)(args.appUrl ?? APP_URL, args.conversationId);
+  // A CALL'S JOIN LINK, held to a vendor's join-link shape again here, opens the call itself; anything else opens the chat app.
+  const joinLink = args.link === 'join' && vendorJoinLink(args.joinUrl) ? args.joinUrl : undefined;
+  const link = joinLink ?? (args.link === 'meeting' ? meetingDeepLink : conversationDeepLink)(args.appUrl ?? APP_URL, args.conversationId);
   if (args.conversationId && !link) {
     console.warn('[channel-notify] a conversation link was asked for and cannot be built; sending without it', {
       hasAppUrl: Boolean(args.appUrl ?? APP_URL),
     });
   }
-  const button = link
-    ? `<p style="margin: 24px 0;"><a href="${escapeHtml(link)}" style="background: #2d2d2d; color: #fff; `
-      + `padding: 12px 24px; border-radius: 6px; text-decoration: none; display: inline-block;">${escapeHtml(args.link === 'meeting' ? copy.joinMeeting : copy.openConversation)}</a></p>`
-    : '';
   const res: NotificationResult = await send(toSend, {
     subject: args.subject,
-    bodyText: link ? `${args.bodyText}\n\n${emailLine(voice, 'viewItHere', { link })}` : args.bodyText,
-    ...(link || args.bodyHtml ? { bodyHtml: (args.bodyHtml ?? `<p>${escapeHtml(args.bodyText)}</p>`) + button } : {}),
+    bodyText: args.bodyText,
+    ...(args.bodyHtml ? { bodyHtml: args.bodyHtml } : {}),
+    ...(link ? { open: { url: link, label: args.link === 'meeting' || joinLink ? copy.joinMeeting : copy.openConversation, line: emailLine(voice, 'viewItHere', { link }) } } : {}),
+    ...(args.attachments?.length ? { attachments: args.attachments } : {}),
     voice,
   });
-  return { emailed: res.sent, skipped, failed: res.failed.map((f) => f.email), muted, ...(res.skipped ? { notSentBecause: res.skipped } : {}) };
+  return { emailed: res.sent, failed: res.failed.map((f) => f.email), ...(res.skipped ? { notSentBecause: res.skipped } : {}) };
 }
 
 /**
@@ -323,6 +370,8 @@ export async function fanOutChannelNotification(args: {
     isEmailConversation?: (chime: ChimeSDKMessagingClient, channelArn: string) => Promise<boolean>;
     consent?: EmailConsent;
     voice?: EmailVoice;
+    /** A person's link to the conversation's surface channel, where they work there (`SurfaceLinkFor`). */
+    surfaceLink?: SurfaceLinkFor;
   };
 }): Promise<{ emailed: string[]; skipped: string[]; failed: string[]; emailOff?: boolean }> {
   const { channelArn, bearerArn, messageText, directive } = args;
@@ -467,9 +516,136 @@ export async function fanOutChannelNotification(args: {
     channelArn,
     voice,
     // THE LINK IS THE PLATFORM'S TOO: a person's Metadata does not choose where an email the platform sends for them leads.
-    ...(!args.personSent && directive.conversationId ? { conversationId: directive.conversationId, ...(directive.link ? { link: directive.link } : {}) } : {}),
+    ...(!args.personSent && directive.conversationId ? { conversationId: directive.conversationId, ...(directive.link ? { link: directive.link } : {}), ...(directive.joinUrl ? { joinUrl: directive.joinUrl } : {}) } : {}),
     ...(args.appUrl !== undefined ? { appUrl: args.appUrl } : {}),
-    deps: { directory, send: args.deps?.send, consent: args.deps?.consent },
+    deps: { directory, send: args.deps?.send, consent: args.deps?.consent, ...(args.deps?.surfaceLink ? { surfaceLink: args.deps.surfaceLink } : {}) },
   });
   return { emailed: res.emailed, skipped: [...notReached, ...res.skipped], failed: res.failed };
+}
+
+/**
+ * THE SMS SELECTOR (SPEC-NOTIFICATION-BRIDGE FR16; DESIGN-TELEPHONY section 3): a person's own message that asks for SMS is texted
+ * to the live members it mentions, each cleared for the conversation's classification, through `textPeople`, which checks each
+ * one's consent for the number they are texted at and texts them from the pool number the conversation holds for them.
+ *
+ * ONLY A PERSON'S OWN MESSAGE SENDS A TEXT (FR9). An assistant's message never does: an assistant proposes a text, and the person
+ * who confirms it sends their own message. A text is addressed by delimited mention alone: never `@all`, never a target list,
+ * never a recipient outside the live membership, and never the writer.
+ */
+export async function textChannelNotification(args: {
+  channelArn: string;
+  bearerArn: string;
+  senderArn: string;
+  messageText: string;
+  directive: NotifyDirective;
+  personSent: boolean;
+  privateMessage?: boolean;
+  deps?: {
+    chime?: ChimeSDKMessagingClient;
+    directory?: Directory;
+    consent?: EmailConsent;
+    text?: typeof import('./telephony/sms-fan-out.js').textPeople;
+    released?: (room: string) => Promise<boolean>;
+  };
+}): Promise<{ texted: string[]; skipped: string[]; failed: string[]; refused?: string }> {
+  const none = (refused: string) => ({ texted: [], skipped: [], failed: [], refused });
+  if (!args.directive.notify.sms) return none('no-sms');
+  if (!args.personSent || args.senderArn.includes('/bot/')) return none('not-a-persons-message');
+  if (args.privateMessage) return none('private-message');
+  const senderId = personIdFromArn(args.senderArn) || '';
+  const mentioned = mentionedMemberIds(args.messageText).filter((id) => id !== senderId);
+  if (!mentioned.length) return none('mentions-no-one');
+  const chime = args.deps?.chime ?? sessionClient(ChimeSDKMessagingClient, { region: AWS_REGION, requestHandler: BOUNDED_REQUEST_HANDLER });
+  const directory = args.deps?.directory ?? defaultDirectory();
+  const classification = await conversationClassificationOf(chime, args.channelArn, '[channel-notify]');
+  if (!classification) return { texted: [], skipped: mentioned, failed: [], refused: 'classification-unreadable' };
+  // EACH MENTIONED MEMBER'S MEMBERSHIP NOW, read bearing the classification's relay (`relayMembership`), never bearing the writer
+  // or anyone else: the SMS path holds no person's bearer. A conversation without its relay texts nobody.
+  const cleared: string[] = [];
+  const skipped: string[] = [];
+  for (const id of mentioned) {
+    const arn = targetArn(id, args.channelArn);
+    const membership = arn ? await relayMembership(chime, { channelArn: args.channelArn, classification, memberArn: arn }).catch(() => 'unread' as const) : 'not-a-member';
+    if (arn && membership === 'member' && (await personReaches(directory, arn, classification)) === 'cleared') cleared.push(arn);
+    else skipped.push(id);
+  }
+  if (!cleared.length) return { texted: [], skipped, failed: [] };
+  const consent = args.deps?.consent ?? defaultEmailConsent();
+  const text = args.deps?.text ?? (await import('./telephony/sms-fan-out.js')).textPeople;
+  const released = args.deps?.released ?? (await import('./telephony/route-liveness.js')).roomReleasedKey;
+  const res = await text(
+    { channelArn: args.channelArn, classification, personArns: cleared, text: readableMentions(args.messageText), kind: 'conversation' },
+    { directory, preferences: (arn) => consent.preferences(arn), released },
+  );
+  return { texted: res.texted, skipped: [...skipped, ...res.skipped], failed: res.failed, ...(res.refused ? { refused: res.refused } : {}) };
+}
+
+/** Why a call was not placed, or the legs it was placed as. */
+export type CallNotification =
+  | { placed: true; legs: [string, string] }
+  | { placed: false; refused: string };
+
+/**
+ * THE CALL SELECTOR (SPEC-TELEPHONY FR1, FR9; DESIGN-TELEPHONY section 4): a person's own message whose directive asks for a call
+ * places one call, between its writer and the ONE member it mentions, through `placeCall`, which checks each party's membership,
+ * the number each one's issuer holds now and each one's consent to calls at that number before it dials.
+ *
+ * ONLY A PERSON'S OWN MESSAGE PLACES A CALL (FR9). An assistant's message never does: an assistant proposes a call, and the person
+ * who confirms it sends their own message with this directive. A call names exactly one other member by delimited mention: never
+ * `@all`, never a target list, never two members, never a private message, never the writer. A conversation whose type does not
+ * relay `call` places nothing, and so does one without its relay.
+ */
+export async function callChannelNotification(args: {
+  channelArn: string;
+  senderArn: string;
+  messageText: string;
+  directive: NotifyDirective;
+  personSent: boolean;
+  privateMessage?: boolean;
+  deps?: {
+    chime?: ChimeSDKMessagingClient;
+    directory?: Directory;
+    /** Whether the conversation's type, from the store no member writes, relays `call`. */
+    relaysCall?: (channelArn: string) => Promise<boolean>;
+    /** Place the call; the deployed one is `placeCall` with the bridge's dependencies, or null where nothing is configured. */
+    place?: (a: { room: string; callerArn: string; calleeArn: string }) => Promise<{ ok: true; legs: [string, string] } | { ok: false; reason: string; limit?: string } | null>;
+    /** Tell the person, and the operators, that a spend limit refused the call; the deployed one is `tellCallLimit`. */
+    overLimit?: (a: { classification: string; room: string; personArn: string; limit: string }) => Promise<void>;
+  };
+}): Promise<CallNotification> {
+  const none = (refused: string): CallNotification => ({ placed: false, refused });
+  if (!args.directive.notify.call) return none('no-call');
+  if (!args.personSent || args.senderArn.includes('/bot/') || !isPersonArn(args.senderArn)) return none('not-a-persons-message');
+  if (args.privateMessage || args.directive.targets?.length) return none('addressed-privately');
+  if (addressesTheRoom(args.messageText)) return none('addresses-the-room');
+  const senderId = personIdFromArn(args.senderArn) || '';
+  const mentioned = mentionedMemberIds(args.messageText).filter((id) => id !== senderId);
+  if (mentioned.length !== 1) return none(mentioned.length ? 'mentions-more-than-one' : 'mentions-no-one');
+  const calleeArn = targetArn(mentioned[0], args.channelArn);
+  if (!calleeArn) return none('mentions-no-one');
+  const chime = args.deps?.chime ?? sessionClient(ChimeSDKMessagingClient, { region: AWS_REGION, requestHandler: BOUNDED_REQUEST_HANDLER });
+  const directory = args.deps?.directory ?? defaultDirectory();
+  const classification = await conversationClassificationOf(chime, args.channelArn, '[channel-notify]');
+  if (!classification) return none('classification-unreadable');
+  const relaysCall = args.deps?.relaysCall ?? (await import('./telephony/call-leg-deps.js')).typeRelaysCall;
+  if (!(await relaysCall(args.channelArn))) return none('type-relays-no-call');
+  // BOTH PARTIES ARE MEMBERS NOW, CLEARED FOR THE CLASSIFICATION, each read bearing the classification's relay and never a person.
+  for (const arn of [args.senderArn, calleeArn]) {
+    const membership = await relayMembership(chime, { channelArn: args.channelArn, classification, memberArn: arn }).catch(() => 'unread' as const);
+    if (membership !== 'member') return none('not-a-member');
+    if ((await personReaches(directory, arn, classification)) !== 'cleared') return none('not-cleared');
+  }
+  const place = args.deps?.place ?? (async (a: { room: string; callerArn: string; calleeArn: string }) => {
+    const legs = await import('./telephony/call-legs.js');
+    const deps = await (await import('./telephony/call-leg-deps.js')).placeCallDepsFromEnv(classification, { directory, preferences: (arn) => defaultEmailConsent().preferences(arn) });
+    return deps ? legs.placeCall(a, deps) : null;
+  });
+  const out = await place({ room: args.channelArn, callerArn: args.senderArn, calleeArn });
+  if (!out) return none('not-configured');
+  // A SPEND LIMIT REFUSED IT: the person who asked is told from a template, and the operators by the admin notice path.
+  if (!out.ok && out.reason === 'over-limit') {
+    await (args.deps?.overLimit ?? (await import('./telephony/call-limit-notices.js')).tellCallLimit)({ classification, room: args.channelArn, personArn: args.senderArn, limit: out.limit ?? 'unreadable' })
+      .catch((err) => console.warn('[channel-notify] the call limit could not be told', { err: (err as Error)?.name }));
+  }
+  return out.ok ? { placed: true, legs: out.legs } : none(out.reason);
 }

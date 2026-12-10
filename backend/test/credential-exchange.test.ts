@@ -624,3 +624,42 @@ describe('the person behind a token', () => {
     }
   });
 });
+
+// A POSITION SESSION (`locationTracking`): the declared classification asks for `position`, and its session may publish to the
+// deployment's tracker for its own device id alone, with no channel action. Every other classification is refused.
+describe('a position session publishes only its own position', () => {
+  const TRACKER = 'arn:aws:geo:us-east-1:111:tracker/AgentEchelon-positions';
+  beforeEach(() => { process.env.POSITION_TRACKER_ARN = TRACKER; process.env.POSITION_CLASSIFICATION = 'standard'; });
+  afterAll(() => { delete process.env.POSITION_TRACKER_ARN; delete process.env.POSITION_CLASSIFICATION; });
+
+  it('names the tracker and the person\'s own device id, and no channel action', async () => {
+    const { handler } = loadHandler();
+    const res = await handler(event({ sub: 'u1', 'cognito:groups': ['standard'] }, { capabilities: ['position'] }));
+    expect(res.statusCode).toBe(200);
+    const input = mockStsSend.mock.calls[0][0].input;
+    const person = input.Tags.find((t: { Key: string }) => t.Key === 'person').Value;
+    const policy = JSON.parse(input.Policy);
+    const own = policy.Statement.find((st: { Sid: string }) => st.Sid === 'ItsOwnPosition');
+    expect(own).toEqual({
+      Sid: 'ItsOwnPosition', Effect: 'Allow', Action: ['geo:BatchUpdateDevicePosition'], Resource: [TRACKER],
+      Condition: { 'ForAllValues:StringEquals': { 'geo:DeviceIds': [person] }, Null: { 'geo:DeviceIds': 'false' } },
+    });
+    expect(policy.Statement.some((st: { Sid: string }) => st.Sid === 'RequestedActions')).toBe(false);
+  });
+
+  it('DENY: another classification, or a deployment that tracks nothing, is refused and nothing is minted', async () => {
+    const { handler } = loadHandler();
+    const premium = await handler(event({ sub: 'u1', 'cognito:groups': ['premium'] }, { capabilities: ['position'] }));
+    expect(premium.statusCode).toBe(403);
+    delete process.env.POSITION_TRACKER_ARN;
+    const none = await handler(event({ sub: 'u1', 'cognito:groups': ['standard'] }, { capabilities: ['position'] }));
+    expect(none.statusCode).toBe(403);
+    expect(mockStsSend).not.toHaveBeenCalled();
+  });
+
+  it('DENY: a session that did not ask for position holds no tracker statement', async () => {
+    const { handler } = loadHandler();
+    await handler(event({ sub: 'u1', 'cognito:groups': ['standard'] }));
+    expect(mockStsSend.mock.calls[0][0].input.Policy).not.toContain('geo:');
+  });
+});

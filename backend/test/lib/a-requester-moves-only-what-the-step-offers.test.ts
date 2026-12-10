@@ -37,6 +37,7 @@ import {
 } from '../../lambda/src/lib/task-state-machines';
 import { handleAdvanceTaskStateTool } from '../../lambda/src/lib/task-tools';
 import type { Task } from '../../lambda/src/lib/task-tracking';
+import { routerSource } from '../helpers/router-source';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const svc = require('../../lambda/src/task-service');
 
@@ -151,7 +152,7 @@ describe('the requester\'s turn takes only those moves', () => {
 });
 
 describe('the router binds the requester\'s message only where moves are declared', () => {
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const processor = readFileSync(resolve(__dirname, '../../lambda/src/assistant-async-processor.ts'), 'utf8');
   it('looks it up only when nothing else took the message and the turn\'s machines declare moves, and hands them to the turn', () => {
     expect(router).toMatch(/if \(!activeTask && channelArn && personId && !isMachineWrittenTurn\(event\) && anyRequesterMoves\(turnMachines\)\) \{\s*const movable = await requesterMovableTask\(\{ channelArn, personId, machines: turnMachines \}\)/);

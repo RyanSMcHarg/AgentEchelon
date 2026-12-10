@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { MeetingSessionStatus, MeetingSessionStatusCode } from 'amazon-chime-sdk-js';
-import { rejoinDelayMs, resumePlayback, stopOutcome } from './meetingRecovery';
+import { rejoinDelayMs, resumePlayback, stopOutcome } from '@ae/shared/meeting/providers/meetingRecovery.ts';
 
 const outcomeOf = (code: MeetingSessionStatusCode) => stopOutcome(new MeetingSessionStatus(code));
 

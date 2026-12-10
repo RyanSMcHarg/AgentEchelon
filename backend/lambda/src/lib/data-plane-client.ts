@@ -18,6 +18,7 @@
  */
 
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
+import { dataPlaneAliasOf } from './data-plane-aliases.js';
 import type {
   RetrieveContextInput,
   RetrieveContextResult,
@@ -58,6 +59,16 @@ function dataPlaneArn(): string {
   return process.env.AURORA_DATA_PLANE_ARN || '';
 }
 
+/**
+ * THE ARN AN OPERATION IS SENT TO: the shared data plane's alias for it (`data-plane-aliases.ts`), the only qualifier its caller
+ * is granted, or the function as configured for a turn operation, which runs on the caller's turn data plane.
+ */
+function dataPlaneTarget(op: Op): string {
+  const arn = dataPlaneArn();
+  const alias = dataPlaneAliasOf(op);
+  return alias && arn.split(':').length === 7 ? `${arn}:${alias}` : arn;
+}
+
 /** True when the data plane is wired; callers gate retrieval/drift on this. */
 export function hasDataPlane(): boolean {
   return !!dataPlaneArn();
@@ -89,6 +100,7 @@ type DataPlaneOp =
   | 'seedDriftTopic'
   | 'adminListConversations'
   | 'adminListMessages'
+  | 'adminFanOutExchange'
   | 'adminMembershipHistory'
   | 'ingestClientEvents'
   | 'cleanCopyPending'
@@ -105,7 +117,7 @@ type DataPlaneOp =
  * failure; each public wrapper below catches and degrades.
  */
 async function invoke<T>(op: Op, input: unknown): Promise<T> {
-  const arn = dataPlaneArn();
+  const arn = dataPlaneTarget(op);
   if (!arn) {
     throw new Error(`AURORA_DATA_PLANE_ARN unset; cannot run '${op}'`);
   }
@@ -130,7 +142,7 @@ async function invoke<T>(op: Op, input: unknown): Promise<T> {
  * user's turn if the data plane is unavailable. No result is available by construction.
  */
 async function invokeAsync(op: Op, input: unknown): Promise<void> {
-  const arn = dataPlaneArn();
+  const arn = dataPlaneTarget(op);
   if (!arn) {
     throw new Error(`AURORA_DATA_PLANE_ARN unset; cannot run '${op}'`);
   }
@@ -305,6 +317,10 @@ export async function adminListConversations(
   memberArns?: string[] | null,
 ): Promise<AdminConvPage> {
   return invoke<AdminConvPage>('adminListConversations', { limit, offset, allowedClassifications, channelArn, memberArns });
+}
+/** One fan-out's archived exchange in one conversation, or null (`AE_FAN_OUT`). */
+export async function adminFanOutExchange(channelArn: string, fanOutId: string): Promise<Record<string, unknown> | null> {
+  return invoke<Record<string, unknown> | null>('adminFanOutExchange', { channelArn, fanOutId });
 }
 export async function adminListMessages(channelArn: string): Promise<AdminConvMessage[]> {
   return invoke<AdminConvMessage[]>('adminListMessages', { channelArn });

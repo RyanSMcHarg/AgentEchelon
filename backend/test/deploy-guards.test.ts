@@ -175,7 +175,7 @@ describe('frontend publish targets', () => {
     // deploy-frontend.mjs would apply to the admin publish too.
     const src = fs.readFileSync(path.join(BACKEND_DIR, 'scripts/deploy.mjs'), 'utf8');
     expect(src).toMatch(/const CHILD_ENV = \{[\s\S]*STACK_PREFIX: TARGETS\.prefix,[\s\S]*FRONTEND_STACK_NAME: TARGETS\.chat,[\s\S]*ADMIN_FRONTEND_STACK_NAME: TARGETS\.admin,/);
-    expect(src).toMatch(/spawnSync\(cmd, args, \{[\s\S]*?env: CHILD_ENV/);
+    expect(src).toMatch(/spawnSync\(plan\.file, plan\.args, \{[\s\S]*?env: CHILD_ENV/);
   });
 });
 

@@ -1,7 +1,10 @@
 import { defineConfig } from 'vitest/config'
+import { loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { execSync } from 'child_process'
 import { resolve } from 'path'
+import { withAttachmentImageOrigins } from './src/security/imageOrigins.ts'
+import { withSignInOrigins } from './src/security/signInOrigins.ts'
 
 /**
  * The commit this bundle was built from, stamped into the bundle itself.
@@ -30,8 +33,22 @@ function builtFromCommit(): string {
 //   - invite.html -> src/invite/main.tsx: the invitation landing page every invitation's link opens
 //     (`invitationLandingFor`), the page @ae/widget also serves, mounted on its own.
 // The chat bundle never pulls in admin code; see scripts/assert-no-admin-in-chat.mjs at the workspace root.
-export default defineConfig({
-  plugins: [react()],
+/**
+ * THE CONTENT-SECURITY-POLICY'S IMAGE HOSTS, FROM THE DEPLOYMENT: `index.html` carries a placeholder in `img-src` that the
+ * build and the dev server replace with the attachments bucket's own origin (`src/security/imageOrigins.ts`), never a
+ * wildcard host.
+ */
+function attachmentImageOriginsPlugin(mode: string): Plugin {
+  const env = loadEnv(mode, __dirname, 'VITE_')
+  return {
+    name: 'ae-attachment-image-origins',
+    // AND ITS SIGN-IN HOSTS: `connect-src` names each declared redirect issuer's origin (`src/security/signInOrigins.ts`).
+    transformIndexHtml: (html) => withSignInOrigins(withAttachmentImageOrigins(html, env.VITE_ATTACHMENT_IMAGE_ORIGINS), env.VITE_ISSUERS),
+  }
+}
+
+export default defineConfig(({ mode }) => ({
+  plugins: [react(), attachmentImageOriginsPlugin(mode)],
   define: {
     global: 'globalThis',
     __BUILT_FROM_COMMIT__: JSON.stringify(builtFromCommit()),
@@ -54,4 +71,4 @@ export default defineConfig({
     setupFiles: './src/test/setup.ts',
     root: '.',
   },
-})
+}))

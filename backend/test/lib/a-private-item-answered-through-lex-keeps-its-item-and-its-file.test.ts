@@ -21,6 +21,7 @@ import { lexEnteredFacts } from '../../lambda/src/lib/lex-entered-message';
 import { findInboundMessage } from '../../lambda/src/lib/inbound-message';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:1:app-instance/i';
 const CHANNEL = `${APP}/channel/c1`;
@@ -75,7 +76,7 @@ describe('the item and the file a Lex-entered turn reads back', () => {
 });
 
 describe('the router reads it once, on a turn Lex entered', () => {
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
 
   it('reads the message back only on a Lex entry, and checks the item through the task service', () => {
     expect(router).toMatch(/const lexEnteredRead = !isFlowEntry\(event\) && channelArn\s*\? resolveOriginatingMessage\(\{/);

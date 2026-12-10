@@ -1,3 +1,5 @@
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 /**
  * ADR-064 DECISION B: A FOLDED QUEUED MESSAGE KEEPS ITS OWN INTENT AND TAKES THE COMPLETING TURN'S ATTRIBUTION.
  *
@@ -69,14 +71,14 @@ describe('the router enqueues a message with the intent it was classified as', (
   });
 
   it('the router passes the classified intent to the enqueue', () => {
-    expect(read('lambda/src/router-agent-handler.ts'))
+    expect(routerSource())
       .toContain('enqueueMessage({ channelArn, responderId, messageId: queuedMessageId, intent: classification.intent })');
   });
 });
 
 describe('the fold carries each folded message\'s intent to the answer', () => {
   it('accumulates across folds, beside the ids, from the turn record it already read', () => {
-    const core = read('lambda/src/lib/async-processor-core.ts');
+    const core = processorSource();
     expect(flat(core)).toContain(flat(`foldedIntents: {
             ...(event.foldedIntents ?? {}),
             ...Object.fromEntries(foldable
@@ -86,7 +88,7 @@ describe('the fold carries each folded message\'s intent to the answer', () => {
 
   it('survives the router hop as checked pairs, and a mangled pair is dropped rather than misattributed', () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { encodeFoldedIntents, decodeFoldedIntents } = require('../../lambda/src/router-agent-handler');
+    const { encodeFoldedIntents, decodeFoldedIntents } = require('../../lambda/src/lib/router/turn-request');
     const encoded = encodeFoldedIntents({ m1: 'report_generation', 'm 2': 'general', m3: 'bad intent' });
     expect(encoded).toBe('m1:report_generation');
     expect(decodeFoldedIntents('m1:report_generation,m2:data_extraction')).toEqual({ m1: 'report_generation', m2: 'data_extraction' });
@@ -95,13 +97,13 @@ describe('the fold carries each folded message\'s intent to the answer', () => {
   });
 
   it('the router keeps an intent only for a declared folded id, and hands it to the worker', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toContain('.filter(([id]) => foldedMessageIds.includes(id)));');
     expect(router).toContain('...(Object.keys(foldedIntents).length ? { foldedIntents } : {}),');
   });
 
   it('the answer declares them out of band, never in the size-capped inline Metadata', () => {
-    const core = read('lambda/src/lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).toContain('? { answeredQueuedIntents: event.foldedIntents }');
     const inline = core.slice(core.indexOf('const messageMetadata: Record<string, unknown> = {'), core.indexOf('const writeTurnAnalytics = () =>'));
     expect(inline).not.toContain('answeredQueuedIntents');

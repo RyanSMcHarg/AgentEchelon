@@ -94,8 +94,9 @@ export const DENY_TEST_INVENTORY: readonly DenyTestRow[] = [
   },
   {
     id: 'identities-writers',
-    claim: 'Only the credential exchange and offboarding write the `Identities` table, and, with a `provisioned-only` issuer, the subject provisioners, which write `pending` rows alone.',
+    claim: 'Only the credential exchange and offboarding write the `Identities` table, and, with a `provisioned-only` issuer, the subject provisioners, which write `pending` rows alone, and, with an app connector that declares `createsPeople`, the apps provisioner, which writes only the early rows of the issuer its connector names.',
     files: ['backend/scripts/deny-test-credential-exchange.mjs'],
+    unit: ['backend/test/the-deployments-own-app-makes-its-people-known-through-its-own-provisioner-alone.test.ts', 'backend/test/a-person-the-app-makes-known-is-new-until-their-first-sign-in.test.ts'],
     contains: 'only the exchange and offboarding write Identities',
     configurations: 'C1 and later',
   },
@@ -171,7 +172,7 @@ export const DENY_TEST_INVENTORY: readonly DenyTestRow[] = [
   },
   {
     id: 'upgrade',
-    claim: 'A guest is bound to an account only by the rules of the bind, which removes its expiration and revokes the guest\'s refresh family; the bind takes the widget\'s single-use hand-off (a nonce, and the secret only the tab the widget opened receives), so a forwarded sign-in link binds nothing; an existing account cannot bind a visitor; a claim is never matched by email and redeems once; erasure follows the source-channel tag; a second issuer is linked only by a pinned session.',
+    claim: 'A guest is bound to an account only by the rules of the bind, which removes its expiration and revokes the guest\'s refresh family; the bind takes the widget\'s single-use hand-off (a nonce, and the secret only the tab the widget opened receives), so a forwarded sign-in link binds nothing; an existing account cannot bind a visitor, and its visit is dropped; a claim is never matched by email and redeems once, and carries the visit over only for the new person its link made; a new person\'s record names the visit, and erasure follows it; a second issuer is linked only by a pinned session.',
     files: ['backend/scripts/deny-test-upgrade.mjs'],
     contains: 'A12: a forwarded link',
     configurations: 'C0 and later (path B and the link need a customers\' pool)',

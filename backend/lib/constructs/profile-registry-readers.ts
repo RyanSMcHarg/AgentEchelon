@@ -14,6 +14,8 @@
  *     every function attached to a VPC, and attaches that read to its role and boundary (`s3:ListBucket` on the
  *     prefix, `s3:GetObject` on its objects). The analytics VPC is NAT-free and reaches S3 through its gateway
  *     endpoint and SSM not at all, so such a function reads the copy (`loadProfileRegistry` prefers it);
+ *   - names the trusted-issuer registry's parameter beside the path (`issuerRegistryKeyOf`) in that read and in the
+ *     denial below, so the registry a function trusts is read and written exactly as the rows are;
  *   - attaches to every role the app builds a denial of every write on the path (`ssm:PutParameter`,
  *     `ssm:DeleteParameter` and their kin), so only the deploy that publishes a row changes it;
  *   - and the same denial on the call-time routing keys under `${SSM_ROOT}/assistant/<name>/` that end in `-arn`
@@ -35,7 +37,7 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type { IConstruct } from 'constructs';
 import {
-  PROFILE_REGISTRY_PATH_ENV, PROFILE_REGISTRY_S3_ENV, registryBucketNameOf, registryPathOf, registryS3LocationOf, REGISTRY_S3_PREFIX,
+  issuerRegistryKeyOf, PROFILE_REGISTRY_PATH_ENV, PROFILE_REGISTRY_S3_ENV, registryBucketNameOf, registryPathOf, registryS3LocationOf, REGISTRY_S3_PREFIX,
 } from '../config/profiles';
 import { boundaryOf } from './permissions-boundary';
 
@@ -58,6 +60,8 @@ export function registryReadStatements(scope: IConstruct, path: string): iam.Pol
   return [
     new iam.PolicyStatement({ sid: 'ReadTheProfileRegistry', actions: ['ssm:GetParametersByPath'], resources: [arnIn(scope, path)] }),
     new iam.PolicyStatement({ sid: 'ReadTheProfileRegistryRows', actions: ['ssm:GetParameter', 'ssm:GetParameters'], resources: [arnIn(scope, `${path}/*`)] }),
+    // The trusted-issuer registry beside the rows, read with them by every function that keys a person.
+    new iam.PolicyStatement({ sid: 'ReadTheIssuerRegistry', actions: ['ssm:GetParameter'], resources: [arnIn(scope, issuerRegistryKeyOf(path))] }),
   ];
 }
 
@@ -109,7 +113,7 @@ export function registryWriteDenial(scope: IConstruct, path: string): iam.Policy
     sid: 'NeverWriteTheProfileRegistry',
     effect: iam.Effect.DENY,
     actions: REGISTRY_WRITE_ACTIONS,
-    resources: [arnIn(scope, path), arnIn(scope, `${path}/*`)],
+    resources: [arnIn(scope, path), arnIn(scope, `${path}/*`), arnIn(scope, issuerRegistryKeyOf(path))],
   });
 }
 

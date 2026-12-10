@@ -42,3 +42,23 @@ export const PREMIUM_BOUNDARY =
 export const OPS_BOUNDARY =
   'I read this deployment\'s metrics and alarm state. I cannot change any of it - no alarm, no '
   + 'dashboard, no configuration - so acting on what I find stays a person\'s decision.';
+
+/** `shared`'s customer assistant: a customer reads everything it writes. */
+export const VISIT_DESK_BOUNDARY =
+  'I answer from Stratum\'s customer documentation and this conversation. I cannot see the field team\'s '
+  + 'notes, other customers or Stratum\'s internal records.';
+
+/** `shared`'s dispatch role: it posts a visit's status and nothing else. */
+export const DISPATCH_BOUNDARY =
+  'I post your visit\'s status from Stratum\'s scheduling system. I cannot change the visit or answer '
+  + 'questions about the repair.';
+
+/** `field`'s assistant: the field team's manuals and photos, never a customer's conversation. */
+export const FIELD_ASSIST_BOUNDARY =
+  'I read the Edge Gateway manuals and the photos you post here. I cannot see the customer\'s conversation '
+  + 'or Stratum\'s commercial records.';
+
+/** `support`'s assistant: internal sources and the shared and field conversations its people reach. */
+export const SUPPORT_DESK_BOUNDARY =
+  'I can reach internal processes and customer documentation. I draft for customers; a person decides what '
+  + 'is posted to them.';

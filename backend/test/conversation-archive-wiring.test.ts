@@ -9,9 +9,11 @@
  *  - all shipped conversation types carry the 90-day LAST_MESSAGE_TIMESTAMP TTL.
  */
 
+import * as cdk from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { CONVERSATION_TYPES, MAX_CONVERSATION_TTL_DAYS } from '../lib/config/conversation-types';
-import { identityTemplate, conversationsStacks, conversationsTemplate } from './helpers/synth';
+import { IdentityStack } from '../lib/stacks/identity-stack';
+import { identityTemplate, conversationsStacks, conversationsTemplate, TEST_ENV, TEST_APP_INSTANCE_ARN } from './helpers/synth';
 
 
 /** Every IAM statement rendered in a template (inline role policies + managed policies). */
@@ -46,18 +48,48 @@ function isArchivedDeny(s: Statement): boolean {
   );
 }
 
+/** The archived Denies attached to one role, inline or through an `AWS::IAM::Policy` that names it. */
+function archivedDeniesOfRole(template: Template, logicalId: string): Statement[] {
+  const out: Statement[] = [];
+  const role = template.findResources('AWS::IAM::Role')[logicalId] as { Properties?: { Policies?: { PolicyDocument?: { Statement?: Statement[] } }[] } };
+  for (const p of role?.Properties?.Policies || []) out.push(...(p.PolicyDocument?.Statement || []));
+  for (const r of Object.values(template.findResources('AWS::IAM::Policy'))) {
+    const props = (r as { Properties?: { Roles?: unknown[]; PolicyDocument?: { Statement?: Statement[] } } }).Properties;
+    if ((props?.Roles || []).some((ref) => JSON.stringify(ref).includes(`"${logicalId}"`))) out.push(...(props?.PolicyDocument?.Statement || []));
+  }
+  return out.filter(isArchivedDeny);
+}
+
 describe('archived read-only IAM Deny (Identity)', () => {
   it('denies Send/Update on archived channels across the chat-plane exchange roles', () => {
-    const denies = allStatements(identityTemplate()).filter(isArchivedDeny);
-    // One per tier role (basic/standard/premium via classificationChannelScopedAllow) + the
-    // restricted/admin chat role. So multiple — assert it is present and covers
-    // BOTH message-write actions.
-    expect(denies.length).toBeGreaterThanOrEqual(2);
+    // Identity builds the admin plane's vend role; each conversational classification's is built, with the
+    // same Deny through `classificationChannelScopedAllow`, by its own stack.
+    const template = identityTemplate();
+    const vendRoles = Object.entries(template.findResources('AWS::IAM::Role'))
+      .filter(([, r]) => (r as { Properties?: { Path?: string } }).Properties?.Path?.includes('/exchange/'))
+      .map(([id]) => id);
+    expect(vendRoles.length).toBeGreaterThanOrEqual(1);
+    for (const id of vendRoles) expect(archivedDeniesOfRole(template, id).length).toBeGreaterThanOrEqual(1);
+    const denies = allStatements(template).filter(isArchivedDeny);
+    expect(denies.length).toBeGreaterThanOrEqual(1);
     for (const d of denies) {
       expect(asArray(d.Action)).toEqual(
         expect.arrayContaining(['chime:SendChannelMessage', 'chime:UpdateChannelMessage']),
       );
     }
+  });
+
+  it('denies Send/Update on archived channels to the email reply poster, which posts as a relay', () => {
+    const app = new cdk.App();
+    const identity = new IdentityStack(app, 'Identity', { env: TEST_ENV, appInstanceArn: TEST_APP_INSTANCE_ARN, emailReplies: true });
+    const template = Template.fromStack(identity);
+    const [posterId] = Object.keys(template.findResources('AWS::IAM::Role')).filter((id) => id.startsWith('EmailReplyPosterRole'));
+    expect(posterId).toBeDefined();
+    const denies = archivedDeniesOfRole(template, posterId);
+    expect(denies).toHaveLength(1);
+    expect(asArray(denies[0].Action)).toEqual(
+      expect.arrayContaining(['chime:SendChannelMessage', 'chime:UpdateChannelMessage']),
+    );
   });
 
   it('does not deny plain (non-archived) sends — the Deny is tag-scoped only', () => {

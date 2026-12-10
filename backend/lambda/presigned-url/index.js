@@ -6,7 +6,7 @@ const { createPresignedPost } = require('@aws-sdk/s3-presigned-post');
 const { callerPersonId } = require('../src/lib/auth');
 const { callerReachesConversation, conversationChannelArn, refusalAnswer } = require('../src/lib/conversation-access');
 const { typeAllows, capabilityRefusal } = require('../src/lib/type-capability');
-const { parseTranscriptKey } = require('../src/lib/meeting-transcript');
+const { parseConversationFileKey, personUploadsPrefix } = require('../src/lib/conversation-files');
 const { parseRecordingKey } = require('../src/lib/meeting-recording');
 const { readChannelContext } = require('../src/lib/channel-context-client');
 const { hostedMeetingLive } = require('../src/lib/meeting-host');
@@ -14,18 +14,21 @@ const { userArnFor } = require('../src/lib/person-arn');
 const { chimeMessagingClient } = require('../src/lib/chime/clients');
 const { loadProfileRegistry } = require('../../lib/profile-registry');
 
+/** A generated image's key (`persistImageGenOutput`, `lib/image-gen-output.ts`): its conversation id, then one file of its exact shape. */
+
 /**
  * The caller's own boundary in front of the signature: a member of the conversation, cleared for it. `keyClassification`,
- * for a key that names one, must be the conversation's own.
+ * for a key that names one, must be the conversation's own. `{ refused }` with the answer, or `{ classification }`, the
+ * conversation's own, which an upload's key is written under.
  */
-async function refusedConversation(event, conversationId, origin, keyClassification) {
+async function conversationAccess(event, conversationId, origin, keyClassification) {
   const access = await callerReachesConversation(event, conversationId);
   if (access.ok && keyClassification !== undefined && access.classification !== keyClassification) {
-    return respond(403, { error: 'This file is not of this conversation', code: 'FILE_KEY_NOT_OWNED' }, origin);
+    return { refused: respond(403, { error: 'This file is not of this conversation', code: 'FILE_KEY_NOT_OWNED' }, origin) };
   }
-  if (access.ok) return null;
+  if (access.ok) return { classification: access.classification };
   const { statusCode, body } = refusalAnswer(access);
-  return respond(statusCode, body, origin);
+  return { refused: respond(statusCode, body, origin) };
 }
 const { responder, originsFrom, DEV_ORIGIN } = require('../src/lib/http-response');
 
@@ -41,7 +44,7 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'http://localhost:5173';
 // userId, conversationId, fileName (path traversal), or fileType (no MIME
 // allow-list) without
 // a size cap on the presigned PUT.
-// 10 MiB; matches the frontend cap in frontend/packages/chat/src/services/attachmentService.ts.
+// 10 MiB; matches the frontend cap in frontend/packages/shared/src/services/attachments.ts.
 //
 // DELIBERATELY HIGHER THAN WHAT A MODEL CAN READ. The per-attachment
 // budget for Amazon Bedrock is 3,750,000 raw bytes (5 MB base64), stated once in
@@ -54,7 +57,7 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'http://localhost:5173';
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 
 // Allow-list keyed to what the frontend can actually upload. Matches the
-// list in frontend/src/services/attachmentService.ts ALLOWED_TYPES.
+// list in frontend/packages/shared/src/services/attachments.ts ALLOWED_ATTACHMENT_TYPES.
 const ALLOWED_MIME_TYPES = new Set([
   'text/plain',
   'text/csv',
@@ -79,15 +82,14 @@ const ALLOWED_MIME_TYPES = new Set([
 const UNSAFE_FILENAME_RE = /[\x00-\x1f\\/]|^\.\.?$|^\.\.[\\/]/;
 
 /**
- * The name a downloaded file is saved under: a meeting's transcript or recording by its meeting id, any other file by the last
- * segment of its key. Only characters a header carries safely; nothing a person wrote decides it.
+ * The name a downloaded file is saved under: a meeting's recording by its meeting id, any other file by the last segment of
+ * its key. Only characters a header carries safely; nothing a person wrote decides it.
  */
 function downloadNameOf(fileKey, meetingArtifact) {
   const safe = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120);
   if (meetingArtifact) {
-    const ext = fileKey.endsWith('.mp4') ? 'mp4' : 'md';
     const part = meetingArtifact.partId ? `-${safe(meetingArtifact.partId)}` : '';
-    return `meeting-${safe(meetingArtifact.meetingId)}${part}-${ext === 'md' ? 'transcript' : 'recording'}.${ext}`;
+    return `meeting-${safe(meetingArtifact.meetingId)}${part}-recording.mp4`;
   }
   return safe(fileKey.split('/').pop() || 'download');
 }
@@ -165,8 +167,8 @@ exports.handler = async (event) => {
         }, origin);
       }
 
-      const uploadRefused = await refusedConversation(event, conversationId, origin);
-      if (uploadRefused) return uploadRefused;
+      const uploadAccess = await conversationAccess(event, conversationId, origin);
+      if (uploadAccess.refused) return uploadAccess.refused;
       // A TYPE THAT TURNS ATTACHMENTS OFF IS REFUSED HERE (`lib/type-capability.ts`): a customer's room declares them off.
       const uploadChannel = conversationChannelArn(conversationId, process.env.APP_INSTANCE_ARN || '');
       const allowed = uploadChannel ? await typeAllows(uploadChannel, 'attachments') : null;
@@ -174,9 +176,11 @@ exports.handler = async (event) => {
         return respond(allowed ? allowed.statusCode : 400, allowed ? capabilityRefusal(allowed) : { error: 'conversationId names no conversation of this instance', code: 'INVALID_CONVERSATION_ID' }, origin);
       }
 
-      // Server-composed key — userId is the caller's person id, NOT the
-      // body. Timestamp + sanitised fileName tail.
-      const key = `attachments/${conversationId}/${callerSub}/${Date.now()}-${fileName}`;
+      // Server-composed key (`conversation-files.ts`): the conversation's own classification, read with the caller's access,
+      // and the caller's own person id, never the body's. Timestamp + sanitised fileName tail.
+      const ownPrefix = personUploadsPrefix(uploadAccess.classification || '', conversationId, callerSub);
+      if (!ownPrefix) return respond(400, { error: 'the conversation has no classification to file the upload under', code: 'INVALID_CONVERSATION_ID' }, origin);
+      const key = `${ownPrefix}${Date.now()}-${fileName}`;
 
       // PRESIGNED POST, not a presigned PUT, and the difference is the size cap actually working.
       // The previous shape signed ContentLength: MAX_FILE_BYTES on a PutObjectCommand believing it
@@ -227,30 +231,27 @@ exports.handler = async (event) => {
       }
       // Three download-able shapes, each scoped to the conversation the caller names, and each signed
       // only after the caller is proven a current member of that conversation and cleared for its
-      // classification (`refusedConversation`, below):
-      //  - attachments/<conversationId>/<callerSub>/...  a file the CALLER uploaded (per-person prefix);
-      //  - generated-docs/<conversationId>/...           a document an assistant generated for the
+      // classification (`conversationAccess`, below):
+      //  - attachments/<classification>/<conversationId>/<callerSub>/...  a file the CALLER uploaded (per-person prefix);
+      //  - generated-docs/<classification>/<conversationId>/...           a document an assistant generated for the
       //    conversation (generateAndUploadDocument), which belongs to the conversation, not one uploader;
-      //  - battle-images/<conversationId>/...            an image an assistant generated for the
+      //  - battle-images/<classification>/<conversationId>/...  an image an assistant generated for the
       //    conversation (persistImageGenOutput), likewise the conversation's.
       // A removed member and a person whose clearance no longer reaches the conversation are refused
       // whatever key they hold.
-      const ownUploadPrefix = `attachments/${conversationId}/${callerSub}/`;
-      const generatedDocPrefix = `generated-docs/${conversationId}/`;
-      const battleImagePrefix = `battle-images/${conversationId}/`;
-      // A MEETING'S TRANSCRIPT (`transcripts/<classification>/<conversationId>/<meetingId>.md`, `meeting-transcript.ts`):
-      // the conversation's, signed only for a member of that conversation and only where the key's classification is
-      // the one the conversation carries, checked below once the conversation is read.
-      const transcript = parseTranscriptKey(fileKey);
+      // A CONVERSATION FILE NAMES ITS CLASSIFICATION (`conversation-files.ts`), which must be the conversation's own, checked below
+      // once the conversation is read; an upload's person segment must be the caller's own id. A key under the earlier layout,
+      // which names no classification, parses as nothing and is never signed.
+      const file = parseConversationFileKey(fileKey);
+      const conversationFile = file && file.conversationId === conversationId && (file.family !== 'upload' || file.personId === callerSub) ? file : null;
       // A MEETING'S AUDIO AND VIDEO RECORDING (`recordings/<classification>/<conversationId>/<meetingId>/<part>/media/
-      // composited-video/<id>.mp4`, `meeting-recording.ts`): the conversation's, under the same rule as its transcript. Only the
-      // finished file is signed; a capture chunk is never a recording.
-      const recording = parseRecordingKey(fileKey);
-      const meetingArtifact = transcript || recording;
+      // composited-video/<id>.mp4`, `meeting-recording.ts`): the conversation's, signed only for a member of that conversation
+      // and only where the key's classification is the one the conversation carries, checked below once the conversation is
+      // read. Only the finished file is signed; a capture chunk is never a recording. A meeting's transcript is its transcript
+      // conversation (DESIGN-ASSISTANT-MEETINGS C.9.1), read in the chat app, so no transcript key is ever signed.
+      const meetingArtifact = parseRecordingKey(fileKey);
       if (!conversationId || !(
-        fileKey.startsWith(ownUploadPrefix)
-        || fileKey.startsWith(generatedDocPrefix)
-        || fileKey.startsWith(battleImagePrefix)
+        conversationFile
         || (meetingArtifact && meetingArtifact.conversationId === conversationId)
       )) {
         return respond(403, {
@@ -262,9 +263,9 @@ exports.handler = async (event) => {
       if (typeof conversationId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(conversationId)) {
         return respond(400, { error: 'conversationId must match [a-zA-Z0-9_-]{1,128}', code: 'INVALID_CONVERSATION_ID' }, origin);
       }
-      const downloadRefused = await refusedConversation(event, conversationId, origin, meetingArtifact ? meetingArtifact.classification : undefined);
-      if (downloadRefused) return downloadRefused;
-      // A MEETING'S TRANSCRIPT AND RECORDING ARE ITS HOSTS' (SPEC-ASSISTANT-MEETINGS FR28, FR70): signed only for a person the
+      const downloadAccess = await conversationAccess(event, conversationId, origin, meetingArtifact ? meetingArtifact.classification : conversationFile ? conversationFile.classification : undefined);
+      if (downloadAccess.refused) return downloadAccess.refused;
+      // A MEETING'S RECORDING IS ITS HOSTS' (SPEC-ASSISTANT-MEETINGS FR70): signed only for a person the
       // meeting's own record on its conversation's row names a host, read as written; for a record that names no host, the
       // person who started it, else a moderator of the conversation it was started from, asked live as the caller
       // (`hostedMeetingLive`). A row that cannot be read signs nothing.
@@ -278,7 +279,7 @@ exports.handler = async (event) => {
         }
         const person = { personId: callerSub, personArn: userArnFor(process.env.APP_INSTANCE_ARN || '', callerSub) };
         if (!(await hostedMeetingLive(row, meetingArn, meetingArtifact.meetingId, person, moderatorReader()))) {
-          return respond(403, { error: 'Only the meeting\'s hosts may open its transcript and recording', code: 'NOT_A_HOST' }, origin);
+          return respond(403, { error: 'Only the meeting\'s hosts may open its recording', code: 'NOT_A_HOST' }, origin);
         }
       }
 

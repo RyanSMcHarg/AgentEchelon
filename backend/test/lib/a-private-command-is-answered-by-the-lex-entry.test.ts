@@ -13,6 +13,7 @@ import { GetChannelMessageCommand } from '@aws-sdk/client-chime-sdk-messaging';
 import * as fs from 'fs';
 import * as path from 'path';
 import { inboundWasTargeted, lexEntryAnswersCommand } from '../../lambda/src/lib/private-command';
+import { routerSource } from '../helpers/router-source';
 
 const CHANNEL = 'arn:aws:chime:us-east-1:1:app-instance/i/channel/c';
 const BOT = 'arn:aws:chime:us-east-1:1:app-instance/i/bot/atlas';
@@ -105,7 +106,7 @@ describe('a redelivered unaddressed command is claimed once', () => {
 });
 
 describe('the router is wired to both decisions', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+  const src = routerSource();
 
   it('the Lex entry does not stand down for a command it answers', () => {
     expect(src).toMatch(/if \(flowAnswers && lexEntryAnswersCommand\(bypassToken, size\.isOneToOne\)\) \{/);

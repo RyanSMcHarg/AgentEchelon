@@ -12,6 +12,7 @@ import {
   RESUMED_CHAIN_QUESTION_ACKNOWLEDGEMENT,
   resumedChainReceipt,
 } from '../../lambda/src/lib/resumed-chain-delivery';
+import { processorSource } from '../helpers/processor-source';
 
 describe('planResumedChainDelivery', () => {
   // The full rule, including private work, is exercised end to end in
@@ -75,8 +76,7 @@ describe('resumedChainReceipt', () => {
   });
 
   it('is the only way the processor chooses the receipt', () => {
-    const core = require('fs').readFileSync(
-      require('path').join(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     expect(core).not.toContain('RESUMED_CHAIN_ACKNOWLEDGEMENT');
     expect(core).toContain("resumedChainReceipt(phase === 'final' ? 'answer' : 'question', copy)");
   });

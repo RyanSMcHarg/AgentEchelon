@@ -135,6 +135,59 @@ export async function listAdminConversationMessages(channelArn: string, limit = 
   return result.messages || [];
 }
 
+/** One leaf's part of a fan-out's archived exchange. */
+export interface FanOutExchangeLeaf {
+  key: string;
+  status: string;
+  error?: string;
+  briefing: { prompt?: string; tools?: string[]; modelId?: string } | null;
+  result: { status?: string; summary?: string; draft?: string; proposals?: Array<{ kind: string; payload?: unknown }>; error?: string } | null;
+}
+
+/** A fan-out's archived exchange, as the archive holds it (`fan-out-archive.ts`). */
+export interface FanOutExchange {
+  fanOutId: string;
+  channelArn: string;
+  assistant?: string;
+  replyMessageId?: string;
+  ending?: string;
+  subtasks?: Array<{ key: string; task: string; tools?: string[] }>;
+  leaves?: FanOutExchangeLeaf[];
+  collate?: { kind: string; prompt?: string };
+  truncated?: boolean;
+}
+
+/**
+ * ONE FAN-OUT'S ARCHIVED EXCHANGE, read the way the conversation's messages are: an admin on the credential vended for this
+ * one conversation, a team member on its assistant's route with a stated reason. Null when the archive holds none the caller
+ * may read.
+ */
+export async function readFanOutExchange(channelArn: string, fanOutId: string): Promise<FanOutExchange | null> {
+  requireApi();
+  const team = teamAssistant();
+  try {
+    if (team) {
+      const reason = await reasonFor({ capability: 'view-messages', channelArn, kind: 'read' });
+      const scoped = await sigv4GetJson<{ fanOut?: FanOutExchange }>(
+        adminUrl('admin-conversations', `/admin/assistants/${enc(team)}/conversations/${enc(channelIdOf(channelArn))}/messages`),
+        { fanOutId, reason },
+        await consoleCredentials(),
+      );
+      return scoped.fanOut ?? null;
+    }
+    const creds = await vendMessagesReadCredential(channelArn);
+    const result = await sigv4GetJson<{ fanOut?: FanOutExchange }>(
+      adminUrl('admin-conversations', `/admin/conversations/${enc(channelIdOf(channelArn))}/messages`),
+      { fanOutId },
+      creds,
+    );
+    return result.fanOut ?? null;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
 export async function listAdminConversationMembers(channelArn: string): Promise<AdminConversationMember[]> {
   // Live membership read as the admin's own `${sub}-admin` identity (scoped, audited).
   return adminListMembers(channelArn);

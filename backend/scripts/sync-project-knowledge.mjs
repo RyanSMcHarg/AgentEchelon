@@ -9,6 +9,8 @@
  *      seed-demo to the `platform-knowledge/{classification}/` S3 prefixes:
  *        - `basic/`: the PUBLIC OVERVIEW only - what the platform is, its purpose, licence, author and
  *          repository. The external classification learns what the platform does and nothing of how.
+ *          seed-demo also writes it under every outside and shared classification the deployment declares
+ *          (a widget's `guest`, a `customer`), whose people are outsiders too, where that prefix holds no overview yet.
  *        - `{INTERNAL_CLASSIFICATION}/`: the full file, overview plus the documented index.
  *      An assistant reads only the prefixes its classification grants (IAM on the role and on the vended
  *      session), and `load_platform_info` asks only for those.
@@ -344,6 +346,17 @@ const origin = gatherOrigin();
 const overviewDoc = docs.find((d) => d.path.endsWith('PLATFORM-OVERVIEW.md'))
   || docs.find((d) => d.path.endsWith('README.md'));
 
+// WHAT IT IS BUILT ON, stated, because an assistant asked with nothing to cite answered with the model it runs on ("built on
+// Claude Haiku 4.5"). The model is a replaceable, per-deployment choice (tenet P3), never what the platform is built on.
+const BUILT_ON =
+  'AgentEchelon is built on AWS services, in an AWS account the deploying organization owns (Amazon Chime SDK messaging, AWS Lambda, '
+  + 'Amazon DynamoDB, AWS IAM and Amazon Bedrock among them). It is not built on any one AI model: each deployment chooses the '
+  + 'models its assistants use, per assistant and per step, and can change them without changing the platform. The model '
+  + 'answering a conversation is the current choice of that deployment, not what AgentEchelon is built on.';
+const BUILT_ON_GUIDANCE =
+  ' Asked what the platform is built on, or which model it uses, answer from `built_on`: never name the model answering as '
+  + 'what the platform is built on.';
+
 const about = {
   project: 'AgentEchelon',
   // Read from LICENSE rather than restated, so a fork that relicenses does not ship an assistant
@@ -358,6 +371,7 @@ const about = {
     + 'account. This context lets the assistant answer questions about the platform itself - what it '
     + 'is, how it works, and where a topic is documented.',
   overview: overviewDoc?.summary || '',
+  built_on: BUILT_ON,
   answering_guidance:
     'Answer from these summaries and, when deployed in Aurora mode, from the retrieved full docs. '
     + 'Point the user at the named doc path for detail. Do not fabricate; if it is not here, say so. '
@@ -377,7 +391,7 @@ const about = {
     + 'made the platform and where its source is - answer those from here rather than from the '
     + 'deploying company\'s documents, which do not carry them. You cannot browse the web or read '
     + 'that repository: cite it as where the source lives, and do not offer to look anything up in '
-    + 'it.',
+    + 'it.' + BUILT_ON_GUIDANCE,
   docs,
   blog,
   generated_from: {
@@ -401,11 +415,12 @@ const publicAbout = {
   repository: about.repository,
   purpose: about.purpose,
   overview: about.overview,
+  built_on: BUILT_ON,
   answering_guidance:
     'Answer what the platform is and what it does, in plain terms, from the overview above. This is all the '
     + 'platform information available here: do not describe how it is built or configured, and say that an '
     + 'internal conversation covers that. The `author`, `since`, `license` and `repository` fields answer who '
-    + 'made it and where its source is.',
+    + 'made it and where its source is.' + BUILT_ON_GUIDANCE,
 };
 fs.mkdirSync(path.dirname(OUTPUT_PUBLIC), { recursive: true });
 fs.writeFileSync(OUTPUT_PUBLIC, JSON.stringify(publicAbout, null, 2) + '\n');

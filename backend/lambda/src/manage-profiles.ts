@@ -50,7 +50,7 @@ import { chimeMessagingClient } from './lib/chime/clients.js';
 import { parseJsonBody, callerCanManageProfiles, callerActor, callerPersonArn, holdsAdminGroup, respond as authRespond } from './lib/auth.js';
 import { defaultDirectory } from './lib/membership-source.js';
 import { adminNotice, postAdminNotice } from './lib/admin-notice.js';
-import { getModelCatalog } from '../../lib/config/model-strategy.js';
+import { getModelCatalog } from '../../lib/config/model-strategy';
 import {
   bodyFrom, concreteModel, definitionParamName, isNoActiveVersion, rememberRuntimeSeed, type ProfileDefinitionBody, type ProfileDefinition,
 } from './lib/active-profile.js';
@@ -1144,6 +1144,8 @@ export async function promoteExperimentCandidate(req: PromoteCandidateEvent['aeP
     }, actor);
     // The identity wears the name of what is serving, as after `/activate`.
     const identity = await applyNameToIdentity(live, r.displayName);
+    // A PROMOTION IS AN ACTIVATION, and cleans up the triggers the promoted version no longer runs as one does.
+    await sweepTriggersAfterActivation(live);
     return {
       ok: true, profileName: live, version: r.version, configId: r.configId,
       promotedFrom: { profileName: altPin.profileName, version: altPin.version as number, experimentId },
@@ -1711,6 +1713,8 @@ const handleProfiles = async (event: APIGatewayProxyEvent, context?: { invokedFu
         // this the identity would keep whatever the last forward activation set, so rolling back
         // behavior would leave the assistant wearing the name of a version no longer serving.
         const identity = await applyNameToIdentity(profileName, r.displayName);
+        // A ROLLBACK IS AN ACTIVATION: a trigger the version rolled back to no longer runs on an attached event is removed too.
+        await sweepTriggersAfterActivation(profileName);
         return respond(200, { profileName, ...r, ...identity });
       }
       if (path.endsWith('/discard')) {

@@ -10,6 +10,10 @@
 
 ---
 
+## Problem
+
+Complex requests such as parallel incident investigations or per-attendee meeting briefs require decomposing one turn across several specialized workers without multiplying permissions, losing cost and step attribution, or leaking work across classification boundaries. Ad-hoc multi-agent loops typically grant every worker the full ambient privilege of the orchestrator and leave no unified record of what each sub-agent did. This design defines a governed fan-out mechanism where ephemeral sub-agents inherit narrowed capabilities by intersection and report into one auditable ledger.
+
 ## 1. What this owns, and what it does not
 
 The fan-out **mechanism** is a platform capability: spawning ephemeral sub-agents, whatever acting identity they are given, their lifecycle and bounds, and the orchestration layer above them. The fan-out **configuration** is assistant configuration and lives with the assistant.

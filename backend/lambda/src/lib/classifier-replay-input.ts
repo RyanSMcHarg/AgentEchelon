@@ -13,8 +13,8 @@
  * Bedrock client, neither of which it has any use for.
  */
 
-import { modelCatalogKeys } from '../../../lib/config/model-strategy.js';
-import { modelFits } from '../../../lib/config/model-availability.js';
+import { modelCatalogKeys } from '../../../lib/config/model-strategy';
+import { modelFits } from '../../../lib/config/model-availability';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
 
 export const DEFAULT_WINDOW_DAYS = 30;

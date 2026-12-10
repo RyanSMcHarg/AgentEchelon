@@ -28,7 +28,6 @@ import { renderWidget } from '../test/render';
 import { GuestVisit } from '../session/refreshLeader';
 import { BIND_REQUEST, BIND_SECRET, handOffSecretHash, RegistrationRefusal } from '../session/upgrade';
 import { contactRoute } from '../config';
-import type { WidgetSession } from '../session/widgetSession';
 import en from '../locales/en.json';
 
 const memoryStorage = () => {
@@ -49,8 +48,8 @@ function liveVisit(refresh: ConstructorParameters<typeof GuestVisit>[1]['refresh
   return visit;
 }
 
-function Conversation({ session }: { session: WidgetSession }) {
-  return <p>conversation {session.channelArn.split('/').pop()}</p>;
+function Conversation({ conversationArn }: { conversationArn: string }) {
+  return <p>conversation {conversationArn.split('/').pop()}</p>;
 }
 
 /** A test locale with every key, marked so English cannot pass for it. */
@@ -164,8 +163,10 @@ describe('the visit carries over with nothing to click', () => {
     const user = await openReady({ openTab, register });
     await fillRegistration(user);
     await user.type(screen.getByRole('textbox', { name: 'Company (optional)' }), 'Example Co');
+    await user.type(screen.getByLabelText(en.widget.carry.register.phone), '+1 206 555 0100');
     await user.click(screen.getByRole('button', { name: 'Send my link' }));
-    expect(register).toHaveBeenCalledWith('guest-token', { name: 'Ada', company: 'Example Co' }, 'ada@example.com');
+    // THE NUMBER TRAVELS BESIDE THE ADDRESS, never inside the fields.
+    expect(register).toHaveBeenCalledWith('guest-token', { name: 'Ada', company: 'Example Co' }, 'ada@example.com', '+1 206 555 0100', undefined);
     expect(await screen.findByRole('status')).toHaveTextContent('We emailed a sign-in link to ada@example.com');
     // No tab opens and no token is handed anywhere: the link is in the email.
     expect(openTab).not.toHaveBeenCalled();
@@ -185,6 +186,7 @@ describe('the visit carries over with nothing to click', () => {
   it.each([
     ['invalid', en.widget.carry.register.refused.invalid],
     ['claimed', en.widget.carry.register.refused.claimed],
+    ['rejected', en.widget.carry.register.refused.rejected],
     ['unavailable', en.widget.carry.register.refused.unavailable],
     ['unsent', en.widget.carry.register.refused.unsent],
     ['network', en.widget.carry.register.refused.network],

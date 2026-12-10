@@ -91,6 +91,20 @@ async function exchange(idToken) {
   return resp.json(); // { credentials, userArn, tier }
 }
 
+/**
+ * A DASHBOARD READ ASKED FOR ONE CONVERSATION (`capabilities: ['dashboard']`): the status, the refusal code, and whether the answer
+ * carries a dashboard read. Nothing it returns is printed but those three.
+ */
+async function dashboardRead(idToken, channelArn) {
+  const resp = await fetch(`${EXCHANGE_API_URL}/exchange-credentials`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channelArn, capabilities: ['dashboard'] }),
+  });
+  const body = await resp.json().catch(() => ({}));
+  return { status: resp.status, code: body?.code, carries: !!body?.dashboard && !!body?.credentials };
+}
+
 const isAccessDenied = (e) => e?.name === 'AccessDeniedException' || /not authorized|access denied/i.test(String(e?.message));
 
 async function trySend(client, channelArn, bearer) {
@@ -234,6 +248,19 @@ function adminChatReach(appInstanceArn) {
     // 2. BEARER PIN — premium bearer on the SAME basic channel → AccessDenied (only the bearer differs).
     const imp = await trySend(client, realChannel, premArn);
     results.push(['bearer pin: send on basic channel bearing PREMIUM ARN → AccessDenied', imp.denied]);
+    // 4. A DASHBOARD IS READ ONLY BY A MEMBER OF ITS CONVERSATION NOW: the exchange checks membership and clearance before it vends.
+    // CONTROL: the basic user, a member, is vended a read of this conversation's dashboard.
+    const own = await dashboardRead(basicTok, realChannel);
+    results.push(['control: a member is vended a read of their conversation\x27s dashboard', own.status === 200 && own.carries]);
+    // DENY: the premium user, not a member of it, is refused, and vended nothing.
+    const outsider = await dashboardRead(premTok, realChannel);
+    results.push(['dashboard: a person not in the conversation is refused, and vended nothing', outsider.status >= 400 && !outsider.carries]);
+    if (outsider.status < 400) console.error(`  ↳ the outsider was answered ${outsider.status}`);
+    // DENY (optional): a real conversation the basic user is not in, such as an incident's (`DASHBOARD_CHANNEL_ARN`).
+    if (process.env.DASHBOARD_CHANNEL_ARN) {
+      const other = await dashboardRead(basicTok, process.env.DASHBOARD_CHANNEL_ARN);
+      results.push(['dashboard: a conversation the caller is not in → refused, nothing vended', other.status >= 400 && !other.carries]);
+    }
     // 3. Optional classification deny on a REAL premium channel (own bearer, higher-tier channel).
     if (PREMIUM_CHANNEL_ARN) {
       const cls = await trySend(client, PREMIUM_CHANNEL_ARN, basicArn);

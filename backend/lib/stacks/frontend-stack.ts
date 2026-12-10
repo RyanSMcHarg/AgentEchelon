@@ -35,6 +35,8 @@ export interface FrontendStackProps extends cdk.StackProps {
    * (`invite.html`), which every invitation's link opens (`invitationLandingFor`).
    */
   tokenDocuments?: Array<{ path: string; contentSecurityPolicy: string }>;
+  /** The origins besides its own that may frame the app (`FrontendDistribution.appFrameAncestors`). Absent: none. */
+  appFrameAncestors?: readonly string[];
 }
 
 /**
@@ -68,6 +70,7 @@ export class FrontendStack extends cdk.Stack {
       wafAllowedIps: props.wafAllowedIps,
       rootDocument: props.rootDocument,
       tokenDocuments: props.tokenDocuments,
+      appFrameAncestors: props.appFrameAncestors,
     });
 
     this.distributionBucketName = frontend.bucketName;

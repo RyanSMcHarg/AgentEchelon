@@ -33,7 +33,7 @@ import { OPEN_NEW_REQUEST_TOOL_NAME } from './new-request-tool.js';
 import { sessionClient } from './assistant-session.js';
 import { getClassificationPack, putClassificationPack, type BodyStoreDeps, type ProfileBodyRef } from './profile-bodies.js';
 import {
-  INTENT_NEEDS, DEFAULT_INTENT_PACK, PLATFORM_INTENT_NEEDS, applyExtends, resolveStoredPack,
+  INTENT_NEEDS, DEFAULT_INTENT_PACK, PLATFORM_INTENT_NEEDS, CONTACT_FORM_KIND, applyExtends, resolveStoredPack,
   type IntentDeliveryClass, type IntentNeed, type IntentDef, type ResponseSettings, type ResponseVerbosity, type IntentPack,
   type StoredIntentDef, type StoredIntentPack,
 } from './intent-pack-taxonomy.js';
@@ -299,6 +299,7 @@ function coerceDeclaredFields(raw: unknown): StoredIntentDef | null {
   const needs: IntentNeed | undefined =
     (INTENT_NEEDS as readonly unknown[]).includes(r.needs) ? (r.needs as IntentNeed) : undefined;
   const answer = coerceAnswerGuidance(r.answer);
+  const contactForm = typeof r.contactForm === 'string' && CONTACT_FORM_KIND.test(r.contactForm) ? r.contactForm : undefined;
   return {
     key,
     ...(description !== undefined ? { description } : {}),
@@ -311,6 +312,7 @@ function coerceDeclaredFields(raw: unknown): StoredIntentDef | null {
     ...(tools !== undefined ? { tools } : {}),
     ...(needs !== undefined ? { needs } : {}),
     ...(answer !== undefined ? { answer } : {}),
+    ...(contactForm !== undefined ? { contactForm } : {}),
     ...(typeof r.summary === 'string' && r.summary.trim() ? { summary: r.summary.trim() } : {}),
   };
 }
@@ -350,6 +352,7 @@ function coerceIntentDef(raw: unknown): IntentDef | null {
   const needs: IntentNeed | undefined =
     (INTENT_NEEDS as readonly unknown[]).includes(r.needs) ? (r.needs as IntentNeed) : undefined;
   const answer = coerceAnswerGuidance(r.answer);
+  const contactForm = typeof r.contactForm === 'string' && CONTACT_FORM_KIND.test(r.contactForm) ? r.contactForm : undefined;
   return {
     key,
     description,
@@ -361,6 +364,7 @@ function coerceIntentDef(raw: unknown): IntentDef | null {
     ...(tools !== undefined ? { tools } : {}),
     ...(needs !== undefined ? { needs } : {}),
     ...(answer !== undefined ? { answer } : {}),
+    ...(contactForm !== undefined ? { contactForm } : {}),
   };
 }
 
@@ -623,6 +627,17 @@ export function validateIntentPackBody(pack: unknown): string[] {
     errs.push("intentPack.eventWorkflows: an intent pack declares no event workflows; they live on an assistant's version (eventWorkflows)");
   }
   if (!Array.isArray(raw.intents)) return [...errs, 'intentPack.intents must be an array of intent definitions'];
+  // A DECLARED ABSENCE OF WORK (`workManagement: false`) is the one legal value, and it contradicts a pack that would
+  // inherit or declare a work-management intent.
+  if (raw.workManagement !== undefined) {
+    if (raw.workManagement !== false) {
+      errs.push(`intentPack.workManagement must be false or omitted (got ${JSON.stringify(raw.workManagement)})`);
+    } else if (raw.extends === 'default') {
+      errs.push("intentPack.workManagement: false contradicts extends: 'default', which inherits the work-management intents");
+    } else if (canOpenWork(raw.intents.filter((e): e is { key: string } => typeof (e as { key?: unknown })?.key === 'string'))) {
+      errs.push(`intentPack.workManagement: false contradicts its own work-management intent (${WORK_MANAGEMENT_INTENT_KEYS.join(', ')})`);
+    }
+  }
   // A PACK THAT INHERITS MAY ADD NO INTENT: `{ extends: 'default', intents: [], machines }` is the platform taxonomy
   // with the version's own machines, which is what a version on the platform pack writes when it edits a machine.
   if (raw.intents.length === 0 && raw.extends !== 'default') errs.push('intentPack.intents must declare at least one intent');
@@ -694,6 +709,10 @@ export function validateIntentPackBody(pack: unknown): string[] {
       }
     }
     errs.push(...answerGuidanceErrors(rawEntry.answer, `intentPack.intents[${i}]`));
+    // A FORM'S KIND IS WRITTEN ON A MESSAGE THE WIDGET READS, so a malformed one is refused here rather than dropped at read.
+    if (rawEntry.contactForm !== undefined && (typeof rawEntry.contactForm !== 'string' || !CONTACT_FORM_KIND.test(rawEntry.contactForm))) {
+      errs.push(`intentPack.intents[${i}].contactForm must be a form kind: lowercase letters, digits and hyphens, starting with a letter, at most 32`);
+    }
     if (rawEntry.needs !== undefined && !(INTENT_NEEDS as readonly unknown[]).includes(rawEntry.needs)) {
       errs.push(`intentPack.intents[${i}].needs must be one of ${INTENT_NEEDS.join(', ')}`);
     }
@@ -898,6 +917,7 @@ export function responseSettingsForIntent(
   return {
     ...(def.maxTokens !== undefined ? { maxTokens: def.maxTokens } : {}),
     ...(def.verbosity !== undefined ? { verbosity: def.verbosity } : {}),
+    ...(def.contactForm !== undefined ? { contactForm: def.contactForm } : {}),
   };
 }
 

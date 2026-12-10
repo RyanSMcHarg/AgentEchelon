@@ -1,16 +1,15 @@
 /**
- * THE CREDENTIAL EXCHANGE CONTINUES A BOUND VISIT (B6, PLAN §16.5 P-11).
+ * THE CREDENTIAL EXCHANGE CARRIES A BOUND VISIT OVER (B6, PLAN §16.5 P-11, DESIGN-PROCESSES section 14.2).
  *
- * After a path A bind the exchange opens the visit's continuation at the person's OWN classification,
- * the one it vends the session at, and names it in the answer (`bound.conversationArn`). The session is
- * never vended at the visitor's classification, so the visitor's conversation stays out of its reach. A
- * continuation that cannot be opened vends nothing, and the same call retried is recognized as the bind
- * that already happened: nothing is bound twice and the same continuation is asked for.
+ * After a path A bind the exchange carries the visit over as a new person's at the person's OWN classification, the one it
+ * vends the session at, and names their own conversation in the answer (`bound.conversationArn`). The session is never
+ * vended at the visitor's classification, so the visitor's conversation stays out of its reach. A carry-over that cannot be
+ * made vends nothing, and the same call retried is recognized as the bind that already happened: nothing is bound twice and
+ * nothing is carried over twice. A bind refused as an existing account's drops the visit: its conversation is deleted.
  *
- * The bind itself and the continuation's two halves are unit-tested in
- * `test/lib/binding-a-guest-ends-the-guest-credential.test.ts` and
- * `a-bind-continues-the-visit-in-a-new-conversation.test.ts`; here they are stand-ins, so what is asserted
- * is the exchange's wiring.
+ * The bind itself and the carry-over are unit-tested in `test/lib/binding-a-guest-ends-the-guest-credential.test.ts`,
+ * `a-bind-continues-the-visit-in-a-new-conversation.test.ts` and `the-visit-carries-over-with-nothing-to-click.test.ts`; here they
+ * are stand-ins, so what is asserted is the exchange's wiring.
  */
 import { edgeContext } from './helpers/edge-context';
 
@@ -18,6 +17,7 @@ const mockStsSend = jest.fn();
 const mockChimeSend = jest.fn();
 const mockDocSend = jest.fn();
 const mockBind = jest.fn();
+const mockDrop = jest.fn();
 const mockReplay = jest.fn();
 const mockContinue = jest.fn();
 
@@ -48,6 +48,7 @@ jest.mock('../lambda/src/lib/guest-bind', () => {
     bindGuestPerson: (...a: unknown[]) => mockBind(...a),
     boundVisitOf: (...a: unknown[]) => mockReplay(...a),
     continueBoundVisit: (...a: unknown[]) => mockContinue(...a),
+    dropRefusedVisit: (...a: unknown[]) => mockDrop(...a),
   };
 });
 
@@ -98,17 +99,18 @@ beforeEach(() => {
   });
   mockBind.mockResolvedValue({ personId: VISITOR_ID, personArn: VISITOR, created: false, guestChannelArn: GUEST_CHANNEL });
   mockReplay.mockResolvedValue(null);
-  mockContinue.mockResolvedValue({ ok: true, conversationArn: CONTINUATION });
+  mockDrop.mockReset().mockResolvedValue(true);
+  mockContinue.mockResolvedValue({ ok: true, conversationArn: CONTINUATION, handedOff: true });
 });
 
 describe('a bind', () => {
-  it('opens the continuation at the person\'s own classification, vends that classification and names the new conversation', async () => {
+  it('carries the visit over at the person\'s own classification, vends that classification and names their own conversation', async () => {
     const { handler } = loadHandler();
     const r = await handler(firstSignIn(BIND));
     expect(r.statusCode).toBe(200);
     expect(mockBind).toHaveBeenCalledTimes(1);
     expect(mockContinue).toHaveBeenCalledTimes(1);
-    expect(mockContinue.mock.calls[0][0]).toEqual({ personArn: VISITOR, guestChannelArn: GUEST_CHANNEL, classification: 'basic' });
+    expect(mockContinue.mock.calls[0][0]).toEqual({ personArn: VISITOR, guestChannelArn: GUEST_CHANNEL, classification: 'basic', replay: false });
     expect(JSON.parse(r.body).bound).toEqual({ from: 'guest', channelArn: GUEST_CHANNEL, conversationArn: CONTINUATION });
     // THE GUEST ROOM STAYS UNREACHABLE: the session is the person's own classification, never the visitor's.
     const assumed = mockStsSend.mock.calls[0][0].input;
@@ -117,7 +119,7 @@ describe('a bind', () => {
     expect(JSON.stringify(assumed)).not.toContain('guest');
   });
 
-  it('whose continuation cannot be opened vends nothing, and says to retry', async () => {
+  it('whose visit cannot be carried over vends nothing, and says to retry', async () => {
     mockContinue.mockResolvedValue({ ok: false, why: 'the creator did not answer' });
     const { handler } = loadHandler();
     const r = await handler(firstSignIn(BIND));
@@ -126,18 +128,18 @@ describe('a bind', () => {
     expect(mockStsSend).not.toHaveBeenCalled();
   });
 
-  it('retried after it happened binds nothing twice and asks for the same continuation', async () => {
+  it('retried after it happened binds nothing twice and carries nothing over twice', async () => {
     mockReplay.mockResolvedValue(GUEST_CHANNEL);
     const { handler } = loadHandler();
     const r = await handler(boundSignIn(BIND));
     expect(r.statusCode).toBe(200);
     expect(mockReplay.mock.calls[0][0]).toEqual({ personId: VISITOR_ID, request: { nonce: 'nonce-1', secret: 'secret-1' } });
     expect(mockBind).not.toHaveBeenCalled();
-    expect(mockContinue.mock.calls[0][0]).toEqual({ personArn: VISITOR, guestChannelArn: GUEST_CHANNEL, classification: 'basic' });
+    expect(mockContinue.mock.calls[0][0]).toEqual({ personArn: VISITOR, guestChannelArn: GUEST_CHANNEL, classification: 'basic', replay: true });
     expect(JSON.parse(r.body).bound).toEqual({ from: 'guest', channelArn: GUEST_CHANNEL, conversationArn: CONTINUATION });
   });
 
-  it('from an existing account that is not this visit\'s is path B: refused, and nothing is opened', async () => {
+  it('from an existing account that is not this visit\'s: refused, nothing carries over, and the visit is dropped', async () => {
     const { handler } = loadHandler();
     const r = await handler(boundSignIn(BIND));
     expect(r.statusCode).toBe(409);
@@ -145,13 +147,24 @@ describe('a bind', () => {
     expect(mockBind).not.toHaveBeenCalled();
     expect(mockContinue).not.toHaveBeenCalled();
     expect(mockStsSend).not.toHaveBeenCalled();
+    expect(mockDrop).toHaveBeenCalledTimes(1);
+    expect(mockDrop.mock.calls[0][0]).toEqual({ nonce: 'nonce-1', secret: 'secret-1' });
   });
 
-  it('an ordinary sign-in opens no continuation', async () => {
+  it('a person\'s own conversation that their classification does not declare is named in no answer', async () => {
+    mockContinue.mockResolvedValue({ ok: true, handedOff: true });
+    const { handler } = loadHandler();
+    const r = await handler(firstSignIn(BIND));
+    expect(r.statusCode).toBe(200);
+    expect(JSON.parse(r.body).bound).toEqual({ from: 'guest', channelArn: GUEST_CHANNEL });
+  });
+
+  it('an ordinary sign-in carries nothing over and drops nothing', async () => {
     const { handler } = loadHandler();
     const r = await handler(boundSignIn({}));
     expect(r.statusCode).toBe(200);
     expect(mockContinue).not.toHaveBeenCalled();
+    expect(mockDrop).not.toHaveBeenCalled();
     expect(JSON.parse(r.body).bound).toBeUndefined();
   });
 });

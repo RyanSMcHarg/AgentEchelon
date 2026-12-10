@@ -27,6 +27,7 @@ import { parseTemplate } from '../../lambda/src/lib/document-template';
 import { opsIntentPack, stratumIntentPack } from '../../../demo/stratum-company/intent-packs';
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst';
 const TEAM = `${APP}/channel/team-ops-team-premium`;
@@ -226,7 +227,7 @@ describe('the incident\'s conversation holds its lead\'s task and runs the runbo
   });
 
   it('a read that fails is never a task that is gone, nor an opener nobody tells: the router holds, retries, and backstops', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const hold = router.slice(router.indexOf('    holdEnd: async (step, alongside, transitions) => {'), router.indexOf('    ended: async (disposition, steps, ending) => {'));
     // A TASK THE RUN RECORDS AS OPENED is held on without a read, whose failure could not be told from a task that is gone.
     expect(hold).toContain('if (!transitions.some((t) => t.step === held && t.outcome === TASK_STEP_OUTCOMES.opened)) {');

@@ -36,19 +36,21 @@
  * erroring the turn. Writes are best-effort: a lost write degrades grounding, it never leaks.
  */
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, UpdateCommand, QueryCommand, BatchGetCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, UpdateCommand, QueryCommand, BatchGetCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 import { parseParticipantContext, type ParticipantContext } from './participant-shape.js';
 import type { StoredIntake } from './onboarding-intake.js';
 import type { ParticipantRoleHoldings } from './participant-roles.js';
 import { BOUNDED_REQUEST_HANDLER } from './bounded-request-handler.js';
 import { sessionDocumentClient } from './assistant-session.js';
 import { recordingPartsOf, type MeetingRecordings, type RecordingPart, type RecordingPartState } from './meeting-recording.js';
+import { statusMessageIndexKey } from './connectors/slack-keys.js';
+import { surfaceIndexExpiry } from './client-surface/surface.js';
 
 /** The private grounding for one conversation. All fields optional; absent ⇒ not set. */
 export interface ChannelContext {
   /** Amazon Chime SDK channel ARN (partition key). */
   channelArn: string;
-  /** Free-text profile of the participant the assistant is helping (e.g. "recruiter at Stratum"). */
+  /** Free-text profile of the participant the assistant is helping (e.g. "operations lead at Stratum"). */
   participantProfile?: string;
   /** Structured domain context (items the assistant should ground in). */
   domainContext?: unknown;
@@ -118,13 +120,6 @@ export interface ChannelContext {
    * that names `{eventSummary}` renders it - so no un-templated type changes.
    */
   eventSummary?: string;
-  /**
-   * THE LINE A CARRIED-OVER VISIT OPENS WITH (FR26): the visitor's assistant's own sentence, written in the
-   * visitor's language when the visit carried over (`lib/visit-assessment.ts`), saying it has the context of
-   * the earlier conversation. Written by the creator of a claimed or bound conversation beside the seed in
-   * `domainContext`, and rendered by the welcome composer. Never a copy of a message.
-   */
-  visitSummary?: string;
   priorMessage?: string;
   parentRef?: string;
   /**
@@ -251,6 +246,18 @@ export interface ChannelContext {
     speakRequestIds?: Set<string> | string[];
   };
   /**
+   * THE CONVERSATION'S ONE STATUS MESSAGE (`router/status-message.ts`): which message it is, who posted it, the stage it says and
+   * the links it carries over. Claimed by the router before it is posted, so two sends never post two; written by the router alone;
+   * read by the surface mirror and sender to pin that one message. Server-only, never channel Metadata, which members can write.
+   */
+  statusMessage?: {
+    messageId?: string; by?: string; stage?: string; values?: Record<string, string>; claimedAt?: string;
+    /** Each write's revision: a rewrite is recorded only over the revision it read, so two at once never drop each other's links. */
+    rev?: number;
+    /** When the stage was said: a connector fact's own time, or the time a live run said it. An older fact never moves it back. */
+    stageAt?: string;
+  };
+  /**
    * THE CONVERSATION'S MOST RECENT MEETING, kept after it ends: written with the claim and never removed by the release,
    * so the router can tell a meeting that ended was this conversation's, how long it ran, and which card it posted.
    */
@@ -258,7 +265,7 @@ export interface ChannelContext {
     meetingId: string;
     createdAt: string;
     createdBy: string;
-    startedVia?: 'person' | 'workflow';
+    startedVia?: 'person' | 'workflow' | 'call';
     hosts?: Array<{ personId: string; role?: string }>;
     hostVia?: 'role' | 'starter' | 'moderators';
     /** The ended card the router posted, so a later summary updates it in place. */
@@ -313,6 +320,13 @@ export interface ChannelContext {
    */
   watchedAlarm?: string;
   /**
+   * THE NAME A CONFIRMED VENDOR RECORD GAVE THIS CONVERSATION AT CREATION (ADR-069 decision 13): the alarm the record was raised from
+   * in words, else the record's title, as the router took it from the receiver's record (`roomName`). Written once, by the canonical
+   * creator, and never by a rename, so it is what the platform set and nothing a person wrote: a channel created for the conversation
+   * on a surface is named from it (`createdChannelSubject`).
+   */
+  recordName?: string;
+  /**
    * THE KEYS THIS CONVERSATION WATCHES (DESIGN-EVENT-TARGETS section 3), each `<kind>#<id>`: written by the canonical
    * creator when the opener that opened it declares `watches`. A watch trigger runs here only while this row and the key's
    * watch item (`claimRefWatch`) both name it.
@@ -344,6 +358,17 @@ export interface ChannelContext {
    * here, or waits, and none opens another.
    */
   meetingConversation?: { channelArn?: string; opening?: string; at: string };
+  /**
+   * ON A MEETING'S OWN CONVERSATION: its transcript conversation (DESIGN-ASSISTANT-MEETINGS C.9.1), by channel ARN, claimed
+   * once by the creator before that conversation is created, so two first lines open one and a membership change of the
+   * meeting conversation finds it. Server-only.
+   */
+  transcriptConversation?: string;
+  /**
+   * ON A TRANSCRIPT CONVERSATION: the meeting conversation it is the transcript of, written by the creator that opened it.
+   * Server-only, because it decides whose membership it follows.
+   */
+  transcriptOf?: string;
   /**
    * ON A MEETING'S OWN CONVERSATION: the people a confirmed proposal added to it from outside its room (`add_to_meeting`,
    * `lib/meeting-invites.ts`), by AppInstanceUser id. Each names who confirmed it, the accounts it was for, the brief its
@@ -422,7 +447,6 @@ const OWNED_FIELDS: Array<keyof ChannelContextPatch> = [
   // Metadata as well, because a member may edit their own conversation's subject.
   'topic',
   'eventSummary',
-  'visitSummary',
   'priorMessage',
   'parentRef',
   // The member roster. Identity (`sub`, federated `iss`, role) — never channel Metadata.
@@ -438,6 +462,8 @@ const OWNED_FIELDS: Array<keyof ChannelContextPatch> = [
   // Write-once (see WRITE_ONCE_FIELDS): when the conversation began, and the experiment variant it serves.
   'createdAt',
   'enrollment',
+  // Write-once too: the name a confirmed vendor record gave the conversation at creation, which a created surface channel is named from.
+  'recordName',
   // Who holds which participant role. Owned here rather than in member-writable Metadata: a holding decides who is
   // addressed and who moderates.
   'participantRoles',
@@ -450,10 +476,10 @@ const OWNED_FIELDS: Array<keyof ChannelContextPatch> = [
 ];
 
 /**
- * Fields the store writes only where they are absent. A conversation is created once and enrolled once,
- * so a second write of either is a re-stamp or a race, and the first value is the true one.
+ * Fields the store writes only where they are absent. A conversation is created once, enrolled once and named by its vendor
+ * record once, so a second write of any is a re-stamp or a race, and the first value is the true one.
  */
-const WRITE_ONCE_FIELDS: ReadonlySet<keyof ChannelContextPatch> = new Set(['createdAt', 'enrollment']);
+const WRITE_ONCE_FIELDS: ReadonlySet<keyof ChannelContextPatch> = new Set(['createdAt', 'enrollment', 'recordName']);
 
 let _ddb: Pick<DynamoDBDocumentClient, 'send'> | null = null;
 /**
@@ -583,16 +609,23 @@ export class ChannelContextUnreadable extends Error {
  */
 export async function readChannelContext(
   channelArn: string,
-  opts: { consistent?: boolean } = {},
+  opts: { consistent?: boolean; fields?: readonly (keyof ChannelContext)[] } = {},
 ): Promise<ChannelContext | null> {
   const table = tableName();
   if (!channelArn) return null;
   if (!table) throw new ChannelContextUnreadable('CHANNEL_CONTEXT_TABLE is unset');
+  // A READ OF NAMED FIELDS ALONE, where `fields` is given: the projection is what a grant limited to those attributes
+  // admits (`projectedRowReadConditions`), so a reader holding only that grant reads its fields and nothing else.
+  const projection = opts.fields ? [...new Set(['channelArn', ...opts.fields])] : undefined;
   try {
     const res = await ddb().send(new GetCommand({
       TableName: table,
       Key: { channelArn },
       ...(opts.consistent ? { ConsistentRead: true } : {}),
+      ...(projection ? {
+        ProjectionExpression: projection.map((_, i) => `#f${i}`).join(', '),
+        ExpressionAttributeNames: Object.fromEntries(projection.map((f, i) => [`#f${i}`, f])),
+      } : {}),
     }));
     return (res.Item as ChannelContext | undefined) ?? null;
   } catch (err) {
@@ -1064,24 +1097,31 @@ export async function recordAlarmWatch(watchKey: string, watch: { room: string; 
  * to watch a key keeps it. The write succeeds where no item exists or it names this room; where it names another room, it
  * succeeds only when `released` says that room no longer holds it (archived or gone), and then only if the item still
  * names that room. Returns the room that holds the key after the call, or null when the store cannot be written.
+ *
+ * A KEY THAT NAMES ONE MEMBER (an SMS route, a call leg; DESIGN-TELEPHONY section 7) carries `member`, the AppInstanceUser ARN, written
+ * by the same conditional claim: the room's own claim keeps the member it named, and a claim by the same room naming another member
+ * is refused, so a key never moves from one member to another while its room holds it.
  */
 export async function claimRefWatch(
   watchKey: string,
-  watch: { room: string; classification: string },
+  watch: { room: string; classification: string; member?: string; peer?: string },
   released: (room: string) => Promise<boolean>,
 ): Promise<string | null> {
   const table = tableName();
   if (!table || !watchKey.startsWith('watch#ref#') || !watch.room) return null;
+  const member = watch.member;
+  // A CALL LEG'S PEER: the other leg of the same call, by its id, so an unanswered leg finds the caller it leaves a voicemail for.
+  const peer = member ? watch.peer : undefined;
   const put = (condition: string, values: Record<string, unknown>) => ddb().send(new UpdateCommand({
     TableName: table,
     Key: { channelArn: watchKey },
-    UpdateExpression: 'SET #room = :room, #classification = :classification, #updatedAt = :updatedAt',
+    UpdateExpression: `SET #room = :room, #classification = :classification, #updatedAt = :updatedAt${member ? ', #member = :member' : ''}${peer ? ', #peer = :peer' : ''}`,
     ConditionExpression: condition,
-    ExpressionAttributeNames: { '#room': 'room', '#classification': 'classification', '#updatedAt': 'updatedAt' },
-    ExpressionAttributeValues: { ':room': watch.room, ':classification': watch.classification, ':updatedAt': new Date().toISOString(), ...values },
+    ExpressionAttributeNames: { '#room': 'room', '#classification': 'classification', '#updatedAt': 'updatedAt', ...(member ? { '#member': 'member' } : {}), ...(peer ? { '#peer': 'peer' } : {}) },
+    ExpressionAttributeValues: { ':room': watch.room, ':classification': watch.classification, ':updatedAt': new Date().toISOString(), ...(member ? { ':member': member } : {}), ...(peer ? { ':peer': peer } : {}), ...values },
   }));
   try {
-    await put('attribute_not_exists(#room) OR #room = :room', {});
+    await put(member ? 'attribute_not_exists(#room) OR (#room = :room AND (attribute_not_exists(#member) OR #member = :member))' : 'attribute_not_exists(#room) OR #room = :room', {});
     return watch.room;
   } catch (err) {
     if ((err as Error).name !== 'ConditionalCheckFailedException') {
@@ -1091,7 +1131,8 @@ export async function claimRefWatch(
   }
   const held = await refWatchOf(watchKey);
   if (!held) return null;
-  if (held.room === watch.room) return watch.room;
+  // The room holds the key for another member: refused, and the key stays with the member it names.
+  if (held.room === watch.room) return member && held.member !== member ? null : watch.room;
   if (!(await released(held.room))) return held.room;
   try {
     await put('#room = :held', { ':held': held.room });
@@ -1103,11 +1144,141 @@ export async function claimRefWatch(
 }
 
 /**
+ * ADD ONE KEY TO A ROOM'S OWN LIST (`watchedRefs`), in one conditional write: only on a row that exists, only while the list
+ * does not hold it, and only while the list is under `max`, so two concurrent additions never overwrite each other and a list
+ * never grows past its bound. `present` when the list already holds it, `full` at the bound, `failed` when the store could
+ * not be written.
+ */
+export async function addWatchedRef(room: string, ref: string, max: number): Promise<'added' | 'present' | 'full' | 'failed'> {
+  const table = tableName();
+  if (!table || !room || !ref || room.startsWith('watch#')) return 'failed';
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table,
+      Key: { channelArn: room },
+      UpdateExpression: 'SET #w = list_append(if_not_exists(#w, :empty), :one), #updatedAt = :updatedAt',
+      ConditionExpression: 'attribute_exists(#arn) AND (attribute_not_exists(#w) OR (NOT contains(#w, :ref) AND size(#w) < :max))',
+      ExpressionAttributeNames: { '#w': 'watchedRefs', '#arn': 'channelArn', '#updatedAt': 'updatedAt' },
+      ExpressionAttributeValues: { ':empty': [], ':one': [ref], ':ref': ref, ':max': max, ':updatedAt': new Date().toISOString() },
+    }));
+    return 'added';
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') {
+      console.warn('[channel-context] addWatchedRef failed:', (err as Error).name);
+      return 'failed';
+    }
+  }
+  const row = await readChannelContext(room, { consistent: true }).catch(() => undefined);
+  if (!row) return 'failed';
+  return row.watchedRefs?.includes(ref) ? 'present' : 'full';
+}
+
+/**
  * The conversation a watched key's item names, or null when none watches it or the store cannot be read. With `strict`,
  * a store that cannot be read throws ({@link ChannelContextUnreadable}), so null means only that none watches it.
  */
-export async function refWatchOf(watchKey: string, opts: { strict?: boolean } = {}): Promise<{ room: string; classification: string } | null> {
+export async function refWatchOf(watchKey: string, opts: { strict?: boolean } = {}): Promise<{ room: string; classification: string; member?: string; consentedAt?: string; peer?: string; voicemailAt?: string } | null> {
   return watchKeyOf(watchKey, 'watch#ref#', opts.strict);
+}
+
+/**
+ * A MEMBER'S CONSENT ON ONE WATCHED KEY (a call leg's, DESIGN-TELEPHONY section 4): `consentedAt` set on the key's item only while it
+ * names this room and this member, so a consent is never recorded on a key another room or member holds. Returns false when the
+ * item does not name them or the store could not be written. The item stays an index: it holds when, never what was said.
+ * With `voicemailAt`, the same write marks a consented caller's leg as leaving a voicemail, which keeps it until its voicemail is posted.
+ */
+export async function consentToRefWatch(watchKey: string, room: string, member: string, attribute: 'consentedAt' | 'voicemailAt' = 'consentedAt'): Promise<boolean> {
+  const table = tableName();
+  if (!table || !watchKey.startsWith('watch#ref#') || !room || !member) return false;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table,
+      Key: { channelArn: watchKey },
+      UpdateExpression: 'SET #consentedAt = :at',
+      ConditionExpression: '#room = :room AND #member = :member',
+      ExpressionAttributeNames: { '#consentedAt': attribute, '#room': 'room', '#member': 'member' },
+      ExpressionAttributeValues: { ':at': new Date().toISOString(), ':room': room, ':member': member },
+    }));
+    return true;
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') console.warn('[channel-context] consentToRefWatch failed:', (err as Error).name);
+    return false;
+  }
+}
+
+/**
+ * A ONE-TIME MARK ON ONE WATCHED KEY (a held caller's timed-out hold, DESIGN-AMAZON-CONNECT CC11): `attribute` set on the key's item
+ * only while it names this room and this member and carries no such mark yet, so exactly one writer claims it. `claimed` for that
+ * writer, `taken` where the item is marked already, names another room or member, or is gone, and `failed` where the store could
+ * not be written. The item stays an index: the mark holds when, never what was said.
+ */
+export async function claimRefWatchOnce(watchKey: string, room: string, member: string, attribute: 'timedOutAt'): Promise<'claimed' | 'taken' | 'failed'> {
+  const table = tableName();
+  if (!table || !watchKey.startsWith('watch#ref#') || !room || !member) return 'failed';
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table,
+      Key: { channelArn: watchKey },
+      UpdateExpression: 'SET #mark = :at',
+      ConditionExpression: '#room = :room AND #member = :member AND attribute_not_exists(#mark)',
+      ExpressionAttributeNames: { '#mark': attribute, '#room': 'room', '#member': 'member' },
+      ExpressionAttributeValues: { ':at': new Date().toISOString(), ':room': room, ':member': member },
+    }));
+    return 'claimed';
+  } catch (err) {
+    if ((err as Error).name === 'ConditionalCheckFailedException') return 'taken';
+    console.warn('[channel-context] claimRefWatchOnce failed:', (err as Error).name);
+    return 'failed';
+  }
+}
+
+/**
+ * RELEASE ONE WATCHED KEY (DESIGN-TELEPHONY section 7, the third extension): the key's item is deleted only while it still names
+ * this room, and the key leaves the room's own list (`watchedRefs`) only while the list still holds it, so a release never
+ * takes a key another room has since claimed, and a concurrent change to the list is never overwritten. Run when a route's
+ * member leaves and when the room archives. Returns false when the store could not be written, so the caller may ask again;
+ * a key already gone, or held by another room, is released as far as this room is concerned.
+ */
+export async function releaseRefWatch(watchKey: string, room: string, ref: string): Promise<boolean> {
+  const table = tableName();
+  if (!table || !watchKey.startsWith('watch#ref#') || !room || !ref) return false;
+  try {
+    await ddb().send(new DeleteCommand({
+      TableName: table,
+      Key: { channelArn: watchKey },
+      ConditionExpression: '#room = :room',
+      ExpressionAttributeNames: { '#room': 'room' },
+      ExpressionAttributeValues: { ':room': room },
+    }));
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') {
+      console.warn('[channel-context] releaseRefWatch failed:', (err as Error).name);
+      return false;
+    }
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const row = await readChannelContext(room, { consistent: true, fields: ['watchedRefs'] }).catch(() => undefined);
+    if (row === undefined) return false;
+    const before = row?.watchedRefs ?? [];
+    if (!before.includes(ref)) return true;
+    try {
+      await ddb().send(new UpdateCommand({
+        TableName: table,
+        Key: { channelArn: room },
+        UpdateExpression: 'SET #w = :after, #updatedAt = :updatedAt',
+        ConditionExpression: '#w = :before',
+        ExpressionAttributeNames: { '#w': 'watchedRefs', '#updatedAt': 'updatedAt' },
+        ExpressionAttributeValues: { ':before': before, ':after': before.filter((r) => r !== ref), ':updatedAt': new Date().toISOString() },
+      }));
+      return true;
+    } catch (err) {
+      if ((err as Error).name !== 'ConditionalCheckFailedException') {
+        console.warn('[channel-context] releaseRefWatch list update failed:', (err as Error).name);
+        return false;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -1119,7 +1290,7 @@ export async function alarmWatchOf(watchKey: string, opts: { strict?: boolean } 
 }
 
 /** One watch item, read consistently by its key, under the family its prefix names. */
-async function watchKeyOf(watchKey: string, family: string, strict = false): Promise<{ room: string; classification: string } | null> {
+async function watchKeyOf(watchKey: string, family: string, strict = false): Promise<{ room: string; classification: string; member?: string; consentedAt?: string; peer?: string; voicemailAt?: string } | null> {
   const table = tableName();
   if (!watchKey.startsWith(family)) return null;
   if (!table) {
@@ -1128,9 +1299,15 @@ async function watchKeyOf(watchKey: string, family: string, strict = false): Pro
   }
   try {
     const res = await ddb().send(new GetCommand({ TableName: table, Key: { channelArn: watchKey }, ConsistentRead: true }));
-    const item = res.Item as { room?: unknown; classification?: unknown } | undefined;
+    const item = res.Item as { room?: unknown; classification?: unknown; member?: unknown; consentedAt?: unknown; peer?: unknown; voicemailAt?: unknown } | undefined;
     return item && typeof item.room === 'string' && typeof item.classification === 'string'
-      ? { room: item.room, classification: item.classification } : null;
+      ? {
+        room: item.room, classification: item.classification,
+        ...(typeof item.member === 'string' && item.member ? { member: item.member } : {}),
+        ...(typeof item.consentedAt === 'string' && item.consentedAt ? { consentedAt: item.consentedAt } : {}),
+        ...(typeof item.peer === 'string' && item.peer ? { peer: item.peer } : {}),
+        ...(typeof item.voicemailAt === 'string' && item.voicemailAt ? { voicemailAt: item.voicemailAt } : {}),
+      } : null;
   } catch (err) {
     if (strict) throw new ChannelContextUnreadable((err as Error).name || 'read failed');
     console.warn('[channel-context] watch read failed (fail-soft → null):', (err as Error).name);
@@ -1484,6 +1661,87 @@ export async function recordMeetingOf(meetingArn: string, parentArn: string): Pr
 }
 
 /**
+ * CLAIM A MEETING CONVERSATION'S TRANSCRIPT CONVERSATION (C.9.1): written once, only on a row that names the room the
+ * meeting was started from (`meetingOf`). Answers the transcript conversation the row names after the write, this one or
+ * the one an earlier claim named, or null where nothing could be claimed.
+ */
+export async function claimTranscriptConversation(meetingArn: string, transcriptArn: string): Promise<string | null> {
+  const table = tableName();
+  if (!meetingArn || !transcriptArn || !table) return null;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table,
+      Key: { channelArn: meetingArn },
+      UpdateExpression: 'SET #tc = :tc, #updatedAt = :updatedAt',
+      ConditionExpression: 'attribute_exists(#of) AND attribute_not_exists(#tc)',
+      ExpressionAttributeNames: { '#tc': 'transcriptConversation', '#of': 'meetingOf', '#updatedAt': 'updatedAt' },
+      ExpressionAttributeValues: { ':tc': transcriptArn, ':updatedAt': new Date().toISOString() },
+    }));
+    return transcriptArn;
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') {
+      console.error('[channel-context] claimTranscriptConversation failed:', (err as Error).name);
+      return null;
+    }
+    return (await readChannelContext(meetingArn, { consistent: true }))?.transcriptConversation ?? null;
+  }
+}
+
+/** RECORD WHICH MEETING CONVERSATION A TRANSCRIPT CONVERSATION IS THE TRANSCRIPT OF, once. Returns false when nothing was written. */
+export async function recordTranscriptOf(transcriptArn: string, meetingArn: string): Promise<boolean> {
+  const table = tableName();
+  if (!transcriptArn || !meetingArn || !table) return false;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table,
+      Key: { channelArn: transcriptArn },
+      UpdateExpression: 'SET #of = :of, #updatedAt = :updatedAt',
+      ConditionExpression: 'attribute_not_exists(#of) OR #of = :of',
+      ExpressionAttributeNames: { '#of': 'transcriptOf', '#updatedAt': 'updatedAt' },
+      ExpressionAttributeValues: { ':of': meetingArn, ':updatedAt': new Date().toISOString() },
+    }));
+    return true;
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') console.error('[channel-context] recordTranscriptOf failed:', (err as Error).name);
+    return false;
+  }
+}
+
+/**
+ * A CALL'S RECORD ON ITS TRANSCRIPT CONVERSATION'S ROW, in a meeting's shape (DESIGN-TELEPHONY section 4): the call is the
+ * row's `lastMeeting` (its id the call's, `startedVia: 'call'`, recorded from its start, as every consented line is), and the
+ * conversation is its own transcript (`transcriptConversation`), so the ended card, the summary turn and its hand-back read a
+ * call as they read a meeting. Written once, only on a row that names the conversation the call was placed from
+ * (`transcriptOf`); a second write for the same call finds it there. Returns false when the row is another call's or names
+ * another conversation, or the write failed.
+ */
+export async function recordCallOn(transcriptArn: string, call: { roomArn: string; callId: string; createdBy: string; createdAt: string }): Promise<boolean> {
+  const table = tableName();
+  if (!transcriptArn || !call.roomArn || !call.callId || !table) return false;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table,
+      Key: { channelArn: transcriptArn },
+      UpdateExpression: 'SET #last = if_not_exists(#last, :last), #tc = :self, #updatedAt = :updatedAt',
+      ConditionExpression: '#of = :room AND (attribute_not_exists(#last) OR #last.#meetingId = :callId)',
+      ExpressionAttributeNames: { '#last': 'lastMeeting', '#tc': 'transcriptConversation', '#of': 'transcriptOf', '#meetingId': 'meetingId', '#updatedAt': 'updatedAt' },
+      ExpressionAttributeValues: {
+        ':last': {
+          // NO HOST BY RECORD: who acts on a call for everyone is decided by the call's own rule, never by who placed it.
+          meetingId: call.callId, createdAt: call.createdAt, createdBy: call.createdBy, startedVia: 'call', hosts: [],
+          transcription: { on: true, recording: true, everOn: true, everRecorded: true, changedAt: call.createdAt, changedBy: 'platform' },
+        },
+        ':self': transcriptArn, ':room': call.roomArn, ':callId': call.callId, ':updatedAt': new Date().toISOString(),
+      },
+    }));
+    return true;
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') console.error('[channel-context] recordCallOn failed:', (err as Error).name);
+    return false;
+  }
+}
+
+/**
  * RECORD THE PEOPLE A CONFIRMED PROPOSAL ADDED TO A MEETING'S CONVERSATION, by AppInstanceUser id, only on a row that names
  * the room it was started from (`meetingOf`). A person invited again keeps the brief already said to them. Returns false
  * when nothing was written.
@@ -1829,3 +2087,198 @@ export async function moveMeetingRecordingPart(
 // and `lib/legacy-channel-context.ts` accounts for that shape: neither is stamped onto `updatedAt`, so
 // such a row stays eligible for legacy grounding promotion.
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * RECORD ONE ROLE HOLDING an add step gave (WT127, `role-additions.ts`) on the conversation's row, without disturbing the others
+ * (`recordHolding`). Throws on a store failure, so the step's answer never says added while the role names nobody.
+ */
+export async function recordAddedHolding(
+  channelArn: string, role: string, personId: string, origin: 'group' | 'fact', call?: { meeting: string; meetingConversation?: string; until: string },
+): Promise<void> {
+  const table = tableName();
+  if (!table) throw new Error('CHANNEL_CONTEXT_TABLE is not configured');
+  const { recordHolding } = await import('./participant-roles.js');
+  await recordHolding(ddb() as never, table, channelArn, role, personId, { origin, ...(call ? { call } : {}) });
+}
+
+/**
+ * REPLACE A ONE-HOLDER ROLE'S HOLDER on the row in one conditional write (`replaceHolding`, ADR-069 decision 10). Throws on a store
+ * failure, and with `ConditionalCheckFailedException` where the role no longer holds exactly the holder named.
+ */
+export async function replaceRecordedHolding(
+  channelArn: string, role: string, fromId: string | undefined, toId: string,
+  holding: import('./participant-roles.js').ParticipantRoleHolding & { fact: { connector: string; eventId: string; at: string } },
+): Promise<void> {
+  const table = tableName();
+  if (!table) throw new Error('CHANNEL_CONTEXT_TABLE is not configured');
+  const { replaceHolding } = await import('./participant-roles.js');
+  await replaceHolding(ddb() as never, table, channelArn, role, fromId, toId, holding);
+}
+
+/**
+ * DROP ONE CALL'S HOLDING (`call-holdings.ts`) while the row still holds it for that meeting (`dropCallHolding`). Answers
+ * whether it was dropped; throws on a store failure, so the revocation is retried.
+ */
+export async function dropCallHoldingOf(channelArn: string, role: string, personId: string, meetingId: string): Promise<boolean> {
+  const table = tableName();
+  if (!table) throw new Error('CHANNEL_CONTEXT_TABLE is not configured');
+  const { dropCallHolding } = await import('./participant-roles.js');
+  return dropCallHolding(ddb() as never, table, channelArn, role, personId, meetingId);
+}
+
+// ── THE CONVERSATION'S STATUS MESSAGE (`router/status-message.ts`) ─────────────────────────────────
+// Written here and nowhere else, by the router: claimed before it is posted, its id recorded once by its claimant, and its stage and
+// links rewritten with the message, only while the row names that message.
+
+/** How long a claim that never recorded its message stands before another send may claim again: a send that crashed mid-post. */
+export const STATUS_CLAIM_STALE_MS = 5 * 60_000;
+
+/** Claim the conversation's status message before posting it. False where it is claimed or posted already. */
+export async function claimStatusMessage(channelArn: string, by: string, now = Date.now()): Promise<boolean> {
+  const table = tableName();
+  if (!channelArn || !by || !table) return false;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table, Key: { channelArn },
+      UpdateExpression: 'SET #s = :claim, #updatedAt = :now',
+      ConditionExpression: 'attribute_not_exists(#s) OR (attribute_not_exists(#s.#m) AND #s.#c < :stale)',
+      ExpressionAttributeNames: { '#s': 'statusMessage', '#m': 'messageId', '#c': 'claimedAt', '#updatedAt': 'updatedAt' },
+      ExpressionAttributeValues: { ':claim': { by, claimedAt: new Date(now).toISOString() }, ':stale': new Date(now - STATUS_CLAIM_STALE_MS).toISOString(), ':now': new Date(now).toISOString() },
+    }));
+    return true;
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') console.error('[channel-context] claimStatusMessage failed:', (err as Error).name);
+    return false;
+  }
+}
+
+/**
+ * THE STATUS MESSAGE INDEX ROW (`statusMessageIndexKey`): the message id alone, at the router's own classification, written once the
+ * conversation's row records it, and again with every rewrite, which renews its expiry. Best effort: a row not written means a surface
+ * pin is refused (the sender reads the index alone), never that a wrong message is pinned, since it is written only after the record.
+ */
+async function indexStatusMessage(table: string, classification: string | undefined, channelArn: string, messageId: string): Promise<void> {
+  const conversationId = channelArn.split('/').pop() ?? '';
+  if (!classification || !conversationId) return;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table, Key: { channelArn: statusMessageIndexKey(classification, conversationId) },
+      UpdateExpression: 'SET #m = :id, #ttl = :ttl',
+      ExpressionAttributeNames: { '#m': 'messageId', '#ttl': 'ttl' },
+      // THE STATUS MESSAGE'S INDEX EXPIRES AS ITS MESSAGE'S SURFACE INDEX DOES (`surfaceIndexExpiry`): one window, so a pin is never
+      // refused for a status message the surface index still names.
+      ExpressionAttributeValues: { ':id': messageId, ':ttl': surfaceIndexExpiry() },
+    }));
+  } catch (err) {
+    console.error('[channel-context] the status message index row was not written:', (err as Error).name);
+  }
+}
+
+/** The conversation's status message record alone, read consistently; undefined where none is. Throws where the row cannot be read. */
+export async function readStatusMessage(channelArn: string): Promise<ChannelContext['statusMessage']> {
+  const table = tableName();
+  if (!channelArn || !table) throw new ChannelContextUnreadable('CHANNEL_CONTEXT_TABLE is unset');
+  try {
+    const res = await ddb().send(new GetCommand({
+      TableName: table, Key: { channelArn }, ConsistentRead: true, ProjectionExpression: '#s', ExpressionAttributeNames: { '#s': 'statusMessage' },
+    }));
+    return (res.Item as Pick<ChannelContext, 'statusMessage'> | undefined)?.statusMessage;
+  } catch (err) {
+    throw new ChannelContextUnreadable((err as Error).name || 'read failed');
+  }
+}
+
+/**
+ * What a status write records beside its stage and links: when the stage was said. Never the words said: the status message is always
+ * rendered from its template, its stage and its checked links, so no row decides what an assistant says.
+ */
+export interface StatusSaid { stageAt: string }
+
+/**
+ * Record the status message its claimant posted, with its stage and links at revision 1, and index its id at the router's
+ * classification. False where the claim is not theirs or one is recorded.
+ */
+export async function recordStatusMessage(channelArn: string, by: string, messageId: string, stage: string, values: Record<string, string>, classification: string | undefined, said: StatusSaid): Promise<boolean> {
+  if (!by) return false;
+  return writeStatusMessage('recordStatusMessage', channelArn, messageId, classification, {
+    set: '#s.#m = :id, ', condition: '#s.#b = :by AND attribute_not_exists(#s.#m)', names: { '#b': 'by' }, values: { ':by': by }, stage, record: values, rev: 1, said,
+  });
+}
+
+/**
+ * THE ONE WRITE OF THE STATUS MESSAGE'S STAGE AND LINKS at a revision (and, for the first record, its id), under the condition
+ * that makes it the claimant's or the read revision's, then its index row renewed. False where the condition does not hold.
+ */
+async function writeStatusMessage(
+  failure: string, channelArn: string, messageId: string, classification: string | undefined,
+  w: { set: string; condition: string; names: Record<string, string>; values: Record<string, unknown>; stage: string; record: Record<string, string>; rev: number; said: StatusSaid },
+): Promise<boolean> {
+  const table = tableName();
+  if (!channelArn || !messageId || !table) return false;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table, Key: { channelArn },
+      UpdateExpression: `SET ${w.set}#s.#st = :stage, #s.#v = :values, #s.#r = :rev, #s.#at = :at, #updatedAt = :now REMOVE #s.#c`,
+      ConditionExpression: w.condition,
+      ExpressionAttributeNames: { '#s': 'statusMessage', '#m': 'messageId', '#st': 'stage', '#v': 'values', '#r': 'rev', '#at': 'stageAt', '#c': 'content', '#updatedAt': 'updatedAt', ...w.names },
+      ExpressionAttributeValues: {
+        ':id': messageId, ':stage': w.stage, ':values': w.record, ':rev': w.rev, ':at': w.said.stageAt, ':now': new Date().toISOString(), ...w.values,
+      },
+    }));
+    await indexStatusMessage(table, classification, channelArn, messageId);
+    return true;
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') console.error(`[channel-context] ${failure} failed:`, (err as Error).name);
+    return false;
+  }
+}
+
+/** Give up a claim that posted nothing, so the next status send may post: only the claimant's, and only while it records no message. */
+export async function releaseStatusClaim(channelArn: string, by: string): Promise<boolean> {
+  const table = tableName();
+  if (!channelArn || !by || !table) return false;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table, Key: { channelArn },
+      UpdateExpression: 'REMOVE #s SET #updatedAt = :now',
+      ConditionExpression: '#s.#b = :by AND attribute_not_exists(#s.#m)',
+      ExpressionAttributeNames: { '#s': 'statusMessage', '#m': 'messageId', '#b': 'by', '#updatedAt': 'updatedAt' },
+      ExpressionAttributeValues: { ':by': by, ':now': new Date().toISOString() },
+    }));
+    return true;
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') console.error('[channel-context] releaseStatusClaim failed:', (err as Error).name);
+    return false;
+  }
+}
+
+/** Forget a status message that no longer exists (it was deleted), so the next status send posts one: only while the row names it. */
+export async function forgetStatusMessage(channelArn: string, messageId: string): Promise<boolean> {
+  const table = tableName();
+  if (!channelArn || !messageId || !table) return false;
+  try {
+    await ddb().send(new UpdateCommand({
+      TableName: table, Key: { channelArn },
+      UpdateExpression: 'REMOVE #s SET #updatedAt = :now',
+      ConditionExpression: '#s.#m = :id',
+      ExpressionAttributeNames: { '#s': 'statusMessage', '#m': 'messageId', '#updatedAt': 'updatedAt' },
+      ExpressionAttributeValues: { ':id': messageId, ':now': new Date().toISOString() },
+    }));
+    return true;
+  } catch (err) {
+    if ((err as Error).name !== 'ConditionalCheckFailedException') console.error('[channel-context] forgetStatusMessage failed:', (err as Error).name);
+    return false;
+  }
+}
+
+/**
+ * Record a rewrite of the status message: its stage and links at the next revision, only while the row names that message at
+ * the revision the rewrite read (`rev`; 0 where none is recorded), so two rewrites at once never drop each other's links. Its index
+ * row is renewed. False where the row moved on (read it again) or names another message.
+ */
+export async function rewriteStatusMessage(channelArn: string, messageId: string, stage: string, values: Record<string, string>, classification: string | undefined, rev: number, said: StatusSaid): Promise<boolean> {
+  return writeStatusMessage('rewriteStatusMessage', channelArn, messageId, classification, {
+    set: '', condition: rev ? '#s.#m = :id AND #s.#r = :read' : '#s.#m = :id AND attribute_not_exists(#s.#r)', names: {}, values: rev ? { ':read': rev } : {},
+    stage, record: values, rev: rev + 1, said,
+  });
+}

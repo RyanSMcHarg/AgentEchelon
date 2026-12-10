@@ -99,6 +99,8 @@ export function patchShapeErrors(
     machines?: Readonly<Record<string, import('./task-state-machines.js').TaskStateMachine>>;
     /** The lookup a workflow's conditions are read through: the version's variables, as the router evaluates them. */
     lookup?: import('./variables.js').SourceLookup;
+    /** The version is an admin-plane assistant's, whose workflows are notice workflows (DESIGN-EVENT-TARGETS 13.1). */
+    adminPlane?: boolean;
   } = {},
 ): string[] {
   const p = patch as Record<string, unknown>;
@@ -106,7 +108,7 @@ export function patchShapeErrors(
     ...retiredCopyErrors(p.copy),
     ...retiredWelcomeErrors(p.welcome),
     ...(p.messages !== undefined && p.messages !== null ? messagesShapeErrors(p.messages) : []),
-    ...(p.eventWorkflows !== undefined && p.eventWorkflows !== null ? versionEventWorkflowsErrors(p.eventWorkflows, { ...(opts.machines ? { machines: opts.machines } : {}), ...(opts.lookup ? { lookup: opts.lookup } : {}) }) : []),
+    ...(p.eventWorkflows !== undefined && p.eventWorkflows !== null ? versionEventWorkflowsErrors(p.eventWorkflows, { ...(opts.machines ? { machines: opts.machines } : {}), ...(opts.lookup ? { lookup: opts.lookup } : {}), ...(opts.adminPlane ? { adminPlane: true } : {}) }) : []),
     // What each variable's source publishes is checked at validate, activate and import, where the catalog is read.
     ...(p.variables !== undefined && p.variables !== null ? versionVariablesShapeErrors(p.variables) : []),
   ];

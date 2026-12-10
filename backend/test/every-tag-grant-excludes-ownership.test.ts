@@ -190,8 +190,10 @@ describe('a creator can tag its bearer bot but never change its classification',
    * the acting role. The Amazon Chime SDK custom-resource provider belongs to `cdk-amazon-chime-resources`,
    * holds `chime:*` to create the app instance, and runs only when CloudFormation deploys it; it is the
    * one residual writer, recorded rather than overridden, and is denied every bot action (`messaging-stack.ts`).
+   * The router's boundary (`RouterBoundary`, lib/constructs/router-boundary.ts) is a limit too: it denies a tag write that requests
+   * another classification or lands on a resource of one, and the router's own tag grants are still read here.
    */
-  const NOT_A_RUNTIME_GRANT = [/\/AssistantBoundary/, /\/AssistantGrant/, /Messaging\/CustomMessagingResourcesCustomResourceProviderRole/];
+  const NOT_A_RUNTIME_GRANT = [/\/AssistantBoundary/, /\/Router(Workflows|Notices)?Boundary/,/\/AssistantGrant/, /Messaging\/CustomMessagingResourcesCustomResourceProviderRole/];
   const list = (v: unknown) => (Array.isArray(v) ? v : v === undefined ? [] : [v]) as string[];
   /** A statement whose permitted keys leave out `classification` cannot write it, wherever it points. */
   const cannotWriteClassification = (s: Statement): boolean => {
@@ -216,19 +218,20 @@ describe('a creator can tag its bearer bot but never change its classification',
   }, SYNTH_TIMEOUT_MS);
 
   /**
-   * AND EVERY CREATOR STILL REACHES ITS BEARER, which is the half that broke the deployment when it was
-   * missing: each creates with `Tags` while bearing its classification's bot or the service admin. A
-   * creator that bears only the service admin holds no bot leg at all (step 33): it never creates as an
-   * assistant.
+   * A CONVERSATION'S CREATOR TAGS THE NEW CHANNEL ALONE: every creator creates untagged and then calls `TagResource` on the channel
+   * (`createConversationCore`), so none holds a leg on the app instance or the service admin, and none can write the service
+   * admin's `classification`. The admin channel provisioner, on the admin plane, tags inside its create while bearing the admin
+   * agent's bot and the service admin, and its value is `admin`, the service admin's own.
    */
   it.each([
-    // Step 39: one creator per conversational classification, each with the drift creators' grant.
-    ['a classification\'s conversation creator', /Assistants-premium\/ConversationCreatorRole/, 'DriftStampOwnClassificationOnly', true, false],
-    ['a classification\'s drift creator', /Assistants-standard\//, 'DriftStampOwnClassificationOnly', true, false],
+    // Step 39: one creator per conversational classification, each with the creators' grant.
+    ['a classification\'s conversation creator', /Assistants-premium\/ConversationCreatorRole/, 'DriftStampOwnClassificationOnly', false, false],
+    ['the typed creator', /Assistants-standard\/TypedConversationFromEventRole/, 'DriftStampOwnClassificationOnly', false, false],
+    ['the split', /Assistants-standard\/ConversationSplitRole/, 'DriftStampOwnClassificationOnly', false, false],
     // Step 37: the briefing creates through the shared creator, as the service admin only.
-    ['the proactive briefing', /Notification.*\/ProactiveBriefingRole/, 'DriftStampOwnClassificationOnly', true, false],
+    ['the proactive briefing', /Notification.*\/ProactiveBriefingRole/, 'DriftStampOwnClassificationOnly', false, false],
     ['the admin channel provisioner', /AdminServices\/ProvisionFn/, 'AdminChannelTagged', true, true],
-  ])('%s can tag its bearer when it creates', (_who, where, sid, bearsTheAdmin, bearsTheBot) => {
+  ])('%s holds a tag leg on its bearer exactly when it tags inside its create', (_who, where, sid, bearsTheAdmin, bearsTheBot) => {
     const mine = statementsOf(synth()).filter((x) => where.test(x.where) && writesTags(x.s));
     const bot = mine.filter(({ s }) => (s.Sid ?? '').startsWith(`${sid}OnBearerBotOfThatClassification`));
     expect(bot.length > 0).toBe(bearsTheBot);
@@ -248,6 +251,62 @@ describe('a creator can tag its bearer bot but never change its classification',
     if (bearer) {
       expect(resourcesOf(bearer.s).some((r) => /\/channel\/|\/user\/\*$/.test(r))).toBe(false);
       expect(JSON.stringify(bearer.s.Condition?.StringEquals?.['aws:RequestTag/classification'] ?? null)).not.toBe('null');
+    }
+  }, SYNTH_TIMEOUT_MS);
+
+  /**
+   * DENY: NO TAG GRANT REACHES A PERSON, THE SERVICE ADMIN OR THE APP INSTANCE, but the few roles whose job is a user's identity
+   * record, each named here with why. A `classification` written on the service admin makes it a bearer that classification's
+   * roles admit, so a creator, a router or any other role holding such a grant is refused.
+   *  - the admin plane (`AdminServices`): its provisioner stamps the admin notification channel, bearing the service admin, with
+   *    `admin`, the admin's own value; its exchange stamps an admin's twin and its user management a person it provisions;
+   *  - the credential exchange (`Identity`): it stamps the caller's clearance on the caller's own AppInstanceUser at sign-in;
+   *  - the relay creator (`RelayIdentities`, where a transport is carried): it creates each classification's relay user, tagged at
+   *    its creation.
+   * The list is checked to be exactly what the synthesis holds, so a keeper dropped from the app is dropped here too.
+   * A keeper whose grant reaches every user also holds a Deny of the tag on the service admin's exact ARN, so even a keeper never
+   * stamps it. A grant pinned to the one classification the resource already carries, writing declared keys alone, cannot move the
+   * service admin or stamp the app instance, and is not a keeper.
+   */
+  it('DENY: no tag grant reaches a user, the service admin or the app instance, outside the roles that keep a user\'s identity', () => {
+    const KEEPERS = [/AdminServices\//, /Identity\/CredentialExchangeRole/, /RelayIdentities/];
+    expect(statementsOf(synth()).some(({ where, s }) => /Identity\/CredentialExchangeRole/.test(where) && writesTags(s))).toBe(true);
+    /**
+     * Whether a resource could name a user (the service admin included) or the app instance: a `/user/` path, the app instance
+     * itself, or any wildcard after `app-instance/` that is not kept to channels, channel flows or bots.
+     */
+    const reachesAUser = (r: string): boolean => {
+      if (r === '*' || r === '{token}' || /\/user\//.test(r) || /app-instance\/[^/]+$/.test(r)) return true;
+      const tail = /(?:app-instance\/|^\{token\})(.*)$/.exec(r)?.[1];
+      return tail !== undefined && tail.includes('*') && !/\/(channel|channel-flow|bot)\/\*$/.test(tail);
+    };
+    const single = (v: unknown): string | null => (typeof v === 'string' ? v : Array.isArray(v) && v.length === 1 && typeof v[0] === 'string' ? v[0] : null);
+    /**
+     * A grant that requires the resource to carry exactly the one classification it requests, and writes only declared keys
+     * (`ForAllValues:StringEquals aws:TagKeys`), cannot stamp the app instance (which carries none) or move the service admin
+     * (which carries `admin`): the runtime assistant provisioner's identity grant.
+     */
+    const keepsTheSameValue = (s: Statement): boolean => {
+      const current = single(s.Condition?.StringEquals?.['aws:ResourceTag/classification']);
+      const requested = single(s.Condition?.StringEquals?.['aws:RequestTag/classification']);
+      const keys = s.Condition?.['ForAllValues:StringEquals']?.['aws:TagKeys'];
+      return current !== null && current === requested && keys !== undefined && !list(keys).includes('owner');
+    };
+    const all = statementsOf(synth());
+    const offenders = all
+      .filter(({ s }) => !keepsTheSameValue(s))
+      .filter(({ where, s }) => s.Effect !== 'Deny' && writesTags(s) && !NOT_A_RUNTIME_GRANT.some((p) => p.test(where)) && !KEEPERS.some((k) => k.test(where)))
+      .flatMap(({ where, s }) => resourcesOf(s).filter(reachesAUser).map((r) => `${where}: ${s.Sid ?? '(no sid)'} -> ${r}`));
+    expect(offenders).toEqual([]);
+    // A KEEPER THAT TAGS EVERY USER NEVER TAGS THE SERVICE ADMIN: its role holds a Deny of the tag on the service admin's exact ARN.
+    const roleOf = (where: string) => where.replace(/(DefaultPolicy|Policy)[0-9A-F]{8}$/, '').replace(/[0-9A-F]{8}$/, '');
+    const wide = all.filter(({ where, s }) => s.Effect !== 'Deny' && writesTags(s) && KEEPERS.some((k) => k.test(where))
+      && resourcesOf(s).some((r) => /\/user\/\*$/.test(r)));
+    expect(wide.length).toBeGreaterThan(0);
+    for (const { where } of wide) {
+      const guarded = all.some((x) => roleOf(x.where) === roleOf(where) && x.s.Effect === 'Deny' && actionsOf(x.s).some((a) => /^chime:(\*|tagresource)$/i.test(a))
+        && resourcesOf(x.s).some((r) => /\/user\/[^*]*-admin$/.test(r) || /\/user\/\{token\}/.test(r)));
+      expect([where, guarded]).toEqual([where, true]);
     }
   }, SYNTH_TIMEOUT_MS);
 });

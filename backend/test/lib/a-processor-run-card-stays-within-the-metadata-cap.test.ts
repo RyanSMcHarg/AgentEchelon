@@ -12,10 +12,11 @@ import { withinMetadataCap } from '../../lambda/src/lib/notify-directive';
 import { CHIME_METADATA_MAX } from '../../lambda/src/lib/chime/send';
 import { MAX_EVENT_RUN_STEPS } from '../../lambda/src/lib/event-workflow';
 import { botMessageMetadata } from '../../lambda/src/lib/bot-message-attribution';
+import { routerSource } from '../helpers/router-source';
 
 const size = (m: Record<string, unknown>) => encodeURIComponent(JSON.stringify(m)).length;
 const processor = readFileSync(resolve(__dirname, '../../lambda/src/assistant-async-processor.ts'), 'utf8');
-const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 
 /** The agent step's card as the processor writes it, at field bounds that are realistic for a long run. */
 function card(moves: number): Record<string, unknown> {
@@ -118,8 +119,13 @@ describe('the router holds its intake offer, welcome opening and moved-subject n
 
   it('every router Metadata that carries a run card goes through the guard', () => {
     const sites = router.split('eventRun: {').length - 1;
-    expect(sites).toBe(4);
+    expect(sites).toBe(5);
     // Three are the cards above, and the run's own send builds its card first and holds it on the send (`sayWorkflowSend`).
     expect(router).toContain('Metadata: JSON.stringify(withinMetadataCap(metadata, CHIME_METADATA_MAX)),');
+    // The fifth is an incident's status message, whose card is held to the cap where it is built (`sayStatusMessage`).
+    const at = router.indexOf('async function sayStatusMessage(');
+    expect(at).toBeGreaterThan(-1);
+    const body = router.slice(at, router.indexOf('\n}\n', at));
+    expect(body).toMatch(/const metadata = JSON\.stringify\(withinMetadataCap\(\{[\s\S]*eventRun: \{[\s\S]*\}, CHIME_METADATA_MAX\)\);/);
   });
 });

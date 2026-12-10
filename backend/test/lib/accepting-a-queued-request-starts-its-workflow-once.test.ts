@@ -42,6 +42,7 @@ import { resolve } from 'path';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const svc = require('../../lambda/src/task-service');
 import { intentRunKey } from '../../lambda/src/lib/intent-workflow';
+import { routerSource } from '../helpers/router-source';
 
 const I = 'arn:aws:chime:us-east-1:1:app-instance/i';
 let seq = 0;
@@ -143,7 +144,7 @@ describe('the task service records the run on the accepted queued request, once'
 });
 
 describe('the router starts the intent\'s workflow on acceptance', () => {
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const fn = router.slice(router.indexOf('async function handleRequestAwaitingRun('), router.indexOf('async function startIntentRun('));
 
   it('takes the naming, reads the served version\'s workflow for the intent, and keys the run by the queued message', () => {

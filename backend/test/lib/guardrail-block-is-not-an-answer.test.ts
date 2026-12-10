@@ -14,6 +14,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { GUARDRAIL_BLOCK_FALLBACK } from '../../lambda/src/lib/async-processor-core';
+import { processorSource } from '../helpers/processor-source';
 
 const BATTLE_SPEC = path.resolve(__dirname, '..', '..', '..', 'tests', 'e2e', 'battle.spec.ts');
 
@@ -44,7 +45,7 @@ describe('the block is a STRUCTURAL fact, not a text shape', () => {
     // The FLAG on the early return, not the punctuation after it. Pinning `inputGuardBlocked: true };`
     // pinned the field's position in the literal as well as its presence, so adding the findings
     // beside it - which is the same fact told in more detail - read as the flag being removed.
-    expect(read('lib/async-processor-core.ts')).toMatch(/steps, inputGuardBlocked: true[,}]/);
+    expect(processorSource()).toMatch(/steps, inputGuardBlocked: true[,}]/);
   });
 
   it('the processor forwards the fact into finalize, never re-deriving it from text', () => {

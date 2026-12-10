@@ -33,7 +33,7 @@ import {
   AdminListGroupsForUserCommand,
   InitiateAuthCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import {
   CloudFormationClient,
   DescribeStacksCommand,
@@ -45,6 +45,7 @@ import {
   CreateSecretCommand,
 } from '@aws-sdk/client-secrets-manager';
 import { SSMClient, PutParameterCommand, GetParameterCommand } from '@aws-sdk/client-ssm';
+import { defaultProfileRegistry } from '../lib/profile-registry.js';
 import { seedAllProfileDefinitions } from '../lambda/src/lib/seed-profile-definitions.js';
 import { writeClassificationPack } from '../lambda/src/lib/intent-pack.js';
 import { putTemplate, readTemplatePointer, activateTemplate } from '../lambda/src/lib/template-store.js';
@@ -605,14 +606,17 @@ async function uploadContextFiles(bucketName: string, csmPersonByKey: Record<str
   const manifestPath = path.join(__dirname, '..', '..', 'demo', 'stratum-company', 'context-digest-manifest.json');
   if (fs.existsSync(manifestPath)) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as {
-      documents: Array<{ file: string; tier: 'basic' | 'standard' | 'premium'; title: string; description: string }>;
+      documents: Array<{ file: string; tier: string; title: string; description: string }>;
     };
-    const scope: Record<'basic' | 'standard' | 'premium', Array<'basic' | 'standard' | 'premium'>> = {
+    // THE SHIPPED BASIC, STANDARD AND PREMIUM DIGESTS ARE CUMULATIVE, as their grants are; ANY OTHER CLASSIFICATION'S (the field-service
+    // demo's `field`) LISTS ITS OWN DOCUMENTS ALONE, because no other classification's corpus is within its reach.
+    const scope: Record<string, string[]> = {
       basic: ['basic'],
       standard: ['basic', 'standard'],
       premium: ['basic', 'standard', 'premium'],
     };
-    for (const tier of ['basic', 'standard', 'premium'] as const) {
+    for (const d of manifest.documents) scope[d.tier] ??= [d.tier];
+    for (const tier of Object.keys(scope)) {
       const entries = manifest.documents
         .filter((d) => scope[tier].includes(d.tier))
         // `file` lets the assistant name the exact document(s) to load (GUIDE-ASSISTANT-CONTEXT selective load).
@@ -626,7 +630,7 @@ async function uploadContextFiles(bucketName: string, csmPersonByKey: Record<str
         })
       );
     }
-    console.log('  ✓ per-tier context digests → context/{basic,standard,premium}/_digest.json');
+    console.log(`  ✓ per-classification context digests → context/{${Object.keys(scope).join(',')}}/_digest.json`);
   } else {
     console.log('  (no demo/context-digest-manifest.json — skipping context digests)');
   }
@@ -638,6 +642,27 @@ async function uploadContextFiles(bucketName: string, csmPersonByKey: Record<str
   if (fs.existsSync(platformDir)) {
     const platformCount = await uploadDir(platformDir, 'platform-knowledge/');
     console.log(`  ✓ ${platformCount} platform-knowledge files uploaded to s3://${bucketName}/platform-knowledge/`);
+    // EVERY OUTSIDE OR SHARED CLASSIFICATION READS THE PUBLIC OVERVIEW: their people are outsiders, as `basic`'s are, and an
+    // assistant with no platform facts to cite answered what the platform is built on with the model it runs on. It is written
+    // only where the prefix holds no overview yet: a deployment that publishes its own keeps it across every later seed.
+    const publicOverview = path.join(platformDir, 'basic', 'agentechelon-about.json');
+    const outsiders = [...defaultProfileRegistry.outsideClassificationValues(), ...defaultProfileRegistry.sharedClassificationValues()]
+      .filter((c) => !fs.existsSync(path.join(platformDir, c)));
+    if (fs.existsSync(publicOverview)) {
+      for (const c of outsiders) {
+        const key = `platform-knowledge/${c}/agentechelon-about.json`;
+        const held = await s3Client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key })).then(() => true, (e: { name?: string }) => {
+          if (e?.name === 'NotFound' || e?.name === 'NoSuchKey') return false;
+          throw e;
+        });
+        if (held) continue;
+        await s3Client.send(new PutObjectCommand({
+          Bucket: bucketName, Key: key,
+          Body: fs.readFileSync(publicOverview, 'utf-8'), ContentType: 'application/json',
+        }));
+      }
+      if (outsiders.length) console.log(`  ✓ the public overview under platform-knowledge/{${outsiders.join(',')}}/ where none was held`);
+    }
   } else {
     console.log('  (no demo/platform-knowledge dir — run `npm run sync-knowledge` to generate it)');
   }

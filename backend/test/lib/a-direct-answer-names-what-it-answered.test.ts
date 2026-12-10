@@ -41,6 +41,7 @@ import { ledgerRowsFor } from '../../lambda/src/analytics-aurora/turn-events-liv
 // hardcoded one would fail the day a deployment renamed its profiles - reporting a config change as a
 // contract break.
 import { defaultProfileRegistry } from '../../lib/profile-registry.js';
+import { processorSource } from '../helpers/processor-source';
 
 describe('what a turn declares about itself', () => {
   it('round-trips every fact it states', () => {
@@ -170,7 +171,7 @@ describe('a marked message is no longer necessarily a placeholder', () => {
     expect(isPlaceholderMessage('Hi <!--corr:abcd1234--><!--turn:delivery=DIRECT;phase=final-->')).toBe(false);
     expect(isPlaceholderMessage('One moment... <!--corr:abcd1234-->')).toBe(true);
     // The history the processor builds reads the same rule.
-    expect(src('lambda/src/lib/async-processor-core.ts')).toMatch(/import \{[^}]*isPlaceholderMessage[^}]*\} from '\.\/turn-declaration\.js'/);
+    expect(processorSource()).toMatch(/import \{[^}]*isPlaceholderMessage[^}]*\} from '\.\/turn-declaration\.js'/);
   });
 
   it('lets the judge score the greeting rather than walking past it', () => {
@@ -183,7 +184,7 @@ describe('a marked message is no longer necessarily a placeholder', () => {
 
   it('lets the client stop the clock on it', () => {
     // The client skips latency tracking on a placeholder, so the turn would report no answer at all.
-    expect(src('../frontend/packages/chat/src/providers/MessagingProvider.tsx'))
+    expect(src('../frontend/packages/shared/src/utils/messageParser.ts'))
       .toContain('if (declaresFinalAnswer(rawContent)) return false;');
   });
 });

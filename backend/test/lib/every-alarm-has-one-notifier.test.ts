@@ -167,11 +167,11 @@ describe('who an alarm reaches', () => {
     expect(mockEventsSend).toHaveBeenCalledTimes(1);
     const [entry] = mockEventsSend.mock.calls[0][0].input.Entries;
     expect(entry.Source).toBe('ae.alert');
-    // The admin backend's poster takes the event as the rule delivers it, and posts it.
+    // The admin backend's run takes the event as its rule delivers it, and posts it.
     process.env.ADMIN_ALERT_CHANNEL_ARN = CHANNEL;
     process.env.ADMIN_ALERT_BEARER_ARN = BEARER;
-    const poster = await import('../../lambda/src/admin-alert-poster');
-    await poster.handler({ source: entry.Source, 'detail-type': entry.DetailType, detail: JSON.parse(entry.Detail) } as never);
+    const { deliverAsTheRule } = await import('../helpers/admin-notice-delivery');
+    await deliverAsTheRule({ source: entry.Source, 'detail-type': entry.DetailType, detail: JSON.parse(entry.Detail) });
     expect(mockChimeSend).toHaveBeenCalledTimes(1);
     const { parseNotifyDirective } = await import('../../lambda/src/lib/channel-notify');
     const directive = parseNotifyDirective(mockChimeSend.mock.calls[0][0].input.Metadata);

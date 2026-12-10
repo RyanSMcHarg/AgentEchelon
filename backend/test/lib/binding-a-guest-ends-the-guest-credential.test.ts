@@ -180,6 +180,36 @@ describe('a bind that is refused changes nothing', () => {
     expect(w.tables.tokens.get(familyKey('fam-1'))!.status).toBe('active');
   });
 
+  // DESIGN-EVENT-TARGETS section 14.5: a person the deployment's own app made known has not signed in yet, so this sign-in is a new person's.
+  it('a person the app made known before their first sign-in is still new: the visit becomes the account and the early person lapses', async () => {
+    const w = world();
+    seed(w);
+    const EARLY = `${INSTANCE}/user/0190c0de-0000-7000-8000-0000000000e1`;
+    w.tables.ids.set(issuerSubjectKey('customers', 'c-sub'), { issuerSubject: issuerSubjectKey('customers', 'c-sub'), personArn: EARLY, issuer: 'customers', status: 'active', awaitingFirstSignIn: true });
+    const bound = await bind(w);
+    expect(bound).toEqual(expect.objectContaining({ personArn: VISITOR, guestChannelArn: CHANNEL }));
+    const row = w.tables.ids.get(issuerSubjectKey('customers', 'c-sub'))!;
+    expect(row).toMatchObject({ personArn: VISITOR, status: 'active', boundFrom: 'guest' });
+    expect(row.awaitingFirstSignIn).toBeUndefined();
+    // THE TAKEOVER IS CONDITIONAL on the row still awaiting its first sign-in and naming the person read.
+    const put = w.sent.find((x) => x.name === 'TransactWriteCommand')!.input.TransactItems[2].Put;
+    expect(put.ConditionExpression).toBe('awaitingFirstSignIn = :t AND personArn = :early');
+    expect(put.ExpressionAttributeValues).toEqual({ ':t': true, ':early': EARLY });
+    // The visitor keeps no expiration; the early person, which no row names now, lapses.
+    expect(w.chime.calls).toEqual([
+      { AppInstanceUserArn: VISITOR },
+      { AppInstanceUserArn: EARLY, ExpirationSettings: { ExpirationDays: 1, ExpirationCriterion: 'CREATED_TIMESTAMP' } },
+    ]);
+  });
+
+  it('a person the app made known who has signed in is an existing account: that is path B', async () => {
+    const w = world();
+    seed(w);
+    w.tables.ids.set(issuerSubjectKey('customers', 'c-sub'), { issuerSubject: issuerSubjectKey('customers', 'c-sub'), personArn: `${INSTANCE}/user/someone`, issuer: 'customers', status: 'active' });
+    await refused(bind(w), 'SUBJECT_ALREADY_BOUND');
+    expect(w.chime.calls).toEqual([]);
+  });
+
   it('an offboarded subject cannot bind', async () => {
     const w = world();
     seed(w);
@@ -225,7 +255,7 @@ describe('a bind that is refused changes nothing', () => {
     await refused(bind(w), 'SUBJECT_ALREADY_BOUND');
     expect(w.chime.calls).toEqual([
       { AppInstanceUserArn: VISITOR },
-      { AppInstanceUserArn: VISITOR, ExpirationSettings: { ExpirationDays: 1, ExpirationCriterion: 'CREATED_TIMESTAMP' } },
+      { AppInstanceUserArn: VISITOR, ExpirationSettings: { ExpirationDays: 7, ExpirationCriterion: 'CREATED_TIMESTAMP' } },
     ]);
     const w2 = world();
     seed(w2);

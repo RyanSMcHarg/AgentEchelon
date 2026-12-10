@@ -17,6 +17,7 @@ const { dispatchJoinRecapTurn } = require('../src/lib/join-recap');
 const { callerPerson, callerPersonArn } = require('../src/lib/auth');
 // THE CALLER'S OWN BOUNDARY, the one every person route puts in front of its own role (`lib/conversation-access.ts`).
 const { callerReachesConversation, refusalAnswer } = require('../src/lib/conversation-access');
+const { isArchived } = require('../src/lib/channel-classification');
 const { typeAllows, capabilityRefusal } = require('../src/lib/type-capability');
 const { appInstanceArnOf, personIdFromArn } = require('../src/lib/person-arn');
 // WHO THE RECIPIENT IS, their clearance groups and their name come from the one directory, by person
@@ -234,13 +235,18 @@ exports.handler = async (event) => {
       });
     }
 
-    // THE CALLER REACHES THE CONVERSATION before they may add anyone to it: a current member, proven with their
-    // own AppInstanceUser as bearer, and cleared for its classification. A member whose clearance no longer
+    // THE CALLER REACHES THE CONVERSATION before they may add anyone to it: a current member, proven bearing the
+    // service admin, never the caller, and cleared for its classification. A member whose clearance no longer
     // reaches it is refused, as is anything that cannot be answered.
-    const access = await callerReachesConversation(event, requested, { appInstanceArn: APP_INSTANCE_ARN, client: messagingClient });
+    const access = await callerReachesConversation(event, requested, { appInstanceArn: APP_INSTANCE_ARN, client: messagingClient, liveTags: true });
     if (!access.ok) {
       const refused = refusalAnswer(access);
       return respond(refused.statusCode, refused.body);
+    }
+    // AN ARCHIVED CONVERSATION IS READ-ONLY, ITS MEMBERSHIP FROZEN: nobody is added to it, as an invitation refuses
+    // (`invitations.ts`). Read from the tags the check above read live in this request.
+    if (isArchived(access.tags)) {
+      return respond(409, { error: 'this conversation is archived and is read-only', code: 'CONVERSATION_ARCHIVED' });
     }
     // The conversation as the check named it, its full channel ARN, for every read and write below.
     const conversationArn = access.channelArn;
@@ -331,13 +337,13 @@ exports.handler = async (event) => {
 
     console.log('Recipient added to conversation');
 
-    // Whether the add made this a conversation of several people, for the caller's confirmation. Read
-    // AS THE CALLER, who is a member (checked above), on this function's own role: it is not something
-    // the assistant says. A failed read reports false rather than failing a share that already happened.
+    // Whether the add made this a conversation of several people, for the caller's confirmation. Read bearing the
+    // room's primary assistant, a member, on this function's own role, never the caller (tenet D1): it is not
+    // something the assistant says. A failed read reports false rather than failing a share that already happened.
     let isNowMultiUser = false;
     try {
       const resp = await messagingClient.send(new ListChannelMembershipsCommand({
-        ChannelArn: conversationArn, ChimeBearer: callerUserArn, MaxResults: 50,
+        ChannelArn: conversationArn, ChimeBearer: botArn, MaxResults: 50,
       }));
       isNowMultiUser = (resp.ChannelMemberships || []).filter((m) => (m.Member?.Arn || '').includes('/user/')).length > 1;
     } catch (err) {
@@ -378,9 +384,9 @@ exports.handler = async (event) => {
     // (`noticeMetadata('memberWelcome')`, a `conversation-shared` notice they can mute). The email is that
     // message, sent by the bridge in Notifications: this function composes and sends none. A welcome the
     // router could not say is logged there; the share stands.
-    // THE WELCOME NAMES THE CONVERSATION BY ITS OWN NAME, read as the caller, who is a member (checked above), so what
+    // THE WELCOME NAMES THE CONVERSATION BY ITS OWN NAME, read bearing the room's primary assistant, a member, so what
     // the recipient reads is what the room is called. A failed read leaves the name out, and the share stands.
-    const conversationName = await messagingClient.send(new DescribeChannelCommand({ ChannelArn: conversationArn, ChimeBearer: callerUserArn }))
+    const conversationName = await messagingClient.send(new DescribeChannelCommand({ ChannelArn: conversationArn, ChimeBearer: botArn }))
       .then((r) => r.Channel?.Name || '')
       .catch((err) => { console.warn('[Share] could not read the conversation name for the welcome:', err?.name); return ''; });
     await sayThroughRouter(channelTier, {

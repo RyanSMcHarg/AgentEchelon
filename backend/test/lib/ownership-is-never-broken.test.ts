@@ -10,6 +10,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { eventWorkflowErrors, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
 import { DEFAULT_TASK_STATE_MACHINES, type TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const QUOTE = {
   initial: 'asking',
@@ -47,7 +48,7 @@ describe('a task given to another assistant hands back its ending only', () => {
   });
 
   it('the router merges recorded values only into the task\'s own run, never the run that asked for the work', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     // The task's own run takes what it recorded; the run that asked for the work is handed only its own values (WT118).
     expect(router).toMatch(/own && ownOutcome && !own\.holdsEnd \? continueRunOn\(own, ownOutcome, withRecordedRunValues\(own\.values, task, settledMachine\)/);
     expect(router).toMatch(/asker && askerOutcome \? continueRunOn\(asker, askerOutcome, \{ \.\.\.\(asker\.values \?\? \{\}\) \}/);

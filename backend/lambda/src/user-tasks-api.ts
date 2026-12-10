@@ -28,8 +28,12 @@ import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import {
   ChimeSDKMessagingClient,
   DescribeChannelCommand,
+  DescribeChannelMembershipCommand,
   ListTagsForResourceCommand,
 } from '@aws-sdk/client-chime-sdk-messaging';
+import { surfacePress } from './lib/client-surface/surface-press.js';
+import { readChannelTags } from './lib/channel-classification.js';
+import { SURFACE_PRESS_PATH } from '../../lib/config/connectors';
 import { principalIdFromArn, type UserTask } from './lib/task-tracking.js';
 import { getActiveTasksForUser } from './lib/task-store.js';
 import { LambdaClient } from '@aws-sdk/client-lambda';
@@ -43,9 +47,11 @@ import { callerPersonId } from './lib/auth.js';
 import { getChannelContext } from './lib/channel-context-client.js';
 import { holdersByRole } from './lib/participant-roles.js';
 import { callerReachesConversation, isNotAMemberError, listReach, refusalAnswer, type CheckUse, type ConversationAccess } from './lib/conversation-access.js';
+import { defaultDirectory } from './lib/membership-source.js';
+import { personReaches } from './lib/email-clearance.js';
 import { capabilityRefusal, typeAllows } from './lib/type-capability.js';
 import { responder, originsFrom, DEV_ORIGIN } from './lib/http-response.js';
-import { chimeMessagingClient } from './lib/chime/clients.js';
+import { chimeMessagingClient, serviceAdminArn } from './lib/chime/clients.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 
 const ALLOWED_ORIGINS = originsFrom(process.env.ALLOWED_ORIGIN, DEV_ORIGIN);
@@ -298,10 +304,9 @@ export function toOpenWorkItem(task: UserTask, machines: Machines = DEFAULT_MACH
  *
  * WHAT THE ROUTE CHECKS ITSELF, because the service cannot:
  *
- *   1. MEMBERSHIP, AS THE CALLER. `DescribeChannel` with `ChimeBearer` set to the caller's own
- *      AppInstanceUser ARN - the pattern `turn-state-api` uses. Amazon Chime SDK authorizes against
- *      the bearer as well as this function's role, so a channel the caller is not on cannot be
- *      described and a token alone is not enough to put work in a room. This bounds the classification
+ *   1. MEMBERSHIP OF THE CALLER (`lib/conversation-access.ts`), read about the caller the edge verified,
+ *      bearing the service admin by its exact ARN, never the caller (tenet D1), so a token alone is not
+ *      enough to put work in a room. This bounds the classification
  *      transitively: Layer 1 denies joining a channel above the caller's reach, so a member of a
  *      channel is by construction someone who reaches its classification.
  *   2. NOT ARCHIVED. Archive is terminal (ADR-017): the channel is read-only and every moderator is
@@ -435,12 +440,12 @@ async function openWorkItem(event: APIGatewayProxyEvent, origin?: string): Promi
   // A TYPE THAT TURNS TASKS OFF IS REFUSED HERE (`lib/type-capability.ts`): a customer's room declares them off.
   const allowed = await typeAllows(channelArn, 'tasks');
   if (!allowed.ok) return respond(allowed.statusCode, capabilityRefusal(allowed), origin);
-  // 2. The expiration the TTL limit comes from, read as the caller. The caller is a proven member, so a
-  //    failure here is the service's, and retryable.
+  // 2. The expiration the TTL limit comes from, read bearing the service admin, never the caller (tenet D1). The
+  //    caller is a proven member, so a failure here is the service's, and retryable.
   let expirationDays: number | undefined;
   try {
     const described = await chime.send(new DescribeChannelCommand({
-      ChannelArn: channelArn, ChimeBearer: callerArn,
+      ChannelArn: channelArn, ChimeBearer: serviceAdminArn(),
     }));
     expirationDays = described.Channel?.ExpirationSettings?.ExpirationDays;
   } catch (err) {
@@ -678,6 +683,32 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
   const origin = event.headers?.origin || event.headers?.Origin;
 
   if (event.httpMethod === 'OPTIONS') return respond(200, {}, origin);
+  // A CARD PRESSED ON A CLIENT SURFACE (`surface-press.ts`): IAM-authorized, its person and conversation pinned in the path.
+  if (event.httpMethod === 'POST' && event.resource === SURFACE_PRESS_PATH) {
+    const out = await surfacePress(event, { appInstanceArn: APP_INSTANCE_ARN, resourcePrefix: process.env.RES_PREFIX || '' }, {
+      tagsOf: (channelArn) => readChannelTags(chime, channelArn),
+      isMember: async (channelArn, personArn) => {
+        try {
+          await chime.send(new DescribeChannelMembershipCommand({ ChannelArn: channelArn, MemberArn: personArn, ChimeBearer: serviceAdminArn() }));
+          return true;
+        } catch (err) {
+          if (isNotAMemberError(err)) return false;
+          throw err;
+        }
+      },
+      isCleared: async (personArn, classification) => (await personReaches(defaultDirectory(), personArn, classification)) === 'cleared',
+      rolesHeldBy,
+      advance: async (classification, input) => {
+        const serviceArn = await taskServiceArnFor(classification);
+        return serviceArn ? invokeTaskServiceOp<{ ok: boolean; to?: string; error?: string }>(lambdaClient, serviceArn, 'advanceAsAssignee', input) : null;
+      },
+      view: async (classification, input) => {
+        const serviceArn = await taskServiceArnFor(classification);
+        return serviceArn ? invokeTaskServiceOp<{ ok: boolean; view?: unknown; error?: string }>(lambdaClient, serviceArn, 'taskCardView', input) : null;
+      },
+    });
+    return respond(out.status, out.body, origin);
+  }
   // POST /tasks opens a work item; GET /tasks/mine lists what the caller owns. One function owns the
   // resource, so the method is the only thing that distinguishes them.
   if (event.httpMethod === 'POST' && /\/tasks\/advance\/?$/.test(event.path || event.resource || '')) return advanceOnCard(event, origin);

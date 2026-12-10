@@ -18,7 +18,7 @@
  * read refuses.
  */
 import { DynamoDBClient, GetItemCommand } from '@aws-sdk/client-dynamodb';
-import { getConversationTypeConfig, meetingSettingsOf, resolveConversationTypeKey } from '../../../lib/config/conversation-types.js';
+import { getConversationTypeConfig, meetingSettingsOf, resolveConversationTypeKey } from '../../../lib/config/conversation-types';
 
 export type TypeCapability = 'attachments' | 'sharing' | 'tasks';
 

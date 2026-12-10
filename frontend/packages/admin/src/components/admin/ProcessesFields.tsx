@@ -220,7 +220,14 @@ function cleanMetric(m: ProcessMetric): ProcessMetric {
 }
 
 function cleanEntry(p: VersionProcess): VersionProcess {
-  return { label: p.label, ...(p.description?.trim() ? { description: p.description.trim() } : {}), workflows: p.workflows, ...(p.metrics?.length ? { metrics: p.metrics.map(cleanMetric) } : {}) };
+  // THE WORKFLOWS IT JOINS AND THE HAND-OFFS IT DECLARES are kept as written: the form edits neither, and saving keeps both.
+  return {
+    label: p.label, ...(p.description?.trim() ? { description: p.description.trim() } : {}), workflows: p.workflows,
+    ...(p.joins?.length ? { joins: p.joins } : {}), ...(p.handoffs ? { handoffs: p.handoffs } : {}),
+    ...(p.metrics?.length ? { metrics: p.metrics.map(cleanMetric) } : {}),
+    // THE FINAL STAGE is kept only while its workflow is still one the process links.
+    ...(p.finalStage && p.workflows.includes(p.finalStage.workflow) ? { finalStage: p.finalStage } : {}),
+  };
 }
 
 /** The version's processes as read: each label, its name, the workflows it links and its metrics. */
@@ -575,6 +582,22 @@ export const ProcessesFields: React.FC<{
           <dt>{t('admin.processes.wizard.reviewPhases')}</dt><dd>{entry.workflows.join(' → ') || '—'}</dd>
           <dt>{t('admin.processes.wizard.reviewHandoffs')}</dt><dd>{t('admin.processes.wizard.handoffCount', { count: handoffs.filter(Boolean).length })}</dd>
         </dl>
+        {/* THE STAGE THAT ENDS THE PROCESS: until a run ends there, the process reads as open, so one waiting between its
+            workflows is not counted as done. */}
+        <label className="admin-process-form-group">
+          <span className="admin-field-label">{t('admin.processes.editor.finalStage')}</span>
+          <select className="select" data-testid="process-final-stage"
+            value={entry.finalStage ? `${entry.finalStage.workflow}|${entry.finalStage.step}` : ''}
+            onChange={(e) => {
+              const [workflow, step] = e.target.value.split('|');
+              set({ finalStage: workflow && step ? { workflow, step } : undefined });
+            }}>
+            <option value="">{t('admin.processes.editor.finalStageNone')}</option>
+            {entry.workflows.flatMap((wf) => Object.entries((own[wf] as { states?: Record<string, { label?: string }> } | undefined)?.states ?? {})
+              .map(([st, def]) => <option key={`${wf}|${st}`} value={`${wf}|${st}`}>{`${wf}: ${def?.label ?? st}`}</option>))}
+          </select>
+          <span className="admin-field-hint">{t('admin.processes.editor.finalStageHelp')}</span>
+        </label>
           <fieldset className="admin-process-form-group" data-testid="process-metrics">
             <legend className="admin-field-label">{t('admin.processes.editor.metrics')}</legend>
             <span className="admin-field-hint">{t('admin.processes.editor.metricsHelp')}</span>

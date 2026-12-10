@@ -153,7 +153,7 @@ export class InvitationLinkIssuer extends Construct {
       resources: [this.sessionRole.roleArn],
     }));
     const alerts = alertEmitterWiring(this);
-    alerts.grant(exchangeRole);
+    alerts.grant(exchangeRole, ['guest-unavailable']);
     for (const [k, v] of Object.entries(alerts.env)) exchangeFunction.addEnvironment(k, v);
 
     this.config = {

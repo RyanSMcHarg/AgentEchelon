@@ -261,7 +261,7 @@ describe('an adapter is constructed only in the seam factory', () => {
     expect(ms).toMatch(/issuers:\s*trustedIssuers\(\)|trustedIssuers\(\)/);
     expect(ms).toMatch(/selectedSeams\(\)/);
     for (const consumer of ['group-membership-reconcile.ts', 'typed-conversation-from-event.ts', 'membership-audit.ts', 'assistant-ownership.ts',
-      'admin-notification-channel-provision.ts', 'admin-conversation-sync.ts', 'router-agent-handler.ts', 'lib/user-clearance.ts', 'lib/assistant-scope.ts']) {
+      'admin-notification-channel-provision.ts', 'admin-conversation-sync.ts', 'lib/telephony/call-records.ts', 'lib/user-clearance.ts', 'lib/assistant-scope.ts']) {
       expect(`${consumer}: ${/defaultDirectory\(\)/.test(code(path.join(LAMBDA, 'src', consumer)))}`).toBe(`${consumer}: true`);
     }
   });

@@ -14,6 +14,7 @@ import { publishDashboard, refreshDashboardRunbook, dashboardLabels } from '../.
 import { SHIPPED_EVENT_WORKFLOWS, continuationClaim, RUN_END_CLAIM, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
 import type { Task } from '../../lambda/src/lib/task-tracking';
 import type { TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const MACHINES: Record<string, TaskStateMachine> = {
   approval: {
@@ -248,7 +249,7 @@ describe('a pinned step: where the conversation stands, decided from the top', (
 
 describe('every way a labeled step moves redraws the runbook', () => {
   it('a claim is read as its step: a continuation, a move, an alongside release and a join\'s part alike', async () => {
-    const { runbookStepOfClaim } = await import('../../lambda/src/router-agent-handler');
+    const { runbookStepOfClaim } = await import('../../lambda/src/lib/router/workflow-runs');
     expect(runbookStepOfClaim('lead-task')).toBe('lead-task');
     expect(runbookStepOfClaim('after#lead-task')).toBe('lead-task');
     expect(runbookStepOfClaim('moved#lead-task')).toBe('lead-task');
@@ -259,7 +260,7 @@ describe('every way a labeled step moves redraws the runbook', () => {
 
 describe('a resolve that moves its run on reads only workflow tasks', () => {
   it('never reads a runbook refresh or a meeting\'s action item, which no run waits on', () => {
-    const router = require('fs').readFileSync(require('path').join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8') as string;
+    const router = routerSource();
     const fn = router.slice(router.indexOf('async function moveRunOn('), router.indexOf('async function moveRunOn(') + 900);
     expect(fn).toContain('await workflowTasksOf(channelArn, { skipMachines: PLATFORM_RUN_MACHINES })');
     expect(router).toContain('const PLATFORM_RUN_MACHINES: readonly string[] = Object.freeze([DASHBOARD_RUNBOOK_MACHINE, MEETING_ACTION_ITEM_MACHINE]);');

@@ -44,7 +44,7 @@ vi.mock('../../providers/AwsClientProvider', () => ({ useAwsClient: () => ({ use
 vi.mock('../../hooks/useConversationMeeting', () => ({ useConversationMeeting: () => ({}) }));
 vi.mock('../../hooks/useTurnState', () => ({ useTurnState: () => ({ queuedIds: new Set<string>(), dispatchFailed: false }) }));
 vi.mock('../../hooks/useAttachmentCapability', () => ({ useAttachmentCapability: () => ({ canAttach: undefined }) }));
-vi.mock('../../services/meetingService', () => ({ isMeetingEnabled: () => false }));
+vi.mock('@ae/shared/meeting/services/meetingService.ts', async (orig) => ({ ...(await orig() as object), isMeetingEnabled: () => false }));
 vi.mock('../../services/channelBattleService', () => ({ getBattleConfig: () => Promise.resolve(null) }));
 vi.mock('../../services/chimeService', () => ({ chimeService: { listModerators: () => Promise.resolve([]) } }));
 vi.mock('../../services/attachmentService', () => ({ uploadFile: vi.fn() }));

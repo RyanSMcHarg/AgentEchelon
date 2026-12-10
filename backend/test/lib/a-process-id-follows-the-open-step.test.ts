@@ -9,9 +9,10 @@
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { runProcessOf } from '../../lambda/src/lib/event-workflow';
+import { routerSource } from '../helpers/router-source';
 
 const src = (p: string) => readFileSync(resolve(__dirname, '../../lambda/src', p), 'utf8');
-const router = src('router-agent-handler.ts');
+const router = routerSource();
 
 describe('a run carries its process on every record that continues it', () => {
   it('as one field of the run\'s identity', () => {
@@ -20,10 +21,14 @@ describe('a run carries its process on every record that continues it', () => {
   });
 
   it('started or inherited before any step, with this run\'s owner team', () => {
-    const run = router.slice(router.indexOf('async function runWorkflowFor('), router.indexOf('async function participantRolesForRun('));
-    expect(run.indexOf('runProcessFor(ctx, who, name, runKey)')).toBeGreaterThan(run.indexOf('eventRunKey('));
+    const run = router.slice(router.indexOf('async function runWorkflowFor('), router.indexOf('\n}\n', router.indexOf('async function runWorkflowFor(')));
+    // A later event about a watched conversation's key joins the process its opening run started (SPEC-PROCESSES P15).
+    const call = 'runProcessFor(joined ? { ...ctx, process: joined } : ctx, who, name, runKey)';
+    expect(run.indexOf(call)).toBeGreaterThan(run.indexOf('eventRunKey('));
+    expect(run.indexOf('watchedConversationProcess(ctx, who, name, undefined, { personsOwn: holdsOne })')).toBeGreaterThan(-1);
+    expect(run.indexOf('watchedConversationProcess(ctx, who, name, undefined, { personsOwn: holdsOne })')).toBeLessThan(run.indexOf(call));
     expect(run.indexOf('runProcessFor(')).toBeLessThan(run.indexOf('runEventWorkflow('));
-    const fn = router.slice(router.indexOf('function runProcessFor('), router.indexOf('function runnerOf('));
+    const fn = router.slice(router.indexOf('function runProcessFor('), router.indexOf('export async function intentRunProcessFor('));
     expect(fn).toMatch(/ctx\.process \?\? startedProcess\(who\.version\?\.processes, name, runKey\)/);
     expect(fn).toMatch(/ownerTeam: _inherited/);
   });
@@ -40,8 +45,8 @@ describe('the conversation an open step opens inherits it (P3)', () => {
   it('the creator hands the opening run\'s process to conversation-opened', () => {
     expect(src('typed-conversation-from-event.ts')).toMatch(/detail\.continueRun\?\.process \? \{ process: detail\.continueRun\.process \}/);
   });
-  it('read only where a workflow opened the conversation', () => {
-    expect(router).toMatch(/const inherited = openedBy === 'workflow' \? runProcessOf\(req\.process\) : undefined;/);
+  it('read only where a workflow opened the conversation, or the creator opened it for an event and named its process', () => {
+    expect(router).toMatch(/const inherited = openedBy === 'workflow' \|\| openedBy === 'event' \? runProcessOf\(req\.process\) : undefined;/);
   });
 });
 

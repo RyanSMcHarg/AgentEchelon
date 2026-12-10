@@ -27,10 +27,11 @@ jest.mock('../../lambda/src/lib/channel-context-client.js', () => ({
   readChannelContext: (...a: unknown[]) => mockReadContext(...a),
 }));
 
-import { openIncidents } from '../../lambda/src/router-agent-handler';
+import { openIncidents } from '../../lambda/src/lib/router/watch-events';
 import { childEndWaitId, holdUntilEnded, meetHeldRun, type HeldRunRecords } from '../../lambda/src/lib/held-run';
 import { SHIPPED_EVENT_WORKFLOWS, childEndedOutcome, continueAfter, type EventRunContext, type EventRunDeps } from '../../lambda/src/lib/event-workflow';
 import { DEV_EVENT_POLICY } from '../../lambda/src/lib/event-policy';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst';
 const TEAM = `${APP}/channel/team-ops-team-premium`;
@@ -175,8 +176,8 @@ describe('the resolve, not the run\'s end, frees the team conversation', () => {
   });
 
   it('the resolve tells the conversation that opened the incident, once the run has moved on, and only a workflow-opened one', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
-    const fn = router.slice(router.indexOf('async function moveRunOn('), router.indexOf('async function standingOf('));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('async function moveRunOn('), router.indexOf('\n}\n', router.indexOf('async function moveRunOn(')));
     expect(fn.indexOf('await continueRunOn(')).toBeGreaterThan(-1);
     expect(fn.indexOf('await continueRunOn(')).toBeLessThan(fn.indexOf("await tellOpener(channelArn, 'success')"));
     expect(fn).toContain("if (run.event === 'conversation-opened' && run.values?.openedBy === 'workflow') await tellOpener(channelArn, 'success');");

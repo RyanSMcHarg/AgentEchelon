@@ -107,6 +107,8 @@ const AURORA_ONLY_TYPES = new Set<string>([
   // Runs per workflow edition (WT109) and rework per task (WT105) read the Aurora run and task columns.
   'workflow_editions',
   'task_rework',
+  // One fan-out's leaves (section 8.1) read the Aurora fan_out_leaves rows; not built for Athena.
+  'fan_out_leaves',
   // Per-turn evidence behind one row of the latency breakdown: exchanges joined to the turn ledger,
   // both Aurora-side.
   'latency_exchanges',
@@ -149,8 +151,8 @@ const AURORA_REASON =
 // Dates are interpolated directly into Athena SQL (the AWS SDK has no
 // parameterised-query API for StartQueryExecution). Without strict format
 // validation a hostile caller could inject SQL via the dateRange fields.
-// Cognito Authorizer gates the API but defense in depth: the admin tier
-// trusts the *user* not the *payload*.
+// The gateway's AWS_IAM authorization admits the caller; this format check is
+// what keeps the payload out of the SQL, whoever the caller is.
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 function validateDate(value: unknown): string | null {

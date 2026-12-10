@@ -15,7 +15,9 @@
  *
  * The meter, the segments, the model call and the hand-back are injected, so each outcome is a unit test.
  */
-import { segmentsPrefix, readStoredSegment, orderedSegments, transcriptClock, type TranscriptSegment } from './meeting-transcript.js';
+import { orderedSegments, transcriptClock, type TranscriptSegment } from './meeting-transcript.js';
+import { linesAsSegments } from './meeting-transcriber.js';
+import { readTranscriptLines, type TranscriptMessagesClient } from './transcript-conversation.js';
 import { stripMessageMarkers } from './message-markers.js';
 import { holdSessionFor } from './assistant-session.js';
 
@@ -33,8 +35,10 @@ export const actionItemStep = (index: number): string => `action-item-${index + 
 
 /** What the router hands the processor (`AsyncProcessorEvent.meetingSummary`): ids and the platform's own reads only. */
 export interface MeetingSummaryTurnRequest {
-  /** The meeting's own conversation, whose transcript segments are read. */
+  /** The meeting's own conversation. */
   meetingArn: string;
+  /** Its transcript conversation, as the meeting conversation's server-side row names it (C.9.1), whose lines are read. */
+  transcriptArn: string;
   meetingId: string;
   /**
    * Its people as the router read them from the meeting conversation's membership: each AppInstanceUser id and the name
@@ -98,9 +102,6 @@ export function meetingSummaryDeadlineMs(requested: number | undefined, remainin
   const asked = requested ?? MEETING_SUMMARY_DEADLINE_MS;
   return remainingMs === undefined ? asked : Math.max(0, Math.min(asked, remainingMs - MEETING_SUMMARY_HAND_BACK_RESERVE_MS));
 }
-const MAX_SEGMENTS = 3000;
-/** The most listing pages read (1000 keys each): far longer than any meeting runs (`meetingMaxMinutes`). */
-const MAX_SEGMENT_PAGES = 100;
 /** How often a transcript read that failed is tried again before the turn gives up. */
 const SEGMENT_READ_ATTEMPTS = 3;
 const MAX_TRANSCRIPT_CHARS = 80_000;
@@ -276,41 +277,16 @@ function readSummaryContent(raw: Record<string, unknown>, assigneeOf: (v: unknow
   return { summary, keyPoints, actionItems, nextSteps: list(raw.nextSteps, MAX_POINT_CHARS, MAX_POINTS), topics: topicsOf(keyPoints) };
 }
 
-/** The S3 calls a segments read makes, structurally, so a test passes its own. */
-export interface SegmentsS3 { send(command: unknown): Promise<unknown> }
-
 /**
- * THE MEETING'S SEGMENTS, as the transcript was written from them: every segment under the meeting's own key in its
- * classification's transcript family, each read strictly (`readStoredSegment`). At most `MAX_SEGMENTS`, and those the LAST
- * spoken: a segment's key leads with when it was spoken, so the listing is in spoken order and a long meeting keeps its end,
- * where its decisions and action items are.
+ * THE MEETING'S LINES, as the turn's assistant reads them from the meeting's transcript conversation (C.9.1): each line
+ * taken only through `readTranscriptLine`, so only the transcriber of this classification is read, the latest
+ * `MAX_TRANSCRIPT_LINES` of this meeting, in the order spoken. A read the service refuses throws, and the turn records it
+ * as a transcript that could not be read.
  */
 export async function readMeetingSegments(
-  s3: SegmentsS3, bucket: string, where: { classification: string; conversationId: string; meetingId: string },
-  commands: { list: (input: Record<string, unknown>) => unknown; get: (input: Record<string, unknown>) => unknown },
+  client: TranscriptMessagesClient, where: { transcriptArn: string; bearerArn: string; classification: string; meetingId: string },
 ): Promise<TranscriptSegment[]> {
-  const prefix = segmentsPrefix(where.classification, where.conversationId, where.meetingId);
-  let keys: string[] = [];
-  let token: string | undefined;
-  let pages = 0;
-  do {
-    const page = await s3.send(commands.list({ Bucket: bucket, Prefix: prefix, ...(token ? { ContinuationToken: token } : {}) })) as
-      { Contents?: Array<{ Key?: string }>; NextContinuationToken?: string; IsTruncated?: boolean };
-    for (const o of page.Contents ?? []) if (o.Key?.endsWith('.json')) keys.push(o.Key);
-    // Only the last segments are read, so the listing keeps no more than it reads.
-    if (keys.length > MAX_SEGMENTS) keys = keys.slice(-MAX_SEGMENTS);
-    token = page.IsTruncated ? page.NextContinuationToken : undefined;
-  } while (token && ++pages < MAX_SEGMENT_PAGES);
-  const out: TranscriptSegment[] = [];
-  const batch = 16;
-  for (let i = 0; i < keys.length; i += batch) {
-    const read = await Promise.all(keys.slice(i, i + batch).map(async (Key) => {
-      const got = await s3.send(commands.get({ Bucket: bucket, Key })) as { Body?: { transformToString(): Promise<string> } };
-      try { return readStoredSegment(JSON.parse((await got.Body?.transformToString()) ?? '')); } catch { return null; }
-    }));
-    for (const s of read) if (s) out.push(s);
-  }
-  return out;
+  return linesAsSegments(await readTranscriptLines(client, where));
 }
 
 export type MeetingSummaryFallback = 'meter' | 'no-transcript' | 'transcript-unreadable' | 'deadline' | 'model-error' | 'guardrail' | 'unreadable' | 'hand-back-failed';

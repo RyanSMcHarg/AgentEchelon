@@ -47,9 +47,27 @@ export const BIND_SECRET_WAIT_MS = 5_000;
 /** Why a bind was dropped here, before any exchange: no widget answered for the hand-off. */
 export const NOT_HANDED_OFF = 'BIND_NOT_HANDED_OFF';
 
+/**
+ * A number the visitor registered with, waiting for this account to verify it by a code (GUEST-ISSUER, "The registered
+ * number"): the visit it was registered in, its last two digits alone, and the ways the deployment sends a code, a text and a
+ * call or a call alone. The number itself never reaches the app.
+ */
+export interface PhoneToVerify {
+  visit: string;
+  ending: string;
+  by: Array<'text' | 'call'>;
+}
+
+/** The ways a claim's answer offers a code, in the order it offers them; an answer that names none offers the call. */
+function codeWaysOf(v: unknown): Array<'text' | 'call'> {
+  const ways = Array.isArray(v) ? (['text', 'call'] as const).filter((w) => v.includes(w)) : [];
+  return ways.length ? ways : ['call'];
+}
+
 /** What keeping the visit came to, as the app shows it. */
 export type UpgradeOutcome =
-  | { opened: string; path: UpgradePath }
+  /** Signed in and carried over; `opened` is null where the account's classification has no conversation of its own to open. */
+  | { opened: string | null; path: UpgradePath; verifyPhone?: PhoneToVerify }
   | { pending: UpgradePath }
   | { refused: string; path: UpgradePath };
 
@@ -208,7 +226,7 @@ export async function presentPendingBind(idToken: string, store: Store | null = 
   try {
     const answer = await exchangeCredentials({ bindGuest: { nonce: pending.token, secret: pending.secret } }, idToken);
     discardPendingUpgrade(store);
-    recordUpgradeOutcome(answer.bound ? { opened: answer.bound.conversationArn, path: 'bind' } : { refused: 'unknown', path: 'bind' }, store);
+    recordUpgradeOutcome(answer.bound ? { opened: answer.bound.conversationArn ?? null, path: 'bind' } : { refused: 'unknown', path: 'bind' }, store);
     return answer;
   } catch (err) {
     if (!(err instanceof ExchangeRefusedError)) throw err;
@@ -243,7 +261,7 @@ export async function settlePendingUpgrade(idToken: string, store: Store | null 
     }
     try {
       const answer = await exchangeCredentials({ bindGuest: { nonce: handedOff.token, secret: handedOff.secret } }, idToken);
-      outcome = answer.bound ? { opened: answer.bound.conversationArn, path: 'bind' } : { refused: 'unknown', path: 'bind' };
+      outcome = answer.bound ? { opened: answer.bound.conversationArn ?? null, path: 'bind' } : { refused: 'unknown', path: 'bind' };
       discardPendingUpgrade(store);
     } catch (err) {
       const decided = err instanceof ExchangeRefusedError && err.status >= 400 && err.status < 500;
@@ -269,8 +287,13 @@ async function redeemClaim(claimToken: string, idToken: string, fetchImpl: typeo
   } catch {
     return { pending: 'claim' };
   }
-  const body = (await resp.json().catch(() => ({}))) as { conversationArn?: unknown; code?: unknown };
-  if (resp.ok && typeof body.conversationArn === 'string') return { opened: body.conversationArn, path: 'claim' };
+  const body = (await resp.json().catch(() => ({}))) as { conversationArn?: unknown; code?: unknown; sourceChannelArn?: unknown; phoneEnding?: unknown; phoneBy?: unknown };
+  // A CLAIM ANSWERED is kept, whether or not it names a conversation: one is named only where the classification has one of its own.
+  if (resp.ok) {
+    const verifyPhone = typeof body.sourceChannelArn === 'string' && typeof body.phoneEnding === 'string' && /^\d{2}$/.test(body.phoneEnding)
+      ? { verifyPhone: { visit: body.sourceChannelArn, ending: body.phoneEnding, by: codeWaysOf(body.phoneBy) } } : {};
+    return { opened: typeof body.conversationArn === 'string' ? body.conversationArn : null, path: 'claim', ...verifyPhone };
+  }
   if (resp.status >= 500) return { pending: 'claim' };
   return { refused: typeof body.code === 'string' ? body.code : 'unknown', path: 'claim' };
 }

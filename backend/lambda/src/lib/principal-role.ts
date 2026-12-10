@@ -26,7 +26,7 @@
  * an unrelated handler. One taxonomy serves both, so the two cannot disagree about a principal: it is
  * here, pure, client-free, and imported by both.
  */
-import { adminTwinOwnerId, personIdFromArn } from './person-arn.js';
+import { TRANSCRIBER_ID_PREFIX, adminTwinOwnerId, appInstanceUserIdFromArn } from './person-arn.js';
 
 /**
  * The roles a principal can have.
@@ -35,7 +35,7 @@ import { adminTwinOwnerId, personIdFromArn } from './person-arn.js';
  * opaque UUID v7 that says nothing about it, so a person of any issuer is a `user` here. A deployment
  * that declares a guest classification should add the role beside it, in one place.
  */
-export type PrincipalRole = 'user' | 'bot' | 'admin' | 'unknown';
+export type PrincipalRole = 'user' | 'bot' | 'admin' | 'transcriber' | 'unknown';
 
 /**
  * The role of the principal an ARN names, and the sub inside it when there is one.
@@ -55,12 +55,15 @@ export function classifyPrincipal(
   if (!principalArn) return { kind: 'unknown', sub: null };
   // `/bot/...` or any non-user principal. An assistant is a bot whatever else the ARN says.
   if (!principalArn.includes('/user/')) return { kind: 'bot', sub: null };
-  const sub = personIdFromArn(principalArn);
+  const sub = appInstanceUserIdFromArn(principalArn);
   if (!sub) return { kind: 'unknown', sub: null };
   // THE ADMIN PLANE IS AN IDENTITY, not a flag on a person. The `${personId}-admin` identity and the
   // deployment's own admin user are the principals that act across conversations; a person's chat
   // identity is never elevated, so it never matches here.
   if (sub === adminUserId) return { kind: 'admin', sub };
+  // A CLASSIFICATION'S TRANSCRIBER (DESIGN-ASSISTANT-MEETINGS C.9.1) is not a person: it posts a meeting's lines, each
+  // attributed to its speaker in metadata, and it is never a person's key.
+  if (sub.startsWith(TRANSCRIBER_ID_PREFIX)) return { kind: 'transcriber', sub: null };
   const owner = adminTwinOwnerId(sub, adminUserId);
   if (owner) return { kind: 'admin', sub, owner };
   return { kind: 'user', sub };

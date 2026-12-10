@@ -21,6 +21,7 @@ beforeAll(async () => {
   process.env.APP_INSTANCE_ARN = 'arn:aws:chime:us-east-1:111122223333:app-instance/i';
   process.env.EVENT_TRIGGER_RULE_PREFIX = 'ae-';
   process.env.SSM_ROOT = '/ae';
+  process.env.ADMIN_NOTICE_BUS = 'ae-admin-notices';
   ({ handler } = await import('../../lambda/src/event-triggers-api'));
 });
 
@@ -59,7 +60,8 @@ describe('the admin notices, through the trigger service', () => {
     const res = await flip('alarm', { enabled: false });
     expect(res.statusCode).toBe(200);
     expect(params.get('/ae/admin-notices/alarm/state')).toBe('DISABLED');
-    expect(ebSend.mock.calls.map(([c]) => [c.constructor.name, c.input.Name])).toEqual([['DisableRuleCommand', 'ae-admin-notice-alarm']]);
+    // On the admin notice bus, where the notice rules live (DESIGN-EVENT-TARGETS 13.2).
+    expect(ebSend.mock.calls.map(([c]) => [c.constructor.name, c.input.Name, c.input.EventBusName])).toEqual([['DisableRuleCommand', 'ae-admin-notice-alarm', 'ae-admin-notices']]);
     expect(ebSend.mock.invocationCallOrder[0]).toBeLessThan(ssmSend.mock.invocationCallOrder[0]);
   });
 

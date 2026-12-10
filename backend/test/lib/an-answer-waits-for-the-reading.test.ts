@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * AN ANSWER THAT IS READY WAITS FOR THE READING BESIDE IT, AND FOLLOW-UPS ARE KEPT ACROSS PASSES
  * (ADR-033).
@@ -185,7 +186,7 @@ describe('resuming a parked answer', () => {
 });
 
 describe('where it is wired', () => {
-  const core = read('lambda/src/lib/async-processor-core.ts');
+  const core = processorSource();
   const processor = read('lambda/src/assistant-async-processor.ts');
   const handover = read('lambda/src/lib/turn-handover.ts');
   const stack = read('lib/stacks/assistant-profile-stack.ts');

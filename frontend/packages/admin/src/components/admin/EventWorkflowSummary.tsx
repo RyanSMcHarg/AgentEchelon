@@ -9,7 +9,7 @@
  */
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { arrivalWelcomeOwner, openedWorkflowOf, withJoinRecap, type EventWorkflow } from '../../../../../../backend/lambda/src/lib/event-workflow.ts';
+import { ADMIN_NOTICE_EVENT, arrivalWelcomeOwner, openedWorkflowOf, withJoinRecap, type EventWorkflow } from '../../../../../../backend/lambda/src/lib/event-workflow.ts';
 import { CONVERSATION_TYPES } from '../../../../../../backend/lib/config/conversation-types.ts';
 import { previewOpening, workflowSteps, type StepSummary } from './eventWorkflowPreview';
 
@@ -91,9 +91,11 @@ const EventWorkflowSummary: React.FC<{ name: string; workflow: EventWorkflow; ro
   const { t: translate } = useTranslation();
   const t = translate as unknown as T;
   const welcome = workflow.on === 'assistant-joined';
-  const rooms = workflow.types?.length
-    ? workflow.types.join(', ')
-    : t(welcome ? 'admin.eventWorkflows.roomsOther' : 'admin.eventWorkflows.roomsEvery');
+  // A NOTICE WORKFLOW RUNS IN THE ADMIN NOTIFICATIONS CONVERSATION ALONE (DESIGN-EVENT-TARGETS 13.4).
+  const rooms = workflow.on === ADMIN_NOTICE_EVENT ? t('admin.eventWorkflows.roomsAdminNotifications')
+    : workflow.types?.length
+      ? workflow.types.join(', ')
+      : t(welcome ? 'admin.eventWorkflows.roomsOther' : 'admin.eventWorkflows.roomsEvery');
   const steps = workflowSteps(withJoinRecap(workflow));
   const instead = welcome ? greetedInstead(workflow, all) : [];
   return (

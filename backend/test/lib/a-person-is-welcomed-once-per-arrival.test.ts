@@ -30,6 +30,7 @@ import {
 import { eventNaturalKey } from '../../lambda/src/lib/event-natural-key';
 import { peopleJoiningAfterOpening, welcomeIntoOpenedConversation } from '../../lambda/src/lib/typed-conversation-notice';
 import { CONVERSATION_TYPES } from '../../lib/config/conversation-types';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -155,7 +156,7 @@ describe('the lead is welcomed once (run level)', () => {
 });
 
 describe('the router and the creator honor the owner (ADR-061 decision 5)', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
   const join = router.slice(router.indexOf("if (lexIntentName === 'WelcomeIntent'"), router.indexOf('// A PERSON OF ANOTHER ISSUER'));
 
   it('the join reads the owner from configuration before it starts an intake', () => {
@@ -172,13 +173,13 @@ describe('the router and the creator honor the owner (ADR-061 decision 5)', () =
 
   it('person-joined: no intake starts, and an assistant-joined workflow runs with no subject', () => {
     expect(join).toMatch(/if \(isOnboardingEnabled\(intakeConfig\) && arrivals === 'person-joined'\) \{\n\s+console\.log\([^)]*no intake starts here'\);\n\s+\} else if \(isOnboardingEnabled\(intakeConfig\) && workflowOwnsIntake\) \{[\s\S]{0,200}\} else if \(isOnboardingEnabled\(intakeConfig\)\) \{/);
-    expect(join).toMatch(/subject: participants\.subject && arrivals !== 'person-joined' \? userArnFor\(/);
+    expect(join).toMatch(/\.\.\.\(participants\.subject && arrivals !== 'person-joined' \? \{ subject: userArnFor\(/);
     // The room's opening is still said in the structured and prompt modes: the return below is unconditional.
     expect(join).toContain("return formatLexResponse(event, [{ contentType: 'PlainText', content: withTurnDeclaration(welcome.content, { kind: 'welcome' }) }]);");
   });
 
   it('the opening run returns the lead it owns, and the creator names everyone else in person-joined', () => {
-    const opened = router.slice(router.indexOf('export async function handleConversationOpened('), router.indexOf('async function noticeSelection('));
+    const opened = router.slice(router.indexOf('export async function handleConversationOpened('), router.indexOf('\n}\n', router.indexOf('export async function handleConversationOpened(')));
     expect(opened).toMatch(/return \{ ran: out\.ran, \.\.\.\(out\.ran \? \{ people: \[personArn\] \} : \{\}\) \};/);
     const creator = read('typed-conversation-from-event.ts');
     expect(creator).toMatch(/const ownedByOpening = new Set\(opened\.people \?\? \[\]\);/);

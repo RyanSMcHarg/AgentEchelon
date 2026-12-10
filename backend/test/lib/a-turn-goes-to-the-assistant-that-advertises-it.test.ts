@@ -27,6 +27,7 @@ import {
 } from '../../lambda/src/lib/delegation';
 import type { Roommate } from '../../lambda/src/lib/assistant-advertisement';
 import type { IntentPack } from '../../lambda/src/lib/intent-pack';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/abc';
 
@@ -197,7 +198,7 @@ describe('the intent a turn keeps when it was not handed over', () => {
 
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const router: string = fs.readFileSync(path.resolve(__dirname, '../..', 'lambda/src/router-agent-handler.ts'), 'utf8');
+  const router: string = routerSource();
 
   it('the router applies it to every turn that stays here', () => {
     const at = router.indexOf('const delegated = await actOnDelegation({');
@@ -214,7 +215,7 @@ describe('the intent a turn keeps when it was not handed over', () => {
 describe('a roommate key is read back before the decisions that read the intent', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const router: string = fs.readFileSync(path.resolve(__dirname, '../..', 'lambda/src/router-agent-handler.ts'), 'utf8');
+  const router: string = routerSource();
 
   it('on a turn that cannot hand over, before drift, refusal and the image check', () => {
     const early = router.indexOf('if ((battleCtx || roommates.length === 0) && parseDelegationKey(classification.intent)) {');

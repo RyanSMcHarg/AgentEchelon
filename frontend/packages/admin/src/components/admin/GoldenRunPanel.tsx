@@ -233,6 +233,18 @@ export default function GoldenRunPanel({ profileName, draftConfigId, canRun, onA
                   mde: fmt(run.result.minimumDetectable).replace(/^\+/, ''),
                 })
                 : t('admin.assistantPage.golden.qualityUnmeasured')}</p>
+              {/* AGAINST THE REFERENCE (FR31): each side's verdicts, and the entries the draft fell short on. It informs, never refuses. */}
+              {run.result.againstReference && (['draft', 'active'] as const).map((side) => {
+                const tally = run.result!.againstReference![side];
+                return tally ? (
+                  <p key={side} data-testid={`golden-run-reference-${side}`}>
+                    {t(`admin.assistantPage.golden.reference.${side}`, { better: tally.better, same: tally.same, worse: tally.worse })}
+                    {side === 'draft' && tally.worseEntries.length > 0 && (
+                      <> {t('admin.assistantPage.golden.reference.worseEntries', { entries: tally.worseEntries.join(', ') })}</>
+                    )}
+                  </p>
+                ) : null;
+              })}
               {run.result.refused
                 ? <ul data-testid="golden-run-failures">{run.result.failures.map((f) => <li key={`${f.entryId}-${f.attempt}`}>{failureLine(f)}</li>)}</ul>
                 : <p>{t(run.result.regressionExercised === 0 ? 'admin.assistantPage.golden.unmeasured' : 'admin.assistantPage.golden.passed')}</p>}

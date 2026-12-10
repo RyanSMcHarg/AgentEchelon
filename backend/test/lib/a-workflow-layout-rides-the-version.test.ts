@@ -226,7 +226,7 @@ describe('ignored by validation and by the runtime', () => {
     __clearActiveProfileCache();
     await resolveActiveProfile(NAME, { ssm: client, ssmRoot: ROOT });
     expect(mockS3Calls.filter((c) => c.key.includes('/layout/'))).toEqual([]);
-    const runtime = ['router-agent-handler.ts', 'assistant-async-processor.ts', 'lib/active-profile.ts', 'lib/event-workflow.ts'];
+    const runtime = ['router-agent-handler.ts', 'lib/router/run-turn.ts', 'assistant-async-processor.ts', 'lib/active-profile.ts', 'lib/event-workflow.ts'];
     for (const f of runtime) expect(fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', f), 'utf8')).not.toMatch(/withLayout\(|readLayout\(/);
   });
 

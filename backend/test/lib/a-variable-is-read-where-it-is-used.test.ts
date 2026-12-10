@@ -17,6 +17,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { versionEventWorkflowsErrors, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
 import { contextSourceOf, processorTurnHolds, routerHeldVariables, routerHoldsAt } from '../../lambda/src/lib/variables';
+import { routerSource } from '../helpers/router-source';
 
 const src = (rel: string) => fs.readFileSync(path.join(__dirname, '../../lambda/src', rel), 'utf8');
 
@@ -47,7 +48,7 @@ describe('a workflow condition on a version variable', () => {
 
 describe('the router\'s own lines read the version\'s variables', () => {
   it('loads its set with the version\'s variables and hands it a resolver', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     const words = router.slice(router.indexOf('async function wordsOf('), router.indexOf('async function dispatchWelcomePrompt('));
     expect(words).toContain('...(version?.variables ? { variables: version.variables } : {}),');
     expect(words).toContain('resolver: { ...routerVariables(version?.variables');
@@ -106,7 +107,7 @@ describe('a move\'s declaration after a link sits on a line of its own', () => {
 
 describe('the router\'s own lines read the room\'s type', () => {
   it('every caller names the channel, and the type is read from it', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toContain("wordsOf(args.assistant, { channelArn: args.channelArn })");
     expect(router).toContain('wordsOf(profile.name, { channelArn: task.channelArn })');
     expect(router).toContain('wordsOf(turnProfile.name, { channelArn })');

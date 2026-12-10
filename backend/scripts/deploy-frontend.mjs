@@ -34,7 +34,7 @@
  * The default (chat) target additionally asserts the chat bundle carries no admin
  * code (DESIGN-SEPARATE-ADMIN-APP.md).
  *
- * Env overrides: AWS_REGION (default us-east-1); the stack prefix from AE_STACK_PREFIX,
+ * Env overrides: AWS_REGION (default: the region the CDK CLI would pick: AWS_DEFAULT_REGION, the profile's, then us-east-1); the stack prefix from AE_STACK_PREFIX,
  * else the PascalCase of AE_INSTANCE_NAME (default AgentEchelon), the variables the CDK app
  * names its stacks from (scripts/lib/stack-lookup.cjs). STACK_PREFIX is a script-only
  * spelling the CDK app does not read; deploy.mjs sets it for this step. FRONTEND_STACK_NAME
@@ -72,9 +72,13 @@ const {
   checkWidgetHostStackOutputs,
   widgetHostStackName,
   classifyDescribeStacksError,
+  frontendInstallGap,
 } = require('./lib/deploy-guards.cjs');
+const { pinDeployRegion } = await import('./lib/deploy-region.mjs');
 
-const REGION = process.env.AWS_REGION || 'us-east-1';
+// The region the CDK CLI would pick (scripts/lib/deploy-region.mjs), so a standalone publish finds the stacks
+// `npm run deploy` created; under `npm run deploy` AWS_REGION already carries it.
+const REGION = await pinDeployRegion();
 const isAdmin = process.argv.includes('--admin');
 const isWidget = process.argv.includes('--widget');
 const isWidgetHost = process.argv.includes('--widget-host');
@@ -250,6 +254,8 @@ function build() {
     console.log('• Skipping build (--no-build); publishing existing dist/');
     return;
   }
+  const gap = frontendInstallGap({ frontendDir });
+  if (gap) fail(gap);
   console.log(`• Building frontend (${BUILD_SCRIPT})…`);
   // Single command string (not an args array) with shell:true so npm resolves
   // to npm.cmd on Windows AND we avoid the DEP0190 unescaped-args warning. The

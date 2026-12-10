@@ -112,7 +112,8 @@ import {
 // at build time, so the router is not pulled into this bundle - the flow reaches it by INVOKE, which
 // is the whole point (importing it would run the turn on the flow's IAM role, which holds no Bedrock
 // or SSM grants).
-import type { TurnRequest, LexResponse } from './router-agent-handler.js';
+import type { LexResponse } from './router-agent-handler.js';
+import type { TurnRequest } from './lib/router/turn-request.js';
 import { evaluateAbuseGate, claimPlaceholderMapping, claimCorrelation, flowDeliveryKey } from './lib/abuse-controls.js';
 import { canRunBattle } from './lib/battle-enablement.js';
 // A dispatch that never reached an assistant is recorded for the person it happened to, rather than
@@ -126,6 +127,11 @@ import { turnAssistantProfileForBot, logAssistantDecline } from './lib/turn-assi
 import { liveAssistantsByHandleOrThrow } from './lib/default-agents.js';
 import { resolveTaskServiceArn } from './lib/classification-env.js';
 import { botIdFromArn, personIdFromArn } from './lib/person-arn.js';
+import { isTranscriberArn } from './lib/meeting-transcriber.js';
+import { relayedTurnOf, relayMembership, type RelayVia, type RelayedTurnChecks } from './lib/relayed-message.js';
+import type { StepUpMethod } from './lib/relayed-step-up.js';
+import { personReaches } from './lib/email-clearance.js';
+import { defaultDirectory } from './lib/membership-source.js';
 import { chimeMessagingClient } from './lib/chime/clients.js';
 import { decodeContent } from './lib/chime/history.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
@@ -191,6 +197,19 @@ const classificationMemo = new Map<string, string>();
 
 /** One tag read per conversation, shared by the classification read above and the room's primary. */
 const memoTagReader = memoizedTagReader(messagingClient);
+
+/**
+ * THE LIVE CHECKS A RELAYED TURN'S PERSON PASSES (`relayedTurnOf`): their membership now, read bearing the classification's relay
+ * (never the person), and their clearance now, through their issuers. Replaceable for a test.
+ */
+export let relayedTurnChecks = (channelArn: string): RelayedTurnChecks => ({
+  isMember: async (personArn) => {
+    const classification = await getChannelClassification(channelArn, personArn);
+    return !!classification && (await relayMembership(messagingClient, { channelArn, classification, memberArn: personArn })) === 'member';
+  },
+  isCleared: async (personArn, classification) => (await personReaches(defaultDirectory(), personArn, classification)) === 'cleared',
+});
+export function setRelayedTurnChecksForTest(f: typeof relayedTurnChecks): void { relayedTurnChecks = f; }
 
 async function getChannelClassification(channelArn: string, _bearerArn: string): Promise<string | undefined> {
   const memoized = classificationMemo.get(channelArn);
@@ -291,9 +310,14 @@ export const isMessageEdit = (eventType: string | undefined): boolean =>
  * invocation rather than threaded through every hand-off site, so a hand-off cannot forget it.
  */
 const flowReceipt = new AsyncLocalStorage<number>();
+/**
+ * How the turn's message arrived, where a relay carried it (`relayedTurnOf`), and how its route was stepped up when the relay
+ * posted it (`stepUp`, absent where it was not): dimensions of the turn, never its sender.
+ */
+const flowRelayed = new AsyncLocalStorage<{ via?: RelayVia; stepUp?: StepUpMethod }>();
 
 export async function handler(event: ChannelFlowEvent): Promise<void> {
-  return flowReceipt.run(Date.now(), () => handleFlowEvent(event));
+  return flowReceipt.run(Date.now(), () => flowRelayed.run({}, () => handleFlowEvent(event)));
 }
 
 async function handleFlowEvent(event: ChannelFlowEvent): Promise<void> {
@@ -312,7 +336,8 @@ async function handleFlowEvent(event: ChannelFlowEvent): Promise<void> {
   const channelArn = ChannelMessage.ChannelArn || event.Channel?.ChannelArn || '';
 
   // Always allow bot messages through (don't process our own output)
-  const senderArn = ChannelMessage.Sender?.Arn || '';
+  // WHO SPOKE: the sender, or, for a relayed text or email reply read strictly below, the person it is attributed to.
+  let senderArn = ChannelMessage.Sender?.Arn || '';
   const isBotMessage = senderArn.includes('/bot/');
 
   if (isBotMessage) {
@@ -607,6 +632,29 @@ async function handleFlowEvent(event: ChannelFlowEvent): Promise<void> {
       }
     }
     return;
+  }
+
+  // ── A TRANSCRIPT LINE IS NOT A TURN (DESIGN-ASSISTANT-MEETINGS C.9.1); A RELAYED TEXT OR EMAIL REPLY IS ITS PERSON'S ─────
+  // The classification's transcriber posts a meeting's lines, and a call's, attributed to their speakers: a line lands exactly
+  // as posted and starts no turn. A text or an email reply it relays (`relayed`, read strictly: the relay of THIS conversation's
+  // classification, the person a live member cleared for it now) is that person's full turn: from here on the person is the
+  // sender, so addressing, the turn lock and intake apply exactly as to their typed message (`relayedTurnOf`).
+  if (isTranscriberArn(senderArn)) {
+    const classification = await getChannelClassification(channelArn, senderArn).catch(() => undefined);
+    const turn = classification
+      ? await relayedTurnOf(ChannelMessage, { channelArn, classification }, relayedTurnChecks(channelArn))
+      : null;
+    if (!turn) {
+      await callbackAllow(CallbackId, channelArn, MessageId, Content, Metadata);
+      return;
+    }
+    console.log('[ChannelFlow] a relayed message is the turn of its person', { messageId: MessageId, via: turn.via, personId: personIdFromArn(turn.personArn) });
+    senderArn = turn.personArn;
+    const relayedStore = flowRelayed.getStore();
+    if (relayedStore) {
+      relayedStore.via = turn.via;
+      if (turn.assurance === 'stepped-up' && turn.method) relayedStore.stepUp = turn.method;
+    }
   }
 
   // ── AN EDIT IS NOT A NEW TURN ────────────────────────────────────────────────────────────────
@@ -2031,7 +2079,7 @@ async function handOffTurnToRouter(params: RouterTurnParams): Promise<void> {
   // sent as), never hardwired to standard, and on that classification's own router or not at all: no
   // classification falls back to another's router (ADR-046), because that would answer the turn with
   // another classification's assistant, model and context.
-  const routerArn = await resolveRouterArn(turnClassification);
+  const routerArn = await resolveRouterArn(turnClassification, 'turns');
   if (!routerArn) {
     console.error('[ChannelFlow] No router wired for classification; cannot start this turn', { turnClassification });
     // Never a silent no-op: an unwired router is a DEPLOYMENT fault, so say so rather than letting the
@@ -2060,9 +2108,13 @@ async function handOffTurnToRouter(params: RouterTurnParams): Promise<void> {
   // declares the id from it, so a cross-container redelivery still collapses (the id is stable), and
   // there is one minting site instead of two that must agree.
   const flowReceivedAt = flowReceipt.getStore();
+  const relayedVia = flowRelayed.getStore()?.via;
+  const relayedStepUp = relayedVia ? flowRelayed.getStore()?.stepUp : undefined;
   const aeTurn: TurnRequest = {
     channelArn,
     senderArn,
+    ...(relayedVia && { relayedVia }),
+    ...(relayedStepUp && { relayedStepUp }),
     userMessage: content,
     userMessageId: messageId,
     ...(flowReceivedAt !== undefined && { flowReceivedAt }),
@@ -2080,7 +2132,7 @@ async function handOffTurnToRouter(params: RouterTurnParams): Promise<void> {
     // ordinary message in a 1:1: the flow owns that turn and passes `broadcast: false` because it is
     // not addressed to the room, and that made every 1:1 task private.
     //
-    // MEASURED, in `conv-1790010890868-807ae3b58087`: a plainly public "List all the tasks in this
+    // MEASURED, in `conv-1800000000105-0000000000a5`: a plainly public "List all the tasks in this
     // conversation and their status" opened a `private` task, and every answer to it was targeted -
     // so the room got four "I have replied to you privately." receipts in a two-person conversation
     // and the person asked why. The rule is that only a message SENT as targeted
@@ -2170,7 +2222,7 @@ async function sayNotice(params: {
   vars?: Record<string, string | number>;
 }): Promise<void> {
   const { classification, channelArn, botArn, kind, to, vars } = params;
-  const routerArn = await resolveRouterArn(classification);
+  const routerArn = await resolveRouterArn(classification, 'notices');
   if (!routerArn) {
     console.error('[ChannelFlow][notice] the classification has no router, so the notice is not said', { kind, classification, channelArn });
     return;
@@ -2698,7 +2750,7 @@ async function handleBattleMessage(params: HandleBattleParams): Promise<void> {
   //
   // It is the ROUTER's arn now, not the processor's: the turn is handed to the handler, which
   // dispatches its own worker. One routing table decides both, so the two can never disagree.
-  const battleRouterArn = await resolveRouterArn(channelClassification);
+  const battleRouterArn = await resolveRouterArn(channelClassification, 'turns');
   if (!battleRouterArn) {
     // Deterministic and deployment-shaped (a missing router env), so silence would read as the
     // assistant being broken on EVERY /battle in this channel. Tell the person, loudly log the why.

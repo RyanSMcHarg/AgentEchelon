@@ -45,10 +45,11 @@
 // already shell out to the CLI for exactly this kind of one-off read.
 import { execFileSync } from 'child_process';
 import { STSClient, AssumeRoleCommand, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
-import { CloudFormationClient, DescribeStackResourcesCommand } from '@aws-sdk/client-cloudformation';
+import { CloudFormationClient } from '@aws-sdk/client-cloudformation';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const { listStackResources } = require('./lib/stack-resources.cjs');
 const { resolveStackPrefix, resolveInstanceName } = require('./lib/stack-lookup.cjs');
 
 const REGION = process.env.AWS_REGION || 'us-east-1';
@@ -83,7 +84,7 @@ const fail = (m) => { failures.push(m); console.error(`  FAIL  ${m}`); };
  * THE VEND ROLES, from where each is built: every person vend role is on the instance's exchange path
  * (`/<instance>/exchange/`, `lib/constructs/exchange-role.ts`), named `<instance>-exchange-<token>`, whichever
  * stack built it (`Assistants-<classification>` for a conversational classification, `Identity` for the admin
- * plane and the `restricted` role). The admin backend's admin-plane role is AdminServices' (absent on a
+ * plane). The admin backend's admin-plane role is AdminServices' (absent on a
  * deployment without the `admin` capability), found by logical id.
  */
 async function exchangeRoleResources() {
@@ -92,11 +93,10 @@ async function exchangeRoleResources() {
   const listed = awsIam(['list-roles', '--path-prefix', `/${INSTANCE}/exchange/`]).Roles || [];
   for (const r of listed) {
     const token = r.RoleName.startsWith(namePrefix) ? r.RoleName.slice(namePrefix.length) : '';
-    // The `restricted` role asserts `restricted`, which is not a classification and is checked the same way.
     if (token) out.push({ logicalId: r.RoleName, roleName: r.RoleName, expected: token });
   }
   try {
-    const r = await cfn.send(new DescribeStackResourcesCommand({ StackName: ADMIN_STACK }));
+    const r = ({ StackResources: await listStackResources(cfn, ADMIN_STACK) });
     for (const x of r.StackResources || []) {
       if (x.ResourceType === 'AWS::IAM::Role' && /^ExchangeRoleAdminPlane/.test(x.LogicalResourceId || '')) {
         out.push({ logicalId: x.LogicalResourceId, roleName: x.PhysicalResourceId, expected: 'admin' });

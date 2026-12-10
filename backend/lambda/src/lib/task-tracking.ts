@@ -11,8 +11,7 @@
  */
 
 import { deliversDocument } from './task-state-machines.js';
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, GetCommand, UpdateCommand, QueryCommand, ScanCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import { PutCommand, GetCommand, UpdateCommand, QueryCommand, ScanCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 import { DeliveryOption } from './delivery-options.js';
 import { taskStateMachines as packTaskStateMachines } from './intent-pack.js';
 import {
@@ -60,7 +59,7 @@ const USER_TASKS_TABLE = process.env.USER_TASKS_TABLE || '';
  * caller, so a run's claim goes through the same boundary as every other task write.
  */
 export function eventRunTable(): {
-  send: <C extends PutCommand | GetCommand>(command: C) => Promise<{ Item?: Record<string, unknown> }>;
+  send: <C extends PutCommand | GetCommand | DeleteCommand>(command: C) => Promise<{ Item?: Record<string, unknown> }>;
   table: string;
 } {
   return { send: (command) => dynamoClient.send(command as never) as Promise<{ Item?: Record<string, unknown> }>, table: TASKS_TABLE };
@@ -121,6 +120,17 @@ export interface StateTransition {
    * moved the task. Present only beside `by: 'system'`, on the `onSuccess` or `onFailure` edge.
    */
   action?: { tool: string; outcome: 'success' | 'failure' };
+  /**
+   * THIS EDGE WAS TAKEN BY A CONFIRMED CONNECTOR FACT (ADR-069 decision 5): the connector, the vendor's event id and the fact type
+   * the receiver's record confirmed. Present only beside `by: 'system'`, written only by the task service's `advanceByFact` on an
+   * edge, or its `handRoleTasks` on a hand-over entry (`ownerTo`, no `to`), when a fact replaced the role that works the task.
+   */
+  fact?: { connector: string; eventId: string; detailType: string };
+  /**
+   * THE PERSON WHOSE CARD PRESS MADE THIS MOVE, by person id: written by the task service's press path alone, never from a caller's
+   * payload, so a send that follows a person's decision (ADR-069 decision 6) reads who decided from the task's own log.
+   */
+  pressedBy?: string;
 }
 
 /**
@@ -594,6 +604,13 @@ export interface WorkflowRunRef {
   movesTo?: string;
   /** The state a settling press moves the task to while the run has not reached its end (`confirmEnd`). */
   confirmEnd?: string;
+  /** The state each confirmed connector fact type moves the task to (`movedBy` on the step, ADR-069 decision 5), copied from the run's version. */
+  movedBy?: Readonly<Record<string, string>>;
+  /**
+   * The participant role whose holder works it (`by: { participantRole }` on the step), copied when the run opened it. A confirmed
+   * fact that replaces that role's holder hands the task to the new one (`handRoleTasks`, ADR-069 decision 10).
+   */
+  heldBy?: string;
   /** Its card is kept at the top of the conversation (`pinned` on the step). */
   pinned?: true;
   /** The participant roles whose holders may decide it besides its assignee, and reopen it (`decidedBy` on the step). */
@@ -603,7 +620,7 @@ export interface WorkflowRunRef {
   /** `task-reopened` only: the task that reopened, and which reopen. */
   reopened?: { taskId: string; n: number };
   /** `event-received` only: the rule that matched, and the window. */
-  ruleEvent?: { rule: string; window: number; watch?: { kind: string; key: string } };
+  ruleEvent?: import('./event-workflow.js').RuleEventRef;
   /** A meeting's events only: the meeting the run is for. */
   meeting?: { meetingId: string };
   /** The run's process (SPEC-PROCESSES P2): its id, name, edition and the run's owner team, carried to the task's settlement. */
@@ -3021,16 +3038,22 @@ export async function reassignTask(
   taskId: string,
   channelArn: string,
   owner: TaskAssignee,
-): Promise<void> {
-  if (!TASKS_TABLE || !owner?.id) return;
+  /**
+   * A HAND-OVER A CONFIRMED CONNECTOR FACT DECIDED (`handRoleTasks`, ADR-069 decision 10): the fact is recorded on the entry, and the
+   * write is conditioned on the task still being open in the state it was read in, so a task that settled or moved under it is
+   * not handed. Passed only by the task service, never from a caller's payload.
+   */
+  byFact?: { fact: { connector: string; eventId: string; detailType: string } },
+): Promise<boolean> {
+  if (!TASKS_TABLE || !owner?.id) return false;
   const now = new Date().toISOString();
   let prev: Task | null = null;
   const fields = setTaskAssignee(owner);
   try {
-    prev = await getTask(taskId, channelArn);
-    if (!prev) return;
+    prev = await getTask(taskId, channelArn, byFact ? { consistent: true } : undefined);
+    if (!prev) return false;
     const from = resolveTaskAssignee(prev);
-    if (from && from.id === owner.id && from.type === owner.type) return; // already there
+    if (from && from.id === owner.id && from.type === owner.type) return true; // already there
     // The ownership change is an entry in the SAME log as state transitions (D3), carrying
     // ownerFrom/ownerTo and NO from/to: a reassignment is not a graph edge, and a consumer that reads
     // `from` must get nothing rather than a principal id in a field every other reader treats as a
@@ -3041,7 +3064,10 @@ export async function reassignTask(
       ownerTo: `${owner.type}:${owner.id}`,
       at: now,
       by: 'system',
+      ...(byFact ? { fact: { ...byFact.fact } } : {}),
     };
+    const stillOpen = byFact && prev.taskState && ACTIVE_TASK_STATUSES.includes(prev.status);
+    if (byFact && !stillOpen) return false;
     await dynamoClient.send(new UpdateCommand({
       TableName: TASKS_TABLE,
       Key: { taskId, channelArn },
@@ -3051,21 +3077,23 @@ export async function reassignTask(
         // pair, so the stale copy is unreachable rather than contradictory.
         'SET assigneeId = :oid, assigneeType = :otype, updatedAt = :now'
         + ', stateHistory = list_append(if_not_exists(stateHistory, :empty), :entry)',
+      ...(stillOpen ? { ConditionExpression: 'taskState = :state AND #st = :status', ExpressionAttributeNames: { '#st': 'status' } } : {}),
       ExpressionAttributeValues: {
         ':oid': fields.assigneeId,
         ':otype': fields.assigneeType,
         ':now': now,
         ':empty': [] as StateTransition[],
         ':entry': [entry],
+        ...(stillOpen ? { ':state': prev.taskState, ':status': prev.status } : {}),
       },
     }));
   } catch (err) {
-    console.error('[reassignTask] agent-tasks update failed:', err);
-    return;
+    console.error('[reassignTask] agent-tasks update failed:', (err as Error)?.name);
+    return false;
   }
-  if (!USER_TASKS_TABLE) return;
+  if (!USER_TASKS_TABLE) return true;
   const oldSub = resolveTaskAssignee(prev)?.id || '';
-  if (oldSub === owner.id) return; // same partition; nothing to move
+  if (oldSub === owner.id) return true; // same partition; nothing to move
   try {
     await putMirrorRow({ ...prev, ...fields, updatedAt: now });
     if (oldSub) {
@@ -3077,6 +3105,7 @@ export async function reassignTask(
   } catch (err) {
     console.warn('[reassignTask] user-tasks mirror move failed (non-fatal):', err);
   }
+  return true;
 }
 
 /** Stamp `lastRemindedAt` so the scheduled reminder doesn't re-fire within its cooldown. Best-effort. */
@@ -3267,6 +3296,10 @@ export async function advanceTaskStateTo(args: {
    * settles it and records the settlement in the archive. The row's move itself is the same as any other.
    */
   quiet?: true;
+  /** A confirmed connector fact's move (`advanceByFact`), recorded on the log entry. Never taken from a caller's payload. */
+  fact?: { connector: string; eventId: string; detailType: string };
+  /** A person's card press (`pressTask`), recorded on the log entry. Never taken from a caller's payload. */
+  pressedBy?: string;
 }): Promise<AdvanceResult> {
   const { task, toState } = args;
   const machines = args.machines ?? DEFAULT_TASK_STATE_MACHINES;
@@ -3319,6 +3352,8 @@ export async function advanceTaskStateTo(args: {
     ...(args.messageId ? { messageId: args.messageId } : {}),
     ...(reopened ? { reopen: true as const } : {}),
     ...(args.action ? { action: { tool: args.action.tool, outcome: args.action.outcome } } : {}),
+    ...(args.fact && (args.by ?? 'tool') === 'system' ? { fact: { connector: args.fact.connector, eventId: args.fact.eventId, detailType: args.fact.detailType } } : {}),
+    ...(args.pressedBy && !args.fact && (args.by ?? 'tool') === 'system' ? { pressedBy: args.pressedBy } : {}),
   };
 
   try {
@@ -3956,7 +3991,7 @@ ${deliveringContract()}` : '';
 
   // ── NAMING AN ITEM IS NOT ANSWERING IT ──────────────────────────────────────
   //
-  // MEASURED LIVE in `conv-1790010890868-807ae3b58087`, four times in one conversation. The person
+  // MEASURED LIVE in `conv-1800000000105-0000000000a5`, four times in one conversation. The person
   // asked ABOUT an open item and the turn read every one of those questions as the item's answer:
   //
   //   "#1 What do you want to know about this question? Seems pretty clear" -> "That's you, by the way."

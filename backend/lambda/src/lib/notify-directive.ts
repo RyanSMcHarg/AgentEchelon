@@ -27,8 +27,13 @@ export function notifyDirective(args: {
   kind?: DirectiveNoticeKind;
   /** The email's body, where it differs from the message: an assistant's own `email.body` section. A person's is never read. */
   body?: string;
-  /** Where the email's button leads, with `conversationId`: its meeting window (`meeting`), else the conversation. */
-  link?: 'meeting';
+  /**
+   * Where the email's button leads, with `conversationId`: its meeting window (`meeting`), a call's join link (`join`, with `joinUrl`),
+   * else the conversation.
+   */
+  link?: DirectiveLink;
+  /** The call's join link a `join` button opens; the bridge admits it only of a vendor's join-link shape (`vendorJoinLink`). */
+  joinUrl?: string;
   /** People a room-wide email leaves out, by AppInstanceUser id: the person a notice is about who already knows it. */
   exclude?: string[];
 }): Record<string, unknown> {
@@ -40,7 +45,8 @@ export function notifyDirective(args: {
     ...(targets.length && args.kind && args.kind !== 'conversation' ? { notifyKind: args.kind } : {}),
     ...(args.conversationId ? { notifyConversationId: args.conversationId } : {}),
     ...(args.body ? { notifyBody: args.body } : {}),
-    ...(args.link && args.conversationId ? { notifyLink: args.link } : {}),
+    ...(args.link === 'meeting' && args.conversationId ? { notifyLink: args.link } : {}),
+    ...(args.link === 'join' && args.conversationId && args.joinUrl ? { notifyLink: args.link, notifyJoinUrl: args.joinUrl } : {}),
     ...(args.exclude?.filter(Boolean).length ? { notifyExclude: args.exclude.filter(Boolean) } : {}),
   };
 }
@@ -125,8 +131,8 @@ export function meetingDeepLink(appUrl: string, conversationId: string | undefin
   return `${appUrl}?${meetingRef(conversationId)}`;
 }
 
-/** Where an email's button leads: the conversation (absent), or its meeting window. */
-export const DIRECTIVE_LINKS = ['meeting'] as const;
+/** Where an email's button leads: the conversation (absent), its meeting window, or a call's join link (`join`). */
+export const DIRECTIVE_LINKS = ['meeting', 'join'] as const;
 export type DirectiveLink = (typeof DIRECTIVE_LINKS)[number];
 
 /** The query that opens the chat app's signed-in email preferences screen. */

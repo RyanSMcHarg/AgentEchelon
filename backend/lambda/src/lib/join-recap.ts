@@ -19,7 +19,7 @@
  * The share Lambda therefore carries no English and no model, and holds no Bedrock grant.
  */
 import { LambdaClient, InvokeCommand, InvocationType } from '@aws-sdk/client-lambda';
-import type { TurnRequest } from '../router-agent-handler.js';
+import type { TurnRequest } from './router/turn-request.js';
 import type { ParsedTemplate } from './document-template.js';
 import { renderPromptTemplate } from './message-template.js';
 import { selectMessageTemplate } from './message-template-selection.js';
@@ -83,7 +83,7 @@ export async function dispatchJoinRecapTurn(args: {
   memberArn: string;
 }): Promise<boolean> {
   const { channelArn, classification, memberArn } = args;
-  const routerArn = await resolveRouterArn(classification);
+  const routerArn = await resolveRouterArn(classification, 'turns');
   if (!routerArn) {
     console.error('[join-recap] no router for this classification; the new member gets no recap', { classification });
     return false;

@@ -278,7 +278,16 @@ export function contextSourceGrant(entry: ContextSourceEntry): ContextSourceGran
       // the corpus.
       return [{ actions: ['s3:GetObject'], resources: [`${entry.arn}/${entry.prefix}*`] }];
     case 'dynamodb-table':
-      return [{ actions: ['dynamodb:GetItem', 'dynamodb:Query'], resources: [entry.arn] }];
+      // A PER-PERSON TABLE IS READ AT THE REQUESTER'S KEY ALONE: the turn session's `requester` tag, which the vend sets from
+      // the router's record of the turn. A turn no person started carries no tag and is refused, so no session reads another
+      // person's record, whatever the code asks for.
+      return [{
+        actions: ['dynamodb:GetItem', 'dynamodb:Query'],
+        resources: [entry.arn],
+        ...(entry.perPerson
+          ? { conditions: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['${aws:PrincipalTag/requester}'] } } }
+          : {}),
+      }];
     case 'lambda-service':
       return [{ actions: ['lambda:InvokeFunction'], resources: [entry.arn] }];
     case 'ssm-parameter':

@@ -2,67 +2,23 @@
  * A MEETING'S TRANSCRIPT (SPEC-ASSISTANT-MEETINGS FR28): the meeting is transcribed by Amazon Chime SDK live
  * transcription (`StartMeetingTranscription`), each attendee's app receives the transcript on the meeting's data channel
  * (`transcriptionController.subscribeToTranscriptEvent`) and sends what it heard to the meetings function
- * (`POST /meetings/transcript`), and the platform writes the whole transcript once the meeting has ended.
+ * (`POST /meetings/transcript`), and the classification's transcriber posts each verified turn into the meeting's transcript
+ * conversation (DESIGN-ASSISTANT-MEETINGS C.9.1, `meeting-transcriber.ts`).
  *
  * EACH APP REPORTS ITS OWN PERSON'S SPEECH ONLY. A segment is kept only where the service attributes it to the reporting
  * attendee, and that attendee is proven the caller's (`GetAttendee`, its `ExternalUserId` is the caller's AppInstanceUser
  * id), so every line of a transcript is attributed to the person whose app heard themself say it, and no member can put
  * words in another's mouth.
  *
- * THE TRANSCRIPT IS THE MEETING CONVERSATION'S ARTIFACT, in the conversation store's own family for it (tenet D15):
- * `transcripts/<classification>/<conversationId>/<meetingId>.md`, its segments beneath it. The family is written by the
- * platform alone, so no key in it can be read as a member's upload; the classification is in the key, so a reader's grant
- * comes from the conversation's classification; and its expiry is the conversation's own (`MAX_CONVERSATION_TTL_DAYS`),
- * so a transcript lives as long as the meeting's conversation and no longer.
+ * THE TRANSCRIPT IS A CONVERSATION, the Amazon Chime SDK channel its record (tenet D7), and no line is an S3 object, so the
+ * conversation store has no transcript family: no key of one is built, signed or expired.
  *
  * IT IS THE MEETING'S SPEECH AND NOTHING ELSE. A report carries speech segments only (`SEGMENT_FIELDS`), and an item that
  * carries anything else, a chat message's id or a message's target among them, is not kept. No chat message of the
  * meeting's conversation, and never a targeted one, is written to a transcript or read into its summary.
  */
-import { conversationIdOf } from './dashboard-keys.js';
 
-/** The family every transcript and its segments are written under. */
-export const TRANSCRIPTS_FAMILY = 'transcripts/';
-
-const CLASSIFICATION = /^[a-z0-9-]{1,64}$/;
-const CONVERSATION = /^[A-Za-z0-9_-]{1,128}$/;
-const MEETING = /^[A-Za-z0-9-]{1,64}$/;
 const RESULT = /^[A-Za-z0-9_-]{1,128}$/;
-
-/** One classification's transcripts: the prefix a write, a read and a listing are each scoped to. */
-export const transcriptPrefix = (classification: string): string => `${TRANSCRIPTS_FAMILY}${classification}/`;
-
-/** A conversation's transcripts. */
-export const conversationTranscriptsPrefix = (classification: string, conversationId: string): string =>
-  `${transcriptPrefix(classification)}${conversationId}/`;
-
-/** The transcript of one meeting, written once it has ended. */
-export const transcriptKey = (classification: string, conversationId: string, meetingId: string): string =>
-  `${conversationTranscriptsPrefix(classification, conversationId)}${meetingId}.md`;
-
-/** Where the segments of one meeting are kept while it runs. */
-export const segmentsPrefix = (classification: string, conversationId: string, meetingId: string): string =>
-  `${conversationTranscriptsPrefix(classification, conversationId)}${meetingId}/segments/`;
-
-/**
- * One segment's key: ordered by when it was spoken, then the SPEAKER, then the service's result id. The speaker is the
- * person the meetings function proved reported it, so a segment's key is its speaker's alone: one result the service
- * shares between two speakers is two segments, and no report can name the key of another person's line. A report sent
- * twice is one object.
- */
-export const segmentKey = (classification: string, conversationId: string, meetingId: string, s: Pick<TranscriptSegment, 'startMs' | 'resultId' | 'personId'>): string =>
-  `${segmentsPrefix(classification, conversationId, meetingId)}${String(Math.floor(s.startMs)).padStart(13, '0')}-${encodeURIComponent(s.personId)}-${s.resultId}.json`;
-
-/** The parts of a transcript's key, or null for any key that is not one. */
-export function parseTranscriptKey(key: unknown): { classification: string; conversationId: string; meetingId: string } | null {
-  if (typeof key !== 'string' || key.length > 400) return null;
-  const m = /^transcripts\/([^/]+)\/([^/]+)\/([^/]+)\.md$/.exec(key);
-  if (!m || !CLASSIFICATION.test(m[1]) || !CONVERSATION.test(m[2]) || !MEETING.test(m[3])) return null;
-  return { classification: m[1], conversationId: m[2], meetingId: m[3] };
-}
-
-/** The link the chat app opens a transcript from (`?transcript=<key>`), read by the attachment download path. */
-export const transcriptLink = (key: string): string => `?transcript=${encodeURIComponent(key)}`;
 
 /**
  * THE LIVE TRANSCRIPTION SETTINGS: Amazon Transcribe, United States English, with partial results stabilized at high
@@ -173,39 +129,4 @@ export function composeTranscript(segments: readonly TranscriptSegment[], nameOf
   const ordered = orderedSegments(segments);
   const origin = ordered[0]?.startMs ?? 0;
   return ordered.map((s) => `[${transcriptClock(s.startMs - origin)}] **${nameOf(s.personId).replace(/[*_`[\]]/g, '')}**: ${s.text}`).join('\n\n') + (ordered.length ? '\n' : '');
-}
-
-/** The most of a transcript one turn reads as grounding: its end, where a meeting's decisions are. */
-export const TRANSCRIPT_CONTEXT_CHARS = 24_000;
-
-/** The S3 calls a transcript read makes, structurally, so a test passes its own. */
-export interface TranscriptS3 {
-  send(command: unknown): Promise<unknown>;
-}
-
-/**
- * THE LATEST TRANSCRIPT OF A CONVERSATION'S MEETINGS, as grounding for a turn that may read that conversation (a room's
- * `thread` child, DESIGN-WORKFLOWS-AND-TASKS section 6, rule 5, checked by the caller): the newest transcript under the
- * conversation's own key in its classification's family, its last `TRANSCRIPT_CONTEXT_CHARS`. Null where it has none or
- * it cannot be read. Never throws.
- */
-export async function latestTranscriptOf(
-  s3: TranscriptS3, bucket: string, classification: string, channelArn: string,
-  commands: { list: (input: Record<string, unknown>) => unknown; get: (input: Record<string, unknown>) => unknown },
-): Promise<string | null> {
-  const conversationId = conversationIdOf(channelArn);
-  if (!bucket || !CLASSIFICATION.test(classification) || !CONVERSATION.test(conversationId)) return null;
-  try {
-    const listed = await s3.send(commands.list({ Bucket: bucket, Prefix: conversationTranscriptsPrefix(classification, conversationId), Delimiter: '/' })) as
-      { Contents?: Array<{ Key?: string; LastModified?: Date }> };
-    const newest = (listed.Contents ?? []).filter((o) => o.Key && parseTranscriptKey(o.Key))
-      .sort((a, b) => (b.LastModified?.getTime() ?? 0) - (a.LastModified?.getTime() ?? 0))[0];
-    if (!newest?.Key) return null;
-    const out = await s3.send(commands.get({ Bucket: bucket, Key: newest.Key })) as { Body?: { transformToString(): Promise<string> } };
-    const text = (await out.Body?.transformToString())?.trim() ?? '';
-    return text ? text.slice(-TRANSCRIPT_CONTEXT_CHARS) : null;
-  } catch (err) {
-    console.warn('[meeting-transcript] a transcript could not be read as grounding', { err: (err as Error).name });
-    return null;
-  }
 }

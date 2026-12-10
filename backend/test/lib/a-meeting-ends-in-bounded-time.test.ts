@@ -53,7 +53,8 @@ import { MEETING_SUMMARY_DELAY_SECONDS } from '../../lambda/src/lib/event-deadli
 import { meetingWatchFiringOf } from '../../lambda/src/lib/event-deadlines';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
-import { handleDeadlineFired } from '../../lambda/src/router-agent-handler';
+import { handleDeadlineFired } from '../../lambda/src/lib/router/deadlines';
+import { routerSource } from '../helpers/router-source';
 
 const MIN = 60_000;
 const T0 = Date.parse('2026-11-12T22:00:00Z');
@@ -213,7 +214,7 @@ describe('the router', () => {
   });
 
   it('checks a meeting five minutes after a person leaves it, and nothing for one no longer running', async () => {
-    const { handleMeetingLifecycle } = await import('../../lambda/src/router-agent-handler');
+    const { handleMeetingLifecycle } = await import('../../lambda/src/lib/router/meetings');
     running(minutesAgo(30));
     const leftAt = new Date(Date.now() - 10_000).toISOString();
     const out = await handleMeetingLifecycle({ channelArn: CHANNEL, meetingId: M, event: 'person-left', at: leftAt });
@@ -230,7 +231,7 @@ describe('the router', () => {
   });
 
   it("finishes a recording's card after the meeting's conversation is archived, and refuses every other event there", async () => {
-    const { handleMeetingLifecycle } = await import('../../lambda/src/router-agent-handler');
+    const { handleMeetingLifecycle } = await import('../../lambda/src/lib/router/meetings');
     mockTags.mockResolvedValue({ classification: 'premium', archived: 'true' });
     mockContext.mockResolvedValue({ lastMeeting: { meetingId: M, createdAt: minutesAgo(30), createdBy: 'p1' } });
     const at = new Date().toISOString();
@@ -260,7 +261,7 @@ describe('the router', () => {
   });
 
   it('watches every meeting from its start, and ends one with its reason, which the ended card says', () => {
-    const router = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const start = router.indexOf('export async function handleMeetingLifecycle(');
     const lifecycle = router.slice(start, router.indexOf('\nexport async function', start + 10));
     expect(lifecycle).toContain("if (h.event === 'meeting-started') {");

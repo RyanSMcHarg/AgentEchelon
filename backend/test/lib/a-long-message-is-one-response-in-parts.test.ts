@@ -26,6 +26,8 @@ const lead = 'arn:aws:chime:us-east-1:1:app-instance/ai/user/lead-1';
 const CHANNEL = 'arn:aws:chime:us-east-1:1:app-instance/ai/channel/ch-1';
 const BOT = 'arn:aws:chime:us-east-1:1:app-instance/ai/bot/b-1';
 const src = (...p: string[]) => fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', ...p), 'utf8');
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 /** A client that records each request, answers each with an id, and refuses the sends `refuse` names (1-based). */
 function client(refuse: number[] = []) {
@@ -84,6 +86,24 @@ describe('the one splitter', () => {
       expect(encodedLen(p)).toBeLessThanOrEqual(600);
     }
     expect(parts.join('')).toBe(emoji);
+  });
+
+  it('a part cut inside a code block closes it, and the next part opens it again with its language, each within its budget', () => {
+    const code = Array.from({ length: 120 }, (_, i) => `    value_${i} = compute(${i})  # step ${i}\n\n`).join('');
+    const answer = `Here is the cache:\n\n\`\`\`python\nclass SessionCache:\n${code}\`\`\`\n\nThat is all.`;
+    const parts = splitIntoChunks(answer);
+    expect(parts.length).toBeGreaterThan(1);
+    const fences = (p: string) => p.split('\n').filter((l) => /^\s*```/.test(l)).length;
+    for (const p of parts) {
+      expect(encodedLen(p)).toBeLessThanOrEqual(CHIME_CONTENT_SAFE);
+      expect(fences(p) % 2).toBe(0);
+    }
+    for (const p of parts.slice(1, -1)) expect(p.startsWith('```python\n')).toBe(true);
+    // NOTHING LOST: the parts, their added fences taken out, hold every line of the code.
+    const rejoined = parts.map((p, i) => (i > 0 ? p.replace(/^```python\n/, '') : p).replace(/\n```$/, '')).join('\n');
+    for (let i = 0; i < 120; i++) expect(rejoined).toContain(`value_${i} = compute(${i})`);
+    // A MESSAGE WITH NO CODE IS CUT AS BEFORE.
+    expect(splitIntoChunks(brief.repeat(2)).join(' ')).not.toContain('```');
   });
 
   it('takes a smaller first budget where the answer path appends a marker to its first part', () => {
@@ -213,7 +233,7 @@ describe('every post of model-written or template text uses the one splitter', (
   });
 
   it('the answer path splits with the same splitter and sends the same continuations', () => {
-    const core = src('lib', 'async-processor-core.ts');
+    const core = processorSource();
     expect(core).not.toMatch(/function splitIntoChunks|function cutIndexByEncoded/);
     expect(core).toMatch(/splitIntoChunks\(response, firstBudget, CHIME_CONTENT_SAFE\)/);
     expect(core).toMatch(/await sendContinuations\(messagingClient, \{/);
@@ -227,7 +247,7 @@ describe('every post of model-written or template text uses the one splitter', (
   });
 
   it('the router posts its template and platform text in parts, percent-encoded as every other message', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     for (const text of [
       'text: handoverAcknowledgement(', // the handover receipt
       'text: content,', // the intake offer, the welcome's opening, a workflow send, a notice
@@ -236,14 +256,15 @@ describe('every post of model-written or template text uses the one splitter', (
       'text: declared,', // a refusal
       'text: composed.access,', // its access lines
     ]) expect(router).toContain(text);
-    // The intake offer, the welcome's opening, a workflow send, a notice, and the turn's own reply on a flow entry.
-    expect(router.match(/sendInParts\(chimeClient, \{\s*ChannelArn: (args\.)?channelArn,\s*text: content,/g)?.length).toBe(5);
+    // The intake offer, the welcome's opening, a workflow send, a notice, and the turn's own reply on a flow entry. A workflow
+    // send posts on the client its refusal retry counts (`deniedOnceRetried`), which is the same client.
+    expect(router.match(/sendInParts\((chimeClient|client), \{\s*ChannelArn: (args\.)?channelArn,\s*text: content,/g)?.length).toBe(5);
     expect(router).toMatch(/const sent = await sendInParts\(chimeClient, \{\s*ChannelArn: channelArn,\s*text: content,/);
     expect(router).not.toMatch(/^\s*Content: content,$/m);
   });
 
   it('a reply on the Amazon Lex entry over the Lex message cap is posted in parts, never refused', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toContain('export const LEX_MESSAGE_MAX = 1000;');
     expect(router).toContain('if (!isFlowEntry(event)) return replyThroughLex(event, response, spoke);');
     const at = router.indexOf('async function replyThroughLex(');
@@ -269,23 +290,51 @@ describe('every post of model-written or template text uses the one splitter', (
     };
     walk(path.join(__dirname, '..', '..', 'lambda', 'src'));
     expect(singles.sort()).toEqual([
-      // The answer's first part where no placeholder exists; delivery posts the rest as continuations. And a proposal's
-      // card, one message because its confirm button rides that message's metadata.
-      'assistant-async-processor.ts:2',
-      // A person's own email reply, sent as that person: a person's message, never split into several turns.
-      'email-reply.ts:1',
-      // Four "..." carriers a reading writes into, updated in place; and the one-line note a long answer ends on when the
-      // Amazon Chime SDK refuses one of its parts.
-      'lib/async-processor-core.ts:5',
+      // The answer's first part where no placeholder exists; delivery posts the rest as continuations. And three proposals'
+      // cards (a meeting add, a person brought in, a call), each one message because its confirm button rides its metadata.
+      'assistant-async-processor.ts:4',
+      // A person's message from a client surface (Slack), posted on their own per-message session: split by `responseParts` first,
+      // part 1 and each later part as one continuation of it, so a long message is one turn in ordered parts; an edit that needs
+      // more parts than were live posts each further part of the same `responseParts` split as a continuation of that group. Every
+      // part, of a message and of an edit, goes through the one `sendPart`, so the file holds one call.
+      'connector-person-vend.ts:1',
+      // Four "..." carriers a reading writes into, updated in place.
+      'lib/async-processor-core.ts:4',
       // The dashboard's card, the one short message each refresh updates in place.
       'lib/dashboard-tool.ts:1',
+      // A fan-out leaf's proposal card (`postCard`): one message because its confirm button rides its metadata, worded by its
+      // named template around a draft `proposalDraft` already bounds, as the processor's own proposal cards are.
+      'lib/fan-out-proposals.ts:1',
+      // What a person said elsewhere (a text, an email reply, a call's line), posted by the classification's relay as that
+      // person's one message: never split into several turns, and refused whole when over the medium's budget.
+      'lib/relayed-message.ts:1',
+      // A duel side's rebuttal placeholder, which its round-2 answer replaces in place.
+      'lib/router/duel.ts:1',
+      // A handover instruction the receiving assistant takes as its turn's one message.
+      'lib/router/handover.ts:1',
+      // Every meeting card (`postMeetingCard`: the cards in the parent conversation and in the meeting's own, and the
+      // transcription notice), each one short message a later event updates in place.
+      'lib/router/meetings-cards.ts:1',
+      // The ring or ring-off said to a meeting's conversation or to one person in it, each a control message with no text.
+      'lib/router/meetings.ts:1',
+      // A task pickup's placeholder, one short message the pickup's turn updates in place.
+      'lib/router/pickup-dispatch.ts:1',
+      // A workflow's meeting ring, a control message with no text.
+      'lib/router/workflow-engine.ts:1',
+      // An incident's status message, the one short message rendered from the `incident-status` template and rewritten in place.
+      'lib/router/workflow-sends.ts:1',
+      // One part of a call's transcript segment, posted by the classification's transcriber into the call's transcript
+      // conversation: the segment is split within the budget before it is posted (`receiveTranscription`).
+      'lib/telephony/call-leg-deps.ts:1',
+      // The one-line note a long answer ends on when the Amazon Chime SDK refuses one of its parts.
+      'lib/turn-delivery.ts:1',
       // The queue's notice, the one message updated in place as more arrives.
       'lib/turn-queue-notice.ts:1',
-      // A handover instruction the receiving assistant takes as its turn's one message, and two placeholders; a workflow's
-      // meeting ring and the ring or ring-off said to a meeting's conversation or to one person in it, each a control message
-      // with no text; and every meeting card (`postMeetingCard`: the cards in the parent conversation and in the meeting's own,
-      // and the transcription notice), each one short message a later event updates in place.
-      'router-agent-handler.ts:6',
+      // One spoken turn of a meeting, posted by the classification's transcriber attributed to its speaker: one line each.
+      'meeting-transcriber-function.ts:1',
+      // A Zoom meeting's one-line notice from the edition's template (started, ended, the transcript attached), which names nobody:
+      // a line a speaker said goes through the relay instead.
+      'zoom-ingress.ts:1',
     ]);
   });
 
@@ -304,7 +353,7 @@ describe('every post of model-written or template text uses the one splitter', (
 });
 
 describe('every part of a reply goes to the audience of the message it continues', () => {
-  const core = src('lib', 'async-processor-core.ts');
+  const core = processorSource();
   const handler = core.slice(core.indexOf('export async function handleLongResponse('));
   const body = handler.slice(0, handler.indexOf('\n}\n'));
 

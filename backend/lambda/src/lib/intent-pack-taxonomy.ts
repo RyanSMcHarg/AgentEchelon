@@ -98,7 +98,17 @@ export interface IntentDef {
    * FR19-FR21). Absent behaves exactly as before.
    */
   answer?: AnswerGuidance;
+  /**
+   * THE CONTACT FORM A REPLY OF THIS INTENT ASKS FOR (SPEC-EMBEDDABLE-WIDGET, "What a message asks for"): its kind, `general`
+   * or one the deployment's widget declares, written as `contactForm` on the final reply's Metadata, which the widget draws
+   * beside the answer. Declared on the intent, so the classifier's resolved intent decides it once and no phrase in a reply
+   * does (tenet D11). A kind the widget does not declare draws the `general` form. Absent asks for no form.
+   */
+  contactForm?: string;
 }
+
+/** A contact form's kind, as the widget reads it on a message: `[a-z][a-z0-9-]*`, at most 32 characters. */
+export const CONTACT_FORM_KIND = /^[a-z][a-z0-9-]{0,31}$/;
 
 export type ResponseVerbosity = 'tight' | 'normal' | 'long';
 
@@ -106,6 +116,8 @@ export type ResponseVerbosity = 'tight' | 'normal' | 'long';
 export interface ResponseSettings {
   maxTokens?: number;
   verbosity?: ResponseVerbosity;
+  /** The intent's contact form, forwarded to the processor, which writes it on the final reply (`IntentDef.contactForm`). */
+  contactForm?: string;
 }
 
 export interface IntentPack {
@@ -377,6 +389,13 @@ export interface StoredIntentPack {
   /** What this pack declares of its own, whole intents and partial overrides alike. */
   intents: StoredIntentDef[];
   machines?: Record<string, TaskStateMachine>;
+  /**
+   * `false` DECLARES AN ASSISTANT THAT TAKES NO WORK FROM A REQUEST: a site's greeter, a customer's assistant, a role
+   * that only posts notices. A pack that replaces the taxonomy must otherwise declare a work-management intent
+   * (`workIntentErrors`); this says the absence is meant. Its workflows may still open their own tasks. Refused beside
+   * `extends: 'default'` or a work-management intent, which would contradict it.
+   */
+  workManagement?: false;
 }
 
 /**

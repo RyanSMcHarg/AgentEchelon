@@ -25,6 +25,7 @@ export const VIEW_KEYS_OF_TAB: Readonly<Record<string, readonly string[]>> = {
   user_management: ['user'],
   conversations: ['conv', 'msg', 'at', 'convView', 'meeting', 'meetingDays'],
   meetings: ['meeting', 'meetingDays'],
+  meeting_requests: ['request'],
 };
 
 /** Every key any tab's views ride on. */

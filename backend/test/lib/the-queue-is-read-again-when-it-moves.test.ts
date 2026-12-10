@@ -32,9 +32,9 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from '../helpers/processor-source';
 
-const CORE = path.resolve(__dirname, '../..', 'lambda/src/lib/async-processor-core.ts');
-const src: string = fs.readFileSync(CORE, 'utf8');
+const src: string = processorSource();
 
 const recheck = src.indexOf('const arrivedSinceRead = queuedNow.filter(');
 // WHERE A READING BECOMES A PROPOSAL, which is now TWO places: the deterministic tool channel and

@@ -6,7 +6,7 @@ A fictional enterprise SaaS company (workflow automation, about 280 people, base
 
 | File | What it is |
 |---|---|
-| `personas.ts` | One persona per assistant, each scoped to the documents its classification reaches |
+| `personas.ts` | One persona per assistant, each scoped to the documents its classification reaches, the field-service line's included |
 | `intent-packs.ts` | The kinds of request each assistant recognizes, and the workflow and model each one uses |
 | `onboarding.ts` | How each assistant introduces itself |
 | `boundaries.ts` | What each assistant does not reach, written rather than derived |

@@ -42,6 +42,8 @@ export interface GuestStart extends GuestTokens {
 export interface ExchangeAnswer {
   credentials: SessionCredentials;
   userArn: string;
+  /** The console role the exchange reports for a signed-in person: a display hint. */
+  consoleRole?: 'admins' | 'team-members' | null;
 }
 
 /**
@@ -126,6 +128,19 @@ function tokensOf(d: Record<string, unknown>): GuestTokens {
   };
 }
 
+/**
+ * Guest warm-up: the frame loaded in guest mode, so the functions a start runs through are woken now rather than when the
+ * visitor clicks (`backend/lambda/src/lib/warm-up.ts`). It carries nothing, its answer is not read, and it never fails the
+ * widget. A body-less POST is a simple request, so it costs no preflight.
+ */
+export function guestWarm(fetchFn: typeof fetch = fetch): void {
+  try {
+    void fetchFn(personUrl('/guest/warm'), { method: 'POST', keepalive: true }).catch(() => undefined);
+  } catch {
+    // No person API configured: nothing to warm.
+  }
+}
+
 /** Guest start: the captcha's response and the notice version the visitor was shown. */
 export async function guestStart(captchaToken: string, noticeVersion: string): Promise<GuestStart> {
   const resp = await post(personUrl('/guest/start'), { captchaToken, noticeVersion });
@@ -146,6 +161,17 @@ export async function guestRefresh(refreshToken: string, opts: { bindSecretHash?
 }
 
 /**
+ * THE PERSON'S OWN CONVERSATION (DESIGN-EVENT-TARGETS 14.5), opened or found for whoever the bearer names, at their own classification:
+ * its ARN, or null where the deployment declares none or it could not be opened. The server takes the person from the token alone.
+ */
+export async function openOwnConversation(bearer: string): Promise<string | null> {
+  const resp = await post(personUrl('/create-conversation'), { own: true }, bearer);
+  if (!resp.ok) return null;
+  const d = (await resp.json().catch(() => ({}))) as { conversation?: { conversationArn?: unknown } };
+  return typeof d.conversation?.conversationArn === 'string' ? d.conversation.conversationArn : null;
+}
+
+/**
  * The credential exchange, with a guest token or a host assertion as the bearer. A guest names no
  * conversation (its token names it); a host may name the one the person opened.
  */
@@ -153,5 +179,10 @@ export async function exchange(bearer: string, channelArn?: string): Promise<Exc
   const resp = await post(personUrl('/exchange-credentials'), channelArn ? { channelArn } : {}, bearer);
   if (!resp.ok) throw await refusalOf(resp, 'exchange');
   const d = (await resp.json()) as Record<string, unknown>;
-  return { credentials: credentialsOf(d.credentials as Record<string, unknown>), userArn: String(d.userArn) };
+  const role = d.consoleRole;
+  return {
+    credentials: credentialsOf(d.credentials as Record<string, unknown>),
+    userArn: String(d.userArn),
+    ...(role === 'admins' || role === 'team-members' || role === null ? { consoleRole: role } : {}),
+  };
 }

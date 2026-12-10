@@ -10,9 +10,10 @@
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { ASSISTANT_FILTERED_QUERIES, PROCESS_RUNS_CAP, capProcessRuns, processGroupRows, processRunRows } from '../../lambda/src/analytics-aurora/analytics-query';
-import { eventWorkflowsListedOf } from '../../lambda/src/lib/profile-lifecycle';
+import { activeProcessesListedOf } from '../../lambda/src/lib/profile-lifecycle';
 import { type VersionProcess } from '../../lambda/src/lib/event-workflow';
 import { processEditionOf } from '../../lambda/src/lib/process-start';
+import { processorSource } from '../helpers/processor-source';
 
 const src = readFileSync(resolve(__dirname, '../../lambda/src/analytics-aurora/analytics-query.ts'), 'utf8');
 const cte = src.slice(src.indexOf('const PROCESS_RUNS_CTE'), src.indexOf('async function getProcessRuns('));
@@ -25,9 +26,11 @@ describe('one query over what the archive holds', () => {
     expect(cte).toMatch(/FULL OUTER JOIN ends e ON e\.run_key = m\.run_key/);
   });
 
-  it('adds no table and no counter: it reads messages only', () => {
-    const tables = [...(cte + fn).matchAll(/\bFROM\s+([a-z_]+)/gi)].map((m) => m[1]).filter((n) => !['runs', 'procs', 'msg_runs', 'ends', 'step_firsts', 'step_msgs', 'step_usage'].includes(n));
-    expect(new Set(tables)).toEqual(new Set(['messages']));
+  it("adds no counter: it reads messages, and a step's fan-out leaves through its reply's exchange", () => {
+    // jsonb_array_elements is a function over a row's own steps, not a table: it reads nothing the archive does not already hold on that row.
+    const ctes = ['LATERAL', 'runs', 'all_runs', 'step_said', 'step_settles', 'step_ends', 'procs', 'msg_runs', 'ends', 'step_firsts', 'step_msgs', 'step_usage', 'step_fan_outs', 'step_leaves', 'step_fan_out_facts', 'seen', 'started', 'proc_final', 'finals', 'v', 'jsonb_array_elements'];
+    const tables = [...(cte + fn).matchAll(/\b(?:FROM|JOIN)\s+([a-z_]+)/gi)].map((m) => m[1]).filter((n) => !ctes.includes(n));
+    expect(new Set(tables)).toEqual(new Set(['messages', 'exchanges', 'fan_out_leaves']));
     expect(cte + fn).not.toMatch(/INSERT|UPDATE\s|CREATE TABLE/i);
   });
 
@@ -50,13 +53,16 @@ describe('one query over what the archive holds', () => {
     expect(capProcessRuns(exact)).toEqual({ rows: exact, truncated: false });
   });
 
-  it("each run's step times are the first message of each of its steps, its own or an asked turn's that names the step, read once over the window", () => {
+  it("each run's step times are where each pass of each of its steps began, its own or an asked turn's that names the step, read once", () => {
     // A REQUEST TO ANOTHER ASSISTANT is answered under that assistant's own run (WT118), so its message names the asking step.
     expect(fn).toContain("COALESCE(s.metadata->'askedStep'->>'runKey', s.workflow_run_key) AS run_key");
     expect(fn).toContain("COALESCE(s.metadata->'askedStep'->>'step', s.workflow_step) AS step, s.created_at AS at");
-    expect(fn).toContain('SELECT f.run_key, f.step, MIN(f.at) AS at');
+    // EVERY PASS: a row wherever the run's step changes, so a loop back to a step is a second pass, not folded into the first.
+    expect(fn).toContain('SELECT s.run_key, s.step, s.at, LAG(s.step) OVER (PARTITION BY s.run_key ORDER BY s.at, s.step) AS prev FROM step_said s');
+    expect(fn).toContain('WHERE v.prev IS DISTINCT FROM v.step');
     expect(fn).toContain('WHERE f.run_key IN (SELECT run_key FROM runs)');
     // READ ONCE: a materialized step list, not a scan per run.
+    expect(fn).toContain('step_said AS MATERIALIZED (');
     expect(fn).toContain('step_firsts AS MATERIALIZED (');
     expect(fn).toContain('AS step_times');
     expect(fn).toContain('($5::text[] IS NULL OR s.conversation_classification = ANY($5))');
@@ -64,9 +70,9 @@ describe('one query over what the archive holds', () => {
 
   it('one process id narrows every row, so the drill reads that process\'s own row (ended, succeeded) beside its runs', () => {
     expect(cte).toMatch(/AND \(\$6::varchar IS NULL OR COALESCE\(e\.process_id, m\.process_id\) = \$6\)/);
-    expect(fn).toContain('conversationClassifications, params.processId || null];');
+    expect(fn).toContain('conversationClassifications, params.processId || null, readRange];');
     // A PROCESS ENDS ONLY WHEN EVERY RUN CARRYING ITS ID HAS ENDED, so a run with no end keeps it open.
-    expect(cte).toContain('BOOL_AND(ended_at IS NOT NULL) AS all_ended');
+    expect(cte).toContain('BOOL_AND(r.ended_at IS NOT NULL) AND (MAX(pf.final_step) IS NULL OR EXISTS (SELECT 1 FROM finals f WHERE f.process_id = r.process_id)) AS all_ended');
   });
 
   it('groups by process, workflow and team, and measures no hand-off', () => {
@@ -99,7 +105,7 @@ describe('the rows as the console reads them', () => {
 
   it('a run: references, its steps by name and outcome, and its times as epoch milliseconds', () => {
     const [run] = processRunRows([{ process_id: 'a1b2c3d4e5f6', workflow: 'ops-room', steps: [{ step: 'review', outcome: 'task:success:acknowledged' }], started_at: '2026-11-16T10:00:00Z', ended_at: null, process_started_at: '2026-11-16T09:00:00Z' }]);
-    expect(run).toEqual({ dimension: 'run', process_id: 'a1b2c3d4e5f6', workflow: 'ops-room', steps: [{ step: 'review', outcome: 'task:success:acknowledged' }], started_at: Date.parse('2026-11-16T10:00:00Z'), ended_at: null, process_started_at: Date.parse('2026-11-16T09:00:00Z'), step_times: [], step_costs: [] });
+    expect(run).toEqual({ dimension: 'run', process_id: 'a1b2c3d4e5f6', workflow: 'ops-room', steps: [{ step: 'review', outcome: 'task:success:acknowledged' }], started_at: Date.parse('2026-11-16T10:00:00Z'), ended_at: null, process_started_at: Date.parse('2026-11-16T09:00:00Z'), process_ended: false, process_ended_at: null, process_succeeded: false, step_times: [], step_ends: [], step_costs: [], step_fan_outs: [] });
   });
 
   it('each step the run took, when it first said something, oldest first, as epoch milliseconds; a step with no time is left out', () => {
@@ -114,10 +120,10 @@ describe('the rows as the console reads them', () => {
 });
 
 describe('the declared metrics are read per edition from the listing (P10)', () => {
-  it('each active process: its label, description, workflows, metrics and the edition they are computed for', () => {
+  it('each active process: its label, description, workflows, metrics and the edition they are computed for', async () => {
     const process: VersionProcess = { label: 'Incident response', description: 'From the alarm to the review.', workflows: ['ops-room'], metrics: [{ id: 'review-2d', label: 'Review within 2 days', workflow: 'ops-room', step: 'review', within: 'P2D' }] };
-    const listed = eventWorkflowsListedOf(JSON.stringify({ processes: { 'incident-response': process }, eventWorkflowsListed: [] }));
-    expect(listed.activeProcesses).toEqual({ 'incident-response': { label: 'Incident response', description: 'From the alarm to the review.', edition: processEditionOf(process), workflows: ['ops-room'], metrics: process.metrics } });
+    const listed = await activeProcessesListedOf(JSON.stringify({ processes: { 'incident-response': process }, eventWorkflowsListed: [] }));
+    expect(listed).toEqual({ 'incident-response': { label: 'Incident response', description: 'From the alarm to the review.', edition: processEditionOf(process), workflows: ['ops-room'], metrics: process.metrics } });
   });
 });
 
@@ -128,7 +134,11 @@ describe('each stage names who answered it and what it cost (SPEC-PROCESSES P9)'
     expect(fn).toContain("AND s.event_type = 'CREATE_CHANNEL_MESSAGE' AND s.is_bot = true");
     // A TASK'S TURN NAMES THE ASKING STEP ON ITS ANSWER'S UPDATE, read by the id the update shares, through the update index.
     expect(fn).toContain("WHERE x.channel_arn = s.channel_arn AND x.event_type = 'UPDATE_CHANNEL_MESSAGE' AND x.base_message_id = s.message_id");
-    expect(fn).toContain('SUM(m.input_tokens) AS tokens_in, SUM(m.output_tokens) AS tokens_out');
+    // EACH MODEL CALL AT ITS OWN MODEL, what the calls leave of the turn's totals at the turn's model, and the classifier at its own.
+    expect(fn).toContain("COALESCE(NULLIF(e->>'modelId', ''), m.bedrock_model) AS model");
+    expect(fn).toContain('GREATEST(COALESCE(m.input_tokens, 0) - m.calls_in, 0), GREATEST(COALESCE(m.output_tokens, 0) - m.calls_out, 0)');
+    expect(fn).toContain('SELECT m.run_key, m.step, m.assistant, m.classifier_model, m.classifier_tokens_in, m.classifier_tokens_out');
+    expect(fn).toContain('SUM(c.tokens_in) AS tokens_in, SUM(c.tokens_out) AS tokens_out');
   });
 
   it('a task turn\'s tokens, folded on its placeholder\'s create, count under the run and step its answer edit names', () => {
@@ -153,19 +163,19 @@ describe('each stage names who answered it and what it cost (SPEC-PROCESSES P9)'
     expect(fn).toContain('ELSE s.workflow_run_key END AS run_key');
     expect(fn).toContain('ELSE s.workflow_step END AS step');
     // STEP TIMES read every row of the run, its edits included, and each message by the step `step_msgs` resolves for it.
-    const firsts = query.slice(query.indexOf('step_firsts AS MATERIALIZED ('), query.indexOf('step_usage AS MATERIALIZED ('));
+    const firsts = query.slice(query.indexOf('step_said AS MATERIALIZED ('), query.indexOf('step_usage AS MATERIALIZED ('));
     expect(firsts.length).toBeGreaterThan(0);
     expect(firsts.slice(0, firsts.indexOf('UNION ALL'))).not.toContain('event_type');
   });
 
   it('a task turn\'s step starts at its placeholder\'s create, the first message of the turn, not at its answer\'s edit', () => {
-    const msgs = query.slice(query.indexOf('step_msgs AS MATERIALIZED ('), query.indexOf('step_firsts AS MATERIALIZED ('));
+    const msgs = query.slice(query.indexOf('step_msgs AS MATERIALIZED ('), query.indexOf('step_said AS MATERIALIZED ('));
     expect(msgs).toContain('s.created_at AS at');
-    const firsts = query.slice(query.indexOf('step_firsts AS MATERIALIZED ('), query.indexOf('step_usage AS MATERIALIZED ('));
+    const firsts = query.slice(query.indexOf('step_said AS MATERIALIZED ('), query.indexOf('step_usage AS MATERIALIZED ('));
     expect(firsts).toContain('UNION ALL');
     expect(firsts).toContain('SELECT m.run_key, m.step, m.at FROM step_msgs m WHERE m.step IS NOT NULL');
     // DEFINED AFTER what it reads, so the query is valid SQL.
-    expect(query.indexOf('step_msgs AS MATERIALIZED (')).toBeLessThan(query.indexOf('step_firsts AS MATERIALIZED ('));
+    expect(query.indexOf('step_msgs AS MATERIALIZED (')).toBeLessThan(query.indexOf('step_said AS MATERIALIZED ('));
   });
 
   it('prices each step per model from the one rate table, and a model the table cannot price is counted, never read as free', () => {
@@ -186,8 +196,11 @@ describe('each stage names who answered it and what it cost (SPEC-PROCESSES P9)'
 
 describe('a stage worked as another assistant\'s task counts under the step that asked for it', () => {
   it('the task\'s turns name the asking run\'s step on their record, only for a process run, and the record keeps it', () => {
-    const core = readFileSync(resolve(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
-    expect(core).toContain('...(params.taskContext?.task.askedBy?.process ? { askedStep: { runKey: params.taskContext.task.askedBy.runKey, step: params.taskContext.task.askedBy.step } } : {}),');
+    const core = processorSource();
+    expect(core).toContain('...taskRunAttribution(params.taskContext),');
+    expect(core).toContain('...(asked?.process ? { askedStep: { runKey: asked.runKey, step: asked.step } } : {}),');
+    // A FAN-OUT'S REPLY NAMES THE SAME: the turn hands its attribution to the dispatch, whose reply's record carries it.
+    expect(core).toContain('attribution: taskRunAttribution(taskContext),');
     const meta = readFileSync(resolve(__dirname, '../../lambda/src/lib/analytics-metadata.ts'), 'utf8');
     expect(meta).toContain('if (context.askedStep) metadata.askedStep = context.askedStep;');
     expect(meta.match(/askedStep\?: \{ runKey: string; step: string \};/g)).toHaveLength(2);

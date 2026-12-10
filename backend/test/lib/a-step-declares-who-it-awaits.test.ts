@@ -161,7 +161,7 @@ describe('every shipped machine says who it awaits, in the declared form', () =>
   const NEVER_WAITS = ['queue_drain', 'incident_first_look', 'dashboard_refresh', 'dashboard_runbook'];
 
   // `incident_ownership` awaits its worker too: the team room's on-call resolves it (WT122).
-  const WORKER_MACHINES = ['approval', 'acknowledgement', 'incident_ownership', 'drift_offer', 'meeting_offer', 'meeting_action_item', 'customer_impact', 'customer_updates', 'final_notice'];
+  const WORKER_MACHINES = ['approval', 'acknowledgement', 'incident_ownership', 'drift_offer', 'meeting_offer', 'meeting_action_item', 'customer_impact', 'customer_updates', 'final_notice', 'rating', 'callback'];
   it('resolves a party for every waiting state in every shipped machine', () => {
     for (const [name, machine] of Object.entries(DEFAULT_TASK_STATE_MACHINES)) {
       const waiting = Object.entries(machine.states).filter(([, def]) => awaitedPartyOf(def));

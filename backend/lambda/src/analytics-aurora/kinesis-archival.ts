@@ -27,6 +27,8 @@ import { detectDrift, recordDriftFire } from './drift-detection.js';
 import { summarizeChannelsNow } from './summary-updater.js';
 import { lookupChannelClassification } from './channel-classification.js';
 import { writeTurnEvents, battleRoundOf } from './turn-events-live.js';
+import { fanOutOfRecord, writeFanOutLeaves, linkFanOutExchanges } from './fan-out-leaves.js';
+import type { FanOutAnalytics } from '../lib/fan-out-ledger.js';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
 import { updateConversationContext } from './cross-conversation-context.js';
 import { readMessageAnalytics, type MessageAnalyticsReadError } from '../lib/message-analytics.js';
@@ -34,6 +36,8 @@ import { S3Client } from '@aws-sdk/client-s3';
 import { deliveredDocumentOf } from '../lib/delivered-document.js';
 import { archiveDeliveredDocument } from './delivered-document-archive.js';
 import { turnDeclarationOf, turnEntryOf } from '../lib/turn-declaration.js';
+import { relayViaOf } from '../lib/relay-vias.js';
+import { stepUpMethodOf } from '../lib/relayed-step-up.js';
 import { answersNoMessage, ANSWERS_NO_MESSAGE_KINDS } from '../lib/interaction-kinds.js';
 import { backfillModelFromAnalytics, ModelBackfillResult } from './model-backfill.js';
 import { touchActivity } from '../lib/sleep-mode.js';
@@ -43,9 +47,14 @@ import { PLATFORM_FACT_EVENT_TYPES } from '../lib/archive-facts.js';
 import { contentHash12 } from '../lib/canonical-json.js';
 // The shared principal taxonomy - the same rules the membership audit classifies members by.
 import { classifyPrincipal } from '../lib/principal-role.js';
+import { attributedPersonOf } from '../lib/relayed-message.js';
+import { isTranscriberArn } from '../lib/meeting-transcriber.js';
 import { personIdFromArn } from '../lib/person-arn.js';
 import { parseChannelMetadata } from '../lib/chime/channel-meta.js';
 import { loadProfileRegistry } from '../../../lib/profile-registry';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
+import { connectorFieldsOf, GrantReadError, NO_CONNECTOR, NO_REMOVAL, surfaceRemovalOf, type GrantRow, type RemovalRow } from './connector-grant-read.js';
 
 const MAX_AUTH_RETRIES = 2;
 
@@ -275,6 +284,28 @@ interface MessageRecord {
   trigger_kind: string | null;
   /** How the turn entered: 'lex' or 'flow'. NULL for a row written before the column existed. */
   turn_entry: string | null;
+  /** How a relayed turn's message arrived: 'sms', 'email' or 'call' (migration 108). NULL for a typed message's turn. */
+  relayed_via: string | null;
+  /**
+   * A relayed turn's assurance (migration 110): 'stepped-up' where its route was stepped up when the relay posted it, else
+   * 'relayed'. NULL for a typed message's turn, so it is set exactly where `relayed_via` is.
+   */
+  relayed_assurance: string | null;
+  /** How a stepped-up relayed turn's route was stepped up: 'code' or 'link' (migration 110). NULL otherwise. */
+  relayed_step_up: string | null;
+  /** The connector a person vend posted this person message through, from its grant record (migration 111). NULL otherwise. */
+  connector_id: string | null;
+  /** That post's assurance, `vendor-signed`, from the grant record (migration 111). NULL otherwise. */
+  assurance: string | null;
+  /** The inbound leg's instants from the grant record, JSON (migration 111). NULL otherwise. */
+  connector_instants: string | null;
+  /**
+   * On a redaction's row, the surface its message was deleted on (its registry kind), from the person vend's removal record (migration
+   * 112); `connector_id` is then that surface's connector. NULL on every other row, an admin's redaction among them.
+   */
+  removed_on: string | null;
+  /** How it was removed there: `surface-delete`, naming no actor (migration 112). NULL otherwise. */
+  removed_by: string | null;
   /**
    * THE MESSAGE THIS ANSWER ANSWERS, as declared by the turn that produced it.
    *
@@ -375,6 +406,11 @@ interface MessageRecord {
    * NULL on an ordinary turn, which is how a battle turn is told from one.
    */
   battle_id: string | null;
+  /**
+   * THE FAN-OUT THIS REPLY RAN (migration 114): its id and one entry per leaf, from the reply's out-of-band analytics
+   * record. Written to `fan_out_leaves`, never to `messages`. Absent on every turn that ran none, and on a person's message.
+   */
+  fan_out?: FanOutAnalytics | null;
   experiment_id: string | null;
   variant_id: string | null;
   was_fallback: boolean;
@@ -454,7 +490,7 @@ export async function handler(
   const errors: Error[] = [];
   // Records whose telemetry could not be read. The record is sound and the read may succeed on a retry,
   // so these fail the batch rather than being archived without what they carried.
-  const unreadable: MessageAnalyticsReadError[] = [];
+  const unreadable: Array<MessageAnalyticsReadError | GrantReadError> = [];
 
   for (const record of event.Records) {
     try {
@@ -471,6 +507,12 @@ export async function handler(
         unreadable.push(error);
         continue;
       }
+      // A SURFACE REMOVAL'S RECORD THAT COULD NOT BE READ: the batch is retried, never filed with the removal's source left out for good.
+      if (error instanceof GrantReadError) {
+        console.error('A removal record read failed; the batch is retried:', error);
+        unreadable.push(error);
+        continue;
+      }
       console.error('Error parsing record:', error);
       errors.push(error instanceof Error ? error : new Error(String(error)));
     }
@@ -480,7 +522,7 @@ export async function handler(
     // Nothing is committed: the whole batch is retried, and redelivery lands on the rows it would write.
     emitArchivalHealth({ archived: 0, errors: unreadable.length + errors.length });
     throw new Error(
-      `[archival] the analytics record of ${unreadable.length} message(s) could not be read `
+      `[archival] a record archival reads (an analytics record or a removal record) of ${unreadable.length} message(s) could not be read `
       + `(${unreadable.map((e) => e.messageId).join(', ')}); the batch is retried`,
     );
   }
@@ -500,6 +542,14 @@ export async function handler(
         // 1. Insert all records to messages table
         const insertedCount = await insertMessageRecords(records);
         console.log(`Inserted ${insertedCount} records`);
+
+        // 1b. EVERY LEAF OF A FAN-OUT THIS BATCH'S REPLIES RAN (migration 114), one row per leaf, from the reply's analytics.
+        await writeFanOutLeaves(records.map((r) => ({
+          channel_arn: r.channel_arn,
+          source_message_id: baseIdOfRecord(r),
+          created_at: r.created_at,
+          fan_out: r.fan_out,
+        })));
 
         // 2. For CREATE_CHANNEL_MESSAGE events, update conversations and exchanges
         const createMessages = records.filter(
@@ -573,6 +623,10 @@ export async function handler(
         if (platformExchangeCount > 0) {
           console.log(`Created ${platformExchangeCount} exchanges for platform-started turns`);
         }
+
+        // 9. A FAN-OUT'S EXCHANGE CARRIES ITS ID (migration 114). After every pairing path above, so the exchange each of
+        // them minted takes it, in this batch or in a later one of the same conversation.
+        await linkFanOutExchanges(touchedChannels);
 
         // 6. Sync membership events
         const membershipRecords = records.filter((r) =>
@@ -733,8 +787,33 @@ export async function transformToMessageRecord(
       conversation_classification: typeof fact.classification === 'string' ? fact.classification : null,
     };
   }
+  // A REDACTION A PERSON VEND MADE BECAUSE ITS MESSAGE WAS DELETED ON ITS SURFACE: where and how, from the vend's removal record alone
+  // (migration 112). Any other redaction, an admin's among them, finds none and records none.
+  // A REDACTION'S TIME IS WHEN IT WAS MADE (`last_updated_at`), never when its message was posted (`created_at`).
+  if (record && record.event_type === 'REDACT_CHANNEL_MESSAGE' && !record.is_bot && process.env.PERSON_GRANTS_TABLE_PREFIX) {
+    const removal = await surfaceRemovalOf({ ...record, redacted_at: record.last_updated_at }, profiles.classificationValues(), readPersonGrantRow);
+    return removal.removed_by ? { ...record, ...removal } : record;
+  }
+  // A PERSON MESSAGE A PERSON VEND POSTED: how it arrived, from the vend's grant record alone (migration 111).
+  if (record && !record.is_bot && process.env.PERSON_GRANTS_TABLE_PREFIX) {
+    return { ...record, ...(await connectorFieldsOf(record, readPersonGrant)) };
+  }
   return record;
 }
+
+let grantsDoc: DynamoDBDocumentClient | undefined;
+/**
+ * THE ONE READ OF A CLASSIFICATION'S GRANT TABLE (`PERSON_GRANTS_TABLE_PREFIX` and the classification), consistent, by a whole key: a
+ * removal record's (`removal#<message id>`) or a grant's (`readPersonGrant`).
+ */
+async function readPersonGrantRow<T = RemovalRow>(classification: string, pk: string): Promise<T | null> {
+  grantsDoc ??= DynamoDBDocumentClient.from(new DynamoDBClient({}));
+  const out = await grantsDoc.send(new GetCommand({ TableName: `${process.env.PERSON_GRANTS_TABLE_PREFIX}${classification}`, Key: { pk }, ConsistentRead: true }));
+  return (out?.Item as T | undefined) ?? null;
+}
+
+/** One read of a classification's grant record, by its grant key (`slack#<key>`). */
+const readPersonGrant = (classification: string, key: string): Promise<GrantRow | null> => readPersonGrantRow<GrantRow>(classification, `slack#${key}`);
 
 async function transformEvent(
   event: ChimeKinesisEvent,
@@ -1028,6 +1107,21 @@ async function transformEvent(
   // rather than an unrecorded path. A person-started turn with no declaration stays NULL: its door is a fact
   // only the router knew.
   const turnEntry: string | null = turnEntryOf(rawEntry, triggerKind) ?? null;
+  // HOW A RELAYED TURN'S MESSAGE ARRIVED (migration 108), read the same three ways as the entry and kept only as one of
+  // `relayVias` (the core's and the deployment's): any other value is a transport this deployment does not carry, and lands in no column.
+  // READ ONLY FROM A MESSAGE THE PLATFORM AUTHORED: an assistant's, or the classification's relay's (its transcriber). A person's own
+  // message carries Metadata they wrote themselves, so a transport or an assurance on it is never taken for a fact.
+  const relayAuthored = isBot || isTranscriberArn(senderArn);
+  const relayedVia: string | null = !relayAuthored ? null : (relayViaOf((metadata as any)?.relayedVia)
+    ?? relayViaOf((analytics as any).relayedVia)
+    ?? declared.via
+    ?? null);
+  // AND ITS ASSURANCE (migration 110), only beside a transport: how its route was stepped up, read the same three ways and kept
+  // only as one of `STEP_UP_METHODS`. A relayed turn with none is `relayed`; a typed turn has neither.
+  const relayedStepUp: string | null = relayedVia
+    ? (stepUpMethodOf((metadata as any)?.relayedStepUp) ?? stepUpMethodOf((analytics as any).relayedStepUp) ?? declared.stepUp ?? null)
+    : null;
+  const relayedAssurance: string | null = relayedVia ? (relayedStepUp ? 'stepped-up' : 'relayed') : null;
 
   const respPhase: string | null =
     (typeof (metadata as any)?.respPhase === 'string' ? (metadata as any).respPhase : null)
@@ -1137,7 +1231,10 @@ async function transformEvent(
     // name. Null on an assistant's message: the assistant is `agent_type`.
     // An admin-plane twin's message is attributed to the person who holds the twin, so it is counted and
     // erased with them; `user_role` still says it was sent on the admin plane.
-    person_id: isBot ? null : senderPersonKey(classifyPrincipal(senderArn ?? undefined, ADMIN_USER_ID)),
+    // A RELAYED MESSAGE OR A TRANSCRIPT LINE is the person's words posted by the classification's relay: its key is the person the
+    // strict readers attribute it to, so it is counted, exported and erased with them (`attributedPersonOf`).
+    person_id: isBot ? null : senderPersonKey(classifyPrincipal(senderArn ?? undefined, ADMIN_USER_ID))
+      ?? attributedPersonOf({ Sender: { Arn: senderArn ?? undefined }, Content: content ?? undefined, Metadata: JSON.stringify(metadata ?? {}) }),
     // POINT IN TIME. Recorded from what the turn DECLARED, never looked up now: a person clearance
     // moves on a classification change, so reading their groups or their identity tag here would answer what
     // they hold today and file it against a turn from last month.
@@ -1225,6 +1322,12 @@ async function transformEvent(
     queue_status: queueStatus,
     trigger_kind: triggerKind,
     turn_entry: turnEntry,
+    relayed_via: relayedVia,
+    relayed_assurance: relayedAssurance,
+    relayed_step_up: relayedStepUp,
+    ...NO_CONNECTOR,
+    removed_on: NO_REMOVAL.removed_on,
+    removed_by: NO_REMOVAL.removed_by,
     answers_message_id: answersMessageId,
     turn_kind: turnKind,
     answered_queued: answeredQueued,
@@ -1261,6 +1364,8 @@ async function transformEvent(
     // the round: a battle id read off a person's message would let anyone who can type file their
     // turn into someone else's duel.
     battle_id: isBot ? battleIdOf(analytics, metadata) : null,
+    // THE FAN-OUT THIS REPLY RAN, on an assistant's create or update only (`fanOutOfRecord`).
+    fan_out: fanOutOfRecord({ isBot, eventType: EventType, metadata }),
     experiment_id: analytics.experimentId || null,
     variant_id: analytics.variantId || null,
     was_fallback: analytics.wasFallback === true,
@@ -1448,6 +1553,18 @@ async function insertMessageRecords(records: MessageRecord[]): Promise<number> {
     // column instead of a CTE change and an aggregate that would need an explicit cast to survive the
     // next `CREATE OR REPLACE`. NULL on every row written before it, never a default.
     'turn_entry',
+    // HOW A RELAYED TURN'S MESSAGE ARRIVED (migration 108), beside the entry: a text, an email reply or a call's line.
+    'relayed_via',
+    // ITS ASSURANCE (migration 110): `relayed` or `stepped-up`, and the step-up's method, beside the transport.
+    'relayed_assurance',
+    'relayed_step_up',
+    // HOW A PERSON VEND'S POST ARRIVED (migration 111), from its grant record.
+    'connector_id',
+    'assurance',
+    'connector_instants',
+    // WHERE AND HOW A REDACTION'S MESSAGE WAS REMOVED ON A CLIENT SURFACE (migration 112), from the vend's removal record.
+    'removed_on',
+    'removed_by',
     // WHICH DUEL, AND WHICH ROUND OF IT (migration 057). On `messages` because the question they
     // answer is about the ANSWER - what each side said, how it scored, what it cost - and those live
     // here. `battle_round` is also written to `turn_events`, which is not a duplicate of one fact but
@@ -1533,6 +1650,14 @@ async function insertMessageRecords(records: MessageRecord[]): Promise<number> {
         : null,
     delivery_option: r.delivery_option,
     turn_entry: r.turn_entry,
+    relayed_via: r.relayed_via,
+    relayed_assurance: r.relayed_assurance,
+    relayed_step_up: r.relayed_step_up,
+    connector_id: r.connector_id,
+    assurance: r.assurance,
+    connector_instants: r.connector_instants,
+    removed_on: r.removed_on,
+    removed_by: r.removed_by,
     battle_id: r.battle_id,
     battle_round: r.battle_round,
     metadata: JSON.stringify(r.metadata || {}),
@@ -2863,7 +2988,12 @@ export async function backfillFromUpdateEvents(
                 answers_message_id     = COALESCE(answers_message_id, $32),
                 -- $33 (migration 091). The served definition's name, folded like its version and
                 -- config id: only the update row carries the analytics.
-                profile_name           = COALESCE($33, profile_name)
+                profile_name           = COALESCE($33, profile_name),
+                -- $34 (migration 108). How a relayed turn's message arrived, folded like the entry beside it.
+                relayed_via            = COALESCE($34, relayed_via),
+                -- $35-$36 (migration 110). Its assurance and the step-up's method, folded like the transport beside them.
+                relayed_assurance      = COALESCE($35, relayed_assurance),
+                relayed_step_up        = COALESCE($36, relayed_step_up)
           WHERE message_id = $12
             AND channel_arn = $13
             AND event_type = 'CREATE_CHANNEL_MESSAGE'`,
@@ -2916,6 +3046,11 @@ export async function backfillFromUpdateEvents(
           isAnswerWrittenIntoNotice(upd) ? upd.answers_message_id : null,
           // $33. Appended last, same reason as $18-$32.
           upd.profile_name,
+          // $34. Appended last, same reason as $18-$33.
+          upd.relayed_via,
+          // $35-$36. Appended last, same reason as $18-$34.
+          upd.relayed_assurance,
+          upd.relayed_step_up,
         ]
       );
 

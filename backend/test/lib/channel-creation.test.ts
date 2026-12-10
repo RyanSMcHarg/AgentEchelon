@@ -30,6 +30,9 @@ jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
   })),
   ListTagsForResourceCommand: jest.fn().mockImplementation((input) => ({ __type: 'ListTags', input })),
   CreateChannelCommand: jest.fn().mockImplementation((input) => ({ __type: 'CreateChannel', input })),
+  PutChannelExpirationSettingsCommand: jest.fn().mockImplementation((input) => ({ __type: 'PutChannelExpiration', input })),
+  TagResourceCommand: jest.fn().mockImplementation((input) => ({ __type: 'TagResource', input })),
+  DeleteChannelCommand: jest.fn().mockImplementation((input) => ({ __type: 'DeleteChannel', input })),
   CreateChannelMembershipCommand: jest.fn().mockImplementation((input) => ({ __type: 'CreateMembership', input })),
   CreateChannelModeratorCommand: jest.fn().mockImplementation((input) => ({ __type: 'CreateModerator', input })),
   AssociateChannelFlowCommand: jest.fn().mockImplementation((input) => ({ __type: 'AssociateFlow', input })),
@@ -347,6 +350,67 @@ describe('drift context carried into the new conversation', () => {
 });
 
 /**
+ * EVERY CONVERSATION IS CREATED UNTAGGED AND THEN TAGGED ON THE CHANNEL ALONE. A `CreateChannel` that carries `Tags` also
+ * authorizes a tag on the app instance and on its bearer, the service admin, so a creator would need a tag grant on both, and
+ * with it could write the service admin's `classification`. Created untagged, the one tag call names the new channel alone,
+ * nothing else happens to the channel until it lands, and a channel whose tag did not land is deleted.
+ */
+describe('a conversation is tagged on its channel alone, before anything else happens to it', () => {
+  it('creates with no Tags, then tags the new channel once, with every tag, before the flow and before anyone is added', async () => {
+    await createConversationFromDrift({ ...INPUT, channelFlowArn: `${APP_INSTANCE}/channel-flow/flow` });
+    expect(commandOf('CreateChannel').input.Tags).toBeUndefined();
+    const tag = mockChimeSend.mock.calls.map((c) => c[0]).filter((c) => c.__type === 'TagResource');
+    expect(tag).toHaveLength(1);
+    expect(tag[0].input).toEqual({
+      ResourceARN: CREATED,
+      Tags: [
+        { Key: 'classification', Value: 'premium' },
+        { Key: 'audience', Value: 'members' },
+        { Key: 'primaryAssistant', Value: 'test-assistant' },
+        { Key: 'conversationType', Value: 'general' },
+      ],
+    });
+    const order = issued();
+    expect(order.indexOf('TagResource')).toBe(order.indexOf('CreateChannel') + 1);
+    expect(order.indexOf('TagResource')).toBeLessThan(order.indexOf('AssociateFlow'));
+    expect(order.indexOf('TagResource')).toBeLessThan(order.indexOf('CreateMembership'));
+  });
+
+  it('DENY: a tag that does not land ends the creation: no flow, no member, no moderator, no link, the channel is deleted, and the error reaches the caller', async () => {
+    const denied = Object.assign(new Error('denied'), { name: 'ForbiddenException' });
+    mockChimeSend.mockImplementation((cmd) => (cmd.__type === 'TagResource'
+      ? Promise.reject(denied)
+      : Promise.resolve(cmd.__type === 'CreateChannel' ? { ChannelArn: CREATED } : {})));
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(createConversationFromDrift({ ...INPUT, channelFlowArn: `${APP_INSTANCE}/channel-flow/flow` })).rejects.toBe(denied);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('could not be tagged'), expect.objectContaining({ channelArn: CREATED, deleted: true }));
+    error.mockRestore();
+    expect(issued()).toEqual(['CreateChannel', 'TagResource', 'DeleteChannel']);
+    expect(commandOf('DeleteChannel').input).toEqual({ ChannelArn: CREATED, ChimeBearer: SERVICE_ADMIN });
+  });
+
+  it("a delete that fails too leaves the untagged channel, says so, and the tag's error still reaches the caller", async () => {
+    const denied = Object.assign(new Error('denied'), { name: 'ForbiddenException' });
+    mockChimeSend.mockImplementation((cmd) => (['TagResource', 'DeleteChannel'].includes(cmd.__type)
+      ? Promise.reject(denied)
+      : Promise.resolve(cmd.__type === 'CreateChannel' ? { ChannelArn: CREATED } : {})));
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(createConversationFromDrift(INPUT)).rejects.toBe(denied);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('could not be tagged'), expect.objectContaining({ deleted: false }));
+    error.mockRestore();
+  });
+
+  it("every origin creates untagged and tags the new channel: a person's conversation as well as a drift", async () => {
+    await createConversationForPerson({
+      appInstanceArn: APP_INSTANCE, botArn: BOT, userArn: USER, classification: 'premium', title: 'T',
+      modelId: 'm', channelFlowArn: `${APP_INSTANCE}/channel-flow/flow`, creatorBearerArn: SERVICE_ADMIN,
+    });
+    expect(commandOf('CreateChannel').input.Tags).toBeUndefined();
+    expect(commandOf('TagResource').input.Tags).toContainEqual({ Key: 'classification', Value: 'premium' });
+  });
+});
+
+/**
  * A drift-spawned conversation must not lose the person it was spawned FOR.
  *
  * The parent records each member's host-supplied role under the issuer subject the host named them by,
@@ -594,12 +658,14 @@ describe('the person-facing path is ADDITIVE against the handler it replaced', (
   };
 
   const createChannel = () => commandOf('CreateChannel').input;
+  /** The tags the conversation carries, from its one tag call. */
+  const tagsOf = () => commandOf('TagResource').input.Tags;
 
   it('labels the room with its real TYPE KEY, not with its privacy', async () => {
     // A label an operator filters on and cost allocation reports by; the context store's type is the
     // authority. `private` was the channel's Privacy, which DescribeChannel already reports.
     await createConversationForPerson(PERSON);
-    expect(createChannel().Tags).toEqual([
+    expect(tagsOf()).toEqual([
       { Key: 'classification', Value: 'premium' },
       // Its audience, in the same call, so the member-side roles' second layer can read it.
       { Key: 'audience', Value: 'members' },
@@ -698,8 +764,9 @@ describe('the person-facing path is ADDITIVE against the handler it replaced', (
 
   it('every origin carries the same four tags: classification, audience, primary and type key', async () => {
     // One shape for every room, so an operator's filter and a cost report see every population.
+    // A drift conversation carries them from its one tag call on the new channel; every other origin from its create.
     await createConversationFromDrift(INPUT);
-    expect(commandOf('CreateChannel').input.Tags).toEqual([
+    expect(commandOf('TagResource').input.Tags).toEqual([
       { Key: 'classification', Value: 'premium' },
       { Key: 'audience', Value: 'members' },
       { Key: 'primaryAssistant', Value: 'test-assistant' },
@@ -727,20 +794,20 @@ describe('a person-opened or drift-spawned conversation is the ordinary type, at
   it('stamps `general` for a person-opened conversation, and tags the classification it was given', async () => {
     await createConversationForPerson(PERSON);
     expect(ctxPatch().conversationType).toBe('general');
-    expect(commandOf('CreateChannel').input.Tags).toContainEqual({ Key: 'classification', Value: 'premium' });
+    expect(commandOf('TagResource').input.Tags).toContainEqual({ Key: 'classification', Value: 'premium' });
   });
 
   it('stamps `general` for a drift split, and keeps the parent\'s classification', async () => {
     await createConversationFromDrift(INPUT);
     expect(ctxPatch().conversationType).toBe('general');
-    expect(commandOf('CreateChannel').input.Tags).toContainEqual({ Key: 'classification', Value: 'premium' });
+    expect(commandOf('TagResource').input.Tags).toContainEqual({ Key: 'classification', Value: 'premium' });
   });
 
   it('adds nobody by type: only the opener is added as a person', async () => {
     await createConversationForPerson(PERSON);
     const people = mockChimeSend.mock.calls
       .map((c) => c[0])
-      .filter((c) => c.__type === 'CreateMembership' && String(c.input.MemberArn).includes('/user/'))
+      .filter((c) => c.__type === 'CreateMembership' && String(c.input.MemberArn).includes('/user/') && !String(c.input.MemberArn).includes('/user/ae-transcriber-'))
       .map((c) => c.input.MemberArn);
     expect(people).toEqual([USER]);
   });
@@ -809,18 +876,25 @@ describe('a scheduled briefing is created like every other conversation', () => 
     await createConversationForBriefing(BRIEFING);
     expect(issued().indexOf('AssociateFlow')).toBeLessThan(issued().indexOf('CreateMembership'));
     const bearers = mockChimeSend.mock.calls.map((c) => c[0])
-      .filter((c) => c.__type !== 'SendMessage').map((c) => c.input.ChimeBearer);
+      .filter((c) => c.__type !== 'SendMessage' && c.__type !== 'TagResource').map((c) => c.input.ChimeBearer);
     expect([...new Set(bearers)]).toEqual([SERVICE_ADMIN]);
-    expect(commandOf('CreateChannel').input.Tags).toEqual(expect.arrayContaining([
+    expect(commandOf('TagResource').input.Tags).toEqual(expect.arrayContaining([
       { Key: 'classification', Value: 'premium' },
       { Key: 'conversationType', Value: 'general' },
     ]));
   });
 
   it('has no opener: the recipients are members and only the assistant is a moderator', async () => {
-    await createConversationForBriefing(BRIEFING);
+    // A DEPLOYMENT THAT CARRIES EMAIL REPLIES (`RELAYED_TRANSPORTS`), so the type's `relays` adds the classification's relay.
+    process.env.RELAYED_TRANSPORTS = 'email:turn';
+    try {
+      await createConversationForBriefing(BRIEFING);
+    } finally {
+      delete process.env.RELAYED_TRANSPORTS;
+    }
     const calls = mockChimeSend.mock.calls.map((c) => c[0]);
-    expect(calls.filter((c) => c.__type === 'CreateMembership').map((c) => c.input.MemberArn)).toEqual([BOT, ...MEMBERS]);
+    // The classification's relay follows the people, since the type relays email replies (`relays`); it is no moderator.
+    expect(calls.filter((c) => c.__type === 'CreateMembership').map((c) => c.input.MemberArn)).toEqual([BOT, ...MEMBERS, `${APP_INSTANCE}/user/ae-transcriber-${BRIEFING.classification}`]);
     expect(calls.filter((c) => c.__type === 'CreateModerator').map((c) => c.input.ChannelModeratorArn)).toEqual([BOT]);
     // The participant shape counts the recipients, so a briefing for two reads as a group.
     expect(ctxPatch().participants).toEqual({ focus: 'group', humans: ['a', 'b'], subject: '' });

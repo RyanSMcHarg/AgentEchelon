@@ -179,9 +179,26 @@ describe('what parses and is NOT BUILT', () => {
     expect(errorsOf([self(), { id: 'invitation', kind: 'invitation-link', clearance: { fixed: ['basic'], classifications: ['basic'] } }])).toEqual([]);
   });
 
-  it('refuses provisioning scim as NOT BUILT', () => {
-    refusedWith([self({ provisioning: 'scim' })], /provisioning "scim" is NOT BUILT/);
+  // A SCIM ISSUER (ADR-070 decision 0): an oidc issuer whose groups are translated, with the SCIM receiver as its directory.
+  const scimIssuer = (extra: Record<string, unknown> = {}) => ({
+    id: 'okta', kind: 'oidc', issuer: 'https://example.okta.com/oauth2/default', discoveryUrl: 'https://example.okta.com/oauth2/default/.well-known/openid-configuration',
+    audience: 'okta-spa', directory: 'scim', provisioning: 'scim',
+    clearance: { groups: { map: { 'Stratum-Checkout': 'premium' } }, classifications: ['basic', 'standard', 'premium'] }, ...extra,
+  });
+
+  it('takes a SCIM issuer: an oidc issuer whose groups are translated, with the receiver as its directory', () => {
+    expect(errorsOf([self(), scimIssuer()])).toEqual([]);
     expect(errorsOf([self({ provisioning: 'on-first-sign-in' })])).toEqual([]);
+  });
+
+  it('REFUSES a SCIM directory without SCIM provisioning, and the reverse: one would be a store nothing writes or nothing reads', () => {
+    refusedWith([self(), scimIssuer({ provisioning: undefined })], /directory "scim" and provisioning "scim" go together/);
+    refusedWith([self(), scimIssuer({ directory: 'claims' })], /directory "scim" and provisioning "scim" go together/);
+    refusedWith([self({ provisioning: 'scim' })], /directory "scim" and provisioning "scim" go together/);
+  });
+
+  it('REFUSES a SCIM issuer that is not oidc, or whose clearance does not translate the provider\'s groups', () => {
+    refusedWith([self(), scimIssuer({ clearance: { fixed: ['premium'], classifications: ['premium'] } })], /a SCIM issuer's clearance translates the provider's groups/);
   });
 
   it('takes provisioned-only on another issuer, never on this deployment\'s own pool (P-13)', () => {
@@ -192,8 +209,8 @@ describe('what parses and is NOT BUILT', () => {
     refusedWith([self({ provisioning: 'provisioned-only' })], /this deployment's own pool mints its people at their first sign-in/);
   });
 
-  it('refuses a scim or connector lifecycle as NOT BUILT', () => {
-    refusedWith([self({ lifecycle: 'scim' })], /lifecycle "scim" is NOT BUILT/);
+  it('refuses a connector lifecycle as NOT BUILT, and a scim lifecycle on an entry the receiver does not serve', () => {
+    refusedWith([self({ lifecycle: 'scim' })], /lifecycle scim is the SCIM receiver's/);
     refusedWith([self({ lifecycle: 'connector:workday' })], /lifecycle "connector:workday" is NOT BUILT/);
     expect(errorsOf([self({ lifecycle: 'cloudtrail-cognito' })])).toEqual([]);
   });
@@ -202,14 +219,13 @@ describe('what parses and is NOT BUILT', () => {
     refusedWith([self({ directory: 'graph' })], /directory "graph" is NOT BUILT/);
   });
 
-  it('refuses identity-store, graph, scim and connector directories as NOT BUILT, each with why (C5)', () => {
+  it('refuses identity-store, graph and connector directories as NOT BUILT, each with why (C5)', () => {
     const oidc = (directory: string) => ({
       id: 'partner', kind: 'oidc-entra', tenants: ENTRA_TENANTS, tokenVersion: 2, discoveryUrl: ENTRA_DISCOVERY,
       audience: 'ae', clearance: { fixed: ['basic'], classifications: ['basic'] }, directory,
     });
     refusedWith([self(), oidc('identity-store')], /directory "identity-store" is NOT BUILT: no IAM Identity Center adapter exists/);
     refusedWith([self(), oidc('graph')], /directory "graph" is NOT BUILT: no Microsoft Graph connector exists/);
-    refusedWith([self(), oidc('scim')], /directory "scim" is NOT BUILT: this deployment has no SCIM receiver/);
     refusedWith([self(), oidc('connector:salesforce')], /directory "connector:salesforce" is NOT BUILT: no connector serves as a directory adapter/);
     expect(errorsOf([self(), oidc('claims')])).toEqual([]);
     expect(errorsOf([self(), oidc('none')])).toEqual([]);
@@ -273,6 +289,17 @@ describe('the kinds built here', () => {
     const generic = { id: 'okta', kind: 'oidc', issuer: 'https://idp.example.com', discoveryUrl: 'https://idp.example.com/.well-known/openid-configuration', audience: 'ae', directory: 'claims', clearance: { fixed: ['basic'], classifications: ['basic'] } };
     expect(errorsOf([self(), generic])).toEqual([]);
     expect(errorsOf([generic])).toEqual([]);
+  });
+
+  it('accepts two oidc entries of one provider at two issuer URLs, each its own entry', () => {
+    const okta = { id: 'okta', kind: 'oidc', issuer: 'https://acme.okta.com/oauth2/default', discoveryUrl: 'https://acme.okta.com/oauth2/default/.well-known/openid-configuration', audience: 'ae', directory: 'claims', clearance: { fixed: ['basic'], classifications: ['basic'] } };
+    const oktaEu = { ...okta, id: 'okta-eu', issuer: 'https://acme-eu.okta.com/oauth2/default', discoveryUrl: 'https://acme-eu.okta.com/oauth2/default/.well-known/openid-configuration' };
+    expect(errorsOf([self(), okta, oktaEu])).toEqual([]);
+  });
+
+  it('DENY: refuses two oidc entries on one issuer URL, where the second would never be matched', () => {
+    const okta = { id: 'okta', kind: 'oidc', issuer: 'https://acme.okta.com/oauth2/default', discoveryUrl: 'https://acme.okta.com/oauth2/default/.well-known/openid-configuration', audience: 'ae', directory: 'claims', clearance: { fixed: ['basic'], classifications: ['basic'] } };
+    refusedWith([self(), okta, { ...okta, id: 'okta-second-app', audience: 'other-app' }], /issuers "okta" and "okta-second-app" both declare the issuer https:\/\/acme\.okta\.com\/oauth2\/default/);
   });
 
   it('accepts a single-tenant oidc-entra entry beside a pool and without one: the deployment chooses', () => {
@@ -381,7 +408,7 @@ describe('the app refuses at synth, before any stack is built', () => {
 
 describe('the outside classifications', () => {
   const customers = (extra: Record<string, unknown> = {}) => ({
-    id: 'customers', kind: 'cognito-pool', pool: 'us-east-1_Customers', clearance: { fixed: ['customer'], classifications: ['customer'] }, ...extra,
+    id: 'customers', kind: 'cognito-pool', pool: 'us-east-1_Customers', clearance: { fixed: ['customer'], classifications: ['customer'] }, outsidePeople: true, ...extra,
   });
   const guest = (extra: Record<string, unknown> = {}) => ({ id: 'guest', kind: 'guest', clearance: { fixed: ['guest'], classifications: ['guest'] }, ...extra });
 
@@ -396,7 +423,7 @@ describe('the outside classifications', () => {
   });
 
   it('refuses one issuer spanning the deployment\'s own people and outside ones, and an admin issuer for outside people', () => {
-    refusedWith([self({ clearance: { groups: true, classifications: [...ALL, 'customer'] } })], /beside the deployment's own; an issuer for outside people reaches outside classifications alone/);
+    refusedWith([self({ clearance: { groups: true, classifications: [...ALL, 'customer'] } })], /beside the deployment's own \("basic"\); an issuer for outside people declares outsidePeople: true and reaches outside and shared classifications alone/);
     refusedWith([self(), customers({ admin: true })], /an issuer for outside people cannot declare admin: true/);
   });
 

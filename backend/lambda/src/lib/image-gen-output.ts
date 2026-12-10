@@ -23,6 +23,7 @@
 import { PutObjectCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { sessionClient } from './assistant-session.js';
+import { conversationImagesPrefix } from './conversation-files.js';
 
 /** Minimal structural surface of `S3Client.send` the uploader needs. */
 export interface S3PutClient {
@@ -39,6 +40,8 @@ export interface PersistImageGenOutputArgs {
   bucket: string;
   /** Channel ARN or id; the last `/` segment namespaces the key prefix. */
   channelArn: string;
+  /** The conversation's classification, the key's second segment (`conversationImagesPrefix`). */
+  classification: string;
   /** Bedrock image model id — provenance, into the key and object metadata. */
   modelId: string;
   /** Presigned-GET TTL in seconds (default 3600). */
@@ -127,7 +130,7 @@ function defaultPresign(bucket: string, key: string, expiresIn: number): Promise
 
 /**
  * Upload each generated PNG under
- * `battle-images/<channelId>/<iso-ts>-<idx>.png` (SSE-AES256, provenance
+ * `battle-images/<classification>/<channelId>/<iso-ts>-<idx>.png` (`conversationImagesPrefix`) (SSE-AES256, provenance
  * metadata) and presign a GET for it. Returns `{ persisted: [] }`
  * without any S3 call when `images` is empty (the honest no-image
  * path). `bucket` and `channelArn` are required.
@@ -135,9 +138,9 @@ function defaultPresign(bucket: string, key: string, expiresIn: number): Promise
 export async function persistImageGenOutput(
   args: PersistImageGenOutputArgs,
 ): Promise<PersistImageGenOutputResult> {
-  const { images, bucket, channelArn, modelId, s3 } = args;
-  if (!bucket || !channelArn) {
-    throw new Error('persistImageGenOutput: bucket and channelArn are required');
+  const { images, bucket, channelArn, classification, modelId, s3 } = args;
+  if (!bucket || !channelArn || !classification) {
+    throw new Error('persistImageGenOutput: bucket, channelArn and classification are required');
   }
 
   // Honest no-image path: a generation failure or guardrail block
@@ -147,12 +150,15 @@ export async function persistImageGenOutput(
 
   const presign = args.presign ?? defaultPresign;
   const ttl = args.urlTtlSeconds ?? 3600;
-  const channelId = channelArn.split('/').pop() || 'unknown';
+  // THE KEY NAMES THE CONVERSATION'S CLASSIFICATION (tenet D15), so the turn's grant on its own classification's images is
+  // the boundary: another classification's acting role cannot read or overwrite them.
+  const prefix = conversationImagesPrefix(classification, channelArn.split('/').pop() || '');
+  if (!prefix) throw new Error('persistImageGenOutput: the classification or the conversation id is not a key segment');
   const ts = (args.now ? args.now() : new Date()).toISOString().replace(/[:.]/g, '-');
 
   const persisted: PersistedImage[] = [];
   for (let i = 0; i < pngs.length; i++) {
-    const key = `battle-images/${channelId}/${ts}-${i}.png`;
+    const key = `${prefix}${ts}-${i}.png`;
     // Decode once: the same buffer is the PutObject body AND the byte size
     // the delivered attachment reports.
     const body = Buffer.from(pngs[i], 'base64');

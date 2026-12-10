@@ -16,6 +16,7 @@ import { resolve } from 'path';
 import { SHIPPED_EVENT_WORKFLOWS, continueAfter, type EventRunContext, type EventRunDeps } from '../../lambda/src/lib/event-workflow';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
 import { stateNoticeRun } from '../../lambda/src/lib/workflow-task';
+import { routerSource } from '../helpers/router-source';
 
 const PROCESS = { id: 'a1b2c3d4e5f6', name: 'incident-response', edition: 'abcdefabcdef', ownerTeam: 'ops' };
 const TEAM_RUN = 'event-received#conv-team#rule-1';
@@ -88,7 +89,7 @@ describe('a full incident: every run key a process record names has an end', () 
 });
 
 describe('the router and the processor say no message under a claim key', () => {
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const processor = readFileSync(resolve(__dirname, '../../lambda/src/assistant-async-processor.ts'), 'utf8');
 
   it('the router claims a notice on its claim key and says it under the task\'s run', () => {

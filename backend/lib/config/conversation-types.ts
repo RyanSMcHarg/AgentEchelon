@@ -25,8 +25,9 @@
  */
 
 import type { Classification } from './model-strategy';
-import type { ConnectorRef } from './connectors';
-import { OPS_EVENT_SOURCE, OPS_INCIDENT_OPENED, PLATFORM_EVENT_FIELDS, type EventOpener } from './event-openers';
+import { carriedRelayVias, type RelayVia } from '../../lambda/src/lib/relay-vias';
+import { knownRelayVias, type ConnectorRef } from './connectors';
+import { OPS_EVENT_SOURCE, OPS_INCIDENT_OPENED, PLATFORM_EVENT_FIELDS, REF_KIND, installOwnEventBuses, ownBusesOf, watchedKindSources, type EventOpener } from './event-openers';
 
 /** A conversation-type key. Open-ended (string) by design — deployers add types
  *  to {@link CONVERSATION_TYPES} without a type-system change. A type key is never
@@ -241,8 +242,19 @@ export interface ParticipantPolicy {
 export type ParticipantRoleSource =
   /** A person field the opening event names, which the creator resolves to an AppInstanceUser: `forPerson`. */
   | { event: 'forPerson' }
+  /**
+   * A NAMED person field of the opening event, which every opener of the type declares in `people` (`technician`,
+   * `customer`). The creator resolves it as it resolves `forPerson`, admits the person against the conversation's
+   * classification, and adds them as a member; a person the classification does not admit holds nothing.
+   */
+  | { event: 'person'; field: string }
   /** A declared membership group's admitted members. */
   | { group: string }
+  /**
+   * THE PERSON A CONNECTOR FACT NAMES (WT127): the receiver resolved and admitted them, and the router confirmed its record,
+   * before a workflow's add step (`AddStep`) asks the creator to add them. Filled by that step alone, never at creation.
+   */
+  | { fact: true }
   /** A lookup of who holds a role through a connector the type lists in `participants.resolveVia`. */
   | { resolveVia: string; op: 'lookupRole'; args?: Record<string, string> }
   /** The participant role an invitation records. */
@@ -364,6 +376,20 @@ export interface ConversationTypeConfig {
    */
   leaf?: boolean;
   /**
+   * OPENED BY ANOTHER TYPE'S WORKFLOW, NEVER BY AN EVENT OF ITS OWN: an `open` step in a workflow of one of the types in `from` opens
+   * it (as a team's triage opens the team's incident), and where `watches` names a kind, that step records a key of the kind on it
+   * (`open.watches`), through which later events reach it. Unlike a leaf it may open a conversation of its own (an incident's
+   * customer messaging). The validator holds an `open` step of it to a workflow of a `from` type, recording a key where `watches`
+   * is declared; a type with no event opener and no such declaration is opened by nothing, so no workflow runs in it.
+   */
+  openedByWorkflow?: { from: string[]; watches?: string };
+  /**
+   * AN EVENT OPENS IT ABOUT SOMETHING OUTSIDE THE DEPLOYMENT'S CONVERSATIONS (a service visit, a ticket), so it concerns no
+   * other conversation and has no parent: its openers need no `concernedChannelArn`, and the creator links it to none.
+   * Only a type an event opens (`openedBy`) declares it. Absent: a type a non-system initiation opens concerns one.
+   */
+  standalone?: boolean;
+  /**
    * THE EVENTS THAT OPEN A CONVERSATION OF THIS TYPE (ADR-053 Phase 1), each one EventBridge rule targeting
    * the typed-conversation creator of the classification it resolves to. Absent: no event opens it. Only a
    * type an event or the platform opens may declare one, and no entry can name a classification for the
@@ -403,8 +429,29 @@ export interface ConversationTypeConfig {
    * keeps orchestrating the room. Absent: the room's primary owns them.
    */
   workflowOwner?: { assistantRole: string };
+  /**
+   * THE PLATFORM EXIT "GET ME A PERSON" (WT28) for this type: the participant role, sourced from a membership group, whose
+   * admitted holders the `/person` command adds to the conversation (`AddStep`, WT127). Declared on the type, never on an
+   * assistant's version, and acted on by the router before any version is read, so no version can remove it.
+   */
+  escalation?: { role: string };
+  /**
+   * MANUAL STAGES (`/<stage>`): commands one participant role's holder sends as the whole message, each putting one declared
+   * event about the subject the conversation watches, on the deployment's own bus, as a tracker would. Absent: the type takes
+   * none. Read by the router (`sendManualStage`) and by the stack that grants the put (`putManualStageStatements`).
+   */
+  manualStages?: ManualStagesDeclaration;
   /** Transports available to this type. Absent ⇒ `['chat']`. */
   commsChannels?: CommsChannel[];
+  /**
+   * WHAT A PERSON SAYS ELSEWHERE THAT REACHES THIS CONVERSATION (tenet D1): each transport listed here is posted by the
+   * classification's relay (the transcriber), attributed to the member in metadata (`lambda/src/lib/relayed-message.ts`). The list
+   * is what the type MAY relay: a conversation of it relays the listed transports the deployment carries (`carriedRelaysOf`), is
+   * created with the relay as a member only where that is any, and a deployment that carries none adds no relay anywhere.
+   * `email`: a reply by email to a notice about the conversation, carried with `replyDomain`. `sms` and `call`: a text and a call's
+   * lines through the routes and legs the conversation watches (DESIGN-TELEPHONY), carried with a twilio connector. Absent ⇒ none.
+   */
+  relays?: ReadonlyArray<RelayVia>;
   /** Feature toggles beyond drift. */
   capabilities?: Capabilities;
   /**
@@ -413,6 +460,12 @@ export interface ConversationTypeConfig {
    * that meeting allows. Absent: the type holds no meeting of its own.
    */
   meeting?: MeetingSettings;
+  /**
+   * A MEETING'S TRANSCRIPT CONVERSATION (DESIGN-ASSISTANT-MEETINGS C.9.1): opened by the platform from a meeting conversation,
+   * one per meeting conversation, its members that conversation's. Its type tag is what the classification's transcriber is
+   * granted to post into, and nothing else. Absent: the type is not a transcript.
+   */
+  meetingTranscript?: true;
   /** Who participates + how non-creator humans are resolved/admitted. */
   participants?: ParticipantPolicy;
   /** External vendor systems this type may use (broad per-vendor connectors). */
@@ -444,18 +497,16 @@ export interface ConversationTypeConfig {
    *     presenting both makes the guest AppInstanceUser the account (`lambda/src/lib/guest-bind.ts`).
    *     Refused when the signing-in subject already has an `Identities` row: that is path B.
    *   `claim` (path B, P-12): the visitor registers, and a signed-in account redeems the registration's
-   *     single-use claim token, which opens a new conversation of `into` for the account, tagged with this
-   *     conversation's ARN (`lambda/src/guest-upgrade.ts`).
+   *     single-use claim token (`lambda/src/guest-upgrade.ts`).
    *
    * Both are declared on the shipped `guest-visitor` type: which one applies is whether the account
-   * already exists, which only the sign-in can say.
+   * already exists, which only the sign-in can say. Where a visit becomes a new person, the person's record
+   * names the visit and the visitor assistant's `visit-became-person` workflow hands the onboarding off into
+   * the person's own conversation (DESIGN-PROCESSES section 14.2). `into` names the person's own type a claim's
+   * account is admitted at: its one classification is the clearance a claim requires and the account pool a
+   * claim link makes an account in.
    */
   upgrade?: { paths: ReadonlyArray<'bind' | 'claim'>; into?: ConversationTypeKey };
-  /**
-   * The types a conversation of this type may be seeded from (V5): a `customer-engagement` conversation
-   * opened by a path B claim carries what the visitor registered in the `guest-visitor` one. Absent: none.
-   */
-  seedFrom?: ConversationTypeKey[];
   /**
    * WHETHER A MEMBER MAY INVITE SOMEBODY NEW INTO A CONVERSATION OF THIS TYPE, AND HOW THE INVITATION IS
    * REDEEMED (M-10, T2). Absent: nobody is invited into it. See {@link InvitationPolicy}.
@@ -537,10 +588,11 @@ export const DEFAULT_INVITATION_DAYS = 7;
 export const MAX_INVITATION_DAYS = 30;
 
 /**
- * The shipped conversation types. A type key is never a classification value, so a conversation's
- * classification and its type are always two separate facts and every call site reads unambiguously. To turn drift off for a
- * type, add default agents, or change retention, edit THIS map - no handler change. Keys are matched
- * against the conversation's stamped type (see {@link resolveConversationTypeKey}).
+ * The conversation types this process runs: the core types the platform ships, declared below, and the types the deployment
+ * declares (`conversationTypes` in deploy.config.json), installed beside them by {@link installDeploymentConversationTypes}.
+ * A type key is never a classification value, so a conversation's classification and its type are always two separate facts
+ * and every call site reads unambiguously. To turn drift off for a type, add default agents, or change retention, edit its
+ * declaration - no handler change. Keys are matched against the conversation's stamped type (see {@link resolveConversationTypeKey}).
  */
 export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeConfig> = {
   // ── AN ORDINARY CONVERSATION, AT WHATEVER CLASSIFICATION IT WAS OPENED AT ─────────────────────────
@@ -557,15 +609,13 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
   // Invitations: a member may invite somebody new. Redeemed by signing in unless the inviter asks for a
   // link, which a deployment's `invitation-link` issuer admits at `basic` and `standard` alone: a link
   // session is a person nobody signed in, so it never reaches the more sensitive classifications.
-  //
-  // Seeded from a visitor's conversation: a path A bind continues the visit in an ordinary conversation at
-  // the account's own classification (`bindTargetOf`).
   general: {
+    // A reply by email to a notice about the conversation is posted by the relay, attributed to the person.
+    relays: ['email'],
     driftEnabled: true,
     messageFlow: DEFAULT_MESSAGE_FLOW,
     expiration: { days: MAX_CONVERSATION_TTL_DAYS, criterion: 'LAST_MESSAGE_TIMESTAMP' },
     invitations: { modes: ['sign-in', 'link'], default: 'sign-in', linkClassifications: ['basic', 'standard'], expiresInDays: DEFAULT_INVITATION_DAYS },
-    seedFrom: ['guest-visitor'],
   },
 
   // ── A CONVERSATION OPENED BECAUSE SOMETHING HAPPENED ─────────────────────────────────────────────
@@ -607,6 +657,8 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
   // assistant in it. That refusal is the intended behavior and it is why declaring the role is a
   // precondition of using this type rather than a detail of deploying it.
   ops: {
+    // A reply by email to a notice about the conversation is posted by the relay, attributed to the person.
+    relays: ['email'],
     classifications: ['premium'],
     membershipSource: { group: 'ops' },
     driftEnabled: false,
@@ -634,7 +686,9 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
         'on-call:ops': { from: [{ group: 'ops-on-call' }], holders: 'one', confers: { moderator: true } },
         // THE SECONDARY ON-CALL, the identity provider's `ops-secondary` group, as the on-call is: a host of the room's meetings.
         'secondary:ops': { from: [{ group: 'ops-secondary' }], holders: 'one', confers: { moderator: true } },
-        responder: { from: [] },
+        // EVERY OTHER MEMBER RESPONDS, and a person a connector fact's record admitted as an assignee is added as one by a workflow's
+        // add step (ADR-069 decision 9), admitted against the classification first. A fact source confers nothing.
+        responder: { from: [{ fact: true }] },
       },
       defaultRole: 'responder',
       // Every holder of these hosts the room's meetings: the incident's lead, the on-call and the secondary on-call.
@@ -654,6 +708,8 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
   // as in an `ops` room; where it declares none, the room has the classification's primary, which owns them
   // (`workflow-owner.ts`), so the team room and its triggers work on every deployment that serves the type.
   'ops-team': {
+    // A reply by email to a notice about the conversation is posted by the relay, attributed to the person.
+    relays: ['email'],
     // ONE STANDING CONVERSATION PER CLASSIFICATION, so its name is the type's own rather than an event's.
     name: 'Ops Team Main',
     classifications: ['premium'],
@@ -690,10 +746,9 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
   //     and so the workflow this conversation runs (`workflowOwner`): its cards and its notices to the incident are its posts.
   //   `relation: 'thread'`: it works part of its incident's subject, so the incident lists it.
   //   `expiration` is an incident's 30 days.
-  //
-  // An implementation's own conversation types are to belong to the implementation rather than the core registry, which is not
-  // built; until then this type is declared here, as the ops types are.
   'customer-messaging': {
+    // A reply by email to a notice about the conversation is posted by the relay, attributed to the person.
+    relays: ['email'],
     classifications: ['premium'],
     membershipSource: { group: 'account-management' },
     driftEnabled: false,
@@ -724,8 +779,9 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
   //     holds that today is the guest's reach rather than this field: the edge admits a guest token on the
   //     credential exchange and the registration alone (`GUEST_ROUTES`), so the upload, share and task routes refuse it, and the
   //     guest-session role grants no S3 and no task write. The field is the type's statement of it.
-  //   `expiration` is one day from the last message: an abandoned visit leaves nothing
-  //     behind for long, and the AppInstanceUser it was minted for expires one day after its creation.
+  //   `expiration` is two days from the last message, so a visitor who comes back the next day finds their
+  //     conversation, and an abandoned visit leaves nothing behind for long. The AppInstanceUser it was minted for
+  //     expires `GUEST_LIFETIME_DAYS` after its creation, never sooner than this window (`issuers.ts`).
   //   `driftEnabled: false`: a visitor's one conversation is the only one they have, so there is nowhere
   //     to split a subject off to.
   'guest-visitor': {
@@ -734,33 +790,34 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
     messageFlow: DEFAULT_MESSAGE_FLOW,
     initiation: 'user',
     capabilities: { tasks: false, attachments: false, sharing: false, battle: false },
-    expiration: { days: 1, criterion: 'LAST_MESSAGE_TIMESTAMP' },
-    // T2: a visitor without an account binds (path A); one with an account claims into a customer
-    // conversation (path B). The sample in the plan names path B alone; both are declared so a visitor
+    expiration: { days: 2, criterion: 'LAST_MESSAGE_TIMESTAMP' },
+    // T2: a visitor without an account binds (path A); one with an account claims (path B), admitted at the
+    // customer's own conversation's classification. The sample in the plan names path B alone; both are declared so a visitor
     // is never told to make a second account or refused for having one.
     upgrade: { paths: ['bind', 'claim'], into: 'customer-engagement' },
   },
 
-  // ── A CUSTOMER'S CONVERSATION, OPENED BY A PATH B CLAIM (V5, P-12) ───────────────────────────────
+  // ── A CUSTOMER'S OWN CONVERSATION (DESIGN-PROCESSES section 14) ──────────────────────────────────
   //
-  // Opened by the customer classification's creator when a signed-in account redeems a visitor's
-  // registration claim (`lambda/src/guest-upgrade.ts`), and never through `/create-conversation`. The
-  // account is its member, and the channel carries the `upgradedFrom` tag naming the visitor's
-  // conversation, which is the only relation between the two (D13): the funnel joins them by it and
-  // erasure follows it (`lib/offboarding.ts`). Seeded from what the visitor registered, in the server-only
-  // channel context (`eventSummary`).
+  // The one conversation a customer has, a person's own (`main:{person}`): opened by the system when a hand-off or
+  // event lands in it, never through `/create-conversation`. A visit that became a new person continues here: the
+  // visitor assistant's `visit-became-person` workflow hands the onboarding off into it, and the person's record names
+  // the visit, which is the only relation between the two (D13): the funnel joins them by it and erasure follows it
+  // (`lib/offboarding.ts`).
   //
   //   `classifications: ['customer']`: the outside audience path B targets.
   //   `capabilities` keeps a customer's room to chat, as a visitor's is: attachments, sharing and tasks
   //     are the deployment's own people's tools.
   //   `expiration` is the platform maximum from the last message, like an ordinary conversation.
   'customer-engagement': {
+    // A reply by email to a notice about the conversation is posted by the relay, attributed to the person.
+    relays: ['email'],
     classifications: ['customer'],
     driftEnabled: false,
     messageFlow: DEFAULT_MESSAGE_FLOW,
-    initiation: 'user',
+    initiation: 'system',
+    conversationPattern: 'main:{person}',
     capabilities: { tasks: false, attachments: false, sharing: false, battle: false },
-    seedFrom: ['guest-visitor'],
     expiration: { days: MAX_CONVERSATION_TTL_DAYS, criterion: 'LAST_MESSAGE_TIMESTAMP' },
   },
 
@@ -783,6 +840,8 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
   //     host or moderator confirmed, FR42, FR43, FR53), never by a member's share. What its room's type turns off is off
   //     here too (`lib/type-capability.ts`).
   meeting: {
+    // A reply by email to a notice about the conversation is posted by the relay, attributed to the person.
+    relays: ['email'],
     driftEnabled: false,
     capabilities: { sharing: false },
     messageFlow: DEFAULT_MESSAGE_FLOW,
@@ -791,10 +850,187 @@ export const CONVERSATION_TYPES: Record<ConversationTypeKey, ConversationTypeCon
     relation: 'thread',
     expiration: { days: MAX_CONVERSATION_TTL_DAYS, criterion: 'LAST_MESSAGE_TIMESTAMP' },
   },
+  // ── A MEETING'S TRANSCRIPT (DESIGN-ASSISTANT-MEETINGS C.9.1) ───────────────────────────────────
+  // Each speaker's turn is a message the classification's transcriber posts, attributed to its speaker in metadata. Opened
+  // by the creator from a meeting conversation the first time its recorded meeting keeps a line, at that conversation's
+  // classification, and linked to it as a `thread` child; its members are the meeting conversation's, kept equal on every
+  // admit, add and revocation.
+  //   `meetingTranscript`: the type tag (`conversationType`) the transcriber's grant requires, beside the classification.
+  //   `capabilities.sharing: false`: a person reads a transcript by being in the meeting, never by a member's share.
+  'meeting-transcript': {
+    driftEnabled: false,
+    capabilities: { sharing: false },
+    messageFlow: DEFAULT_MESSAGE_FLOW,
+    initiation: 'system',
+    meetingTranscript: true,
+    relation: 'thread',
+    expiration: { days: MAX_CONVERSATION_TTL_DAYS, criterion: 'LAST_MESSAGE_TIMESTAMP' },
+  },
 };
+
+/**
+ * A TYPE'S MANUAL STAGES: what its `role`'s holder may send as `/<stage>`, and the one event each puts.
+ *
+ *   `role`: the participant role whose holder alone sends them, declared on the type.
+ *   `kind`: the watched kind the subject is named by; the conversation's row lists exactly one `<kind>#<id>` key, which an
+ *     opener of the type watches.
+ *   `eventBus` and `source`: the own bus (`ae:<key>`) and the source the event is put with: the bus an opener of the type names,
+ *     carrying that source.
+ *   `stages`: each stage's command name (`arrived` is sent as `/arrived`) and the detail type it puts, either alone or as
+ *     `{ detailType, label }`, where `label` is the deployment's own words on the stage's button; the chat client shows the
+ *     command where a stage declares none.
+ */
+export interface ManualStagesDeclaration {
+  role: string;
+  kind: string;
+  eventBus: string;
+  source: string;
+  stages: Readonly<Record<string, string | ManualStage>>;
+}
+
+/** One manual stage: the detail type it puts and, optionally, the words on its button. */
+export interface ManualStage {
+  detailType: string;
+  label?: string;
+}
+
+/** A manual stage's label: one line of at most this many characters, so the display hint stays inside the channel's Metadata. */
+export const MANUAL_STAGE_LABEL_MAX = 24;
+
+/** The detail type a declared stage puts. */
+export function manualStageDetailType(stage: string | ManualStage | undefined): string | undefined {
+  return typeof stage === 'string' ? stage : stage?.detailType;
+}
+
+/** The words a declared stage's button carries, or undefined where it declares none. */
+export function manualStageLabel(stage: string | ManualStage | undefined): string | undefined {
+  return stage && typeof stage === 'object' && typeof stage.label === 'string' ? stage.label : undefined;
+}
+
+/** Each declared stage's label by stage name, for the stages that declare one; empty where none does. */
+export function manualStageLabels(declared: ManualStagesDeclaration | undefined): Record<string, string> {
+  return Object.fromEntries(Object.entries(declared?.stages ?? {}).flatMap(([name, stage]) => {
+    const label = manualStageLabel(stage);
+    return label ? [[name, label]] : [];
+  }));
+}
+
+/** A manual stage's name, sent as `/<name>`: lowercase letters and hyphens. */
+export const MANUAL_STAGE_NAME = /^[a-z][a-z-]{0,23}$/;
+/** The commands the platform reads itself, which no manual stage may take. */
+export const PLATFORM_COMMANDS: readonly string[] = ['stop', 'person'];
+
+/** The manual stages a conversation of this type takes, or undefined where it takes none. */
+export function manualStagesOf(typeKey: string | undefined): ManualStagesDeclaration | undefined {
+  return (typeKey && CONVERSATION_TYPES[typeKey]?.manualStages) || undefined;
+}
+
+/** Each type that takes manual stages and its declaration, over the types this process runs. */
+export function typesWithManualStages(): Array<{ typeKey: string; manualStages: ManualStagesDeclaration }> {
+  return Object.entries(CONVERSATION_TYPES)
+    .filter(([, t]) => !!t.manualStages)
+    .map(([typeKey, t]) => ({ typeKey, manualStages: t.manualStages! }));
+}
+
+/** The stage names any type this process runs declares, each sent as `/<name>`. */
+export function manualStageNames(): string[] {
+  return [...new Set(typesWithManualStages().flatMap((t) => Object.keys(t.manualStages.stages)))].sort();
+}
+
+/**
+ * Each type whose `manualStages` is malformed: a role the type does not declare, a kind no opener of the type watches, a bus
+ * and source no opener of the type names together, or a stage whose name is not a command or is one the platform reads.
+ */
+export function manualStagesErrors(types: Readonly<Record<string, ConversationTypeConfig>>): string[] {
+  const errors: string[] = [];
+  for (const [key, type] of Object.entries(types)) {
+    const m = type.manualStages;
+    if (!m) continue;
+    const at = `"${key}": manualStages`;
+    if (!type.participants?.participantRoles?.[m.role]) errors.push(`${at}.role "${m.role}" is not a participant role the type declares`);
+    const watch = (type.openedBy ?? []).find((o) => o.watches?.kind === m.kind)?.watches;
+    if (!watch) errors.push(`${at}.kind "${m.kind}" is not a kind an opener of the type watches`);
+    else if (!/^\$\.detail\.[A-Za-z0-9_-]+$/.test(watch.path)) errors.push(`${at}.kind "${m.kind}" is read from ${watch.path}; a stage puts the id back at one field of $.detail`);
+    if (!(type.openedBy ?? []).some((o) => o.eventBus === m.eventBus && o.source === m.source)) {
+      errors.push(`${at} puts ${m.source} on ${m.eventBus}, which no opener of the type names together`);
+    }
+    if (!Object.keys(m.stages ?? {}).length) errors.push(`${at}.stages declares no stage`);
+    for (const [name, stage] of Object.entries(m.stages ?? {})) {
+      if (!MANUAL_STAGE_NAME.test(name)) errors.push(`${at}.stages.${name} is not a command name (${MANUAL_STAGE_NAME.source})`);
+      else if (PLATFORM_COMMANDS.includes(name)) errors.push(`${at}.stages.${name} is a command the platform reads itself`);
+      const detailType = manualStageDetailType(stage);
+      if (typeof detailType !== 'string' || !detailType.trim()) errors.push(`${at}.stages.${name} names no detail type`);
+      const label = stage && typeof stage === 'object' ? (stage as { label?: unknown }).label : undefined;
+      if (label !== undefined && (typeof label !== 'string' || !label.trim() || label.length > MANUAL_STAGE_LABEL_MAX || [...label].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))) {
+        errors.push(`${at}.stages.${name}.label is one line of 1 to ${MANUAL_STAGE_LABEL_MAX} characters`);
+      }
+    }
+  }
+  return errors;
+}
+
+/** The types the platform ships, which a deployment's declared types never replace. */
+export const CORE_CONVERSATION_TYPE_KEYS: readonly string[] = Object.freeze(Object.keys(CONVERSATION_TYPES));
+
+/**
+ * INSTALL THE DEPLOYMENT'S DECLARED TYPES (`conversationTypes` in deploy.config.json) beside the core types in
+ * {@link CONVERSATION_TYPES}, replacing whatever was declared before, and the own buses their openers name. Called by the
+ * profile registry when it installs the deployment's set (`useDeploymentProfiles`): in the CDK app from the declaration, and
+ * in a deployed handler from the registry rows its classifications' stacks publish. Throws for a key that is a core type.
+ */
+export function installDeploymentConversationTypes(declared: Readonly<Record<string, ConversationTypeConfig>> | undefined): void {
+  const collisions = Object.keys(declared ?? {}).filter((k) => CORE_CONVERSATION_TYPE_KEYS.includes(k));
+  if (collisions.length) throw new Error(`conversationTypes: ${collisions.join(', ')} ${collisions.length > 1 ? 'are core types' : 'is a core type'}, which a deployment does not replace`);
+  for (const key of Object.keys(CONVERSATION_TYPES)) {
+    if (!CORE_CONVERSATION_TYPE_KEYS.includes(key)) delete CONVERSATION_TYPES[key];
+  }
+  for (const [key, config] of Object.entries(declared ?? {})) CONVERSATION_TYPES[key] = config;
+  installOwnEventBuses(ownBusesOf(CONVERSATION_TYPES));
+}
+
+/** The deployment's declared types this process runs: every type in {@link CONVERSATION_TYPES} that is not a core type. */
+export function deploymentConversationTypes(): Record<string, ConversationTypeConfig> {
+  return Object.fromEntries(Object.entries(CONVERSATION_TYPES).filter(([k]) => !CORE_CONVERSATION_TYPE_KEYS.includes(k)));
+}
+
+/** The transports a conversation of this type may take relayed messages from (`relays`); empty where it takes none. */
+export function relaysOf(typeKey: string | undefined): RelayVia[] {
+  const declared = (typeKey && CONVERSATION_TYPES[typeKey]?.relays) || [];
+  const known = knownRelayVias();
+  return declared.filter((v) => known.includes(v));
+}
+
+/**
+ * THE TRANSPORTS A CONVERSATION OF THIS TYPE TAKES RELAYED MESSAGES FROM IN THIS DEPLOYMENT: what the type may relay (`relaysOf`)
+ * and the deployment carries (`RELAYED_TRANSPORTS`). Empty in a deployment that carries none, so its creator adds no relay.
+ */
+export function carriedRelaysOf(typeKey: string | undefined, env: Readonly<Record<string, string | undefined>> = process.env): RelayVia[] {
+  const carried = carriedRelayVias(env);
+  return relaysOf(typeKey).filter((v) => carried.includes(v));
+}
+
+/** Each type whose `relays` names a transport the relay does not carry, or a meeting transcript, which holds speech alone. */
+export function relayDeclarationErrors(types: Record<string, ConversationTypeConfig>): string[] {
+  const errors: string[] = [];
+  for (const [key, config] of Object.entries(types)) {
+    for (const v of config.relays ?? []) {
+      if (!knownRelayVias().includes(v)) errors.push(`"${key}": relays names "${String(v)}", which is not one of ${knownRelayVias().join(', ')}`);
+    }
+    if (config.meetingTranscript && (config.relays ?? []).length) errors.push(`"${key}": a meeting transcript holds a meeting's speech alone and relays nothing`);
+  }
+  return errors;
+}
 
 /** The type a meeting's own conversation is opened as. */
 export const MEETING_CONVERSATION_TYPE: ConversationTypeKey = 'meeting';
+
+/** The type a meeting conversation's transcript conversation is opened as. */
+export const MEETING_TRANSCRIPT_TYPE: ConversationTypeKey = 'meeting-transcript';
+
+/** Whether a conversation of this type is a meeting's transcript. */
+export function isMeetingTranscriptType(typeKey: string | undefined): boolean {
+  return !!typeKey && CONVERSATION_TYPES[typeKey]?.meetingTranscript === true;
+}
 
 /** Whether a conversation of this type opens nothing (`leaf`), so a child's run may open one. */
 export function isLeafType(typeKey: string | undefined): boolean {
@@ -802,12 +1038,13 @@ export function isLeafType(typeKey: string | undefined): boolean {
 }
 
 /**
- * WHETHER A CONVERSATION OF THIS TYPE OPENS WITH A RUN (`conversation-opened`): an event opens it (`openedBy`), or it is a leaf,
- * which a workflow's `open` step alone opens.
+ * WHETHER A CONVERSATION OF THIS TYPE OPENS WITH A RUN (`conversation-opened`): an event opens it (`openedBy`), or a workflow's
+ * `open` step does, as it opens a leaf and a type another type's workflow opens (`openedByWorkflow`), or it is a pattern type, one
+ * conversation per value opened for the event or hand-off that names it (a person's own conversation, opened by the new-person hand-off).
  */
 export function opensWithARun(typeKey: string | undefined): boolean {
   const config = typeKey ? CONVERSATION_TYPES[typeKey] : undefined;
-  return !!config && ((config.openedBy ?? []).length > 0 || config.leaf === true);
+  return !!config && ((config.openedBy ?? []).length > 0 || config.leaf === true || !!config.openedByWorkflow || isPatternType(typeKey));
 }
 
 /** What a meeting held in a conversation of this type allows, or null when the type holds no meeting of its own. */
@@ -822,17 +1059,24 @@ export function meetingSettingsOf(typeKey: string | undefined): MeetingSettings 
  */
 export function isTeamRoomType(typeKey: string | undefined): boolean {
   const config = typeKey ? CONVERSATION_TYPES[typeKey] : undefined;
-  return !!config && config.initiation === 'system' && !config.meeting && config.conversationPattern === undefined;
+  return !!config && config.initiation === 'system' && !config.meeting && !config.meetingTranscript && config.conversationPattern === undefined;
 }
 
 /** A type whose standing conversations a pattern names (`conversationPattern`), one per value the pattern resolves to. */
 export function isPatternType(typeKey: string | undefined): boolean {
   const config = typeKey ? CONVERSATION_TYPES[typeKey] : undefined;
-  return !!config && config.initiation === 'system' && !config.meeting && typeof config.conversationPattern === 'string';
+  return !!config && config.initiation === 'system' && !config.meeting && !config.meetingTranscript && typeof config.conversationPattern === 'string';
 }
 
 /** The tag a pattern conversation carries, naming its type (`pattern-room`); IAM bounds it to the declared pattern types. */
 export const PATTERN_ROOM_TAG_KEY = 'pattern-room';
+
+/**
+ * THE CHANNEL TAG NAMING A CONVERSATION'S TYPE KEY, set at its creation and never changed. The context store's type
+ * (`conversationType` on the row) decides policy; the one grant that reads this tag is a classification's transcriber's, which
+ * posts only where it names `meeting-transcript` (`MeetingsStack`).
+ */
+export const CONVERSATION_TYPE_TAG = 'conversationType';
 
 /** The watch kind a pattern trigger's rule is tagged with: its target is a pattern conversation, not a watched key's. */
 export const PATTERN_WATCH_KIND = 'pattern';
@@ -845,8 +1089,21 @@ export const PATTERN_WATCH_KIND = 'pattern';
 export const CONVERSATION_PATTERN_VARIABLES = ['key', 'resource', 'person'] as const;
 /** The source whose facts carry a person or a conversation a consumer can verify: the connector receiver's. */
 export const CONNECTOR_FACT_SOURCE = 'ae.connector';
+/** Where a connector fact names the external record it is about: the one key a watch on a connector fact reads (ADR-069 decision 2). */
+export const CONNECTOR_FACT_KEY_PATH = '$.detail.ref.recordId';
 /** The watch kind of a trigger whose event names its conversation (DESIGN-EVENT-TARGETS 11.3), from a connector fact only. */
 export const NAMED_WATCH_KIND = 'named';
+/** The watch kind of a contact-center contact the platform started (DESIGN-AMAZON-CONNECT): its Connect contact id. */
+export const CONTACT_CENTER_WATCH_KIND = 'contact-center-contact';
+/**
+ * THE KINDS OF KEY THE PLATFORM RECORDS ITSELF, not an opener: a contact-center contact, which the router records on the
+ * conversation when its escalation starts a task (`startEscalationTask`), only on a type that declares `escalation`. Its events
+ * are connector facts of the declared vendor alone (`<vendor>.<event type>` from `ae.connector`), and the key is read from the
+ * fact's record reference at the path given here, never from the caller.
+ */
+export const PLATFORM_WATCH_KINDS: Readonly<Record<string, { vendor: string; keyPath: string; recordedOn: (typeKey: string) => boolean }>> = {
+  [CONTACT_CENTER_WATCH_KIND]: { vendor: 'amazon-connect', keyPath: CONNECTOR_FACT_KEY_PATH, recordedOn: (typeKey) => !!CONVERSATION_TYPES[typeKey]?.escalation?.role },
+};
 /**
  * The watch kind of a process (DESIGN-PROCESSES sections 3 and 12): recorded by the runner of a conversation a process opened,
  * keyed `<process>.<process id>`, and attached only as a hand-off's target, so a hand-off answered back reaches it. No opener records it.
@@ -854,6 +1111,38 @@ export const NAMED_WATCH_KIND = 'named';
 export const PROCESS_WATCH_KIND = 'process';
 /** The pattern a type declares to hold one conversation per process (DESIGN-PROCESSES section 12), keyed by the process id. */
 export const PROCESS_CONVERSATION_PATTERN = 'process:{key}';
+
+/** A connector as a connector watch kind is checked against: its id, its vendor and the classification it admits at. */
+export interface DeclaredConnectorKind { id: string; vendor: string; classification?: string }
+
+/**
+ * A CONNECTOR'S OWN WATCH KIND (ADR-069 decision 4): the key an `open` step that `watches: 'fact'` records on the conversation it
+ * opens, whose kind is the connector's id and whose id is the external record the receiver's record confirmed. The platform
+ * records it from the confirmed fact alone, never from a caller, and only a fact of that connector, confirmed under that
+ * connector's own record, reaches it. A kind the platform fixes, or one an opener records, is never a connector's, so no
+ * connector's id can take another kind's keys.
+ */
+export function isConnectorWatchKind(kind: string, types: Readonly<Record<string, ConversationTypeConfig>> = CONVERSATION_TYPES): boolean {
+  return REF_KIND.test(kind) && ![NAMED_WATCH_KIND, PATTERN_WATCH_KIND, PROCESS_WATCH_KIND].includes(kind) && !PLATFORM_WATCH_KINDS[kind]
+    && !watchedKindSources(types).has(kind);
+}
+
+/** The declared connector a connector watch kind is, from a deployment's list of event connectors; undefined for any other kind. */
+export function connectorWatchKindOf(kind: string, declared: readonly DeclaredConnectorKind[], types: Readonly<Record<string, ConversationTypeConfig>> = CONVERSATION_TYPES): DeclaredConnectorKind | undefined {
+  return isConnectorWatchKind(kind, types) ? declared.find((c) => c.id === kind) : undefined;
+}
+
+/** The deployment's event connectors as the stacks hand them to a function (`CONNECTOR_KINDS`); an empty list where none is declared. */
+export function declaredConnectorKinds(raw: string | undefined): DeclaredConnectorKind[] {
+  if (!raw) return [];
+  try {
+    const list = JSON.parse(raw) as unknown;
+    return Array.isArray(list) ? list.filter((c): c is DeclaredConnectorKind => !!c && typeof c.id === 'string' && typeof c.vendor === 'string'
+      && (c.classification === undefined || typeof c.classification === 'string')) : [];
+  } catch {
+    return [];
+  }
+}
 export type ConversationPatternVariable = (typeof CONVERSATION_PATTERN_VARIABLES)[number];
 /** A pattern's literal characters, and the longest pattern. */
 const PATTERN_LITERAL = /^[A-Za-z0-9:._-]*$/;
@@ -872,6 +1161,43 @@ export function patternResolvedMax(pattern: string): number | undefined {
 }
 
 /** The variables a pattern names, in order, or null where it names something else or is malformed. */
+/**
+ * WHETHER A CONVERSATION OF THIS TYPE IS ONE PERSON'S OWN: its pattern names `{person}`, the one person a confirmed connector fact
+ * admitted alone (DESIGN-EVENT-TARGETS 11.2), so each person has one, and what they typed into a form may be said to them in it (WT137).
+ */
+export function isPersonsOwnType(type: string): boolean {
+  const pattern = getConversationTypeConfig(type)?.conversationPattern;
+  return typeof pattern === 'string' && (patternVariables(pattern) ?? []).includes('person');
+}
+
+/**
+ * THE TYPE A PERSON'S OWN CONVERSATION IS AT A CLASSIFICATION, or undefined: the first type of that classification whose pattern names
+ * `{person}` alone, so the person is all it needs to resolve (DESIGN-EVENT-TARGETS 14.5).
+ */
+export function ownConversationTypeOf(classification: string): string | undefined {
+  const owns = Object.keys(CONVERSATION_TYPES).sort().filter((k) => {
+    const c = CONVERSATION_TYPES[k];
+    const vars = typeof c?.conversationPattern === 'string' ? patternVariables(c.conversationPattern) : null;
+    return !!vars && vars.length > 0 && vars.every((v) => v === 'person') && (c.classifications as readonly string[] | undefined)?.includes(classification) === true;
+  });
+  // A DEPLOYMENT'S OWN TYPE AHEAD OF A CORE ONE, so a deployment says where its people's conversation is without changing the core.
+  return owns.find((k) => !CORE_CONVERSATION_TYPE_KEYS.includes(k)) ?? owns[0];
+}
+
+/**
+ * WHETHER A RESOLVED PATTERN IS THE ONE THE TYPE'S PATTERN NAMES FOR THIS PERSON: true for a type whose pattern does not name
+ * `{person}`, so only a person's own conversation is held to its person.
+ */
+export function patternResolvesForPerson(type: string, resolved: string, personId: string | undefined): boolean {
+  const pattern = getConversationTypeConfig(type)?.conversationPattern;
+  if (typeof pattern !== 'string' || !(patternVariables(pattern) ?? []).includes('person')) return true;
+  if (!personId) return false;
+  const vars = patternVariables(pattern) ?? [];
+  if (vars.every((v) => v === 'person')) return resolveConversationPattern(pattern, { person: personId }) === resolved;
+  // A pattern that names the person beside another variable: the person's id must be one of its parts.
+  return resolved.split(/[:._-]/).includes(personId) || resolved.includes(personId);
+}
+
 export function patternVariables(pattern: string): ConversationPatternVariable[] | null {
   const out: ConversationPatternVariable[] = [];
   const literal = pattern.replace(/\{([a-z]+)\}/g, (_m, name: string) => {
@@ -934,7 +1260,7 @@ export function eventUnreachableReason(typeKey: string | undefined): EventUnreac
   if (!config) return 'undeclared';
   if (config.meeting) return 'meeting';
   if (isTeamRoomType(typeKey) || isPatternType(typeKey)) return undefined;
-  return (config.openedBy ?? []).some((o) => !!o.watches) ? undefined : 'noWatchedKey';
+  return (config.openedBy ?? []).some((o) => !!o.watches) || !!config.openedByWorkflow?.watches ? undefined : 'noWatchedKey';
 }
 
 /** Whether an AWS event can reach a conversation of this type (`eventUnreachableReason`). */
@@ -951,38 +1277,33 @@ export function upgradePathsOf(typeKey: string): ReadonlyArray<'bind' | 'claim'>
 }
 
 /**
- * WHERE A PATH B CLAIM FROM A CONVERSATION OF THIS TYPE LANDS: the type it opens, and the one
- * classification that type permits. Null when the type declares no claim or names no target, and when
- * the target permits other than one classification or does not name this type in its `seedFrom`.
+ * WHERE A PATH B CLAIM FROM A CONVERSATION OF THIS TYPE ADMITS ITS ACCOUNT: the person's own type at the one classification
+ * the upgrade's `into` permits (`ownConversationTypeOf`, a deployment's own ahead of the core), and that classification. Null
+ * when the type declares no claim or names no `into`, and when `into` permits other than one classification. A deployment that
+ * declares its own person's type there lands the claim's person in it, without changing the core type.
  */
 export function claimTargetOf(typeKey: string): { typeKey: ConversationTypeKey; classification: Classification } | null {
   const upgrade = CONVERSATION_TYPES[typeKey]?.upgrade;
   if (!upgrade?.paths.includes('claim') || !upgrade.into) return null;
-  const target = CONVERSATION_TYPES[upgrade.into];
-  if (!target?.classifications || target.classifications.length !== 1) return null;
-  if (!target.seedFrom?.includes(typeKey)) return null;
-  return { typeKey: upgrade.into, classification: target.classifications[0] };
+  const into = CONVERSATION_TYPES[upgrade.into];
+  if (!into?.classifications || into.classifications.length !== 1) return null;
+  const classification = into.classifications[0];
+  return { typeKey: ownConversationTypeOf(classification) ?? upgrade.into, classification };
 }
 
 /**
- * WHERE A PATH A BIND FROM A CONVERSATION OF THIS TYPE CONTINUES (P-11): the type of the new conversation
- * the account is given, at the account's own classification, or null when there is none.
+ * WHERE A PATH A BIND FROM A CONVERSATION OF THIS TYPE LANDS (P-11): the person's own type at the account's own classification
+ * (`ownConversationTypeOf`), undefined where that classification declares none, or null when no bind continues there.
  *
- * The bound AppInstanceUser is vended at its sign-in's classification, which never includes the visitor's,
- * so the visitor's conversation is out of its reach and the visit continues in a new one, seeded from it
- * as a claim's is. The type is the one that names this type in its `seedFrom` and permits the
- * classification, a type that lists its classifications before one that permits any (`customer` lands in
- * `customer-engagement`, `basic` in `general`). Null when the type declares no `bind`, and for a
- * classification the visitor's own type permits: a bind never continues at the visitor's classification.
- * Choosing the continuation per type is **ROADMAP**.
+ * The bound AppInstanceUser is vended at its sign-in's classification, which never includes the visitor's, so the visitor's
+ * conversation is out of its reach, and the visit continues where the visitor assistant's `visit-became-person` workflow hands
+ * it off. Null when the type declares no `bind`, and for a classification the visitor's own type permits: a bind never
+ * continues at the visitor's classification.
  */
-export function bindTargetOf(typeKey: string, classification: string): { typeKey: ConversationTypeKey; classification: Classification } | null {
+export function bindTargetOf(typeKey: string, classification: string): { typeKey: ConversationTypeKey | undefined; classification: Classification } | null {
   if (!upgradePathsOf(typeKey).includes('bind')) return null;
   if (classificationAllowedForType(typeKey, classification)) return null;
-  const seeded = Object.entries(CONVERSATION_TYPES)
-    .filter(([key, config]) => key !== typeKey && config.seedFrom?.includes(typeKey) && classificationAllowedForType(key, classification));
-  const target = seeded.find(([, config]) => config.classifications) ?? seeded.find(([, config]) => !config.classifications);
-  return target ? { typeKey: target[0], classification: classification as Classification } : null;
+  return { typeKey: ownConversationTypeOf(classification), classification: classification as Classification };
 }
 
 /** A type's invitations with every default applied. */

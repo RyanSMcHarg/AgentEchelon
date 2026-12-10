@@ -8,6 +8,9 @@
  */
 import { invokeTransactionalMail, transactionalMailOf, type TransactionalMail } from '../../lambda/src/lib/transactional-mail';
 import { handler } from '../../lambda/src/transactional-mail';
+import { aliasAdmits } from '../../lambda/src/lib/transactional-mail-aliases';
+
+beforeAll(() => { process.env.APP_URL = 'https://widget.example.com'; });
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/app';
 const MAIL: TransactionalMail = {
@@ -27,6 +30,30 @@ const lambdaAnswering = (answer: { Payload?: Uint8Array; FunctionError?: string 
   };
 };
 const payload = (v: unknown) => new Uint8Array(Buffer.from(JSON.stringify(v)));
+
+describe('DENY: a caller sends only its own kind, and a link only into the app of the deployment', () => {
+  const ARN = 'arn:aws:lambda:us-east-1:111122223333:function:AgentEchelonNotifications-TransactionalMail';
+  it('the function sends a kind only through the alias that names it, and nothing through no alias', () => {
+    expect(aliasAdmits(`${ARN}:invitation`, 'invitation')).toBe(true);
+    expect(aliasAdmits(`${ARN}:invitation`, 'nudge')).toBe(true);
+    expect(aliasAdmits(`${ARN}:claim`, 'invitation')).toBe(false);
+    expect(aliasAdmits(`${ARN}:account-linked`, 'meeting-invitation')).toBe(false);
+    expect(aliasAdmits(`${ARN}:meeting`, 'meeting-invitation')).toBe(true);
+    expect(aliasAdmits(ARN, 'claim')).toBe(false);
+    expect(aliasAdmits(undefined, 'claim')).toBe(false);
+  });
+
+  it('the handler refuses a kind its alias does not send', async () => {
+    expect(await handler(MAIL, { invokedFunctionArn: `${ARN}:claim` })).toEqual({ sent: false });
+    expect(await handler(MAIL, { invokedFunctionArn: ARN })).toEqual({ sent: false });
+  });
+
+  it('a link elsewhere, or plain http to an https app, or with credentials, is refused', () => {
+    for (const link of ['https://evil.example.net/invite.html#t=abc', 'http://widget.example.com/invite.html', 'https://u:p@widget.example.com/x', 'javascript:alert(1)']) {
+      expect(transactionalMailOf({ ...MAIL, link })).toBeNull();
+    }
+  });
+});
 
 describe('the transactional mail request', () => {
   beforeEach(() => jest.spyOn(console, 'warn').mockImplementation(() => undefined));
@@ -57,6 +84,8 @@ describe('the hand-off from Conversations', () => {
     const lambda = lambdaAnswering({ Payload: payload({ sent: true }) });
     expect(await invokeTransactionalMail(MAIL, { lambda, functionName: 'AgentEchelonNotifications-TransactionalMail' })).toBe(true);
     expect(lambda.calls[0].FunctionName).toBe('AgentEchelonNotifications-TransactionalMail');
+    // THROUGH THE KIND'S OWN ALIAS, the one its caller is granted.
+    expect(lambda.calls[0].Qualifier).toBe('invitation');
     expect(JSON.parse(Buffer.from(lambda.calls[0].Payload).toString())).toEqual(MAIL);
   });
 

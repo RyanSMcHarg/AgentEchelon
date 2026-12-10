@@ -1,7 +1,7 @@
 /**
  * ONE upload MIME contract, held across its three enforcers.
  *
- * The chain a user's file crosses: the CLIENT allowlist (attachmentService.ts) admits it, the
+ * The chain a user's file crosses: the CLIENT allowlist (`@ae/shared/services/attachments.ts`) admits it, the
  * PRESIGNER allowlist (lambda/presigned-url) signs it, and the Converse mapping
  * (docFormatFromContentType / imageFormatFromContentType) attaches it to the model turn. These lists
  * drifted three ways and every drift failed silently or late: empty-type files were admitted then
@@ -20,12 +20,13 @@ import { docFormatFromContentType, imageFormatFromContentType } from '../../lamb
 function literalList(src: string, marker: string): string[] {
   const at = src.indexOf(marker);
   expect(at).toBeGreaterThan(-1);
-  const block = src.slice(at, src.indexOf(']', at));
+  const from = at + marker.length;
+  const block = src.slice(from, src.indexOf(']', from));
   return [...block.matchAll(/'([a-z0-9./+-]+)'/gi)].map((m) => m[1]).filter((t) => t.includes('/'));
 }
 
 const clientSrc = fs.readFileSync(
-  path.join(__dirname, '..', '..', '..', 'frontend', 'packages', 'chat', 'src', 'services', 'attachmentService.ts'),
+  path.join(__dirname, '..', '..', '..', 'frontend', 'packages', 'shared', 'src', 'services', 'attachments.ts'),
   'utf8',
 );
 const presignerSrc = fs.readFileSync(
@@ -33,7 +34,7 @@ const presignerSrc = fs.readFileSync(
   'utf8',
 );
 
-const clientTypes = literalList(clientSrc, 'const ALLOWED_TYPES');
+const clientTypes = literalList(clientSrc, 'const ALLOWED_ATTACHMENT_TYPES: readonly string[] = [');
 const presignerTypes = literalList(presignerSrc, 'const ALLOWED_MIME_TYPES');
 
 describe('the upload MIME contract holds across client, presigner and Converse', () => {
@@ -53,7 +54,7 @@ describe('the upload MIME contract holds across client, presigner and Converse',
     const inferred = literalList(clientSrc, 'const TYPE_BY_EXTENSION');
     expect(inferred.length).toBeGreaterThan(3);
     for (const t of inferred) {
-      expect(`${t}: ${clientTypes.includes(t) ? 'admitted' : 'NOT in ALLOWED_TYPES'}`).toBe(`${t}: admitted`);
+      expect(`${t}: ${clientTypes.includes(t) ? 'admitted' : 'NOT in ALLOWED_ATTACHMENT_TYPES'}`).toBe(`${t}: admitted`);
     }
   });
 });

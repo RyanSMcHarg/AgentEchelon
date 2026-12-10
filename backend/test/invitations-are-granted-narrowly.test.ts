@@ -108,6 +108,7 @@ describe('the invitations function', () => {
     const denied = st.filter((s) => s.Effect === 'Deny' && list(s.Action).includes('chime:CreateChannelMembership'));
     expect(denied.map((s) => s.Condition)).toEqual([
       { StringEquals: { 'aws:ResourceTag/audience': 'outside' } },
+      { StringEquals: { 'aws:ResourceTag/audience': 'shared' } },
       { Null: { 'aws:ResourceTag/audience': 'true' } },
     ]);
     expect(denied.every((s) => text(s.Resource).includes('/channel/*'))).toBe(true);
@@ -117,7 +118,7 @@ describe('the invitations function', () => {
   });
 
   it('invokes the credential exchange and no other function, and names the Notifications mail sender', () => {
-    const invokes = st.filter((s) => list(s.Action).includes('lambda:InvokeFunction') && s.Sid !== 'NameANoticeToTheRouter');
+    const invokes = st.filter((s) => s.Effect !== 'Deny' && list(s.Action).includes('lambda:InvokeFunction') && !/^NameANoticeToTheRouter/.test(String(s.Sid)));
     expect(invokes).toHaveLength(1);
     expect(text(invokes[0].Resource)).toContain('CredentialExchangeFunction');
     const fns = Object.values(conv.findResources('AWS::Lambda::Function')) as any[];
@@ -126,12 +127,12 @@ describe('the invitations function', () => {
   });
 
   it('names invitation-sent only to the routers of the classifications a person may be invited into (ADR-061, deny test)', () => {
-    const routers = st.filter((s) => s.Sid === 'NameANoticeToTheRouter');
+    const routers = st.filter((s) => s.Sid === 'NameANoticeToTheRouterNotices');
     expect(routers).toHaveLength(1);
     expect(list(routers[0].Action)).toEqual(['lambda:InvokeFunction']);
     // A router, found by its construct id, of this instance and of a member classification: never a guest's or the
     // admin plane's, and never any other function.
-    expect(text(routers[0].Resource)).toMatch(/-AgentHandler\*/);
+    expect(text(routers[0].Resource)).toMatch(/-RouterNotices\*/);
     // Bounded by tags, not by a list, so adding a classification changes nothing here (the deploy matrix's additivity).
     const fn = (classification: string, instance = INSTANCE_NAME) => (
       { Instance: instance, classification, audience: profiles.audienceOf(classification) });
@@ -148,7 +149,7 @@ describe('the invitations function', () => {
     const params = st.filter((s) => s.Sid === 'ReadTheRouterByName');
     expect(params).toHaveLength(1);
     expect(list(params[0].Action)).toEqual(['ssm:GetParameter']);
-    expect(text(params[0].Resource)).toContain(`parameter${SSM_ROOT}/assistant/*/router-arn`);
+    expect(text(params[0].Resource)).toContain(`parameter${SSM_ROOT}/assistant/*/router-notices-arn`);
     const param = (classification: string) => ({ classification, audience: profiles.audienceOf(classification) });
     const reads = (tags: Record<string, string>) => admitsTags(params[0].Condition, tags, 'ssm:resourceTag/');
     expect(reads(param('standard'))).toBe(true);
@@ -179,6 +180,7 @@ describe('the invitations function', () => {
     const denied = st.filter((s) => s.Effect === 'Deny' && list(s.Action).includes('chime:CreateChannelModerator'));
     expect(denied.map((s) => s.Condition)).toEqual([
       { StringEquals: { 'aws:ResourceTag/audience': 'outside' } },
+      { StringEquals: { 'aws:ResourceTag/audience': 'shared' } },
       { Null: { 'aws:ResourceTag/audience': 'true' } },
     ]);
   });
@@ -190,7 +192,8 @@ describe('the invitations function', () => {
 
 describe('the credential exchange', () => {
   it('reads and consumes an invitation, and never puts one', () => {
-    const exchange = (Object.values(conv.findResources('AWS::IAM::Policy')) as any[])
+    // Inline or managed: Conversations grants the exchange's imported role through a managed policy of its own.
+    const exchange = ([...Object.values(conv.findResources('AWS::IAM::Policy')), ...Object.values(conv.findResources('AWS::IAM::ManagedPolicy'))] as any[])
       .filter((p) => text(p.Properties.Roles).includes('CredentialExchangeRole'))
       .flatMap((p) => p.Properties.PolicyDocument.Statement as Statement[])
       .filter((s) => text(s.Condition).includes('invitation#*'));

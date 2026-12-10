@@ -263,6 +263,9 @@ export class ClassificationArchiveFunctions extends Construct {
           actions: ['s3:GetObject', 's3:GetObjectVersion', 's3:DeleteObject', 's3:DeleteObjectVersion'],
           resources: [`${g.uploadBucketArn}/golden-uploads/${c}/*`],
         }),
+        // THE IMAGES AN ENTRY IS SENT WITH, staged for this classification's assistants (`goldenImagePrefix`): read only, and no
+        // conversation's upload, which stays in the attachments bucket under the members' own grants.
+        new iam.PolicyStatement({ actions: ['s3:GetObject'], resources: [`${g.uploadBucketArn}/golden-images/${c}/*`] }),
       ]);
       const goldenRun = new lambdaNodeJs.NodejsFunction(this, 'GoldenRun', {
         functionName: goldenRunName(c),

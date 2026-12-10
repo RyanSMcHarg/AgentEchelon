@@ -12,6 +12,7 @@
  * RequestResponse and awaited, so a caller that must order the notice (the archive posts it before the
  * `archived` tag, which would refuse it after) can.
  */
+import { isPersonArn } from './person-arn.js';
 import { LambdaClient, InvokeCommand, InvocationType } from '@aws-sdk/client-lambda';
 import { resolveRouterArn } from './router-arn.js';
 import type { NoticeRequest, NoticeOutcome } from './assistant-notice.js';
@@ -19,7 +20,7 @@ import type { NoticeRequest, NoticeOutcome } from './assistant-notice.js';
 let lambda: LambdaClient | null = null;
 
 export async function sayThroughRouter(classification: string, notice: NoticeRequest): Promise<NoticeOutcome> {
-  const routerArn = await resolveRouterArn(classification);
+  const routerArn = await resolveRouterArn(classification, 'notices');
   if (!routerArn) return { posted: false, reason: `no router wired for ${classification}` };
   try {
     lambda = lambda ?? new LambdaClient({});
@@ -47,12 +48,22 @@ export interface ConversationOpenedNaming {
   openedBy?: 'workflow' | 'event';
   /** Where a workflow opened it: the resource the opening run was for, read from that run's values. */
   resource?: string;
-  /** Where a workflow opened it: the opening run's process, which the run here inherits (SPEC-PROCESSES P3). */
+  /**
+   * Where a workflow opened it: the opening run's process, which the run here inherits (SPEC-PROCESSES P3). Where an event opened
+   * a pattern conversation: the event's process, a received hand-off's or the one its linked workflow starts (DESIGN-PROCESSES
+   * section 14.1).
+   */
   process?: import('./event-workflow.js').RunProcess;
   /** Where a workflow opened it: the customer impact the opening run's triage recorded on its card (DESIGN-PROCESSES O27). */
   customerImpact?: import('./event-workflow.js').CustomerImpact;
   /** Where a workflow opened it: the incident's facts the opening run holds, when it started and its Region (O28). */
   facts?: import('./event-workflow.js').IncidentFacts;
+  /** Where a workflow opened it: every assignee the opening run's connector fact admitted, where it admitted several (ADR-069 decision 9). */
+  assignees?: string[];
+  /** Where a workflow opened it: the vendor's own link to the record the opening run started from (`record_link`), of the safe shape. */
+  recordLink?: string;
+  /** Where an opener's event opened it: the values the opener declares, as the creator read and checked them (WT136). */
+  received?: { declared: import('./event-values.js').EventValues; read: Record<string, string> };
 }
 
 /**
@@ -74,6 +85,23 @@ export const MAX_PEOPLE_JOINED = 40;
 export interface InvitationSentNaming { event: 'invitation-sent'; channelArn: string; invitationId: string; invitationKey?: string }
 
 /**
+ * A VISIT'S EVENT (DESIGN-PROCESSES section 14.2): `registered` or `visit-became-person`, named by the visitor classification's creator
+ * to its own router for its own visitor's conversation, synchronously, so a hand-off the run puts is put before the claim or the bind
+ * goes on. Platform values only: the person, the path, when the visit started and how many messages it holds.
+ */
+export interface VisitEventNaming {
+  event: 'registered' | 'visit-became-person';
+  channelArn: string;
+  /** The visitor at `registered`; the new account at `visit-became-person` (the same AppInstanceUser on a bind). */
+  personArn: string;
+  path: import('./event-workflow.js').VisitPath;
+  /** When the visitor's conversation was created, as an ISO time. */
+  visitStartedAt?: string;
+  /** How many messages the visit holds, counted up to a bound. */
+  messages?: number;
+}
+
+/**
  * A DECLARED SOURCE NAMES AN EVENT TO THE ROUTER (ADR-061 decision 1), through the same seam: the router of the
  * conversation's classification verifies the event against its record and runs the workflow the room's assistant
  * declares for it. Returns whether a run started and, for `person-joined`, the people whose welcome a run owns, so
@@ -86,7 +114,7 @@ export interface InvitationSentNaming { event: 'invitation-sent'; channelArn: st
  */
 export async function handWatchEventBack(aeWatchEvent: Record<string, unknown>): Promise<void> {
   const classification = process.env.DEPLOYED_CLASSIFICATION || process.env.CLASSIFICATION || '';
-  const routerArn = await resolveRouterArn(classification);
+  const routerArn = await resolveRouterArn(classification, 'workflows');
   if (!routerArn) throw new Error(`no router wired for ${classification}`);
   lambda = lambda ?? new LambdaClient({});
   await lambda.send(new InvokeCommand({ FunctionName: routerArn, InvocationType: InvocationType.Event, Payload: Buffer.from(JSON.stringify({ aeWatchEvent })) }));
@@ -94,9 +122,9 @@ export async function handWatchEventBack(aeWatchEvent: Record<string, unknown>):
 
 export async function nameEventThroughRouter(
   classification: string,
-  event: ConversationOpenedNaming | PersonJoinedNaming,
+  event: ConversationOpenedNaming | PersonJoinedNaming | VisitEventNaming,
 ): Promise<{ ran: boolean; reason?: string; people?: string[]; recapped?: string[] }> {
-  const routerArn = await resolveRouterArn(classification);
+  const routerArn = await resolveRouterArn(classification, 'workflows');
   if (!routerArn) return { ran: false, reason: `no router wired for ${classification}` };
   try {
     lambda = lambda ?? new LambdaClient({});
@@ -122,7 +150,7 @@ export async function nameEventThroughRouter(
  * a naming that fails owns nobody, so every person is welcomed by the source as before.
  */
 export async function personJoinedThroughRouter(classification: string, channelArn: string, personArns: string[]): Promise<JoinedRun> {
-  const people = [...new Set(personArns.filter((p) => typeof p === 'string' && p.includes('/user/')))].slice(0, MAX_PEOPLE_JOINED);
+  const people = [...new Set(personArns.filter((p) => typeof p === 'string' && isPersonArn(p)))].slice(0, MAX_PEOPLE_JOINED);
   if (!people.length) return Object.assign(new Set<string>(), { recapped: new Set<string>() });
   const out = await nameEventThroughRouter(classification, { event: 'person-joined', channelArn, personArns: people })
     .catch(() => ({ ran: false, people: [] as string[], recapped: [] as string[] }));
@@ -147,7 +175,7 @@ export type JoinedRun = Set<string> & { recapped: ReadonlySet<string> };
  * fails is retried by Lambda, and the run's claim makes a retry start nothing twice. Never throws.
  */
 export async function invitationSentThroughRouter(classification: string, channelArn: string, invitationId: string, invitationKey?: string): Promise<boolean> {
-  const routerArn = await resolveRouterArn(classification).catch(() => undefined);
+  const routerArn = await resolveRouterArn(classification, 'workflows').catch(() => undefined);
   if (!routerArn) {
     console.warn('[say-through-router] invitation-sent not named: no router wired', { classification });
     return false;
@@ -176,7 +204,7 @@ export async function invitationSentThroughRouter(classification: string, channe
  * because the router checks the record when it fires. Never throws.
  */
 export async function cancelDeadlinesThroughRouter(classification: string, cancel: { channelArn: string; invitationId?: string }): Promise<boolean> {
-  const routerArn = await resolveRouterArn(classification).catch(() => undefined);
+  const routerArn = await resolveRouterArn(classification, 'workflows').catch(() => undefined);
   if (!routerArn) return false;
   try {
     lambda = lambda ?? new LambdaClient({});
@@ -217,7 +245,7 @@ export interface EventContinuation {
   /** `task-reopened` only: the task that reopened, whose row the continuation reads, and which reopen. */
   reopened?: { taskId: string; n: number };
   /** `event-received` only: the rule that matched, which its room's tag is read again for, and the window. */
-  ruleEvent?: { rule: string; window: number; watch?: { kind: string; key: string } };
+  ruleEvent?: import('./event-workflow.js').RuleEventRef;
   /** A meeting's events only: the meeting, which the run's natural key is computed from again. */
   meeting?: { meetingId: string };
   /** The run's process (SPEC-PROCESSES P2), checked for shape before the run goes on with it. */
@@ -301,11 +329,33 @@ export async function meetingSummaryThroughRouter(
  * What the task service names: a task a run waits on that `settled`; one that is `ready` for an idle assistant; and one
  * whose run goes on once it leaves its first state (`continue: opened`) that has `entered` another (ADR-067 WT18).
  */
+/**
+ * THE OWNER ANSWERED A MEETING REQUEST (DESIGN-MEETING-REQUESTS 3): the request id alone, to the router of the conversation's
+ * classification, which reads the request back from its table before it says anything. Asynchronously; false when it could not
+ * be handed over.
+ */
+export async function meetingAnswerThroughRouter(classification: string, requestId: string): Promise<boolean> {
+  const routerArn = await resolveRouterArn(classification, 'workflows').catch(() => undefined);
+  if (!routerArn) return false;
+  try {
+    lambda = lambda ?? new LambdaClient({});
+    await lambda.send(new InvokeCommand({
+      FunctionName: routerArn,
+      InvocationType: InvocationType.Event,
+      Payload: Buffer.from(JSON.stringify({ aeMeetingAnswer: { requestId } })),
+    }));
+    return true;
+  } catch (err) {
+    console.warn('[say-through-router] could not hand the meeting answer to the router', { message: (err as Error)?.message });
+    return false;
+  }
+}
+
 export interface TaskNaming { kind: 'settled' | 'ready' | 'entered' | 'reopened' | 'notice' | 'request' | 'revise'; channelArn: string; taskId: string }
 
 /** Name a task's change to the router, asynchronously. Never throws; false when it could not be handed over. */
 export async function nameTaskThroughRouter(classification: string, naming: TaskNaming): Promise<boolean> {
-  const routerArn = await resolveRouterArn(classification).catch(() => undefined);
+  const routerArn = await resolveRouterArn(classification, 'workflows').catch(() => undefined);
   if (!routerArn) return false;
   try {
     lambda = lambda ?? new LambdaClient({});
@@ -332,9 +382,9 @@ export async function nameTaskThroughRouter(classification: string, naming: Task
 export async function pickupThroughRouter(
   classification: string,
   req: import('./workflow-task.js').TaskPickupRequest,
-  resolve: (classification: string) => Promise<string | undefined> = resolveRouterArn,
+  resolve: (classification: string, fn: 'turns') => Promise<string | undefined> = resolveRouterArn,
 ): Promise<boolean> {
-  const routerArn = await resolve(classification).catch(() => undefined);
+  const routerArn = await resolve(classification, 'turns').catch(() => undefined);
   if (!routerArn) return false;
   try {
     lambda = lambda ?? new LambdaClient({});

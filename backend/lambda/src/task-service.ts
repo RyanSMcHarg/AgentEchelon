@@ -79,6 +79,8 @@ import {
   openTasksOpenedFrom as storeOpenTasksOpenedFrom,
   openWorkflowTasksIn,
   releaseAskedBy,
+  reassignTask,
+  resolveTaskAssignee,
 } from './lib/task-tracking.js';
 import { isPrivateVisibility } from './lib/task-visibility.js';
 import type { DeliveryOption } from './lib/delivery-options.js';
@@ -90,14 +92,21 @@ import { memoizedTagReader } from './lib/conversation-primary.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 import { taskStateMachines as packTaskStateMachines } from './lib/intent-pack.js';
 import { machineHashOf, machinesOfTask } from './lib/version-machines.js';
-import { putRunEndedFact, putTaskSettledFact, type RunEndedFact, type TaskSettledFact } from './lib/archive-facts.js';
-import { PROCESS_ID } from './lib/event-workflow.js';
-import { formAnswersOf, pressTarget } from './lib/task-step.js';
-import { alongsideEndWaitId } from './lib/held-run.js';
+import { putRunEndedFact, putRunStartedFact, putTaskSettledFact, runStartedFactOf, type RunEndedFact, type TaskSettledFact } from './lib/archive-facts.js';
+import { FACT_DETAIL_TYPE, PROCESS_ID, stageRefOf } from './lib/event-workflow.js';
+import { CONFIRMED_FROM_VALUE, formAnswersOf, keptTarget, movedByTarget, pressTarget } from './lib/task-step.js';
+import { FACT_WAIT_PREFIX, alongsideEndWaitId } from './lib/held-run.js';
+import { APPROVED_DOCUMENT_KEY_VALUE, APPROVED_BY_VALUE, APPROVED_DOCUMENT_SHA256_VALUE, sha256Of, writeRelease } from './lib/release.js';
+import { releaseApproval as storeReleaseApproval, releaseWatchOf } from './lib/release-step.js';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { APPROVED_DOCUMENT_VALUE, MAX_REVISION_INSTRUCTIONS, MAX_TASK_DOCUMENTS, documentsOf, draftingOf, isAssistantDocumentKey, isOwnMarkdownUpload, latestDocument, revisionPending, type TaskDocument, type TaskRevisionRequest } from './lib/task-documents.js';
+import { documentDownloadUrl } from './lib/document-download-link.js';
 import { appendTaskDocument, clearTaskRevision, setTaskRevision, setTaskRunValue } from './lib/task-tracking.js';
 import { PLATFORM_TASK_MACHINE_KEYS, isPlatformMachineKey, requesterMovesOf, validateTaskStateMachine, type TaskStateMachine } from './lib/task-state-machines.js';
-import { personIdFromArn } from './lib/person-arn.js';
+import { personIdFromArn, userArnFor } from './lib/person-arn.js';
+import { defaultDirectory } from './lib/membership-source.js';
+import { personReaches } from './lib/email-clearance.js';
 import { versionDeclaredMachines } from './lib/version-machines.js';
 import { liveAssistantsForClassification } from './lib/default-agents.js';
 import { nameTaskThroughRouter } from './lib/say-through-router.js';
@@ -107,7 +116,8 @@ import {
 } from './lib/workflow-task.js';
 import { DeliveryOption as TaskDelivery } from './lib/delivery-options.js';
 import type { TaskAssignee, WorkflowRunRef } from './lib/task-tracking.js';
-import { claimEventRun as storeClaimEventRun, claimEventStep as storeClaimEventStep, holdRunWait as storeHoldRunWait, readRunWait as storeReadRunWait, readEventSteps as storeReadEventSteps, recordEventGreeting as storeRecordEventGreeting, wasGreetedByEventRun as storeWasGreeted, type EventRunClaim } from './lib/event-run-store.js';
+import { taskServiceAliasRefusal } from './lib/task-service-callers.js';
+import { claimEventRun as storeClaimEventRun, claimEventStep as storeClaimEventStep, holdRunWait as storeHoldRunWait, arriveAtStages as storeArriveAtStages, readRunWait as storeReadRunWait, readEventSteps as storeReadEventSteps, recordEventGreeting as storeRecordEventGreeting, wasGreetedByEventRun as storeWasGreeted, recordDocumentText as storeRecordDocumentText, readDocumentText as storeReadDocumentText, claimHeldStep as storeClaimHeldStep, releaseHeldStep as storeReleaseHeldStep, releaseFactWait as storeReleaseFactWait, type EventRunClaim, type HeldStepClaim } from './lib/event-run-store.js';
 
 /**
  * An event run's records live in the task table, which `task-tracking.ts` alone names: the run's claims are written
@@ -133,6 +143,24 @@ async function holdRunWaitOp(input: { waitId: string; channelArn: string; contin
     return { claimed: false, reason: 'failed' };
   }
   return storeHoldRunWait(input, eventRunDeps());
+}
+
+/** A run's arrival at its conversation's `stages` wait, in a conversation this service's classification serves only. */
+async function arriveAtStagesOp(input: { waitId: string; channelArn: string; stage: string; stages: string[] }): Promise<'last' | 'earlier' | 'failed'> {
+  if (!input?.waitId || !input?.channelArn || typeof input.stage !== 'string' || !Array.isArray(input.stages) || await refusesChannel(input.channelArn)) return 'failed';
+  return storeArriveAtStages({ waitId: input.waitId, channelArn: input.channelArn, stage: input.stage, stages: input.stages.filter((s) => typeof s === 'string') }, eventRunDeps() as never);
+}
+
+/**
+ * A connector fact's wait record given back once a run and a fact met on it, in a conversation this service's classification serves
+ * only. A fact wait's record alone (`FACT_WAIT_PREFIX`): no other wait is consumed this way.
+ */
+async function releaseFactWaitOp(input: { waitId: string; channelArn: string; met: unknown }): Promise<boolean> {
+  const met = input?.met === 'ended' ? 'ended' as const
+    : input?.met && typeof input.met === 'object' && typeof (input.met as { runKey?: unknown }).runKey === 'string' && typeof (input.met as { step?: unknown }).step === 'string'
+      ? { runKey: (input.met as { runKey: string }).runKey, step: (input.met as { step: string }).step } : undefined;
+  if (!met || typeof input?.waitId !== 'string' || !input.waitId.startsWith(FACT_WAIT_PREFIX) || !input?.channelArn || await refusesChannel(input.channelArn)) return false;
+  return storeReleaseFactWait({ waitId: input.waitId, channelArn: input.channelArn, met }, eventRunDeps() as never);
 }
 
 /** The continuation a run's wait holds, read when its schedule fires. */
@@ -249,12 +277,18 @@ export type TaskServiceOp =
   | 'advanceAsAssignee'
   /** The versions of the document a task approves. See `taskDocuments`. */
   | 'taskDocuments'
+  /** What a card with a form or a document shows, for the person who may press it on a client surface. See `taskCardView`. */
+  | 'taskCardView'
   /** Its approver attaches an edited version. See `addTaskDocument`. */
   | 'addTaskDocument'
   /** Its approver asks the drafting assistant to revise it. See `requestRevision`. */
   | 'requestRevision'
   /** The drafting assistant's revision lands as the task's next version (stage 2). See `addRevisedDocument`. */
   | 'addRevisedDocument'
+  /** A delivered document's text, recorded for a later release (DESIGN-PROCESSES section 13). See `recordDocumentText`. */
+  | 'recordDocumentText'
+  /** A person-approved release, written by this service alone (DESIGN-PROCESSES section 13). See `releaseApprovalOp`. */
+  | 'releaseApproval'
   /** A revision that will not land is cleared, so another may be asked. See `abandonRevision`. */
   | 'abandonRevision'
   /** A task step's deadline ends its task (ADR-063 decision 4). See `cancelForDeadline`. */
@@ -263,13 +297,21 @@ export type TaskServiceOp =
   | 'settleArchivedTasks'
   /** A run a settlement ended mid-way cancels its open work. See `endRunTasks`. */
   | 'endRunTasks'
+  /** A confirmed connector fact takes the edges its conversation's open tasks declared for its type (ADR-069 decision 5). See `advanceByFact`. */
+  | 'advanceByFact'
+  /** A confirmed fact that replaced a role's holder hands the tasks that role works to the new holder (ADR-069 decision 10). See `handRoleTasks`. */
+  | 'handRoleTasks'
   /** Which of a run's step claims are held. See `readEventStepsOp`. */
   | 'readEventSteps'
   /** The open tasks of one machine in every conversation a conversation's workflow opened (WT122). See `openTasksOpenedFrom`. */
   | 'openTasksOpenedFrom'
+  /** A run claimed its key: its one archive fact, with what started it (ADR-069 decision 13). See `recordRunStarted`. */
+  | 'recordRunStarted'
   | 'recordRunEnded'
   | 'adminCancelRun'
   | 'holdRunWait'
+  /** A run's arrival at its conversation's `stages` wait. See `arriveAtStagesOp`. */
+  | 'arriveAtStages'
   /** The task a requester may move while another person holds it (WT114). See `requesterMovableTask`. */
   | 'requesterMovableTask'
   /** A request whose task no router turn opened takes its intent's run (WT115, WT106). See `attachRequestRunOp`. */
@@ -277,6 +319,7 @@ export type TaskServiceOp =
   /** A reopen run's step takes the reopened task (`takes: 'reopened'`). See `takeReopenedTaskOp`. */
   | 'takeReopenedTask'
   | 'readRunWait'
+  | 'releaseFactWait'
   /** An assistant's ready work in one conversation, in the order it takes it up (ADR-063 decision 5). See `readyTasks`. */
   | 'readyTasks'
   /** Take up one entry of a task's state, once (ADR-063 decision 5). See `claimPickup`. */
@@ -627,14 +670,17 @@ export async function advanceTask(input: {
   reopenByDecider?: boolean;
   /** A quiet step's move (`isQuietStep`): no turn's message carries it, so its settlement is closed and recorded here. */
   quiet?: true;
-}): Promise<AdvanceResult> {
+}, internal: { fact?: { connector: string; eventId: string; detailType: string }; pressedBy?: string } = {}): Promise<AdvanceResult> {
+  // A CONNECTOR FACT ON THE LOG ENTRY comes only from `advanceByFact` in this service, never from a caller's payload.
   const { taskId, channelArn, continuedByCaller, quiet, ...rest } = input;
+  delete (rest as { fact?: unknown }).fact;
+  delete (rest as { pressedBy?: unknown }).pressedBy;
   if (!taskId || !channelArn) return { ok: false, error: 'no_active_task' };
   if (await refusesChannel(channelArn)) return { ok: false, error: 'no_active_task' };
 
   const task = await getTask(taskId, channelArn).catch(() => null);
   if (!task) return { ok: false, error: 'no_active_task' };
-  const result = await advanceTaskStateTo({ task, ...rest });
+  const result = await advanceTaskStateTo({ task, ...rest, ...(internal.fact ? { fact: internal.fact } : {}), ...(internal.pressedBy ? { pressedBy: internal.pressedBy } : {}) });
   if (result.ok) {
     // A QUIET STEP'S SETTLEMENT (section 8.1 of DESIGN-CONVERSATION-DASHBOARDS): no turn closes the task or archives the move,
     // so this does, before the settlement is named. The fact carries the action the step ran and how it went.
@@ -838,6 +884,11 @@ export async function advanceAsAssignee(input: {
   /** The version the card showed as the one approved, by its key. */
   document?: string;
   /**
+   * The SHA-256 of that version's text as the card showed it (a client surface's modal, `taskCardView`): where given, it must be the
+   * hash recorded at delivery, or the press is refused as a moved version. The record decides; the card's copy is only compared.
+   */
+  documentSha256?: string;
+  /**
    * The participant roles the caller holds in this conversation, read by the user-tasks function from the conversation's own
    * record (never from the request): a holder of a role the step names as deciding it may press as its assignee may.
    */
@@ -870,7 +921,16 @@ export async function advanceAsAssignee(input: {
     // A PRESS THAT NAMES NO VERSION came from a card that could not read them: it is asked to read them, not told one moved.
     if (!input.document) return { ok: false, error: 'DOCUMENT_REQUIRED' };
     if (input.document !== latest.fileKey) return { ok: false, error: 'DOCUMENT_MOVED' };
+    const recorded = await storeReadDocumentText({ channelArn: task.channelArn, fileKey: latest.fileKey }, eventRunTable());
+    // THE TEXT THE CARD SHOWED IS THE TEXT RECORDED, where the card names its hash: a version whose recorded text differs, or has none,
+    // was not the one shown.
+    if (input.documentSha256 !== undefined && (typeof recorded?.sha256 !== 'string' || recorded.sha256 !== input.documentSha256)) return { ok: false, error: 'DOCUMENT_MOVED' };
     await setTaskRunValue(task.taskId, task.channelArn, APPROVED_DOCUMENT_VALUE, latest.name);
+    // THE PRESS ALONE RECORDS WHICH VERSION WAS APPROVED, THE HASH OF ITS TEXT AS RECORDED AT DELIVERY, AND WHO PRESSED: a release
+    // reads these, and no turn writes them (lib/release.ts). A version with no recorded text records no hash, and is never released.
+    await setTaskRunValue(task.taskId, task.channelArn, APPROVED_DOCUMENT_KEY_VALUE, latest.fileKey);
+    await setTaskRunValue(task.taskId, task.channelArn, APPROVED_BY_VALUE, input.callerPersonId);
+    if (typeof recorded?.sha256 === 'string') await setTaskRunValue(task.taskId, task.channelArn, APPROVED_DOCUMENT_SHA256_VALUE, recorded.sha256);
   }
   // A FORM'S ANSWERS (WT50) are held to its fields before anything moves, and kept on the task as the person wrote them.
   const fields = task.workflowRun?.fields;
@@ -882,23 +942,67 @@ export async function advanceAsAssignee(input: {
   const machine = task.taskType ? machines[task.taskType] : undefined;
   // CONFIRMED WHERE IT WAS PRESSED (the pinned band asks before it sends), so the person is not asked twice.
   const confirmable = !input.confirmed && !!task.workflowRun?.confirmEnd && pressTarget(machine, task.taskState ?? '', input.choice, task.workflowRun, false) !== input.choice;
-  const toState = confirmable ? pressTarget(machine, task.taskState ?? '', input.choice, task.workflowRun, await runReachedItsEnd(task)) : input.choice;
+  // KEPT, IT RETURNS WHERE THE SETTLING PRESS WAS MADE (`keptTarget`): an acknowledged incident kept open is acknowledged again. That
+  // move is not a press into the state, so what a press there runs (an acknowledge sent to a vendor) is not run a second time.
+  const kept = confirmable ? input.choice : keptTarget(machine, task.taskState ?? '', input.choice, task.workflowRun);
+  const toState = confirmable ? pressTarget(machine, task.taskState ?? '', input.choice, task.workflowRun, await runReachedItsEnd(task)) : kept;
   // THE PERSON'S CHOICE, RELAYED THROUGH THE ONE ADVANCE (`advanceTask`): the state it leaves awaits that person, and the
   // edge is one the state declares as a choice, so the move is theirs and the runtime decides nothing.
   const result = await advanceTask({
-    taskId: task.taskId, channelArn: task.channelArn, toState, by: 'system', reason: toState !== input.choice ? 'its assignee asked to settle it while its run has steps open'
+    taskId: task.taskId, channelArn: task.channelArn, toState, by: 'system', reason: kept !== input.choice ? 'its assignee kept it, so it returns to the state it was confirmed from'
+      : toState !== input.choice ? 'its assignee asked to settle it while its run has steps open'
       : task.assigneeId === input.callerPersonId ? 'chosen by its assignee on the task card' : 'chosen by a holder of a role that decides it', machines,
     ...(task.assistantId ? { assistantId: task.assistantId } : {}),
     ...(answers ? { details: { form: answers } } : {}),
     ...(typeof input.messageId === 'string' && input.messageId ? { messageId: input.messageId.slice(0, 128) } : {}),
     ...(input.continuedByCaller ? { continuedByCaller: true } : {}),
-  });
+  }, { ...(kept === input.choice && typeof input.callerPersonId === 'string' && input.callerPersonId ? { pressedBy: input.callerPersonId } : {}) });
   if (!result.ok) return { ok: false, error: result.error === 'state_changed' ? 'STATE_MOVED' : 'REFUSED' };
+  // ASKED TO CONFIRM, the state the press was made from is kept, so keeping it returns there.
+  if (toState !== input.choice && kept === input.choice && task.taskState) await setTaskRunValue(task.taskId, task.channelArn, CONFIRMED_FROM_VALUE, task.taskState);
   // The advance named the settlement already: an ending is read from the terminal state, whatever the lifecycle says.
   if (result.terminal) await updateTaskStatus(task.taskId, task.channelArn, result.terminal === 'success' ? 'completed' : 'failed');
   // THE PRESS IS A FACT NO TURN RECORDS (WT61): one archive record of the move it made, ids and states only.
   await putTaskSettledFact(settledFact(task, 'card', { fromState: input.state, toState: result.to, ...(result.terminal ? { terminal: result.terminal } : {}), personId: input.callerPersonId }));
   return { ok: true, to: result.to };
+}
+
+/**
+ * WHAT A CARD WITH A FORM OR A DOCUMENT SHOWS, for the person who may press it (a client surface's modal, integrated edition PLAN,
+ * Phase 4b): the caller passes the same check a press does (`assigneeAdvanceRefusal`, for a choice the state declares), so only its
+ * assignee, or a holder of a role that decides it, reads it. It carries the state's choices, the form's fields, and the version an
+ * approval would approve now: its key, its name, the SHA-256 recorded at delivery, read from the record and never from a client, and a
+ * short-lived download link to that version (`documentDownloadUrl`), signed here after the check, so the person reads the file the
+ * approval binds to without leaving the surface. A version with no recorded hash is named without one (`unrecorded`) and no link, so a
+ * surface never offers it for approval.
+ */
+export async function taskCardView(input: { taskId: string; channelArn: string; callerPersonId: string; state: string; callerRoles?: string[] }): Promise<
+  | { ok: true; view: { taskId: string; state: string; choices: string[]; fields?: unknown[]; document?: { key: string; name: string; sha256?: string; url?: string; unrecorded?: true } } }
+  | { ok: false; error: AssigneeAdvanceRefusal }
+> {
+  if (!input?.taskId || !input?.channelArn || await refusesChannel(input.channelArn)) return { ok: false, error: 'NOT_FOUND' };
+  const task = await getTask(input.taskId, input.channelArn).catch(() => null);
+  const machines = machinesOfTask(task, packTaskStateMachines());
+  const def = task?.taskType && task.taskState ? machines[task.taskType]?.states[task.taskState] : undefined;
+  const choices = [...(def?.choices ?? [])];
+  // THE SAME CHECK A PRESS PASSES, for a choice this state declares: the caller may decide this card now, or reads nothing of it.
+  const refusal = assigneeAdvanceRefusal(task, machines, { callerPersonId: input.callerPersonId, state: input.state, choice: choices[0] ?? '', ...(input.callerRoles ? { callerRoles: input.callerRoles } : {}) });
+  if (refusal || !task) return { ok: false, error: refusal ?? 'NOT_FOUND' };
+  const latest = latestDocument(task as Task & { documents?: unknown });
+  let document: { key: string; name: string; sha256?: string; url?: string; unrecorded?: true } | undefined;
+  if (latest) {
+    const recorded = await storeReadDocumentText({ channelArn: task.channelArn, fileKey: latest.fileKey }, eventRunTable());
+    if (typeof recorded?.text === 'string' && typeof recorded.sha256 === 'string') {
+      const url = await documentDownloadUrl({
+        bucket: process.env.DOCUMENTS_BUCKET, key: latest.fileKey, name: latest.name, classification: SERVICE_CLASSIFICATION, conversationId: task.channelArn.split('/channel/')[1] ?? '',
+      });
+      document = { key: latest.fileKey, name: latest.name, sha256: recorded.sha256, ...(url ? { url } : {}) };
+    } else {
+      document = { key: latest.fileKey, name: latest.name, unrecorded: true };
+    }
+  }
+  const fields = task.workflowRun?.fields;
+  return { ok: true, view: { taskId: task.taskId, state: task.taskState ?? '', choices, ...(fields?.length ? { fields } : {}), ...(document ? { document } : {}) } };
 }
 
 /** The task's assignee, a person, or nothing: the one who may read and attach its versions. */
@@ -924,7 +1028,7 @@ async function addTaskDocument(input: { taskId: string; channelArn: string; call
   if (!task || !task.workflowRun) return { ok: false, error: 'NOT_FOUND' };
   if (settlementOutcome(task, machinesOfTask(task, packTaskStateMachines()))) return { ok: false, error: 'SETTLED' };
   const conversationId = task.channelArn.split('/').pop() ?? '';
-  if (!isOwnMarkdownUpload(input.fileKey, conversationId, input.callerPersonId)) return { ok: false, error: 'NOT_YOURS' };
+  if (!isOwnMarkdownUpload(input.fileKey, SERVICE_CLASSIFICATION, conversationId, input.callerPersonId)) return { ok: false, error: 'NOT_YOURS' };
   const doc: TaskDocument = { fileKey: input.fileKey, name: String(input.name || input.fileKey.split('/').pop()).slice(0, 120), by: input.callerPersonId, at: new Date().toISOString() };
   if (!(await appendTaskDocument(task.taskId, task.channelArn, doc, MAX_TASK_DOCUMENTS))) return { ok: false, error: 'FULL' };
   const now = await getTask(task.taskId, task.channelArn).catch(() => null);
@@ -973,11 +1077,70 @@ async function addRevisedDocument(input: { taskId: string; channelArn: string; f
   const task = await getTask(input.taskId, input.channelArn).catch(() => null) as (Task & { revision?: TaskRevisionRequest }) | null;
   if (!task?.revision) return { ok: false, error: 'NOT_ASKED' };
   if (settlementOutcome(task, machinesOfTask(task, packTaskStateMachines()))) return { ok: false, error: 'SETTLED' };
-  if (!isAssistantDocumentKey(input.fileKey, task.channelArn.split('/').pop() ?? '') || typeof input.by !== 'string' || !input.by.startsWith('assistant:')) return { ok: false, error: 'NOT_YOURS' };
+  if (!isAssistantDocumentKey(input.fileKey, SERVICE_CLASSIFICATION, task.channelArn.split('/').pop() ?? '') || typeof input.by !== 'string' || !input.by.startsWith('assistant:')) return { ok: false, error: 'NOT_YOURS' };
   const doc: TaskDocument = { fileKey: input.fileKey, name: String(input.name || '').slice(0, 120) || input.fileKey.split('/').pop()!, by: input.by.slice(0, 60), at: new Date().toISOString() };
   const added = await appendTaskDocument(task.taskId, task.channelArn, doc, MAX_TASK_DOCUMENTS);
   await setTaskRevision(task.taskId, task.channelArn, null);
   return added ? { ok: true } : { ok: false, error: 'FULL' };
+}
+
+/** The most of a delivered document's text its record keeps, in UTF-8 bytes: well inside one DynamoDB item (400 KB). */
+export const DOCUMENT_TEXT_RECORD_MAX_BYTES = 200_000;
+
+/**
+ * A DELIVERED DOCUMENT'S TEXT (DESIGN-PROCESSES section 13), named by the processor that delivered it: only a Markdown file an
+ * assistant delivered in a conversation this service serves (`isAssistantDocumentKey`). Its SHA-256 is computed here, and its text
+ * is kept where it fits the record (`DOCUMENT_TEXT_RECORD_MAX_BYTES`), so a card shows the version it decides on. Kept whole, never
+ * cut: a release still carries only what fits one message, which `releaseText` holds it to (`MAX_RELEASE_ENCODED`). Written once: a
+ * second naming of the same file changes nothing.
+ */
+async function recordDocumentText(input: { channelArn?: unknown; fileKey?: unknown; text?: unknown }): Promise<{ recorded: boolean }> {
+  if (typeof input?.channelArn !== 'string' || typeof input?.fileKey !== 'string' || typeof input?.text !== 'string' || await refusesChannel(input.channelArn)) return { recorded: false };
+  if (!isAssistantDocumentKey(input.fileKey, SERVICE_CLASSIFICATION, input.channelArn.split('/').pop() ?? '')) return { recorded: false };
+  const fits = Buffer.byteLength(input.text, 'utf8') <= DOCUMENT_TEXT_RECORD_MAX_BYTES;
+  const out = await storeRecordDocumentText({ channelArn: input.channelArn, fileKey: input.fileKey, sha256: sha256Of(input.text), ...(fits ? { text: input.text } : {}) }, eventRunTable());
+  return { recorded: out.claimed };
+}
+
+/** The shared classifications this classification declares it releases to, stamped by its stack (`RELEASES_TO`). */
+const RELEASES_TO = (process.env.RELEASES_TO ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+let releaseDoc: DynamoDBDocumentClient | null = null;
+
+/**
+ * A PERSON-APPROVED RELEASE (DESIGN-PROCESSES section 13), asked by this classification's router before it puts the hand-off. This
+ * service alone writes the release item (`releaseApproval`, its grant pinned to `release#<to>#<own>#*`): from the approval task's
+ * row and the text recorded at delivery, owned by this service's own classification and never by anything the caller says. The
+ * watch the router read from its own conversation names the conversation it is for.
+ */
+async function releaseApprovalOp(input: { channelArn?: unknown; runKey?: unknown; step?: unknown; watch?: unknown }): Promise<{ id: string } | { refused: string }> {
+  if (typeof input?.channelArn !== 'string' || typeof input?.runKey !== 'string' || typeof input?.step !== 'string' || await refusesChannel(input.channelArn)) return { refused: 'not a conversation of this classification' };
+  const tokens = process.env.TOKENS_TABLE;
+  if (!tokens) return { refused: 'no token store is named' };
+  const w = input.watch as { kind?: unknown; key?: unknown } | undefined;
+  const watch = w && typeof w.kind === 'string' && typeof w.key === 'string' ? releaseWatchOf([`${w.kind}#${w.key}`]) : undefined;
+  return storeReleaseApproval({ channelArn: input.channelArn, runKey: input.runKey, step: input.step, from: SERVICE_CLASSIFICATION, watch }, {
+    getTask: (taskId, channelArn) => getTask(taskId, channelArn, { consistent: true }) as never,
+    readDocument: (fileKey, channelArn) => storeReadDocumentText({ channelArn, fileKey }, eventRunTable()),
+    releasesTo: () => RELEASES_TO.filter((c) => c !== SERVICE_CLASSIFICATION),
+    approverReaches: async (personId, to) => {
+      const appInstanceArn = process.env.APP_INSTANCE_ARN;
+      if (!appInstanceArn || !personId) return false;
+      return (await personReaches(defaultDirectory(), userArnFor(appInstanceArn, personId), to)) === 'cleared';
+    },
+    write: (item) => writeRelease(releaseDoc ??= DynamoDBDocumentClient.from(new DynamoDBClient({})), tokens, item),
+    now: () => Date.now(),
+  });
+}
+
+/**
+ * A RUN STARTED (ADR-069 decision 13): the router names it once the run's key is claimed, and this service, which alone may put to
+ * the archive's stream, writes the one fact, for a conversation of its own classification only: the run's references and, on a
+ * connector fact's run, the fact's ids as the receiver's record confirmed them. Each part is kept only where it has its shape.
+ */
+async function recordRunStarted(input: Record<string, unknown>): Promise<{ recorded: boolean }> {
+  if (typeof input?.channelArn !== 'string' || await refusesChannel(input.channelArn)) return { recorded: false };
+  const fact = runStartedFactOf(input, SERVICE_CLASSIFICATION, new Date().toISOString());
+  return { recorded: fact ? await putRunStartedFact(fact) : false };
 }
 
 /**
@@ -1004,18 +1167,20 @@ async function recordRunEnded(input: Omit<RunEndedFact, 'factId' | 'classificati
 }
 
 /** A run end's process fields, each only where it has its shape: an id and an edition are hashes, a team a team name. */
-function processFieldsOf(input: Pick<RunEndedFact, 'processId' | 'process' | 'processEdition' | 'ownerTeam'>): Pick<RunEndedFact, 'processId' | 'process' | 'processEdition' | 'ownerTeam'> {
+function processFieldsOf(input: Pick<RunEndedFact, 'processId' | 'process' | 'processEdition' | 'ownerTeam' | 'finalStage' | 'reopen'>): Pick<RunEndedFact, 'processId' | 'process' | 'processEdition' | 'ownerTeam' | 'finalStage' | 'reopen'> {
   if (typeof input.processId !== 'string' || !PROCESS_ID.test(input.processId)) return {};
   return {
     processId: input.processId,
     ...(typeof input.process === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(input.process) ? { process: input.process } : {}),
     ...(typeof input.processEdition === 'string' && PROCESS_ID.test(input.processEdition) ? { processEdition: input.processEdition } : {}),
     ...(typeof input.ownerTeam === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(input.ownerTeam) ? { ownerTeam: input.ownerTeam } : {}),
+    ...(stageRefOf(input.finalStage) ? { finalStage: stageRefOf(input.finalStage)! } : {}),
+    ...(input.reopen === true ? { reopen: true as const } : {}),
   };
 }
 
 /** The archive record of a settlement no turn records (WT61): the task's references, never its content. */
-function settledFact(task: Task, cause: TaskSettledFact['cause'], move: Pick<TaskSettledFact, 'fromState' | 'toState' | 'terminal' | 'personId' | 'action'>): TaskSettledFact {
+function settledFact(task: Task, cause: TaskSettledFact['cause'], move: Pick<TaskSettledFact, 'fromState' | 'toState' | 'terminal' | 'personId' | 'action' | 'decidedByFact'>): TaskSettledFact {
   const at = new Date().toISOString();
   return {
     // Fixed when the fact is made, so a stream redelivery of the record lands on the row it already wrote; a task that
@@ -1025,6 +1190,7 @@ function settledFact(task: Task, cause: TaskSettledFact['cause'], move: Pick<Tas
     ...(task.taskType ? { taskType: task.taskType } : {}), ...move,
     ...(task.originConfigId ? { originConfigId: task.originConfigId } : {}), ...(task.originMachineHash ? { originMachineHash: task.originMachineHash } : {}),
     ...(task.workflowRun ? { runKey: task.workflowRun.runKey, workflow: task.workflowRun.workflow } : {}),
+    ...(task.workflowRun?.step ? { step: task.workflowRun.step } : {}),
     ...(task.workflowRun?.process && PROCESS_ID.test(task.workflowRun.process.id) ? { processId: task.workflowRun.process.id } : {}),
     at,
   };
@@ -1081,11 +1247,20 @@ export async function settleArchivedTasks(input: { channelArn: string }): Promis
  * pending. The run's end is already claimed, so no settlement named here continues it. The task that ended the run is
  * settled and is not touched. Only in a conversation of this service's classification; a read that fails cancels nothing
  * and says so.
+ *
+ * WHERE A CONFIRMED CONNECTOR FACT SETTLED THE TASK THAT ENDED THE RUN (`settledBy`, ADR-069 decision 11), each cancelled task's
+ * archive record names that fact: `cause: 'connector-fact'` with the connector, the vendor's event id and the fact type. The cause
+ * is read from that task's own transition log, which only `advanceByFact` writes a fact on, and only for a task of this run in
+ * this conversation; the caller names the task, never the fact.
  */
-export async function endRunTasks(input: { channelArn: string; runKey: string; keepAlongside?: boolean; keepTaskId?: string }): Promise<{ cancelled: string[] } | { failed: true }> {
-  if (!input?.channelArn || !input?.runKey || await refusesChannel(input.channelArn)) return { failed: true };
-  const open = await openWorkflowTasksIn(input.channelArn);
+export async function endRunTasks(
+  input: { channelArn: string; runKey: string; keepAlongside?: boolean; keepTaskId?: string; settledBy?: string },
+  deps: { open?: typeof openWorkflowTasksIn; read?: typeof getTask; status?: typeof updateTaskStatus; settle?: typeof putTaskSettledFact; named?: typeof nameWhatChanged; refuses?: typeof refusesChannel } = {},
+): Promise<{ cancelled: string[] } | { failed: true }> {
+  if (!input?.channelArn || !input?.runKey || await (deps.refuses ?? refusesChannel)(input.channelArn)) return { failed: true };
+  const open = await (deps.open ?? openWorkflowTasksIn)(input.channelArn);
   if (!open) return { failed: true };
+  const byFact = await factThatEndedRun(input.channelArn, input.runKey, input.settledBy, deps.read ?? getTask);
   const cancelled: string[] = [];
   for (const task of open) {
     if (task.workflowRun?.runKey !== input.runKey && task.askedBy?.runKey !== input.runKey) continue;
@@ -1094,12 +1269,174 @@ export async function endRunTasks(input: { channelArn: string; runKey: string; k
     // A REOPEN KEEPS THE TASK IT REOPENED, which the reopen's own run takes next.
     if (input.keepTaskId && task.taskId === input.keepTaskId) continue;
     if (settlementOutcome(task, machinesOfTask(task, packTaskStateMachines()))) continue;
-    await updateTaskStatus(task.taskId, task.channelArn, 'cancelled', undefined, TASK_RUN_ENDED_ENDING);
-    await putTaskSettledFact(settledFact(task, 'run-ended', { ...(task.taskState ? { fromState: task.taskState } : {}), terminal: TASK_RUN_ENDED_ENDING }));
-    await nameWhatChanged(task.taskId, task.channelArn);
+    await (deps.status ?? updateTaskStatus)(task.taskId, task.channelArn, 'cancelled', undefined, TASK_RUN_ENDED_ENDING);
+    await (deps.settle ?? putTaskSettledFact)(settledFact(task, byFact ? 'connector-fact' : 'run-ended', {
+      ...(task.taskState ? { fromState: task.taskState } : {}), terminal: TASK_RUN_ENDED_ENDING, ...(byFact ? { decidedByFact: byFact } : {}),
+    }));
+    await (deps.named ?? nameWhatChanged)(task.taskId, task.channelArn);
     cancelled.push(task.taskId);
   }
   return { cancelled };
+}
+
+/**
+ * THE CONFIRMED CONNECTOR FACT THAT SETTLED THE TASK WHICH ENDED A RUN, read from that task's own transition log: its last edge,
+ * where `advanceByFact` wrote it (`by: 'system'` with `fact`). Undefined for a task of another run or conversation, a task the
+ * log shows moved by anything else, and any read that fails, so a cancellation is never credited to a fact it cannot show.
+ */
+async function factThatEndedRun(channelArn: string, runKey: string, taskId: string | undefined, read: typeof getTask): Promise<TaskSettledFact['decidedByFact']> {
+  if (!taskId) return undefined;
+  const task = await read(taskId, channelArn, { consistent: true }).catch(() => null);
+  if (!task || task.channelArn !== channelArn || task.workflowRun?.runKey !== runKey) return undefined;
+  const last = [...(task.stateHistory ?? [])].reverse().find((e) => e.to !== undefined);
+  const fact = last?.by === 'system' ? last.fact : undefined;
+  if (!fact || !FACT_CONNECTOR.test(fact.connector) || !FACT_EVENT_ID.test(fact.eventId) || !FACT_DETAIL_TYPE.test(fact.detailType)) return undefined;
+  return { connector: fact.connector, eventId: fact.eventId, detailType: fact.detailType };
+}
+
+/** A connector's id as the deployment declares it, and a vendor event id as the receiver keys its record by. */
+const FACT_CONNECTOR = /^[a-z][a-z0-9-]{0,31}$/;
+const FACT_EVENT_ID = /^[\x21-\x7e]{1,256}$/;
+
+/**
+ * A CONFIRMED CONNECTOR FACT TAKES THE EDGE ITS STEP DECLARED (ADR-069 decision 5), asked by this classification's router only after
+ * it confirmed the fact against the receiver's record and found the conversation through the key it watches. Every open task of a
+ * run in the conversation whose step declared this fact type (`movedBy`, copied onto the task's own row when the run opened it) is
+ * moved, as a runtime advancer, through the same transition check a press takes (`advanceTask`):
+ *  - a type no step declared, an edge the task's current state does not declare, and a task already settled move nothing;
+ *  - each task moves exactly once per vendor event, by a claim keyed by the task, the connector and the vendor's event id, taken
+ *    before the move with a random holder, so a fact delivered again, or again after a reopen, moves nothing further;
+ *  - a move that fails after its claim (the store could not write it, or the task changed under it) gives the claim back on that
+ *    holder alone and answers `failed`, so the router lets the event be delivered again and the redelivery takes the move afresh.
+ *    A claim that cannot be given back stays standing: the move is then never taken twice, and the failure is logged as an error;
+ *  - the move is recorded on the task's log and in the archive with the connector and the vendor's event id as who decided.
+ * The settlement is named to the router as any move's is, so a resolve that moves its run on (`movesTo`) cancels the run's other
+ * open tasks through the same path a press takes, with no prompt. The fact names no task: the declaration on the row chooses it.
+ */
+export async function advanceByFact(
+  input: { channelArn?: unknown; detailType?: unknown; connector?: unknown; eventId?: unknown },
+  deps: {
+    open?: typeof openWorkflowTasksIn; claim?: (i: { runKey: string; channelArn: string; step: string; outcome: string }) => Promise<HeldStepClaim>;
+    release?: (i: { runKey: string; channelArn: string; step: string; holder: string }) => Promise<boolean>;
+    advance?: typeof advanceTask; settle?: typeof putTaskSettledFact; status?: typeof updateTaskStatus; refuses?: typeof refusesChannel;
+  } = {},
+): Promise<{ moved: string[] } | { failed: true }> {
+  const channelArn = typeof input?.channelArn === 'string' ? input.channelArn : '';
+  const detailType = typeof input?.detailType === 'string' ? input.detailType : '';
+  const connector = typeof input?.connector === 'string' ? input.connector : '';
+  const eventId = typeof input?.eventId === 'string' ? input.eventId : '';
+  if (!channelArn || !FACT_DETAIL_TYPE.test(detailType) || !FACT_CONNECTOR.test(connector) || !FACT_EVENT_ID.test(eventId)) return { failed: true };
+  if (await (deps.refuses ?? refusesChannel)(channelArn)) return { failed: true };
+  const open = await (deps.open ?? openWorkflowTasksIn)(channelArn);
+  if (!open) return { failed: true };
+  const moved: string[] = [];
+  let failed = false;
+  for (const task of open) {
+    const target = movedByTarget(task.workflowRun, detailType);
+    if (!target || !task.taskType || !task.taskState) continue;
+    const machines = machinesOfTask(task, packTaskStateMachines());
+    // A TASK ALREADY PAST THE EDGE, OR IN A STATE THAT DECLARES NO EDGE TO IT, MOVES NOTHING, before any claim is taken.
+    if (!machines[task.taskType]?.states[task.taskState]?.transitions.includes(target)) continue;
+    const held = { runKey: `fact-move#${task.taskId}`, channelArn, step: `${connector}#${eventId}` };
+    const claim = await (deps.claim ?? ((i) => storeClaimHeldStep(i, eventRunDeps())))({ ...held, outcome: target });
+    if (!claim.claimed) {
+      // A CLAIM THAT COULD NOT BE WRITTEN is not a claim another delivery holds: the event is delivered again.
+      if (claim.reason === 'failed') failed = true;
+      continue;
+    }
+    let result: Awaited<ReturnType<typeof advanceTask>>;
+    try {
+      result = await (deps.advance ?? advanceTask)({
+        taskId: task.taskId, channelArn, toState: target, by: 'system', machines,
+        reason: `taken by a confirmed ${detailType} fact of connector ${connector}, vendor event ${eventId}`,
+        ...(task.assistantId ? { assistantId: task.assistantId } : {}),
+      }, { fact: { connector, eventId, detailType } });
+    } catch (err) {
+      console.warn('[task-service] a declared fact edge could not be written', { detailType, err: (err as Error)?.name });
+      result = { ok: false, error: 'persist_failed' };
+    }
+    if (!result.ok) {
+      // A MOVE THE STORE DID NOT TAKE, OR ONE A CONCURRENT WRITE RACED, GIVES ITS CLAIM BACK, so the redelivery moves it once. A move
+      // the transition check refused from the machine's own declarations would be refused again, and keeps its claim.
+      if (result.error === 'persist_failed' || result.error === 'state_changed' || result.error === 'no_active_task') {
+        failed = true;
+        const back = claim.holder ? await (deps.release ?? ((i) => storeReleaseHeldStep(i, eventRunDeps())))({ ...held, holder: claim.holder }) : false;
+        if (!back) console.error('[task-service] a fact move failed and its claim could not be given back; the move is not retried', { detailType });
+        continue;
+      }
+      console.warn('[task-service] a declared fact edge was refused by the transition check; nothing moved', { detailType, error: result.error });
+      continue;
+    }
+    if (result.terminal) await (deps.status ?? updateTaskStatus)(task.taskId, channelArn, result.terminal === 'success' ? 'completed' : 'failed');
+    await (deps.settle ?? putTaskSettledFact)(settledFact(task, 'connector-fact', {
+      fromState: result.from, toState: result.to, ...(result.terminal ? { terminal: result.terminal } : {}), decidedByFact: { connector, eventId, detailType },
+    }));
+    moved.push(task.taskId);
+  }
+  // A FAILED MOVE ASKS FOR THE EVENT AGAIN; the moves already taken hold their claims, so the redelivery takes only what failed.
+  return failed ? { failed: true } : { moved };
+}
+
+const HAND_ROLE = /^[a-z][a-z0-9-]{0,31}(:[a-z0-9-]{1,32})?$/;
+const HAND_PERSON_ID = /^[A-Za-z0-9._-]{1,128}$/;
+
+/**
+ * A ROLE'S HOLDER REPLACED BY A CONFIRMED CONNECTOR FACT HANDS THE TASKS THAT ROLE WORKS TO THE NEW HOLDER (ADR-069 decision 10), asked
+ * by this classification's router only after the creator recorded the replacement on the conversation's row and the router read the
+ * new holder from that row. Every open task of a run in the conversation whose step was worked by that role (`heldBy`, copied onto
+ * the task's own row when the run opened it) is handed to the person, as a runtime hand-over:
+ *  - only a person is a holder; a task another role works, one an assistant works, and one already settled are left alone;
+ *  - each task is handed exactly once per vendor event, by a claim keyed by the task, the connector and the vendor's event id, taken
+ *    before the hand-over with a random holder, so a fact delivered again moves nothing further;
+ *  - the hand-over is written only while the task is still open in the state it was read in; one that failed or raced gives its
+ *    claim back on that holder alone and answers `failed`, so the router asks again;
+ *  - it is recorded on the task's log as `by: 'system'` with the connector, the vendor's event id and the fact type as who decided.
+ * The fact names no task, and moves no state: the declaration on the row chooses the task, and its state stays where it is.
+ */
+export async function handRoleTasks(
+  input: { channelArn?: unknown; role?: unknown; personId?: unknown; detailType?: unknown; connector?: unknown; eventId?: unknown },
+  deps: {
+    open?: typeof openWorkflowTasksIn; claim?: (i: { runKey: string; channelArn: string; step: string; outcome: string }) => Promise<HeldStepClaim>;
+    release?: (i: { runKey: string; channelArn: string; step: string; holder: string }) => Promise<boolean>;
+    hand?: typeof reassignTask; refuses?: typeof refusesChannel;
+  } = {},
+): Promise<{ handed: string[] } | { failed: true }> {
+  const s = (v: unknown) => (typeof v === 'string' ? v : '');
+  const channelArn = s(input?.channelArn);
+  const role = s(input?.role);
+  const personId = s(input?.personId);
+  const detailType = s(input?.detailType);
+  const connector = s(input?.connector);
+  const eventId = s(input?.eventId);
+  if (!channelArn || !HAND_ROLE.test(role) || !HAND_PERSON_ID.test(personId) || !FACT_DETAIL_TYPE.test(detailType) || !FACT_CONNECTOR.test(connector) || !FACT_EVENT_ID.test(eventId)) return { failed: true };
+  if (await (deps.refuses ?? refusesChannel)(channelArn)) return { failed: true };
+  const open = await (deps.open ?? openWorkflowTasksIn)(channelArn);
+  if (!open) return { failed: true };
+  const handed: string[] = [];
+  let failed = false;
+  for (const task of open) {
+    if (task.workflowRun?.heldBy !== role || task.channelArn !== channelArn) continue;
+    if (settlementOutcome(task, machinesOfTask(task, packTaskStateMachines()))) continue;
+    const current = resolveTaskAssignee(task);
+    if (current?.type !== 'user') continue;
+    if (current.id === personId) continue;
+    const held = { runKey: `fact-hand#${task.taskId}`, channelArn, step: `${connector}#${eventId}` };
+    const claim = await (deps.claim ?? ((i) => storeClaimHeldStep(i, eventRunDeps())))({ ...held, outcome: personId });
+    if (!claim.claimed) {
+      if (claim.reason === 'failed') failed = true;
+      continue;
+    }
+    const ok = await (deps.hand ?? reassignTask)(task.taskId, channelArn, { id: personId, type: 'user' }, { fact: { connector, eventId, detailType } }).catch(() => false);
+    if (!ok) {
+      failed = true;
+      const back = claim.holder ? await (deps.release ?? ((i) => storeReleaseHeldStep(i, eventRunDeps())))({ ...held, holder: claim.holder }) : false;
+      if (!back) console.error('[task-service] a fact hand-over failed and its claim could not be given back; it is not retried', { detailType });
+      continue;
+    }
+    console.log(JSON.stringify({ _auditEvent: 'task_handed_by_fact', role, detailType, connector }));
+    handed.push(task.taskId);
+  }
+  return failed ? { failed: true } : { handed };
 }
 
 /**
@@ -1664,7 +2001,17 @@ async function noTransitionTurn(input: { task: Task }): Promise<number> {
  * AN UNKNOWN OP IS AN ERROR, not a default. A service that answers something for a request it does
  * not understand is how a typo becomes a silent read of the wrong thing.
  */
-export const handler = async (event: TaskServiceRequest): Promise<unknown> => {
+export const handler = async (event: TaskServiceRequest, context?: { invokedFunctionArn?: string }): Promise<unknown> => {
+  // ── WHO ASKED, BY THE QUALIFIER IT WAS GRANTED (`task-service-callers.ts`) ───────────────────────────────────────────────
+  //
+  // The router's run state and run facts are served through the `router` alias, which only the router's role is granted; the
+  // operator's cancels and reassignments through the `operator` alias, which only the admin tasks route is granted. IAM is the
+  // first layer, this refusal the second: a caller granted the unqualified function asks neither through it.
+  const refusal = taskServiceAliasRefusal(event?.op, event?.input, context?.invokedFunctionArn);
+  if (refusal) {
+    console.error('[task-service] an op asked through a qualifier that does not serve it; refusing', { op: String(event?.op ?? ''), refusal });
+    throw new Error(`[task-service] '${String(event?.op ?? '')}' is not served through this qualifier (${refusal})`);
+  }
   // The deployment's set, read at runtime from the rows its stacks publish (lib/profile-registry.ts).
   await loadProfileRegistry();
   // ── THE PACK IS HYDRATED HERE TOO, BECAUSE THE MACHINES MOVED HERE (code review, 2026-09-09) ───
@@ -1757,12 +2104,18 @@ export const handler = async (event: TaskServiceRequest): Promise<unknown> => {
       return advanceAsAssignee(input as never);
     case 'taskDocuments':
       return taskDocuments(input as never);
+    case 'taskCardView':
+      return taskCardView(input as never);
     case 'addTaskDocument':
       return addTaskDocument(input as never);
     case 'requestRevision':
       return requestRevision(input as never);
     case 'addRevisedDocument':
       return addRevisedDocument(input as never);
+    case 'recordDocumentText':
+      return recordDocumentText(input as never);
+    case 'releaseApproval':
+      return releaseApprovalOp(input as never);
     case 'abandonRevision':
       return abandonRevision(input as never);
     case 'cancelForDeadline':
@@ -1771,10 +2124,16 @@ export const handler = async (event: TaskServiceRequest): Promise<unknown> => {
       return settleArchivedTasks(input as never);
     case 'endRunTasks':
       return endRunTasks(input as never);
+    case 'advanceByFact':
+      return advanceByFact(input as never);
+    case 'handRoleTasks':
+      return handRoleTasks(input as never);
     case 'readEventSteps':
       return readEventStepsOp(input as never);
     case 'openTasksOpenedFrom':
       return openTasksOpenedFrom(input as never);
+    case 'recordRunStarted':
+      return recordRunStarted(input as never);
     case 'recordRunEnded':
       return recordRunEnded(input as never);
     case 'adminCancelRun':
@@ -1787,8 +2146,12 @@ export const handler = async (event: TaskServiceRequest): Promise<unknown> => {
       return requesterMovableTask(input as never) as never;
     case 'holdRunWait':
       return holdRunWaitOp(input as never);
+    case 'arriveAtStages':
+      return arriveAtStagesOp(input as never) as never;
     case 'readRunWait':
       return readRunWaitOp(input as never);
+    case 'releaseFactWait':
+      return releaseFactWaitOp(input as never);
     case 'readyTasks':
       return readyTasks(input as never);
     case 'claimPickup':

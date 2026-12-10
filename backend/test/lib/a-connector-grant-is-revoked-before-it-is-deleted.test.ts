@@ -116,9 +116,55 @@ describe('linking', () => {
     const { deps, items, calls } = world(tokenAnswer);
     await linkGrant(JANE, 'crm', { code: 'c1', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps);
     await linkGrant(JANE, 'crm', { code: 'c2', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps);
-    expect(calls.map((c) => c.url.split('/').pop())).toEqual(['token', 'token', 'revoke']);
-    expect(calls[2].body).toEqual({ token: 'rt-1' });
+    // The earlier grant is revoked before the new code is exchanged, so no new token exists until the old one is gone.
+    expect(calls.map((c) => c.url.split('/').pop())).toEqual(['token', 'revoke', 'token']);
+    expect(calls[1].body).toEqual({ token: 'rt-1' });
     expect(items.size).toBe(1);
+  });
+
+  it('DENY: where the earlier grant cannot be revoked, no new token is asked for and the earlier stays recorded for the retry', async () => {
+    let up = true;
+    const { deps, items, calls } = world((url) => (url.endsWith('/token') ? tokenAnswer(url) : up ? { status: 200 } : { status: 503 }));
+    await linkGrant(JANE, 'crm', { code: 'c1', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps);
+    up = false;
+    calls.length = 0;
+    await expect(linkGrant(JANE, 'crm', { code: 'c2', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps)).rejects.toThrow(/earlier-not-revoked/);
+    expect(calls.filter((c) => c.url.endsWith('/token'))).toEqual([]);
+    expect(items.get(`${JANE}|crm`)).toEqual(expect.objectContaining({ status: 'revoke-failed' }));
+  });
+
+  it('an earlier grant that can never be decrypted is deleted with a security log, and the new link goes on', async () => {
+    const { deps, items, calls } = world(tokenAnswer);
+    await linkGrant(JANE, 'crm', { code: 'c1', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps);
+    await linkGrant(OMAR, 'crm', { code: 'c1', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps);
+    // JANE'S ROW NOW HOLDS A CIPHERTEXT SEALED UNDER OMAR'S CONTEXT: KMS refuses it every time.
+    items.get(`${JANE}|crm`)!.ciphertext = items.get(`${OMAR}|crm`)!.ciphertext;
+    calls.length = 0;
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await linkGrant(JANE, 'crm', { code: 'c2', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps);
+      expect(logged).toHaveBeenCalledWith(expect.stringContaining('[SecurityEvent] an earlier grant cannot be decrypted'), { connectorId: 'crm', personId: JANE });
+    } finally {
+      logged.mockRestore();
+    }
+    // NOTHING WAS SENT TO THE VENDOR FOR THE UNOPENABLE GRANT; the new code was exchanged and stored active.
+    expect(calls.map((c) => c.url.split('/').pop())).toEqual(['token']);
+    expect(items.get(`${JANE}|crm`)).toEqual(expect.objectContaining({ status: 'active' }));
+    expect(items.get(`${JANE}|crm`)!.ciphertext).not.toBe(items.get(`${OMAR}|crm`)!.ciphertext);
+  });
+
+  it('DENY: an earlier grant KMS could not open for a passing reason is kept, and no new token is asked for', async () => {
+    const { deps, items, calls, kms } = world(tokenAnswer);
+    await linkGrant(JANE, 'crm', { code: 'c1', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps);
+    calls.length = 0;
+    const real = kms.send.getMockImplementation()!;
+    kms.send.mockImplementation(async (cmd) => {
+      if (cmd.constructor.name === 'DecryptCommand') throw Object.assign(new Error('slow down'), { name: 'ThrottlingException' });
+      return real(cmd);
+    });
+    await expect(linkGrant(JANE, 'crm', { code: 'c2', redirectUri: SF.grants!.redirectUris[0], codeVerifier: 'v' }, deps)).rejects.toThrow(/earlier-not-revoked/);
+    expect(calls).toEqual([]);
+    expect(items.get(`${JANE}|crm`)).toEqual(expect.objectContaining({ status: 'revoke-failed' }));
   });
 });
 

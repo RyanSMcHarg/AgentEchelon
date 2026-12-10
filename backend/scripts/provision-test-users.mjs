@@ -51,6 +51,7 @@ import { createRequire } from 'node:module';
 import {
   CognitoIdentityProviderClient,
   AdminCreateUserCommand,
+  DescribeUserPoolCommand,
   AdminSetUserPasswordCommand,
   AdminAddUserToGroupCommand,
   AdminUpdateUserAttributesCommand,
@@ -73,7 +74,7 @@ import {
 const require = createRequire(import.meta.url);
 const { buildSecretPatch, mergeSecretValue, emailMoves } = require('./lib/test-user-secret.cjs');
 const { resolveTestInbox, needsSsmLookup } = require('./lib/test-inbox-config.cjs');
-const { opsDemoCast } = require('./lib/demo-cast.cjs');
+const { CASTS, castIssuerPool, peopleOfIssuer } = require('./lib/demo-cast.cjs');
 const { readDeployConfig } = require('./lib/deploy-guards.cjs');
 const { resolveStackPrefix, resolveInstanceName } = require('./lib/stack-lookup.cjs');
 const { signInAndExchange } = require('./lib/sign-in-exchange.cjs');
@@ -89,8 +90,8 @@ const DRY_RUN = process.argv.includes('--dry-run');
  */
 const castIdx = process.argv.indexOf('--cast');
 const CAST = castIdx !== -1 ? process.argv[castIdx + 1] : null;
-if (CAST && CAST !== 'ops-demo') {
-  console.error(`--cast: unknown cast '${CAST}'. Known: ops-demo`);
+if (CAST && !CASTS[CAST]) {
+  console.error(`--cast: unknown cast '${CAST}'. Known: ${Object.keys(CASTS).join(', ')}`);
   process.exit(1);
 }
 const SECRET_NAME = process.env.TEST_SECRET_NAME
@@ -194,7 +195,7 @@ const E2E_USERS = [
 // person's DEMO_*_EMAIL when set, else `demo-<who>@<inbox domain>` when a test inbox resolves, so the
 // demo's mail lands where tests/e2e/demo-cast-mail.spec.ts reads it, else a plus-address on the presenter's
 // mailbox (`presenterMailbox` in deploy.config.json). The rule and the people are in lib/demo-cast.cjs.
-const OPS_DEMO_CAST = opsDemoCast({ env: process.env, inboxDomain: TEST_INBOX.inbox?.domain || '', config: DEPLOY_CONFIG });
+const DEMO_CAST = CAST ? CASTS[CAST]({ env: process.env, inboxDomain: TEST_INBOX.inbox?.domain || '', config: DEPLOY_CONFIG }) : [];
 
 /**
  * `--only <key>[,<key>]` provisions just those users and leaves the rest of the secret untouched.
@@ -204,7 +205,21 @@ const OPS_DEMO_CAST = opsDemoCast({ env: process.env, inboxDomain: TEST_INBOX.in
  * already signed in and whose demo data is tied to those accounts, that is a wide blast radius for
  * adding one login.
  */
-const USERS = CAST === 'ops-demo' ? OPS_DEMO_CAST : E2E_USERS;
+/**
+ * `--issuer <id>` (with `--cast`) provisions the cast's people of that issuer, in its own Cognito pool (`castIssuerPool`): the
+ * field-service demo's customer in the customer pool. Without it, the cast's people of the deployment's own pool.
+ */
+const issuerIdx = process.argv.indexOf('--issuer');
+const ISSUER = issuerIdx !== -1 ? process.argv[issuerIdx + 1] : null;
+if (ISSUER && !CAST) {
+  console.error('--issuer provisions the people of a cast who sign in through that issuer, so it takes --cast');
+  process.exit(1);
+}
+const USERS = CAST ? peopleOfIssuer(DEMO_CAST, ISSUER) : E2E_USERS;
+if (CAST && !USERS.length) {
+  console.error(`--cast ${CAST}: nobody in it signs in through ${ISSUER ? `the issuer "${ISSUER}"` : 'the deployment pool'}`);
+  process.exit(1);
+}
 
 const onlyIdx = process.argv.indexOf('--only');
 const ONLY_KEYS = onlyIdx !== -1 && process.argv[onlyIdx + 1]
@@ -262,8 +277,23 @@ async function ensurePerson(clientId, exchangeUrl, u) {
  * Split from the credential step below so the whole run can reach the secret write before anything
  * rotates a password. See the ordering note in main().
  */
+/**
+ * THE CUSTOM ATTRIBUTES A POOL DECLARES. The deployment's own pool declares `custom:tier` and `custom:approved`; another
+ * issuer's pool (a customer pool) may declare neither, and Cognito refuses a create that names an undeclared one.
+ */
+const declaredCustom = new Map();
+async function customAttributesOf(userPoolId) {
+  if (!declaredCustom.has(userPoolId)) {
+    const res = await cognito.send(new DescribeUserPoolCommand({ UserPoolId: userPoolId }));
+    declaredCustom.set(userPoolId, new Set((res.UserPool?.SchemaAttributes ?? []).map((a) => `custom:${a.Name.replace(/^custom:/, '')}`)));
+  }
+  return declaredCustom.get(userPoolId);
+}
+const onlyDeclared = (attrs, declared) => attrs.filter((a) => !a.Name.startsWith('custom:') || declared.has(a.Name));
+
 async function ensureUserExists(userPoolId, u) {
-  const attrs = [
+  const declared = await customAttributesOf(userPoolId);
+  const attrs = onlyDeclared([
     { Name: 'email', Value: u.email },
     { Name: 'email_verified', Value: 'true' },
     { Name: 'custom:tier', Value: u.tier },
@@ -272,7 +302,7 @@ async function ensureUserExists(userPoolId, u) {
     { Name: 'name', Value: u.name },
     { Name: 'given_name', Value: u.name.split(' ')[0] },
     { Name: 'family_name', Value: u.name.split(' ').slice(1).join(' ') || 'User' },
-  ];
+  ], declared);
   try {
     await cognito.send(
       new AdminCreateUserCommand({
@@ -289,7 +319,7 @@ async function ensureUserExists(userPoolId, u) {
         new AdminUpdateUserAttributesCommand({
           UserPoolId: userPoolId,
           Username: u.email,
-          UserAttributes: [
+          UserAttributes: onlyDeclared([
             { Name: 'email_verified', Value: 'true' },
             { Name: 'custom:tier', Value: u.tier },
             { Name: 'custom:approved', Value: 'true' },
@@ -298,7 +328,7 @@ async function ensureUserExists(userPoolId, u) {
             { Name: 'name', Value: u.name },
             { Name: 'given_name', Value: u.name.split(' ')[0] },
             { Name: 'family_name', Value: u.name.split(' ').slice(1).join(' ') || 'User' },
-          ],
+          ], declared),
         }),
       );
       console.log(`  ~ updated existing ${u.email} (${u.tier})`);
@@ -418,8 +448,11 @@ async function writeSecret(patch, fillIfAbsent = {}) {
 
 async function main() {
   console.log('Provisioning E2E test users...');
-  const { userPoolId, clientId, exchangeUrl } = await getCognitoOutputs();
-  console.log(`  pool=${userPoolId} client=${clientId}`);
+  const own = await getCognitoOutputs();
+  // ANOTHER ISSUER'S POOL: its people are created and signed in there, and the exchange resolves them under that issuer.
+  const { userPoolId, clientId } = ISSUER ? castIssuerPool(DEPLOY_CONFIG.issuers, ISSUER) : own;
+  const { exchangeUrl } = own;
+  console.log(`  pool=${userPoolId} client=${clientId}${ISSUER ? ` (issuer ${ISSUER})` : ''}`);
 
   if (ONLY_KEYS) console.log(`  --only: ${SELECTED.map((u) => u.key).join(', ')} (other users and secret keys untouched)`);
 
@@ -444,11 +477,12 @@ async function main() {
   // inverts that: the secret is always at least as current as the pool, so an interrupted run is
   // resumable by re-running (the whole script is idempotent), and no state is ever unrecoverable.
   const { patch, fillIfAbsent } = buildSecretPatch({
-    userPoolId,
-    clientId,
+    userPoolId: own.userPoolId,
+    clientId: own.clientId,
     users: SELECTED,
     password: PASSWORD,
-    onlyMode: !!ONLY_KEYS,
+    // ANOTHER ISSUER'S RUN never records its pool as the secret's: the pool and client keys belong to the deployment's own.
+    onlyMode: !!ONLY_KEYS || !!ISSUER,
     testInbox: TEST_INBOX.inbox,
   });
   await writeSecret(patch, fillIfAbsent);
@@ -463,7 +497,7 @@ async function main() {
   // suite acts as, recorded beside the login (the same merge as above, so other keys are untouched).
   const people = {};
   for (const u of SELECTED) {
-    people[u.key] = { email: u.email, password: PASSWORD, tier: u.tier, userArn: await ensurePerson(clientId, exchangeUrl, u) };
+    people[u.key] = { email: u.email, password: PASSWORD, tier: u.tier, ...(ISSUER ? { issuer: ISSUER, cognitoUserPoolId: userPoolId, cognitoClientId: clientId } : {}), userArn: await ensurePerson(clientId, exchangeUrl, u) };
   }
   await writeSecret(people);
 
@@ -484,6 +518,7 @@ function printDryRun() {
   console.log(`  instance        ${resolveInstanceName(process.env)}`);
   console.log(`  reads outputs   ${prefix}Identity (UserPoolId, UserPoolClientId), ${prefix}PersonApi (PersonApiUrl)`);
   console.log(`  writes secret   ${SECRET_NAME}${ONLY_KEYS ? ' (merge: only the selected keys)' : ' (merge)'}`);
+  if (ISSUER) console.log(`  issuer          ${ISSUER}: its people are created in its own pool (${castIssuerPool(DEPLOY_CONFIG.issuers, ISSUER).userPoolId})`);
   console.log(`  test inbox      ${TEST_INBOX.inbox ? `s3://${TEST_INBOX.inbox.bucket}/${TEST_INBOX.inbox.prefix} for ${TEST_INBOX.inbox.domain} (from the ${TEST_INBOX.source})` : 'none named in the environment or deploy.config.json (a real run also reads the TestInbox stack from SSM)'}`);
   console.log('  users (created or refreshed, password set, then signed in through the credential exchange):');
   for (const u of SELECTED) console.log(`    ${u.key.padEnd(18)} ${u.email.padEnd(40)} groups: ${u.groups.join(', ')}`);

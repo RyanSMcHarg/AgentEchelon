@@ -132,3 +132,52 @@ describe('estimateStepCostUsd — honesty contract (null, never a guess)', () =>
     expect(r).toBeNull();
   });
 });
+
+/**
+ * A FAMILY'S RATE FOLLOWS THE MODEL THE CATALOG RUNS. The table is keyed by family, and the catalog's haiku and opus entries
+ * moved to Haiku 4.5 and Opus 4.6 while the table still held Claude 3 Haiku's and Opus 4's prices: Haiku read four times
+ * cheaper than it ran, Opus three times dearer. Each rate names the model it was taken for, and that model must be the one the
+ * catalog's id invokes.
+ */
+describe('each Claude rate is the rate of the model the catalog runs', () => {
+  it('names the model it was taken for, and that is the catalog id', () => {
+    for (const def of Object.values(catalog)) {
+      if (!/anthropic\.claude/.test(def.bedrockModelId)) continue;
+      const rate = MODEL_RATE_TABLE[def.key];
+      expect({ key: def.key, pricedFor: rate.pricedFor }).toEqual({ key: def.key, pricedFor: expect.any(String) });
+      expect(def.bedrockModelId).toContain(rate.pricedFor!);
+    }
+  });
+
+  it('prices Haiku 4.5 and Opus 4.6 at their published regional rates', () => {
+    expect(estimateStepCostUsd({ modelId: 'us.anthropic.claude-haiku-4-5-20251001-v1:0', tokensIn: 1_000_000, tokensOut: 1_000_000 })).toBeCloseTo(1.1 + 5.5, 6);
+    expect(estimateStepCostUsd({ modelKey: 'opus', tokensIn: 1_000_000, tokensOut: 1_000_000 })).toBeCloseTo(5.5 + 27.5, 6);
+  });
+});
+
+describe('the prompt cache is priced, never free', () => {
+  it('charges a cache read at a tenth of input and a cache write at 1.25 times it', () => {
+    const base = estimateStepCostUsd({ modelKey: 'sonnet', tokensIn: 1000, tokensOut: 1000 })!;
+    const read = estimateStepCostUsd({ modelKey: 'sonnet', tokensIn: 1000, tokensOut: 1000, cacheReadTokens: 1_000_000 })!;
+    const write = estimateStepCostUsd({ modelKey: 'sonnet', tokensIn: 1000, tokensOut: 1000, cacheWriteTokens: 1_000_000 })!;
+    expect(read - base).toBeCloseTo(0.33, 6);
+    expect(write - base).toBeCloseTo(4.125, 6);
+  });
+
+  it('prices a turn that read only from the cache rather than calling it unpriced', () => {
+    expect(estimateStepCostUsd({ modelKey: 'haiku', tokensIn: 0, tokensOut: 0, cacheReadTokens: 10_000 })).toBeCloseTo(0.0011, 6);
+  });
+
+  it('prices cached tokens as input on a model with no cache rate', () => {
+    const key = (Object.keys(MODEL_RATE_TABLE) as Array<keyof typeof MODEL_RATE_TABLE>).find((k) => MODEL_RATE_TABLE[k].cacheReadPer1kUsd === undefined);
+    if (!key) return;
+    expect(estimateStepCostUsd({ modelKey: key, cacheReadTokens: 1000 })).toBeCloseTo(MODEL_RATE_TABLE[key].inputPer1kUsd, 6);
+  });
+});
+
+describe('a retired model keeps its own price', () => {
+  it('prices Claude 3 Haiku history at $0.25 / $1.25 per million, not at Haiku 4.5', () => {
+    expect(estimateStepCostUsd({ modelId: 'anthropic.claude-3-haiku-20240307-v1:0', tokensIn: 1_000_000, tokensOut: 1_000_000 })).toBeCloseTo(1.5, 6);
+    expect(estimateStepCostUsd({ modelId: 'arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-3-haiku-20240307-v1:0', tokensIn: 1_000_000, tokensOut: 0 })).toBeCloseTo(0.25, 6);
+  });
+});

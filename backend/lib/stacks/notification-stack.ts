@@ -1,3 +1,4 @@
+import { TRANSACTIONAL_MAIL_ALIASES, type TransactionalMailAlias } from '../../lambda/src/lib/transactional-mail-aliases';
 import * as cdk from 'aws-cdk-lib';
 import * as ses from 'aws-cdk-lib/aws-ses';
 import * as iam from 'aws-cdk-lib/aws-iam';
@@ -15,20 +16,37 @@ import * as targets from 'aws-cdk-lib/aws-events-targets';
 import type * as kinesis from 'aws-cdk-lib/aws-kinesis';
 import * as lambdaEventSources from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import { SURFACE_COPY_MAY_REMAIN, SURFACE_NOT_MIRRORED } from '../../lambda/src/lib/client-surface/surface-audit';
+import { auditEventAlarm, bridgeOnlyQueue } from '../constructs/bridge-only-queue';
+import { SURFACE_INDEX_ROW_ATTRIBUTES, SURFACE_MARK_ATTRIBUTES } from '../../lambda/src/lib/client-surface/surface';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as cloudwatchActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as snsSubs from 'aws-cdk-lib/aws-sns-subscriptions';
 import { Construct } from 'constructs';
+import { alarmToAdmins } from '../constructs/admin-alarm-action';
 import { defaultProfileRegistry as profiles } from '../profile-registry';
-import { SSM_ROOT, RES_PREFIX, STACK_PREFIX, INSTANCE_SSM, CAPABILITY_RESOURCES, CHANNEL_FLOW_ARN_SSM_KEY, botArnKey, SHARED_SSM, driftChannelCreateStatements, sayThroughRouterWiring, roomPrimaryReadStatements, membershipAsAssistantStatements, routerByNameEnvironment, routerByNameStatements, EVERY_CLASSIFICATION, messageTemplateReadStatements } from './agent-classification-common';
+import { twilioCallBreakerParameter } from './connectors-stack';
+import { SSM_ROOT, RES_PREFIX, STACK_PREFIX, alertEmitterWiring, INSTANCE_SSM, CAPABILITY_RESOURCES, CHANNEL_FLOW_ARN_SSM_KEY, botArnKey, SHARED_SSM, driftChannelCreateStatements, channelTypeIsSetOnlyAtCreation, sayThroughRouterWiring, roomPrimaryReadStatements, membershipAsAssistantStatements, routerByNameEnvironment, routerByNameStatements, EVERY_CLASSIFICATION, messageTemplateReadStatements, serviceAdminArnOf, archivedChannelReadOnlyDeny, anyClassificationTagged } from './agent-classification-common';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
+import * as kms from 'aws-cdk-lib/aws-kms';
+import { relayArnFor } from '../../lambda/src/lib/relayed-message';
+import { STEP_UP_ROW_PREFIXES } from '../../lambda/src/lib/relayed-step-up';
+import { INBOUND_REPLY_PREFIX, emailReplyPosterRoleName } from '../config/email-reply-posters';
+import { twilioSenderAliasArn } from '../../lambda/src/lib/telephony/twilio-sender-callers';
+import { connectorsOf } from '../constructs/connectors';
+import { RelayIdentities, attachRelayedTurnReads, replyDomainOf } from '../constructs/relayed-transports';
+import { ROOM_LIST_ATTRIBUTES, TOKEN_LINK_VENDORS, notificationBridgeRoleName, personGrantsTablePrefix, surfaceDeletesQueueName, surfaceMirrorRetryQueueName, surfaceMirrorTargetedRetryQueueName, surfaceSenderFunctionName, telephonyKeyPrefixes, twilioSenderArn } from '../config/connectors';
+import { SLACK_WATCH_FAMILY, SURFACE_MIRROR_FAMILIES } from '../../lambda/src/lib/connectors/slack-keys';
 
 export interface NotificationStackProps extends cdk.StackProps {
   /**
    * The `Conversations` functions whose one email this stack sends (`TransactionalMail`): the invitations and
    * guest-upgrade functions, where the deployment builds them. Their invoke grant is attached here.
    */
-  mailSenders?: readonly lambda.IFunction[];
+  /** The `Conversations` functions that hand a mail over, each with the alias of the mail it sends (`transactional-mail-aliases.ts`). */
+  mailSenders?: ReadonlyArray<{ fn: lambda.IFunction; alias: TransactionalMailAlias }>;
   appInstanceArn: string;
   /** This deployment's own pool, or `''` when the registry declares none (L15). */
   userPoolId: string;
@@ -73,20 +91,19 @@ export interface NotificationStackProps extends cdk.StackProps {
   senderEmailPreVerified?: boolean;
   /** The token store (A8), for each mail's unsubscribe and reply tokens. */
   tokens: dynamodb.ITable;
+  /** The channel flow's role, granted the read of a relayed turn's membership with `replyDomain`, since a reply is its person's turn. */
+  channelFlowRole?: iam.IRole;
   /**
-   * The email reply poster (M-8): its role and the `restricted` role it posts on, from Identity. Present
+   * The email reply poster (M-8): its role, from Identity, which assumes nothing and posts as the classification's relay. Present
    * exactly when `replyDomain` is set.
    */
-  replyPoster?: { roleArn: string; restrictedRoleArn: string };
+  replyPoster?: { roleArn: string };
 }
 
-/** The reply subdomain this deployment receives replies on, from `replyDomain`; empty when it takes none. */
-export function replyDomainOf(node: { tryGetContext(key: string): unknown }): string {
-  return String(node.tryGetContext('replyDomain') || '').trim().toLowerCase();
-}
+export { replyDomainOf };
 
 /** The key prefix a received reply is stored under until it is read. */
-export const INBOUND_REPLY_PREFIX = 'replies/';
+export { INBOUND_REPLY_PREFIX } from '../config/email-reply-posters';
 
 export class NotificationStack extends cdk.Stack implements RouteSource {
   /** The share route, on `PersonApi`. */
@@ -161,20 +178,29 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
             new iam.PolicyStatement({
               // The join announcement is named to the router and the recap is the assistant's own turn
               // (RouterInvoke for both), so this role neither reads messages nor posts.
-              actions: [
-                'chime:DescribeChannel',
-                // Verifies the caller is already a member of the conversation
-                // before allowing them to share it with someone else.
-                'chime:DescribeChannelMembership',
-                // Counts the people in the conversation after the add, read as the caller, for the
-                // caller's confirmation ("now a conversation of several people").
-                'chime:ListChannelMemberships',
-                // Reads the channel's classification from the IMMUTABLE `classification` tag
-                // (not mutable metadata) for the uncleared-invite gate + bot-classification
-                // binding, so a moderator cannot tamper metadata to weaken admission.
-                'chime:ListTagsForResource',
-              ],
-              resources: [`${props.appInstanceArn}/*`],
+              // Reads the channel's classification from the IMMUTABLE `classification` tag
+              // (not mutable metadata) for the uncleared-invite gate + bot-classification
+              // binding, so a moderator cannot tamper metadata to weaken admission.
+              actions: ['chime:ListTagsForResource'],
+              resources: [`${props.appInstanceArn}/channel/*`],
+            }),
+            // Verifies the caller is already a member of the conversation before allowing them to share it
+            // (`lib/conversation-access.ts`), bearing the service admin by its exact ARN, never the caller (tenet D1).
+            new iam.PolicyStatement({
+              actions: ['chime:DescribeChannelMembership'],
+              resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
+            }),
+            // The conversation's name for the welcome, and the people in it after the add for the caller's
+            // confirmation ("now a conversation of several people"), read bearing the room's primary assistant.
+            // Two legs (tenet D12): the conversation must carry a classification, and the bearer leg names an assistant.
+            new iam.PolicyStatement({
+              actions: ['chime:DescribeChannel', 'chime:ListChannelMemberships'],
+              resources: [`${props.appInstanceArn}/channel/*`],
+              conditions: anyClassificationTagged(),
+            }),
+            new iam.PolicyStatement({
+              actions: ['chime:DescribeChannel', 'chime:ListChannelMemberships'],
+              resources: [`${props.appInstanceArn}/bot/*`],
             }),
             // THE ADD ITSELF, bearing the conversation's assistant, only in a conversation of a declared
             // classification and only as a bot carrying one (step 24). Who is added is a parameter IAM
@@ -190,7 +216,8 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
         // THE ROUTERS, FOUND BY NAME, AND NOTHING ELSE IN THE CLASSIFICATION STACKS: the join line
         // (`memberJoined`) and the recap turn are the only things this function asks of them. No model grant: the share calls no model, the assistant does.
         RouterInvoke: new iam.PolicyDocument({
-          statements: routerByNameStatements(this, EVERY_CLASSIFICATION),
+          // A notice, the person's join (a workflow) and their recap (a turn), each on its own router function.
+          statements: routerByNameStatements(this, EVERY_CLASSIFICATION, ['turns', 'workflows', 'notices']),
         }),
         SSMPolicy: new iam.PolicyDocument({
           statements: [
@@ -224,6 +251,7 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
       memorySize: 512,
       environment: {
         APP_INSTANCE_ARN: props.appInstanceArn,
+        SERVICE_ADMIN_ARN: serviceAdminArnOf(props.appInstanceArn),
         ...(props.userPoolId ? { USER_POOL_ID: props.userPoolId } : {}),
         ...routerByNameEnvironment(),
         // A conversation whose people come from a group refuses sharing; the source is stamped on its
@@ -277,19 +305,25 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
     });
     // THE HAND-OFF, ATTACHED FROM HERE: the senders' roles may invoke this function only while this stack is
     // deployed, and `Conversations` is the same with or without it.
-    const senderRoles = (props.mailSenders ?? []).map((fn) => fn.role).filter((r): r is iam.IRole => Boolean(r));
-    if (senderRoles.length) {
-      new iam.Policy(this, 'HandTheEmailToNotifications', {
-        roles: senderRoles.map((role, i) => iam.Role.fromRoleName(this, `MailSenderRole${i}`, role.roleName)),
-        statements: [new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [transactionalMailFn.functionArn] })],
-      });
+    // ONE ALIAS PER KIND OF CALLER, and each caller's invoke on its own alone: the function sends only what its alias names.
+    for (const alias of Object.keys(TRANSACTIONAL_MAIL_ALIASES) as TransactionalMailAlias[]) {
+      new lambda.Alias(this, `TransactionalMailAlias-${alias}`, { aliasName: alias, version: transactionalMailFn.currentVersion });
     }
+    (props.mailSenders ?? []).forEach(({ fn, alias }, i) => {
+      if (!fn.role) return;
+      new iam.Policy(this, i === 0 ? 'HandTheEmailToNotifications' : `HandTheEmailToNotifications${i}`, {
+        roles: [iam.Role.fromRoleName(this, `MailSenderRole${i}`, fn.role.roleName)],
+        statements: [new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [`${transactionalMailFn.functionArn}:${alias}`] })],
+      });
+    });
 
     // ============================================================
     // The share route (on PersonApi)
     // ============================================================
 
     const appUrl = this.node.tryGetContext('appUrl') || props.appUrl || 'http://localhost:5173';
+    // A meeting invitation's calendar event links the conversation it opens in (`meeting-invitation`).
+    transactionalMailFn.addEnvironment('APP_URL', appUrl);
 
     // /share-conversation is a person route, behind the edge authorizer, so no anonymous caller can add a
     // user to a channel or send a SES email under an arbitrary sender name. The Lambda additionally
@@ -359,7 +393,7 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
           }),
           // The seed line is named to the router (`sayThroughRouter`); this role speaks as nobody.
           NameANotice: new iam.PolicyDocument({
-            statements: sayThroughRouterWiring(this, [briefingClassification]).statements,
+            statements: sayThroughRouterWiring(this, [briefingClassification], ['notices']).statements,
           }),
           SSMPolicy: new iam.PolicyDocument({
             statements: [
@@ -381,6 +415,7 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
         ],
       });
       // SES identity must exist before the Lambda role references it.
+      channelTypeIsSetOnlyAtCreation(this, briefingRole);
       if (emailIdentity) briefingRole.node.addDependency(emailIdentity);
 
       // THE PEOPLE A BRIEFING IS FOR, by AppInstanceUser ARN, comma-separated. Their names and addresses are
@@ -409,7 +444,7 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
             // block the assistant. Future: select a per-classification assistant per
             // recipient.
             BOT_ARN_PARAM: botArnKey(briefingClassification),
-            ...sayThroughRouterWiring(this, [briefingClassification]).env,
+            ...sayThroughRouterWiring(this, [briefingClassification], ['notices']).env,
 
             APP_URL: appUrl,
             // AppInstanceUser ARNs, comma-separated; the Lambda no-ops on none.
@@ -468,9 +503,19 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
     // Only when this deployment's own pool is a trusted issuer: without it there is nobody whose contact
     // the bridge can resolve, and the stack holds no bridge rather than one that cannot send.
     if (props.notifyBridge) {
+      // A ROLE OF A FIXED NAME: a surface connector's delete queue admits this role alone as its producer (`connectors-stack.ts`).
+      const bridgeRole = new iam.Role(this, 'NotificationBridgeRole', {
+        roleName: notificationBridgeRoleName(RES_PREFIX),
+        assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+        managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole')],
+      });
+      // ITS LOG GROUP, created here, so a metric filter on it exists from the first deploy, before the function first runs.
+      const bridgeLogs = new logs.LogGroup(this, 'NotificationBridgeLogGroup', { retention: logs.RetentionDays.ONE_YEAR });
       const bridgeFn = new lambdaNodeJs.NodejsFunction(this, 'NotificationBridgeFunction', {
         entry: './lambda/src/notification-bridge.ts',
         handler: 'handler',
+        role: bridgeRole,
+        logGroup: bridgeLogs,
         runtime: lambda.Runtime.NODEJS_20_X,
         timeout: cdk.Duration.seconds(30),
         memorySize: 256,
@@ -486,12 +531,18 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
       }));
       // READ ONLY: the conversation's immutable tags (its `classification`, which every recipient's clearance
       // must reach, and `aeChannelKind`, whether it is the admin conversation) and who its members are,
-      // bearing whoever posted the message. Nothing here reads message content: the fan-out works from the
-      // stream record it was handed.
+      // bearing the service admin by its exact ARN, whoever posted the message, so no relayed or typed message
+      // makes this role bear a person (tenet D1). Nothing here reads message content: the fan-out works from
+      // the stream record it was handed.
       bridgeFn.addToRolePolicy(new iam.PolicyStatement({
-        actions: ['chime:ListTagsForResource', 'chime:ListChannelMemberships'],
-        resources: [`${props.appInstanceArn}/*`],
+        actions: ['chime:ListTagsForResource'],
+        resources: [`${props.appInstanceArn}/channel/*`],
       }));
+      bridgeFn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['chime:ListChannelMemberships'],
+        resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
+      }));
+      bridgeFn.addEnvironment('SERVICE_ADMIN_ARN', serviceAdminArnOf(props.appInstanceArn));
       // Each recipient's clearance is read from their groups (`Directory.clearanceOf`), beside their contact.
       grantEmailFanOut(bridgeFn, {
         appInstanceArn: props.appInstanceArn,
@@ -501,6 +552,41 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
         poolReads: ['cognito-idp:AdminListGroupsForUser'],
         consent: consentFor(true),
       });
+      wireSmsFanOut(this, bridgeFn, props.appInstanceArn);
+      wireSurfaceMirror(this, bridgeFn, props.appInstanceArn, bridgeLogs);
+      // A REMOVED MESSAGE WHOSE SURFACE ORIGINAL STANDS is told to the operators (`surface-original-remains`).
+      if (this.node.tryGetContext('connectors') && connectorsOf(this).entries.some((c) => c.vendor === 'slack')) {
+        const alerts = alertEmitterWiring(this);
+        for (const [k, v] of Object.entries(alerts.env)) bridgeFn.addEnvironment(k, v);
+        alerts.grant(bridgeRole, ['surface-original-remains', 'surface-member-unidentified']);
+      }
+      // A SLACK COPY THAT MAY REMAIN: a delete or a redaction the mirror could not queue, or a copy whose post's answer was lost, so no
+      // index row names it. Each is counted and alarmed to the admins (`ae.alert`).
+      if (this.node.tryGetContext('connectors') && connectorsOf(this).entries.some((c) => c.vendor === 'slack')) {
+        auditEventAlarm(this, {
+          ids: { filter: 'SurfaceDeleteNotQueued', alarm: 'SurfaceDeleteNotQueuedAlarm' }, logGroup: bridgeLogs, events: SURFACE_COPY_MAY_REMAIN,
+          metricNamespace: `${RES_PREFIX}/SurfaceMirror`, metricName: 'DeleteNotQueued', alarmSuffix: 'surface-delete-not-queued',
+          alarmDescription: 'A Slack copy of a conversation message may remain: its delete or redaction was not queued, or its post\'s answer was lost so no index row names it. See demo/portable-assistants/integrated/PLAN.md, Phase 4b.',
+        });
+      }
+      // AN EMAIL REPLY'S SIGN-IN LINK (`step-up-link-delivery.ts`), only where replies are taken: the link's token written as a
+      // `step-up-link#` row of the abuse-controls table and nothing else, and each stream record's link taken once (`notify-once#`).
+      if (replyDomain) {
+        const abuseArn = ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.abuseControlsArn);
+        bridgeFn.addEnvironment('STEP_UP_TABLE', ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.abuseControlsName));
+        bridgeFn.addToRolePolicy(new iam.PolicyStatement({
+          sid: 'MintAStepUpLinkAlone',
+          actions: ['dynamodb:PutItem'],
+          resources: [abuseArn],
+          conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [`${STEP_UP_ROW_PREFIXES.link}*`] } },
+        }));
+        bridgeFn.addToRolePolicy(new iam.PolicyStatement({
+          sid: 'AStepUpLinkSentOnce',
+          actions: ['dynamodb:UpdateItem'],
+          resources: [abuseArn],
+          conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['notify-once#*'] } },
+        }));
+      }
       // LATEST: a notification for a message sent before the consumer existed reaches nobody who is
       // still waiting for it. No batching window, because the recipient's wait is the window.
       bridgeFn.addEventSource(new lambdaEventSources.KinesisEventSource(props.messageStream, {
@@ -668,7 +754,7 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
       },
       bundling: { minify: false, forceDockerBundling: false },
     });
-    grantIssuerRegistry(preferencesMineFn, props.userPoolId);
+    grantIssuerRegistry(preferencesMineFn);
     preferencesMineFn.addToRolePolicy(new iam.PolicyStatement({
       sid: 'ReadOwnNoticePreferences',
       actions: ['dynamodb:GetItem'],
@@ -684,6 +770,9 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
         'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['personId', 'muted', 'personArn', 'updatedAt'] },
       },
     }));
+    wireSmsConsent(this, preferencesMineFn, preferencesTable.tableArn, {
+      appInstanceArn: props.appInstanceArn, userPoolId: props.userPoolId, additionalPoolIds: props.notifyAdditionalUserPoolIds,
+    });
     for (const method of ['GET', 'POST'] as const) {
       this.routes.push({
         api: 'person', method, path: '/email/preferences/mine', handler: preferencesMineFn, capability: 'notifications',
@@ -701,6 +790,9 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
     // only when its reply token, DMARC and From all hold (`email-reply.ts`). The domain's MX record (to
     // `inbound-smtp.<region>.amazonaws.com`) is the deployer's DNS.
     if (replyDomain) {
+      // EACH CLASSIFICATION'S RELAY, which posts a reply, and the channel flow's read of a relayed turn's membership.
+      new RelayIdentities(this, 'RelayIdentities', { appInstanceArn: props.appInstanceArn, classifications: props.classifications });
+      if (props.channelFlowRole) attachRelayedTurnReads(this, { role: props.channelFlowRole, appInstanceArn: props.appInstanceArn, classifications: props.classifications });
       const ruleSetName = String(this.node.tryGetContext('replyRuleSet') || '').trim();
       if (!ruleSetName) throw new Error('replyDomain is set and replyRuleSet is not: name the ACTIVE SES receipt rule set the reply rule joins');
       if (!props.replyPoster) throw new Error('replyDomain is set and Identity created no reply poster role');
@@ -740,7 +832,6 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
           TOKENS_TABLE: props.tokens.tableName,
           INBOUND_BUCKET: inbound.bucketName,
           INBOUND_PREFIX: INBOUND_REPLY_PREFIX,
-          RESTRICTED_ROLE_ARN: props.replyPoster.restrictedRoleArn,
         },
         bundling: { minify: false, forceDockerBundling: false },
       });
@@ -763,6 +854,53 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
         actions: ['chime:ListTagsForResource'],
         resources: [`${props.appInstanceArn}/channel/*`],
       }));
+      // ONE REPLY POSTER PER CLASSIFICATION (tenets D1, D3, D12; ADR-042, ADR-054): the relay's membership read and send live on
+      // a role of each classification alone, never on the function's own role. Each role sends only into a conversation tagged
+      // with its own classification, bearing that classification's relay alone (`lib/relayed-message.ts`), and is assumed by
+      // the poster with a session policy naming the one conversation the verified reply token names (`email-reply.ts`). No
+      // person's `/user/` ARN is a resource here, so a reply is posted only as a relay, attributed in metadata, never as anyone;
+      // and whatever the code that parses internet mail decides, IAM refuses a post into another classification's conversation.
+      const relayActions = ['chime:SendChannelMessage', 'chime:DescribeChannelMembership'];
+      const relayPosterRoles: Record<string, string> = {};
+      for (const cls of props.classifications) {
+        const relayPoster = new iam.Role(this, `EmailReplyRelayPoster-${cls}`, {
+          // A FIXED NAME, the one the email-reply function's boundary allows it to assume (`EmailReplyPosterBoundary`, Identity).
+          roleName: emailReplyPosterRoleName(cls),
+          assumedBy: new iam.ArnPrincipal(props.replyPoster.roleArn),
+          description: `Posts an email reply into a "${cls}" conversation as the "${cls}" relay, and nothing else`,
+          maxSessionDuration: cdk.Duration.hours(1),
+          // ITS BOUNDARY IS ITS OWN REACH (tenet D3): the relay's read and send, into this classification's conversations alone.
+          permissionsBoundary: new iam.ManagedPolicy(this, `EmailReplyRelayPosterBoundary-${cls}`, {
+            description: `The boundary of the "${cls}" email reply poster: its classification's relay, into its classification's conversations alone`,
+            statements: [
+              new iam.PolicyStatement({ sid: 'BoundaryItsClassificationsConversations', actions: relayActions, resources: [`${props.appInstanceArn}/channel/*`], conditions: { StringEquals: { 'aws:ResourceTag/classification': cls } } }),
+              new iam.PolicyStatement({ sid: 'BoundaryAsItsRelayAlone', actions: relayActions, resources: [relayArnFor(props.appInstanceArn, cls)] }),
+            ],
+          }),
+          inlinePolicies: {
+            Relay: new iam.PolicyDocument({
+              statements: [
+                new iam.PolicyStatement({
+                  sid: 'IntoItsClassificationsConversation',
+                  actions: relayActions,
+                  resources: [`${props.appInstanceArn}/channel/*`],
+                  conditions: { StringEquals: { 'aws:ResourceTag/classification': cls } },
+                }),
+                new iam.PolicyStatement({ sid: 'AsItsClassificationsRelay', actions: relayActions, resources: [relayArnFor(props.appInstanceArn, cls)] }),
+                // An archived conversation is read-only for every chat-plane writer (ADR-017).
+                archivedChannelReadOnlyDeny(props.appInstanceArn),
+              ],
+            }),
+          },
+        });
+        relayPosterRoles[cls] = relayPoster.roleArn;
+      }
+      posterRole.addToPrincipalPolicy(new iam.PolicyStatement({
+        sid: 'AssumeAClassificationsReplyPoster',
+        actions: ['sts:AssumeRole'],
+        resources: Object.values(relayPosterRoles),
+      }));
+      posterFn.addEnvironment('RELAY_POSTER_ROLES', this.toJsonString(relayPosterRoles));
       const storeInBucket: ses.IReceiptRuleAction = {
         bind: () => ({ s3Action: { bucketName: inbound.bucketName, objectKeyPrefix: INBOUND_REPLY_PREFIX } }),
       };
@@ -784,4 +922,326 @@ export class NotificationStack extends cdk.Stack implements RouteSource {
 
     cdk.Tags.of(this).add('Component', 'Notifications');
   }
+}
+
+/**
+ * The one twilio connector that carries texts and the secret its numbers are hashed with, or none. The fan-out texts for one
+ * connector; a deployment declaring two twilio connectors is refused here.
+ */
+function smsConnectorOf(scope: cdk.Stack): { id: string; saltName: string } | null {
+  const twilio = connectorsOf(scope).entries.filter((c) => c.vendor === 'twilio' && c.telephony);
+  if (!twilio.length) return null;
+  if (twilio.length > 1) throw new Error('the SMS fan-out texts for one twilio connector; this deployment declares more than one');
+  return { id: twilio[0].id, saltName: `${RES_PREFIX}/connector/${twilio[0].id}/ingress-salt` };
+}
+
+/**
+ * THE CONSENT TO TEXTS ON THE SIGNED-IN PREFERENCES ROUTE (SPEC-TELEPHONY FR17, SPEC-NOTIFICATION-BRIDGE FR19), where the deployment declares a twilio connector:
+ * `SMS_CONSENT` (`notice-preferences-api.ts`), the connector's salt and no other secret, the read of the number the person's
+ * issuer holds for them (`Directory.contactFor(arn, 'sms')`), and the write of a `*#notices` item's `smsConsent` beside the
+ * attributes the mute writes. The person is the caller the edge resolved, so a consent is only ever their own.
+ */
+function wireSmsConsent(
+  scope: cdk.Stack, fn: lambdaNodeJs.NodejsFunction, preferencesTableArn: string,
+  directory: { appInstanceArn: string; userPoolId: string; additionalPoolIds?: string[] },
+): void {
+  const c = smsConnectorOf(scope);
+  if (!c) return;
+  fn.addEnvironment('SMS_CONSENT', JSON.stringify({ saltSecret: c.saltName }));
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'TheTwilioConnectorsSaltAlone',
+    actions: ['secretsmanager:GetSecretValue'],
+    resources: [`arn:aws:secretsmanager:${scope.region}:${scope.account}:secret:${c.saltName}-??????`],
+  }));
+  grantDirectoryRead(fn, { ...directory, poolReads: ['cognito-idp:AdminGetUser'] });
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'WriteOwnSmsConsent',
+    actions: ['dynamodb:UpdateItem'],
+    resources: [preferencesTableArn],
+    conditions: {
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['*#notices'] },
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['personId', 'muted', 'smsConsent', 'callConsent', 'personArn', 'updatedAt'] },
+    },
+  }));
+}
+
+/**
+ * THE SMS AND CALL SELECTORS' WIRING ON THE NOTIFICATION BRIDGE (DESIGN-TELEPHONY sections 3 and 4), where the deployment declares a
+ * twilio connector: `TWILIO_SMS` (`sms-fan-out.ts`) and `TWILIO_CALLS` (`call-leg-deps.ts`), and for that connector's
+ * classification alone:
+ *  - its salt, and no other secret, and the IngressApi URL's parameter alone; a text is sent and a call placed through the
+ *    connector's sender (`twilio-sender.ts`), which holds the auth token, so this function holds none;
+ *  - a route's or a leg's watch item read, claimed and released by its key (`allocateSmsRoute`, `placeCall`), and the room's own
+ *    list, read and written by `watchedRefs` and `updatedAt` alone (`addWatchedRef`);
+ *  - a mentioned member's membership read, and the post, bearing the classification's relay into a conversation of that
+ *    classification, never a person (tenet D1).
+ */
+/**
+ * THE SURFACE MIRROR'S WIRING ON THE NOTIFICATION BRIDGE (integrated edition PLAN, Phase 4a item 4), where the deployment declares a
+ * client surface connector: `SURFACE_MIRROR` (`mirror-on-delivery.ts`), and
+ *  - a conversation's row and its surface channels' Slack watches read by key, and the surface message index (`surface-ref#`,
+ *    `surface-group#`) read and written by key, ids alone;
+ *  - a person vend's grant record read by one item, so a message posted from a surface is not mirrored back;
+ *  - a stored message read as the service admin (a response's earlier parts, and a retried message as it stands now);
+ *  - each connector's surface sender invoked through its `mirror` alias alone, which holds the connector's credential; this
+ *    function holds none. Membership is the list it already reads as the service admin, and a linked account the directory read.
+ */
+function wireSurfaceMirror(scope: cdk.Stack, fn: lambdaNodeJs.NodejsFunction, appInstanceArn: string, logGroup: logs.ILogGroup): void {
+  const surfaces = connectorsOf(scope).entries.filter((c) => (TOKEN_LINK_VENDORS as readonly string[]).includes(c.vendor) && c.slack);
+  if (!surfaces.length) return;
+  // THE MIRROR'S RETRY QUEUE: a message the surface rate-limited (HTTP 429 and its Retry-After) waits here, by its ids alone and never
+  // its words, for the delay it asked for (DelaySeconds, capped at SQS's 900 seconds), and the bridge reads it again from the Amazon
+  // Chime SDK and mirrors what it is now for the bindings it was limited on alone. Limited
+  // again, it is held back by its visibility timeout; after ten receives it goes to the dead-letter queue, which alarms.
+  const { queue: retry } = bridgeOnlyQueue(scope, {
+    ids: { queue: 'SurfaceMirrorRetry', dlq: 'SurfaceMirrorRetryDlq', alarm: 'SurfaceMirrorRetriesLostAlarm' },
+    queueName: surfaceMirrorRetryQueueName(RES_PREFIX), bridgeRoleName: notificationBridgeRoleName(RES_PREFIX),
+    visibilityTimeout: cdk.Duration.seconds(60), maxReceiveCount: 10, alarmSuffix: 'surface-mirror-retries-lost',
+    alarmDescription: 'A message the surface rate-limited was not mirrored after every retry; its surface copy is missing or stale. See demo/portable-assistants/integrated/PLAN.md, Phase 4b step 11.',
+  });
+  // ONE RETRY PER INVOCATION: a retry makes several sender calls, each up to the sender's own timeout, and the bridge starts none it
+  // could not see answered (`SENDER_CALL_BUDGET_MS`), so a batch never outlives the bridge's timeout and redelivers healthy retries.
+  fn.addEventSource(new lambdaEventSources.SqsEventSource(retry, { batchSize: 1, reportBatchItemFailures: true }));
+  // A TARGETED MESSAGE'S RETRY carries its words, since the service admin cannot read a targeted message again: on a queue of its own,
+  // encrypted under a key whose policy lets only the bridge's role use it, kept two hours and its dead-letter queue six. The account
+  // administers the key, so CloudFormation can update and delete it: a principal the account lets change the key policy could also give
+  // itself decrypt, so who may use the key holds short of a key policy change. The account holds no action that creates a grant
+  // (`kms:CreateAlias` alone of `kms:Create*`), so no grant reaches the key around its policy.
+  // Five receives at the longest wait (900 seconds) stay inside the two hours, so no retry expires unalarmed.
+  const bridgeRole = fn.role!;
+  const targetedKey = new kms.Key(scope, 'SurfaceMirrorTargetedRetryKey', {
+    description: 'The surface mirror\'s targeted retries: only the notification bridge encrypts and decrypts with it',
+    enableKeyRotation: true,
+    removalPolicy: cdk.RemovalPolicy.DESTROY,
+    policy: new iam.PolicyDocument({
+      statements: [
+        new iam.PolicyStatement({
+          sid: 'TheAccountAdministersTheKey', principals: [new iam.AccountRootPrincipal()], resources: ['*'],
+          actions: ['kms:CreateAlias', 'kms:Describe*', 'kms:Enable*', 'kms:List*', 'kms:Put*', 'kms:Update*', 'kms:Revoke*', 'kms:Disable*', 'kms:Get*', 'kms:Delete*', 'kms:TagResource', 'kms:UntagResource', 'kms:ScheduleKeyDeletion', 'kms:CancelKeyDeletion'],
+        }),
+        new iam.PolicyStatement({
+          sid: 'OnlyTheBridgeUsesTheKey', principals: [new iam.ArnPrincipal(bridgeRole.roleArn)], resources: ['*'],
+          actions: ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey*'],
+        }),
+      ],
+    }),
+  });
+  const { queue: targetedRetry } = bridgeOnlyQueue(scope, {
+    ids: { queue: 'SurfaceMirrorTargetedRetry', dlq: 'SurfaceMirrorTargetedRetryDlq', alarm: 'SurfaceMirrorTargetedRetriesLostAlarm' },
+    queueName: surfaceMirrorTargetedRetryQueueName(RES_PREFIX), bridgeRoleName: notificationBridgeRoleName(RES_PREFIX),
+    visibilityTimeout: cdk.Duration.seconds(60), maxReceiveCount: 5, alarmSuffix: 'surface-mirror-targeted-retries-lost',
+    alarmDescription: 'A targeted message the surface rate-limited was not delivered to a member after every retry; their private copy is missing. See demo/portable-assistants/integrated/PLAN.md, Phase 4b step 11.',
+    kms: { key: targetedKey, retention: cdk.Duration.hours(2), dlqRetention: cdk.Duration.hours(6) },
+  });
+  fn.addEventSource(new lambdaEventSources.SqsEventSource(targetedRetry, { batchSize: 1, reportBatchItemFailures: true }));
+  // A MESSAGE NOT MIRRORED, counted from the bridge's own log and alarmed, so none is skipped unseen: a retry that could not be queued, a
+  // retry the mirror cannot complete (a targeted message the service admin cannot read again), and a channel the surface refused to create.
+  auditEventAlarm(scope, {
+    ids: { filter: 'SurfaceRetryNotQueued', alarm: 'SurfaceRetryNotQueuedAlarm' }, logGroup, events: SURFACE_NOT_MIRRORED,
+    metricNamespace: `${RES_PREFIX}/SurfaceMirror`, metricName: 'RetryNotQueued', alarmSuffix: 'surface-retry-not-queued',
+    alarmDescription: 'A conversation message was not mirrored to its surface: its retry could not be queued or completed, or its conversation\'s channel could not be created. See demo/portable-assistants/integrated/PLAN.md, Phase 4b step 11.',
+  });
+  const channelContextArn = `arn:aws:dynamodb:${scope.region}:${scope.account}:table/${STACK_PREFIX}Conversations-ChannelContextTable*`;
+  const indexKeys = SURFACE_MIRROR_FAMILIES.map((family) => `${family}*`);
+  const watchKeys = surfaces.map((c) => `${SLACK_WATCH_FAMILY}${c.slack!.classification}#${c.id}#*`);
+  fn.addEnvironment('SURFACE_MIRROR', scope.toJsonString({
+    channelContextParameter: SHARED_SSM.channelContextName,
+    identitiesTable: ssm.StringParameter.valueForStringParameter(scope, SHARED_SSM.identitiesName),
+    grantsTablePrefix: personGrantsTablePrefix(RES_PREFIX),
+    retryQueueUrl: retry.queueUrl,
+    targetedRetryQueueUrl: targetedRetry.queueUrl,
+    connectors: surfaces.map((c) => ({
+      connectorId: c.id, vendor: c.vendor, classification: c.slack!.classification, teamIds: [...c.slack!.teamIds],
+      sender: surfaceSenderFunctionName(RES_PREFIX, c.id),
+      deletesQueueUrl: `https://sqs.${scope.region}.amazonaws.com/${scope.account}/${surfaceDeletesQueueName(RES_PREFIX, c.id)}`,
+      ...(c.slack!.assistants ? { assistants: { ...c.slack!.assistants } } : {}),
+      ...(c.slack!.platformAppId ? { platformAppId: c.slack!.platformAppId } : {}),
+      ...(c.slack!.channels?.length ? { channels: c.slack!.channels.map((b) => ({ ...b, teamId: b.teamId ?? c.slack!.teamIds[0] })) } : {}),
+    })),
+  }));
+  // A MANAGED POLICY OF ITS OWN on the bridge's role, so the mirror's reach is one document beside the fan-out's inline grants.
+  new iam.ManagedPolicy(scope, 'SurfaceMirrorReach', {
+    description: 'The surface mirror on the notification bridge: its conversation reads, its index writes, a grant read and the mirror alias of each sender',
+    roles: [fn.role!],
+    statements: [
+      new iam.PolicyStatement({
+        sid: 'TheConversationStoresName', actions: ['ssm:GetParameter'],
+        resources: [`arn:aws:ssm:${scope.region}:${scope.account}:parameter${SHARED_SSM.channelContextName}`],
+      }),
+      new iam.PolicyStatement({
+        sid: 'AConversationsSurfacesAndTheirWatches', actions: ['dynamodb:GetItem'], resources: [channelContextArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [`${appInstanceArn}/channel/*`, ...watchKeys, ...indexKeys] } },
+      }),
+      new iam.PolicyStatement({
+        // THE ONE WRITER OF ITS CONNECTORS' SLACK WATCHES (a channel's binding, a private thread's) and of the surface index.
+        sid: 'TheSurfaceIndexAndItsWatchesAlone', actions: ['dynamodb:PutItem'], resources: [channelContextArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [...indexKeys, ...watchKeys] } },
+      }),
+      new iam.PolicyStatement({
+        // A MESSAGE'S INDEX ROW BY ITS OWN FIELDS (`refs.set`, `refs.edited`): ids, a pin, an edit's instant (moved only forward by its
+        // condition on `messageRef`) and the row's expiry, so a write never rolls back a field another delivery wrote. The key is named,
+        // as every attribute list must name it, and so is each attribute a condition reads.
+        sid: 'AMessagesIndexRowByItsFields', actions: ['dynamodb:UpdateItem'], resources: [channelContextArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['surface-ref#*'] },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...SURFACE_INDEX_ROW_ATTRIBUTES] },
+          StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+        },
+      }),
+      new iam.PolicyStatement({
+        // A BINDING THAT NO LONGER HOLDS ENDS: its watch, among its own connectors' watches alone.
+        sid: 'EndsItsConnectorsBindingsAlone', actions: ['dynamodb:DeleteItem'], resources: [channelContextArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [...watchKeys, ...surfaces.map((c) => `surface-bind#${c.id}#*`)] } },
+      }),
+      new iam.PolicyStatement({
+        // A DIRECT BINDING ENDS BY A MARK on its watch, its own connectors' alone, by that one attribute, while the watch's `room` (which
+        // its condition reads) names the conversation.
+        sid: 'MarksItsConnectorsDirectBindingsEnded', actions: ['dynamodb:UpdateItem'], resources: [channelContextArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': watchKeys },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['channelArn', 'ended', 'room'] },
+          StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+        },
+      }),
+      new iam.PolicyStatement({
+        // A CONVERSATION'S SURFACES, by that one attribute of its row and the row's key, which every attribute list names.
+        sid: 'AConversationsSurfacesAlone', actions: ['dynamodb:UpdateItem'], resources: [channelContextArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [`${appInstanceArn}/channel/*`] },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['channelArn', 'surfaces'] },
+          StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+        },
+      }),
+      new iam.PolicyStatement({
+        sid: 'APersonVendsGrant', actions: ['dynamodb:GetItem'],
+        resources: [`arn:aws:dynamodb:${scope.region}:${scope.account}:table/${personGrantsTablePrefix(RES_PREFIX)}*`],
+      }),
+      new iam.PolicyStatement({
+        // A BOT'S OWN TAGS: which assistant it is, so its messages post from that assistant's app.
+        sid: 'ABotsOwnAssistantTag', actions: ['chime:ListTagsForResource'], resources: [`${appInstanceArn}/bot/*`],
+      }),
+      new iam.PolicyStatement({
+        sid: 'AStoredMessageAsTheServiceAdmin', actions: ['chime:GetChannelMessage'],
+        resources: [`${appInstanceArn}/channel/*`, serviceAdminArnOf(appInstanceArn)],
+      }),
+      new iam.PolicyStatement({
+        // A MESSAGE THE SURFACE RATE-LIMITED, queued for its retry; the event source grants the consume.
+        sid: 'ItsOwnRetries', actions: ['sqs:SendMessage', 'sqs:ChangeMessageVisibility'], resources: [retry.queueArn, targetedRetry.queueArn],
+      }),
+      new iam.PolicyStatement({
+        // A TARGETED RETRY'S WORDS, encrypted and read under the key only this role may use.
+        sid: 'ItsTargetedRetriesKey', actions: ['kms:Encrypt', 'kms:Decrypt', 'kms:GenerateDataKey*'], resources: [targetedKey.keyArn],
+      }),
+      new iam.PolicyStatement({
+        // A MESSAGE'S MARK (`surface-mark#`): removed, or its latest edit, and the members a targeted retry is for, by those attributes alone.
+        sid: 'AMessagesMarkByItsFields', actions: ['dynamodb:UpdateItem'], resources: [channelContextArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['surface-mark#*'] },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...SURFACE_MARK_ATTRIBUTES] },
+          StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+        },
+      }),
+      new iam.PolicyStatement({
+        sid: 'EachConnectorsDurableDeletes', actions: ['sqs:SendMessage'],
+        resources: surfaces.map((c) => `arn:aws:sqs:${scope.region}:${scope.account}:${surfaceDeletesQueueName(RES_PREFIX, c.id)}`),
+      }),
+      new iam.PolicyStatement({
+        sid: 'EachSurfaceSendersMirrorAlone', actions: ['lambda:InvokeFunction'],
+        resources: surfaces.map((c) => `arn:aws:lambda:${scope.region}:${scope.account}:function:${surfaceSenderFunctionName(RES_PREFIX, c.id)}:mirror`),
+      }),
+    ],
+  });
+}
+
+function wireSmsFanOut(scope: cdk.Stack, fn: lambdaNodeJs.NodejsFunction, appInstanceArn: string): void {
+  const sms = smsConnectorOf(scope);
+  if (!sms) return;
+  const c = connectorsOf(scope).entries.find((e) => e.id === sms.id)!;
+  const cls = c.telephony!.classification;
+  const secret = (name: string) => `arn:aws:secretsmanager:${scope.region}:${scope.account}:secret:${name}-??????`;
+  const saltName = sms.saltName;
+  // THE BRIDGE'S OWN ALIAS of the sender (`twilio-sender-callers.ts`): a text, a call leg, the end of a leg it placed, the live calls.
+  const sender = twilioSenderAliasArn(twilioSenderArn(scope, RES_PREFIX, c.id), 'notify');
+  fn.addEnvironment('TWILIO_SMS', JSON.stringify({
+    connectorId: c.id, accountSid: c.telephony!.accountSid, numbers: [...c.telephony!.numbers], classification: cls, sender, saltSecret: saltName,
+  }));
+  // THE CALL SELECTOR (`callChannelNotification`) places a call with the same account, pool and secrets, its legs' webhook URLs
+  // built on the IngressApi URL the Connectors stack publishes, read at each call and never at synth.
+  // THE SPEND LIMITS ON CALLS (`call-limits.ts`): the connector's breaker, the counter rows' table and what it declares, read
+  // before a call is placed; a call they refuse is told to the person by the router's notice and to the operators by an alert.
+  const breaker = twilioCallBreakerParameter(c.id);
+  fn.addEnvironment('TWILIO_CALLS', JSON.stringify({
+    ingressUrlParameter: SHARED_SSM.ingressApiUrl,
+    limits: { connectorId: c.id, breakerParameter: breaker, abuseTableParameter: SHARED_SSM.abuseControlsName, ...(c.telephony!.limits ? { limits: c.telephony!.limits } : {}) },
+  }));
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'TheCallBreakerAndTheLimitTable',
+    actions: ['ssm:GetParameter'],
+    resources: [breaker, SHARED_SSM.abuseControlsName].map((n) => `arn:aws:ssm:${scope.region}:${scope.account}:parameter${n}`),
+  }));
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'TheCallMinutesRowsRead',
+    actions: ['dynamodb:GetItem'],
+    resources: [ssm.StringParameter.valueForStringParameter(scope, SHARED_SSM.abuseControlsArn)],
+    conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['call-minutes#*'] } },
+  }));
+  const tell = sayThroughRouterWiring(scope, [cls], ['notices']);
+  for (const [k, v] of Object.entries(tell.env)) fn.addEnvironment(k, v);
+  for (const st of tell.statements) fn.addToRolePolicy(st);
+  const alerts = alertEmitterWiring(scope);
+  for (const [k, v] of Object.entries(alerts.env)) fn.addEnvironment(k, v);
+  alerts.grant(fn.role!, ['telephony-call-limit']);
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'TheIngressApiUrlAlone',
+    actions: ['ssm:GetParameter'],
+    resources: [`arn:aws:ssm:${scope.region}:${scope.account}:parameter${SHARED_SSM.ingressApiUrl}`],
+  }));
+  // EACH STREAM RECORD'S TEXT AND CALL ARE TAKEN ONCE (`takeDeliveryOnce`, `takeOnce`) before they send: the abuse-controls
+  // table's `notify-once#` rows alone, each the salted hash of a message id and a transport, expiring by the table's TTL.
+  fn.addEnvironment('NOTIFY_ONCE_TABLE', ssm.StringParameter.valueForStringParameter(scope, SHARED_SSM.abuseControlsName));
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'ARecordsSendTakenOnce',
+    actions: ['dynamodb:UpdateItem'],
+    resources: [ssm.StringParameter.valueForStringParameter(scope, SHARED_SSM.abuseControlsArn)],
+    conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['notify-once#*'] } },
+  }));
+  // The conversation store a route's and a leg's watch items and a room's own list live in (`channel-context-client.ts`).
+  fn.addEnvironment('CHANNEL_CONTEXT_TABLE', ssm.StringParameter.valueForStringParameter(scope, SHARED_SSM.channelContextName));
+  fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'TheTwilioConnectorsSaltAlone', actions: ['secretsmanager:GetSecretValue'], resources: [secret(saltName)] }));
+  fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'TheTwilioConnectorsSenderAlone', actions: ['lambda:InvokeFunction'], resources: [sender] }));
+  const table = ssm.StringParameter.valueForStringParameter(scope, SHARED_SSM.channelContextArn);
+  const keys = telephonyKeyPrefixes([c]);
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'ARoutesItemByItsKey',
+    actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem'],
+    resources: [table],
+    conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': keys } },
+  }));
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'ARoomsOwnKeyList',
+    actions: ['dynamodb:UpdateItem'],
+    resources: [table],
+    conditions: {
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [`${appInstanceArn}/channel/*`] },
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...ROOM_LIST_ATTRIBUTES] },
+      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+    },
+  }));
+  // The room's row is read whole (its list, and whether it stands), by a conversation row's key of this app instance alone.
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'ReadARoomsRow',
+    actions: ['dynamodb:GetItem'],
+    resources: [table],
+    conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [`${appInstanceArn}/channel/*`] } },
+  }));
+  const relayActions = ['chime:SendChannelMessage', 'chime:DescribeChannelMembership'];
+  fn.addToRolePolicy(new iam.PolicyStatement({
+    sid: 'IntoTheConnectorsClassification',
+    actions: relayActions,
+    resources: [`${appInstanceArn}/channel/*`],
+    conditions: { StringEquals: { 'aws:ResourceTag/classification': cls } },
+  }));
+  fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'AsTheConnectorsRelay', actions: relayActions, resources: [relayArnFor(appInstanceArn, cls)] }));
+  // AN ARCHIVED CONVERSATION IS READ-ONLY for a relayed text as for every chat-plane writer (ADR-017).
+  fn.addToRolePolicy(archivedChannelReadOnlyDeny(appInstanceArn));
 }

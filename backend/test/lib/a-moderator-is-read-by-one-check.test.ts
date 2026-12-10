@@ -21,12 +21,12 @@ const reader = (answer: (input: Record<string, string>) => unknown) => {
 };
 
 describe('the one moderator check', () => {
-  it('asks for the person with the person as bearer, or with the service admin a function acts as', async () => {
+  it('asks about the person bearing the service admin, never the person, or bearing the identity a function names', async () => {
     const r = reader(() => ({ ChannelModerator: {} }));
     expect(await personModeratesChannel(r, CH, PERSON)).toBe(true);
     expect(await personModeratesChannel(r, CH, PERSON, { bearer: ADMIN })).toBe(true);
     expect(r.sent).toEqual([
-      { ChannelArn: CH, ChannelModeratorArn: PERSON, ChimeBearer: PERSON },
+      { ChannelArn: CH, ChannelModeratorArn: PERSON, ChimeBearer: process.env.SERVICE_ADMIN_ARN },
       { ChannelArn: CH, ChannelModeratorArn: PERSON, ChimeBearer: ADMIN },
     ]);
   });

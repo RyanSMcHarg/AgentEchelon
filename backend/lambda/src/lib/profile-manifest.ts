@@ -30,7 +30,7 @@ import { SSMClient, GetParameterCommand, PutParameterCommand } from '@aws-sdk/cl
 import { ssmJsonValue } from './ssm-json-value.js';
 import { resolveGuardrailSelection } from './guardrail-selection.js';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import type { BackendModelDefinition, BackendModelKey } from '../../../lib/config/model-strategy.js';
+import type { BackendModelDefinition, BackendModelKey } from '../../../lib/config/model-strategy';
 import {
   ProfileDefinition,
   ProfileDefinitionBody,
@@ -48,10 +48,10 @@ import { offloadBodies, hydrateBodies, withConsoleBodies } from './profile-bodie
 import { keptWelcomeErrors } from './kept-welcome.js';
 import { layoutFor, workflowLayoutErrors, type WorkflowLayout } from './workflow-layout.js';
 import { MAX_INTENT_PACK_BYTES } from './intent-pack.js';
-import { modelFits } from '../../../lib/config/model-availability.js';
+import { modelFits } from '../../../lib/config/model-availability';
 import { isImageRoute } from './image-route.js';
 import { retiredWelcomeErrors } from './profile-copy-fields.js';
-import { deploymentRouteErrors, goldenSetReachErrors, activeRouteKeys, classificationServedBy, DEPLOY_TIME_KEYS, eventWorkflowTemplateErrors, getDraft, versionConditionErrors, versionVariableErrors, welcomeWorkflowErrors, hasTaskStep, deploymentTaskMachines, withDeclaredWorkflows } from './profile-lifecycle.js';
+import { deploymentRouteErrors, goldenSetReachErrors, activeRouteKeys, classificationServedBy, DEPLOY_TIME_KEYS, eventWorkflowTemplateErrors, getDraft, versionConditionErrors, versionVariableErrors, welcomeWorkflowErrors, hasTaskStep, deploymentTaskMachines, withDeclaredWorkflows, isAdminPlaneAssistant } from './profile-lifecycle.js';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
 
 /**
@@ -711,11 +711,11 @@ export async function importManifest(
   // 3e. THE VERSION'S OWN EVENT WORKFLOWS, against the target (ADR-061 decision 1): the same rules a draft is held to,
   //     and every template they name resolved in the target classification, so a workflow that reads a tool or a
   //     template the target does not have is refused here rather than at its first event.
-  if (!errors.length && targetName && body.eventWorkflows) {
+  if (!errors.length && targetName && (body.eventWorkflows || body.intentWorkflows)) {
     // A task step's machine against the machines the TARGET's runtime runs (ADR-063).
     const machines = hasTaskStep(body.eventWorkflows) ? await deploymentTaskMachines(ssm, ssmRoot, targetName) : undefined;
     if (machines && 'error' in machines) errors.push(machines.error);
-    else errors.push(...welcomeWorkflowErrors(body, machines?.machines), ...await eventWorkflowTemplateErrors(body, targetName));
+    else errors.push(...welcomeWorkflowErrors(body, machines?.machines, { adminPlane: isAdminPlaneAssistant(targetName) }), ...await eventWorkflowTemplateErrors(body, targetName));
   }
 
   // 3f. THE VERSION'S VARIABLES, against what the TARGET classification publishes (ADR-060 decision 1): a manifest

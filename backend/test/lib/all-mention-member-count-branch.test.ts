@@ -22,6 +22,7 @@ import {
   resolveChannelSize,
   ONE_TO_ONE_MEMBER_COUNT,
 } from '../../lambda/src/lib/channel-size';
+import { routerSource } from '../helpers/router-source';
 
 /**
  * A Chime client stub that returns a channel of the given size.
@@ -252,8 +253,7 @@ describe('/battle has no size branch — the flow owns it at every size', () => 
  * a behavioral fixture that forgets the attachment passes vacuously.
  */
 describe('the 1:1 @all fall-through is normalized to the bypass shape', () => {
-  const routerSrc = require('fs').readFileSync(
-    require('path').join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+  const routerSrc = routerSource();
 
   it('strips the token from the transcript before the turn runs', () => {
     // The token and the addressed mention are stripped into `normalized`, which is what is written back.

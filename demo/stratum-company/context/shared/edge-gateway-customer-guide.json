@@ -1,0 +1,87 @@
+{
+  "document": "Stratum Edge Gateway customer guide",
+  "revision": "C3",
+  "audience": "Stratum customers who run an Edge Gateway on site",
+  "fictional": "Stratum Technologies and the Edge Gateway are fictional; no real product is described.",
+  "models": [
+    { "model": "EG-400", "description": "Four-port edge gateway for a single site", "nameplate": "Underside, near the power inlet" },
+    { "model": "EG-600", "description": "Six-port edge gateway with a cellular backup that keeps the site online when the main connection drops", "nameplate": "Rear panel, left of the SIM tray" }
+  ],
+  "sections": [
+    {
+      "id": "C1",
+      "title": "Find your model and serial number",
+      "steps": [
+        "The nameplate gives the model (EG-400 or EG-600) and the serial number, which starts EG4- or EG6-.",
+        "Have both to hand when you contact Stratum support; they identify your gateway."
+      ]
+    },
+    {
+      "id": "C2",
+      "title": "Reading the display",
+      "steps": [
+        "The front display cycles through a status code, the state of the main connection and the firmware version.",
+        "OK means the gateway is working normally. BOOT means it is starting, which takes up to two minutes. OFF means it is switched off.",
+        "CELL (EG-600 only) means the main connection is down and the cellular backup is carrying your traffic. Your site stays online, but contact support so the main connection can be checked.",
+        "A code that starts with E and three digits means the gateway found a problem. Section C3 says what each one means for you."
+      ]
+    },
+    {
+      "id": "C3",
+      "title": "What a code on the display means for you",
+      "codes": [
+        { "code": "E101", "meaning": "The main connection is lost.", "youCan": "Check the cable in the port marked U1 is pushed in until it clicks (C5), then restart the gateway (C4)." },
+        { "code": "E104", "meaning": "The main connection is running slower than it should.", "youCan": "Check the cable in U1 is pushed in until it clicks (C5)." },
+        { "code": "E210", "meaning": "The gateway is not getting enough power.", "youCan": "Do not open the gateway or its power supply. Contact support; a technician will visit." },
+        { "code": "E215", "meaning": "The gateway's power supply is too hot.", "youCan": "Make sure nothing is covering the gateway and its vents are clear, then contact support. Do not open it." },
+        { "code": "E330", "meaning": "The gateway's software needs to be restored.", "youCan": "Contact support; a technician restores it. Do not try to load software yourself." },
+        { "code": "E412", "meaning": "The cellular backup is not connected (EG-600 only).", "youCan": "Your main connection still works. Contact support so the backup can be checked." },
+        { "code": "E500", "meaning": "The gateway has an internal fault.", "youCan": "Contact support; a technician will visit." }
+      ]
+    },
+    {
+      "id": "C4",
+      "title": "Restart the gateway",
+      "steps": [
+        "Hold the front button for 10 seconds until the display reads OFF.",
+        "Wait 30 seconds.",
+        "Press the button once. The display shows BOOT, then the connection state; allow up to two minutes.",
+        "If the same code returns, contact support. Restarting more than twice will not clear it."
+      ]
+    },
+    {
+      "id": "C5",
+      "title": "Check the main connection cable",
+      "steps": [
+        "Find the cable in the port marked U1.",
+        "Push it in until it clicks. Do not unplug other cables.",
+        "The U1 light turns green within 60 seconds when the connection is back."
+      ]
+    },
+    {
+      "id": "C6",
+      "title": "What only a technician does",
+      "steps": [
+        "Opening the gateway's case, replacing its power supply, restoring its software and anything inside it is a technician's work, for your safety and your warranty.",
+        "If a check in this guide does not fix it, contact support and a technician visit is arranged."
+      ]
+    },
+    {
+      "id": "C7",
+      "title": "Your service visit",
+      "steps": [
+        "Your visit has its own conversation. Each stage is posted there as it happens: booked, with your technician's name; on the way, with an arrival time; a changed arrival time, when it moves by several minutes; arrived; a summary of the work, once your technician approves it; and left.",
+        "Your technician's app shares their location with Stratum only from when they set off until they leave, to work out the arrival time. You see the stage and the arrival time, not a map.",
+        "After the visit you are asked to rate it from 1 to 5, and may add a comment. If you rate it 1 or 2, Stratum's help center calls you back."
+      ]
+    },
+    {
+      "id": "C8",
+      "title": "Talk to a person",
+      "steps": [
+        "Press Get a person in your conversation, or send /person. Stratum support joins the same conversation and sees everything said so far, so you do not need to repeat yourself.",
+        "Stratum support reads your conversations with the assistant and can join them at any time."
+      ]
+    }
+  ]
+}

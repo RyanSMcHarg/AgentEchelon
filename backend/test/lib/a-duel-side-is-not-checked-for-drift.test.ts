@@ -7,9 +7,10 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 describe('a duel side is not checked for drift', () => {
-  const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
 
   it('skips the live drift flow when the turn carries a duel context', () => {
     const gate = router.slice(router.indexOf('const driftResponse ='), router.indexOf('await runLiveDriftFlow({'));

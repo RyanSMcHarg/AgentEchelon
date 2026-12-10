@@ -8,11 +8,11 @@ import '@ae/shared/i18n';
 import en from '@ae/shared/locales/en.json';
 
 const mockMeeting = vi.fn();
-vi.mock('../../providers/MeetingProvider', () => ({ useMeeting: () => mockMeeting() }));
+vi.mock('@ae/shared/meeting/providers/MeetingProvider.tsx', () => ({ useMeeting: () => mockMeeting() }));
 const mockSignals = vi.fn();
-vi.mock('../../providers/meetingSignals', () => ({ useMeetingSignals: () => mockSignals() }));
+vi.mock('@ae/shared/meeting/providers/meetingSignals.tsx', () => ({ useMeetingSignals: () => mockSignals() }));
 
-import VideoTiles from './VideoTiles';
+import VideoTiles from '@ae/shared/meeting/components/meeting/VideoTiles.tsx';
 
 describe('the tiles', () => {
   it('carry each person\'s mute, a host\'s mute and a poor network, and ring the active speaker', () => {

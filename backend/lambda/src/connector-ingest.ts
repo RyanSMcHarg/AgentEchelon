@@ -21,8 +21,15 @@
  *  4. THE PEOPLE the event names, each resolved through `Identities` and admitted at the connector's
  *     classification, never by email (`lib/connector-participants.ts`, K2, K4). A person with no row under
  *     a `provisioned-only` issuer is pre-assigned through the connector subject provisioner
- *     (`PROVISION_FUNCTION_NAME`, P-13) and admitted nowhere until they sign in.
- *  5. THE FACT, an `ae.connector` event on the default bus (`lib/connectors/events.ts`), then the record is
+ *     (`PROVISION_FUNCTION_NAME`, P-13) and admitted nowhere until they sign in. A person the deployment's own app names in its
+ *     `createsPeople` connector's issuer is made known as their first sign-in would make them (`APP_PERSON_FUNCTION_NAME`,
+ *     DESIGN-EVENT-TARGETS section 14.5) and then admitted as anyone is.
+ *  5. THE ALARM THE RECORD WAS RAISED FROM, where the connector declares the alarms that page each vendor service
+ *     (`services`): the declared alarm of the event's service that CloudWatch confirms in ALARM, read once under the
+ *     receiver's alarm read, which reaches the declared ARNs alone (`lib/connectors/alarm-link.ts`, ADR-069 decision 13).
+ *     The link, or the reason there is none, is written with the record. A read that fails is recorded as the reason and
+ *     the event goes on: the incident opens without its alarm rather than waiting on CloudWatch.
+ *  6. THE FACT, an `ae.connector` event on the default bus (`lib/connectors/events.ts`), then the record is
  *     marked `published`.
  *
  * A FAILURE THAT A RETRY CAN CURE THROWS: the replay store unreadable, a claim in flight, or a resolution or
@@ -31,13 +38,18 @@
  * dead-letter queue (`ConnectorEventsDlq`). A refusal a retry cannot cure (a foreign source, an unreadable
  * or out-of-window event) returns, so it is not retried.
  *
- * Nothing about an event is logged but the connector, the outcome and the vendor event id: never the detail.
+ * Nothing about an event is logged but the connector, the outcome, the vendor event id and the alarm link's ids (the
+ * service id, the alarm's ARN, how it was linked or why it was not): never the detail.
  */
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
-import { runtimeConnectors, type RuntimeConnector } from '../../lib/config/connectors.js';
+import { CloudWatchClient, DescribeAlarmsCommand } from '@aws-sdk/client-cloudwatch';
+import { runtimeConnectors, type RuntimeConnector } from '../../lib/config/connectors';
 import { ADAPTERS, UnreadableEvent, type PartnerEvent, type VendorEvent } from './lib/connectors/vendors.js';
+import { alarmNameOfArn, linkAlarm, type AlarmLink, type AlarmReading } from './lib/connectors/alarm-link.js';
+import { alarmEnteredStateAt } from './lib/alarm-ref.js';
+import { ECHO_WINDOW_SECONDS, echoIndexKey } from './lib/connectors/send-record.js';
 import { publishConnectorEvent, type ConnectorEventDetail } from './lib/connectors/events.js';
 import { resolveParticipants, type ParticipantDeps } from './lib/connector-participants.js';
 import { defaultDirectory } from './lib/membership-source.js';
@@ -62,6 +74,11 @@ export interface IngestDeps {
   publish(detail: ConnectorEventDetail): Promise<void>;
   participants: ParticipantDeps;
   now(): number;
+  /**
+   * The named alarms as CloudWatch reports them now, by their ARNs (`DescribeAlarms`, metric alarms only): the receiver's one alarm
+   * read, which reaches the alarms the connectors declare and nothing else. Absent: no link is confirmed, and the record says so.
+   */
+  alarms?(arns: readonly string[]): Promise<AlarmReading[]>;
 }
 
 export type IngestOutcome =
@@ -70,7 +87,9 @@ export type IngestOutcome =
   | 'ignored'
   | 'foreign-source'
   | 'unreadable'
-  | 'out-of-window';
+  | 'out-of-window'
+  /** The vendor reporting a change the platform made (ADR-069 decision 7): recorded against its send, and nothing is published. */
+  | 'echo';
 
 export interface IngestResult {
   outcome: IngestOutcome;
@@ -124,7 +143,8 @@ async function claim(deps: IngestDeps, connectorId: string, eventId: string): Pr
   } catch (err) {
     throw new IngestRetry('the replay store did not answer', err);
   }
-  if (state === 'published') return 'published';
+  // AN ECHO'S RECORD is as settled as a published one: its replay is a duplicate.
+  if (state === 'published' || state === 'echo') return 'published';
   throw new IngestRetry('another invocation holds the claim');
 }
 
@@ -153,7 +173,7 @@ async function unrecord(deps: IngestDeps, connectorId: string, eventId: string, 
     await deps.doc.send(new UpdateCommand({
       TableName: deps.replayTable,
       Key: { pk: replayKey(connectorId, eventId) },
-      UpdateExpression: 'SET #s = :claimed REMOVE publishedAt, admittedPeople, factClassification, namedConversation',
+      UpdateExpression: `SET #s = :claimed REMOVE publishedAt, admittedPeople, admittedRoles, unlinkedPeople, factClassification, factVendor, factType, factRecordId, namedConversation, factRecordLink, factRecordNumber, factRecordTitle, factValues, ${ALARM_LINK_ATTRIBUTES.join(', ')}`,
       ConditionExpression: '#s = :published AND claimedAt = :mine',
       ExpressionAttributeNames: { '#s': 'state' },
       ExpressionAttributeValues: { ':claimed': 'claimed', ':published': 'published', ':mine': claimedAt },
@@ -176,7 +196,10 @@ export async function handleEvent(event: PartnerEvent, deps: IngestDeps): Promis
   // 2. THE EVENT.
   let parsed: VendorEvent;
   try {
-    parsed = ADAPTERS[connector.vendor].read(event);
+    // A vendor with no event adapter (twilio: its deliveries arrive on IngressApi) reads no event here.
+    const adapter = (ADAPTERS as Partial<Record<string, (typeof ADAPTERS)[keyof typeof ADAPTERS]>>)[connector.vendor];
+    if (!adapter) throw new UnreadableEvent(`the ${connector.vendor} connector takes no events here`);
+    parsed = adapter.read(event);
   } catch (err) {
     log('warn', connector.id, 'unreadable', { reason: err instanceof UnreadableEvent ? err.message : (err as Error)?.name });
     return { outcome: 'unreadable', connectorId: connector.id };
@@ -207,6 +230,41 @@ export async function handleEvent(event: PartnerEvent, deps: IngestDeps): Promis
     return done('duplicate');
   }
 
+  // 3b. THE PLATFORM'S OWN CHANGE, COMING BACK (ADR-069 decision 7). Where this connector sends, an event of the change a send made, to
+  // the record it made it to, inside the echo window, takes one of that send's awaited echoes and is recorded as its echo; nothing
+  // is published, so no consumer can move a run, a task or a lead on it. The match is the send record's alone (connector, record,
+  // the change's event type, the window), since the vendor's event does not say which integration made a change.
+  if (connector.sends?.events.length) {
+    const echo = await takeEcho(deps, connector.id, parsed.ref.recordId, parsed.type).catch(async (err) => {
+      await release(deps, connector.id, parsed.eventId, claimedAt);
+      log('error', connector.id, 'retry', { eventId: parsed.eventId, reason: 'echo', err: (err as Error)?.name });
+      throw new IngestRetry('the send record could not be read', err);
+    });
+    if (echo) {
+      try {
+        await deps.doc.send(new UpdateCommand({
+          TableName: deps.replayTable,
+          Key: { pk: replayKey(connector.id, parsed.eventId) },
+          UpdateExpression: 'SET #s = :echo, echoOf = :send, echoedAt = :at, factVendor = :vendor, factType = :type, factRecordId = :record',
+          ConditionExpression: '#s = :claimed AND claimedAt = :mine',
+          ExpressionAttributeNames: { '#s': 'state' },
+          ExpressionAttributeValues: {
+            ':echo': 'echo', ':claimed': 'claimed', ':mine': claimedAt, ':send': echo, ':at': Math.floor(deps.now() / 1000),
+            ':vendor': connector.vendor, ':type': parsed.type, ':record': parsed.ref.recordId,
+          },
+        }));
+      } catch (err) {
+        // THE ECHO GOES BACK TO ITS SEND, so the retry recognizes it again.
+        await giveEchoBack(deps, connector.id, parsed.ref.recordId, parsed.type).catch(() => undefined);
+        await release(deps, connector.id, parsed.eventId, claimedAt);
+        log('error', connector.id, 'retry', { eventId: parsed.eventId, reason: 'echo-record', err: (err as Error)?.name });
+        throw new IngestRetry('the echo could not be recorded', err);
+      }
+      log('log', connector.id, 'echo', { eventId: parsed.eventId, type: parsed.type, sendId: echo });
+      return done('echo');
+    }
+  }
+
   // 4. THE PEOPLE. A failure releases the claim and throws, so the retry is processed.
   let outcomes: Awaited<ReturnType<typeof resolveParticipants>>;
   const classification = connector.classification || '';
@@ -219,21 +277,48 @@ export async function handleEvent(event: PartnerEvent, deps: IngestDeps): Promis
   }
 
   // 5. THE RECORD, THEN THE FACT. What this receiver publishes is recorded before it is published, where no other principal
-  // writes: the people it admitted and, for the app's own event, the conversation it named. A consumer trusts a person or a
-  // conversation in a fact only where this record says the same (DESIGN-EVENT-TARGETS 11.2 and 11.3), since another principal
-  // can put a look-alike fact on the default bus, so a fact is never on the bus without its record. A record that cannot be
-  // written releases the claim and throws, so the event is retried.
+  // writes: the vendor and the event type, the external record, the people it admitted with the role each was named in and,
+  // for the app's own event, the conversation it named. A consumer acts on a fact only where this record says the same
+  // (ADR-069 decision 2; DESIGN-EVENT-TARGETS 11.2 and 11.3), since another principal can put a look-alike fact on the
+  // default bus, so a fact is never on the bus without its record. A record that cannot be written releases the claim and
+  // throws, so the event is retried.
+  const admitted = outcomes.flatMap((o) => (o.state === 'admitted' ? [{ person: personIdFromArn(o.personArn) ?? '', role: o.role }] : [])).filter((a) => a.person);
+  // HOW MANY PEOPLE THE VENDOR NAMED THAT NO `Identities` ROW NAMES, a count and never an id, so a consumer can say the person paged
+  // has no linked account without naming anyone the platform does not know (ADR-069 decision 3).
+  const unlinked = outcomes.filter((o) => o.state === 'unresolved').length;
+  // THE ALARM THE RECORD WAS RAISED FROM (ADR-069 decision 13): the declared alarm of its service that CloudWatch confirms in ALARM, or
+  // why there is none. Undefined where the connector declares no service.
+  const link = await linkAlarm(
+    { services: connector.services, service: parsed.service, keyAlarm: parsed.keyAlarm, occurredAt: parsed.occurredAt },
+    deps.alarms ?? (async () => { throw new Error('no alarm read'); }),
+    deps.now(),
+  );
+  const linkSet = alarmLinkSet(parsed.service, link);
   try {
     await deps.doc.send(new UpdateCommand({
       TableName: deps.replayTable,
       Key: { pk: replayKey(connector.id, parsed.eventId) },
-      UpdateExpression: 'SET #s = :published, publishedAt = :at, admittedPeople = :people, factClassification = :cls' + (parsed.conversation ? ', namedConversation = :conv' : ''),
+      UpdateExpression: 'SET #s = :published, publishedAt = :at, admittedPeople = :people, factClassification = :cls, admittedRoles = :roles, factVendor = :vendor, factType = :type, factRecordId = :record, unlinkedPeople = :unlinked'
+        + (parsed.conversation ? ', namedConversation = :conv' : '')
+        // THE VENDOR'S OWN LINK TO THE RECORD, only as its adapter kept it (of the vendor's shape for this record): what a status says.
+        + (parsed.ref.url ? ', factRecordLink = :link' : '')
+        // WHAT PEOPLE CALL THE RECORD (ADR-069 decision 13): on this record alone, never on the bus. A consumer reads it from here.
+        + (parsed.shown?.number ? ', factRecordNumber = :num' : '') + (parsed.shown?.title ? ', factRecordTitle = :title' : '')
+        // WHAT THE DEPLOYMENT'S OWN APP SENT BESIDE THE EVENT (a form's answers): on this record alone, never on the bus.
+        + (parsed.values ? ', factValues = :values' : '')
+        // THE ALARM THE RECORD WAS RAISED FROM, linked by declaration and confirmed with CloudWatch, how, the service, and when: the alarm
+        // the incident opened for it watches. Or why no alarm is linked.
+        + linkSet.expression,
       ConditionExpression: '#s = :claimed AND claimedAt = :mine',
       ExpressionAttributeNames: { '#s': 'state' },
       ExpressionAttributeValues: {
         ':published': 'published', ':claimed': 'claimed', ':mine': claimedAt, ':at': Math.floor(deps.now() / 1000), ':cls': classification ?? '',
-        ':people': outcomes.flatMap((o) => (o.state === 'admitted' ? [personIdFromArn(o.personArn) ?? ''] : [])).filter(Boolean),
+        ':people': admitted.map((a) => a.person), ':roles': admitted, ':vendor': connector.vendor, ':type': parsed.type, ':record': parsed.ref.recordId, ':unlinked': unlinked,
+        ...(parsed.values ? { ':values': parsed.values } : {}),
         ...(parsed.conversation ? { ':conv': parsed.conversation } : {}),
+        ...(parsed.ref.url ? { ':link': parsed.ref.url } : {}),
+        ...(parsed.shown?.number ? { ':num': parsed.shown.number } : {}), ...(parsed.shown?.title ? { ':title': parsed.shown.title } : {}),
+        ...linkSet.values,
       },
     }));
   } catch (err) {
@@ -265,8 +350,73 @@ export async function handleEvent(event: PartnerEvent, deps: IngestDeps): Promis
   const count = (s: string) => outcomes.filter((o) => o.state === s).length;
   log('log', connector.id, 'accepted', {
     eventId: parsed.eventId, type: parsed.type, named: outcomes.length, admitted: count('admitted'), unresolved: count('unresolved'), pending: count('pending'),
+    // THE LINK BY ITS IDS, as recorded: the service, the alarm's ARN and how it was linked, or why it was not.
+    ...(link ? { alarmLink: { ...(link.service ? { service: link.service } : {}), ...(link.alarm ? { alarm: link.alarm, by: link.linkedBy } : { unlinked: link.unlinked }) } } : {}),
   });
   return done('accepted');
+}
+
+/**
+ * THE ATTRIBUTES THE ALARM LINK IS RECORDED IN, on the receiver's record alone and never on the bus (ADR-069 decision 13):
+ *  - `factRecordService`: the vendor's own id for the service the record was raised on, wherever the event named one;
+ *  - `factRecordAlarm`: the linked alarm's ARN;
+ *  - `factAlarmLinkedBy`: `declared` or `incident-key`;
+ *  - `factAlarmConfirmedAt`: epoch seconds CloudWatch was read;
+ *  - `factAlarmSince`: epoch seconds the linked alarm entered ALARM, its state's own change as CloudWatch reported it (`alarmEnteredStateAt`);
+ *  - `factAlarmsInAlarm`: every declared alarm confirmed in ALARM, by ARN, where more than one was;
+ *  - `factAlarmUnlinked`: why no alarm is linked, where the connector declares services.
+ */
+export const ALARM_LINK_ATTRIBUTES = [
+  'factRecordService', 'factRecordAlarm', 'factAlarmLinkedBy', 'factAlarmConfirmedAt', 'factAlarmSince', 'factAlarmsInAlarm', 'factAlarmUnlinked',
+] as const;
+
+/** The update clauses and values that record the service and the alarm link. */
+export function alarmLinkSet(service: string | undefined, link: AlarmLink | undefined): { expression: string; values: Record<string, unknown> } {
+  const parts: Array<[string, string, unknown]> = [];
+  const svc = link?.service ?? service;
+  if (svc) parts.push(['factRecordService', ':svc', svc]);
+  if (link?.alarm && link.linkedBy) {
+    parts.push(['factRecordAlarm', ':alarm', link.alarm], ['factAlarmLinkedBy', ':alarmBy', link.linkedBy]);
+    if (link.alarmSince !== undefined) parts.push(['factAlarmSince', ':alarmSince', link.alarmSince]);
+    if (link.inAlarm?.length) parts.push(['factAlarmsInAlarm', ':inAlarm', link.inAlarm]);
+  } else if (link?.unlinked) {
+    parts.push(['factAlarmUnlinked', ':alarmUnlinked', link.unlinked]);
+  }
+  if (link?.confirmedAt !== undefined) parts.push(['factAlarmConfirmedAt', ':alarmAt', link.confirmedAt]);
+  return {
+    expression: parts.map(([attr, v]) => `, ${attr} = ${v}`).join(''),
+    values: Object.fromEntries(parts.map(([, v, value]) => [v, value])),
+  };
+}
+
+/**
+ * TAKE ONE AWAITED ECHO of a send of this change to this record, made inside the window, and answer that send's id; undefined where
+ * none is awaited. One vendor event takes one, so a second change of the same kind is the vendor's own.
+ */
+async function takeEcho(deps: IngestDeps, connectorId: string, recordId: string, type: string): Promise<string | undefined> {
+  const nowSeconds = Math.floor(deps.now() / 1000);
+  try {
+    const out = await deps.doc.send(new UpdateCommand({
+      TableName: deps.replayTable,
+      Key: { pk: echoIndexKey(connectorId, recordId, type) },
+      UpdateExpression: 'ADD pending :minus',
+      ConditionExpression: 'pending > :zero AND sentAt >= :since',
+      ExpressionAttributeValues: { ':minus': -1, ':zero': 0, ':since': nowSeconds - ECHO_WINDOW_SECONDS },
+      ReturnValues: 'ALL_NEW',
+    }));
+    const send = out.Attributes?.lastSendId;
+    return typeof send === 'string' && send ? send : 'unknown';
+  } catch (err) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return undefined;
+    throw err;
+  }
+}
+
+async function giveEchoBack(deps: IngestDeps, connectorId: string, recordId: string, type: string): Promise<void> {
+  await deps.doc.send(new UpdateCommand({
+    TableName: deps.replayTable, Key: { pk: echoIndexKey(connectorId, recordId, type) },
+    UpdateExpression: 'ADD pending :one', ConditionExpression: 'attribute_exists(pk)', ExpressionAttributeValues: { ':one': 1 },
+  }));
 }
 
 /**
@@ -284,6 +434,50 @@ function provisionThrough(functionName: string, region: string): (namespace: str
     const answer = JSON.parse(out.Payload ? new TextDecoder().decode(out.Payload) : '{}') as { ok?: boolean; state?: string; status?: string };
     return answer.ok === true && (answer.state === 'provisioned' || (answer.state === 'exists' && answer.status === 'pending'));
   };
+}
+
+/**
+ * THE RECEIVER'S ONE ALARM READ: the named alarms by name, metric alarms only (CloudWatch authorizes a call naming its alarms against
+ * each alarm's own ARN, which the receiver's grant names, and a composite alarm against `*`, which it does not), each answered by its
+ * ARN, its state and when it entered that state.
+ */
+export function describeAlarmsThrough(cloudwatch: Pick<CloudWatchClient, 'send'>): (arns: readonly string[]) => Promise<AlarmReading[]> {
+  return async (arns) => {
+    const out = await cloudwatch.send(new DescribeAlarmsCommand({ AlarmNames: arns.map(alarmNameOfArn), AlarmTypes: ['MetricAlarm'], MaxRecords: 100 }));
+    // WHEN EACH ENTERED ITS STATE (`alarmEnteredStateAt`), so the link's `alarmSince` and its "entered ALARM last" choice read the
+    // state's change, never a later reason or evaluation update within it.
+    return (out.MetricAlarms ?? []).flatMap((a) => {
+      const changedAt = alarmEnteredStateAt(a);
+      return a.AlarmArn && a.StateValue && Number.isFinite(changedAt) ? [{ arn: a.AlarmArn, state: a.StateValue, changedAt }] : [];
+    });
+  };
+}
+
+/**
+ * MAKE THE APP'S PERSON KNOWN (DESIGN-EVENT-TARGETS section 14.5), through the apps provisioner, the one function this role may invoke for it.
+ * Answers the person; anything else throws, so the event is retried.
+ */
+function admitThrough(functionName: string, region: string): (namespace: string, subject: string, connectorId: string) => Promise<string> {
+  const lambda = new LambdaClient({ region });
+  return async (namespace, subject, connectorId) => {
+    const out = await lambda.send(new InvokeCommand({
+      FunctionName: functionName,
+      Payload: new TextEncoder().encode(JSON.stringify({ op: 'admitBeforeSignIn', issuer: namespace, subject, actor: connectorId })),
+    }));
+    if (out.FunctionError) throw new Error(`the apps provisioner failed (${out.FunctionError})`);
+    const answer = JSON.parse(new TextDecoder().decode(out.Payload ?? new Uint8Array())) as { ok?: boolean; state?: string; personArn?: string };
+    if (answer.ok !== true || answer.state !== 'admitted' || typeof answer.personArn !== 'string') throw new Error(`the person was not made known (${String(answer.state)})`);
+    return answer.personArn;
+  };
+}
+
+function namespacesFrom(name: string): string[] {
+  try {
+    const parsed = JSON.parse(process.env[name] || '[]');
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 function provisionNamespaces(): string[] {
@@ -311,8 +505,12 @@ function defaultDeps(): IngestDeps {
       ...(process.env.PROVISION_FUNCTION_NAME
         ? { provision: { namespaces: provisionNamespaces(), subject: provisionThrough(process.env.PROVISION_FUNCTION_NAME, region) } }
         : {}),
+      ...(process.env.APP_PERSON_FUNCTION_NAME
+        ? { admit: { namespaces: namespacesFrom('APP_PERSON_NAMESPACES'), person: admitThrough(process.env.APP_PERSON_FUNCTION_NAME, region) } }
+        : {}),
     },
     now: () => Date.now(),
+    alarms: describeAlarmsThrough(new CloudWatchClient({ region })),
   };
   return defaults;
 }

@@ -1,0 +1,38 @@
+<resources>
+    <string name="app_name">Field Technician</string>
+
+    <string name="not_configured">This build has no deployment settings. Fill in local.properties (see local.properties.example) and rebuild.</string>
+
+    <string name="signed_out_intro">Sign in with your work account to share your position with dispatch during a visit.</string>
+    <string name="sign_in">Sign in</string>
+    <string name="sign_out">Sign out</string>
+    <string name="sign_in_failed">Sign-in did not complete: %1$s</string>
+    <string name="signing_in">Signing in…</string>
+
+    <string name="consent_title">Location sharing</string>
+    <string name="consent_body">Your position is shared with the dispatch system while tracking is on, only from when you start until you stop or arrive and leave; nothing is stored on the phone.</string>
+    <string name="consent_agree">Agree</string>
+    <string name="consent_decline">Decline</string>
+    <string name="consent_declined">Tracking stays off. You can still mark Arrived and Leaving in the chat app.</string>
+    <string name="consent_review">Review location sharing</string>
+
+    <string name="start_tracking">Start tracking</string>
+    <string name="stop_tracking">Stop tracking</string>
+    <string name="location_permission_denied">Location permission was not granted, so tracking is off.</string>
+
+    <string name="status_label">Status</string>
+    <string name="status_idle">Not tracking</string>
+    <string name="status_starting">Starting…</string>
+    <string name="status_tracking">Tracking</string>
+    <string name="status_refused">This deployment does not accept positions from you. Tracking stopped.</string>
+    <string name="status_error">Last publish failed: %1$s. Retrying.</string>
+    <string name="status_no_gps">GPS is not available on this phone, so tracking stopped.</string>
+    <string name="status_signed_out">Your sign-in ended. Sign in again to track.</string>
+    <string name="last_publish">Last publish: %1$s</string>
+    <string name="last_publish_never">Last publish: none yet</string>
+    <string name="queued_positions">Positions waiting to send: %1$d</string>
+
+    <string name="tracking_channel_name">Location sharing</string>
+    <string name="tracking_notification_title">Sharing your position with dispatch</string>
+    <string name="tracking_notification_text">Tap to open Field Technician and stop.</string>
+</resources>

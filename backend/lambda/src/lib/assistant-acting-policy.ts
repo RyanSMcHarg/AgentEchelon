@@ -41,7 +41,16 @@ export const SESSION_TAG = {
   classification: 'classification',
   role: 'role',
   bot: 'bot',
+  /**
+   * The person the turn answers, when a person's message started it: their AppInstanceUser id, from the router's own record
+   * of the turn. A per-person context source is read only at this key (`dynamodb:LeadingKeys`), so a turn reads the
+   * requester's own record and nobody else's. A turn no person started carries no tag, and every such read is refused.
+   */
+  requester: 'requester',
 } as const;
+
+/** What a requester id may contain before it is a session tag and an IAM condition value: an AppInstanceUser id. */
+export const REQUESTER_ID_PATTERN = /^[A-Za-z0-9_.:=+@-]{1,128}$/;
 
 /** The sid a reader greps for when asking which identity a session may act as. */
 export const BEARER_SID = 'ActOnlyAsTheSessionsOwnBot';

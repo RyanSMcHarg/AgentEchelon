@@ -8,9 +8,11 @@
  * (`CatalogIntent`), so nothing here restates what a workflow or an intent is.
  */
 import {
-  EVENT_WORKFLOW_EVENTS, SHIPPED_EVENT_WORKFLOWS, declaredWorkflowOn, openedWorkflowOf, personJoinedWorkflowOf, welcomeWorkflowOf, subjectChangedWorkflowOf,
-  type EventWorkflow,
+  ADMIN_NOTICE_EVENT, EVENT_WORKFLOW_EVENTS, SHIPPED_EVENT_WORKFLOWS, adminWorkflowErrors, declaredWorkflowOn, openedWorkflowOf, personJoinedWorkflowOf,
+  welcomeWorkflowOf, subjectChangedWorkflowOf, type EventWorkflow,
 } from '../../../../../../backend/lambda/src/lib/event-workflow.ts';
+import { ADMIN_NOTICE_TYPES } from '../../../../../../backend/lambda/src/lib/admin-notice-types.ts';
+import { SHIPPED_ADMIN_NOTICE_WORKFLOWS } from '../../../../../../backend/lambda/src/lib/admin-notice-workflows.ts';
 import { CONVERSATION_TYPES } from '../../../../../../backend/lib/config/conversation-types.ts';
 import { conflictingWorkflow } from './workflowEdits';
 import { draftDiff, type DraftArea } from './draftAreas';
@@ -141,7 +143,8 @@ export function workflowsByRoomType(own: Readonly<Record<string, EventWorkflow>>
       const subject = subjectChangedWorkflowOf(mine, type);
       add({ name: subject.name, on: 'subject-changed', own: subject.declared });
     }
-    const handled = new Set(['assistant-joined', 'conversation-opened', 'person-joined', 'subject-changed']);
+    // A NOTICE WORKFLOW RUNS IN THE ADMIN NOTIFICATIONS CONVERSATION ALONE, never in a room of any type (DESIGN-EVENT-TARGETS 13.4).
+    const handled = new Set(['assistant-joined', 'conversation-opened', 'person-joined', 'subject-changed', ADMIN_NOTICE_EVENT]);
     for (const [name, wf] of Object.entries(mine)) {
       if (wf && !handled.has(wf.on) && appliesTo(wf, type)) add({ name, on: wf.on, own: true });
     }
@@ -172,6 +175,49 @@ export function withPlatformCopy(own: Readonly<Workflows> | undefined, name: str
   if (conflict) delete kept[conflict];
   const at = copyName(kept, name);
   return { name: at, workflows: { ...kept, [at]: JSON.parse(JSON.stringify(SHIPPED_EVENT_WORKFLOWS[name])) as EventWorkflow }, ...(conflict ? { replaced: conflict } : {}) };
+}
+
+/** One notice type's workflow, as the Admin notices group lists it. */
+export interface AdminNoticeWorkflowRow {
+  /** The notice type's key in the catalog (`ADMIN_NOTICE_TYPES`). */
+  key: string;
+  /** The workflow's name: the version's own, else the shipped `notice-<key>`. */
+  name: string;
+  workflow: EventWorkflow;
+  /** Whether the version's own workflow runs for this notice. */
+  own: boolean;
+  /** A security notice's workflow: always the shipped one, never copied or replaced. */
+  fixed: boolean;
+}
+
+/**
+ * THE ADMIN NOTICES GROUP (DESIGN-EVENT-TARGETS 13.5, 13.6): one row per notice type, with the workflow the admin notice run
+ * runs for it, chosen as the run chooses (`versionWorkflow`, `admin-notice-run.ts`): for an operational notice, the version's
+ * own valid `admin-notice` workflow for its key, the first by name, else the shipped one; for a security notice, the shipped
+ * one always.
+ */
+export function adminNoticeWorkflowRows(body: Partial<ProfileDefinitionBody> | null): AdminNoticeWorkflowRow[] {
+  const mine = Object.entries((body?.eventWorkflows ?? {}) as Workflows);
+  return ADMIN_NOTICE_TYPES.map((type) => {
+    const shipped = SHIPPED_ADMIN_NOTICE_WORKFLOWS[type.key];
+    const own = shipped.fixed ? undefined : mine
+      .filter(([n, wf]) => wf?.on === ADMIN_NOTICE_EVENT && wf.notice === type.key && adminWorkflowErrors(n, wf).length === 0)
+      .sort(([a], [b]) => a.localeCompare(b))[0];
+    return own
+      ? { key: type.key, name: own[0], workflow: own[1], own: true, fixed: false }
+      : { key: type.key, name: shipped.name, workflow: shipped.workflow, own: false, fixed: shipped.fixed };
+  });
+}
+
+/**
+ * The version's workflows with an operational notice's shipped workflow copied in under a free name, from which a draft
+ * starts its own (13.5). A security notice's workflow is never copied: undefined.
+ */
+export function withAdminNoticeCopy(own: Readonly<Workflows> | undefined, key: string): { name: string; workflows: Workflows } | undefined {
+  const shipped = SHIPPED_ADMIN_NOTICE_WORKFLOWS[key];
+  if (!shipped || shipped.fixed) return undefined;
+  const at = copyName(own, shipped.name);
+  return { name: at, workflows: { ...(own ?? {}), [at]: JSON.parse(JSON.stringify(shipped.workflow)) as EventWorkflow } };
 }
 
 /** One intent as its card shows it. */

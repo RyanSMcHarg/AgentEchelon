@@ -38,7 +38,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
+import { CloudFormationClient, DescribeStacksCommand, ListStackResourcesCommand } from '@aws-sdk/client-cloudformation';
 // Hand-written CommonJS source (not build output), so it loads before step 0 the same as on a fresh
 // clone. It holds the pure decisions below so they are tested without AWS.
 const require = createRequire(import.meta.url);
@@ -56,6 +56,11 @@ const {
   backendDeployArgs,
   corsPassOrigins,
   DEPLOY_STEPS,
+  spawnPlan,
+  frontendInstallGap,
+  reservedConcurrencyOf,
+  reservationsToGrant,
+  concurrencyVerdict,
   ANALYTICS_MODE_RECORD_KEY,
   archiveStackName,
   deployedAnalyticsMode,
@@ -66,6 +71,8 @@ import { assertNoRollback, recordDeployedCommits } from './lib/deployed-commit.m
 import { ensureAdminNoticeStates } from './lib/admin-notice-states.mjs';
 import { assertImportedVpcEgress } from './check-imported-vpc.mjs';
 import { printDeclaredButRetired, orphanedConsoleAssistantsRefusal } from './lib/declared-assistants-report.mjs';
+import { pinDeployRegion } from './lib/deploy-region.mjs';
+import { retargetDeadlineSchedulesInAccount } from './lib/retarget-deadline-schedules.mjs';
 // deploy-context is COMPILED OUTPUT, and `backend/.gitignore` starts with `*.js`, so it does not
 // exist on a fresh clone until step 0 builds it. A static import would resolve at MODULE LOAD,
 // before main() can run that build, and fail with ERR_MODULE_NOT_FOUND on a fresh clone. It is
@@ -73,7 +80,9 @@ import { printDeclaredButRetired, orphanedConsoleAssistantsRefusal } from './lib
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BACKEND_DIR = path.resolve(__dirname, '..');
-const REGION = process.env.AWS_REGION || 'us-east-1';
+// Resolved the way the CDK CLI resolves it and written to AWS_REGION, so the stacks, every lookup below and
+// every child step (CHILD_ENV copies it) are in the one region (scripts/lib/deploy-region.mjs).
+const REGION = await pinDeployRegion();
 const CONFIG_PATH = path.join(BACKEND_DIR, 'deploy.config.json');
 
 /**
@@ -224,10 +233,12 @@ let describeDeployContextGap;
 
 function run(cmd, args, label) {
   console.log(`\n▶ ${label}\n  ${cmd} ${args.join(' ')}`);
-  const res = spawnSync(cmd, args, {
+  // No configured value passes through a shell (deploy-guards.cjs `spawnPlan`).
+  const plan = spawnPlan(cmd, args, { backendDir: BACKEND_DIR });
+  const res = spawnSync(plan.file, plan.args, {
     cwd: BACKEND_DIR,
     stdio: 'inherit',
-    shell: process.platform === 'win32',
+    shell: plan.shell,
     env: CHILD_ENV,
   });
   if (res.status !== 0) {
@@ -440,10 +451,12 @@ function recordAnalyticsMode() {
 function assertOnlyOurStacks() {
   const expectedPrefix = process.env.AE_DEPLOY_STACK_PREFIX || TARGETS.prefix;
   console.log(`\n▶ Safety gate: verifying every --all stack is under "${expectedPrefix}"`);
-  const res = spawnSync('npx', ['cdk', 'list', ...forwarded], {
+  const plan = spawnPlan('npx', ['cdk', 'list', ...forwarded], { backendDir: BACKEND_DIR });
+  const res = spawnSync(plan.file, plan.args, {
     cwd: BACKEND_DIR,
     encoding: 'utf8',
-    shell: process.platform === 'win32',
+    shell: plan.shell,
+    env: CHILD_ENV,
   });
   if (res.status !== 0) {
     console.error(`\n✗ \`cdk list\` failed (exit ${res.status}); cannot verify deploy scope. Aborting.`);
@@ -469,6 +482,57 @@ function assertOnlyOurStacks() {
   }
   console.log(`  ✓ ${stacks.length} stack(s), all under "${expectedPrefix}".`);
   ourStacks = stacks;
+}
+
+/**
+ * Refuse a deploy whose reserved Lambda concurrency the region cannot grant (deploy-guards.cjs
+ * `concurrencyVerdict`). The safety gate's `cdk list` has just synthesized the app with this deploy's
+ * context into cdk.out, so the reservations are read from those templates.
+ */
+async function assertConcurrencyFits() {
+  console.log(`\n▶ Lambda concurrency: checking ${REGION} can hold what the deployment reserves`);
+  const { total, functions } = reservedConcurrencyOf({ assemblyDir: path.join(BACKEND_DIR, 'cdk.out'), stacks: ourStacks, region: REGION });
+  const { LambdaClient, GetAccountSettingsCommand, GetFunctionConcurrencyCommand } = await import('@aws-sdk/client-lambda');
+  const lambdaClient = new LambdaClient({ region: REGION });
+  const { AccountLimit } = await lambdaClient.send(new GetAccountSettingsCommand({}));
+  // WHAT EACH DEPLOYED FUNCTION ALREADY RESERVES is held inside the account's unreserved figure; only what this deploy adds (a
+  // function it creates, in a new stack or an existing one, or a raised reservation) draws on what is left.
+  const deployed = new Map();
+  for (const stack of new Set(functions.map((f) => f.stack))) {
+    try {
+      const out = await cfn.send(new DescribeStacksCommand({ StackName: stack }));
+      if (isFailedCreate(out.Stacks?.[0]?.StackStatus)) continue;
+    } catch (err) {
+      if (classifyDescribeStacksError(err) !== 'absent') throw err;
+      continue;
+    }
+    const physical = new Map();
+    let next;
+    do {
+      const page = await cfn.send(new ListStackResourcesCommand({ StackName: stack, NextToken: next }));
+      for (const r of page.StackResourceSummaries ?? []) {
+        if (r.ResourceType === 'AWS::Lambda::Function' && r.PhysicalResourceId) physical.set(r.LogicalResourceId, r.PhysicalResourceId);
+      }
+      next = page.NextToken;
+    } while (next);
+    for (const f of functions.filter((fn) => fn.stack === stack && physical.has(fn.logicalId))) {
+      const { ReservedConcurrentExecutions } = await lambdaClient.send(new GetFunctionConcurrencyCommand({ FunctionName: physical.get(f.logicalId) }));
+      deployed.set(`${f.stack}/${f.logicalId}`, ReservedConcurrentExecutions ?? 0);
+    }
+  }
+  const newReserved = reservationsToGrant(functions, deployed);
+  const refusal = concurrencyVerdict({
+    reserved: total,
+    newReserved,
+    accountLimit: AccountLimit?.ConcurrentExecutions ?? 0,
+    unreserved: AccountLimit?.UnreservedConcurrentExecutions ?? 0,
+    region: REGION,
+  });
+  if (refusal) {
+    console.error(`\n✗ ${refusal}`);
+    process.exit(1);
+  }
+  console.log(`  ✓ ${total} reserved (${newReserved} added by this deploy); quota ${AccountLimit?.ConcurrentExecutions}.`);
 }
 
 /** The stacks `cdk deploy --all` will touch, as the safety gate listed them; the rollback check reads them. */
@@ -497,8 +561,22 @@ const STEPS = {
   // with. This half reads only deploy.config.json, so it refuses before anything touches AWS.
   assertAnalyticsModeRecord: () => assertAnalyticsModeRecord(),
 
+  // A declared console is published after the backend pass, so its dependencies are checked before anything
+  // deploys: without them every stack provisions and no app is published.
+  assertFrontendInstalled: () => {
+    if (!chatAppEnabled && !adminAppEnabled && !widgetEnabled && !widgetHostEnabled) return;
+    const gap = frontendInstallGap({ frontendDir: path.resolve(BACKEND_DIR, '..', 'frontend') });
+    if (gap) {
+      console.error(`\n✗ ${gap}`);
+      process.exit(1);
+    }
+  },
+
   // Refuse to `--all`-deploy anything outside this instance (shared-account safety).
   assertOnlyOurStacks: () => assertOnlyOurStacks(),
+
+  // The region must be able to grant what the deployment reserves, or CloudFormation fails partway.
+  assertConcurrencyFits: () => assertConcurrencyFits(),
 
   // The other half asks the account which analytics stack exists.
   assertAnalyticsModeMatchesDeployment: async () => {
@@ -573,6 +651,11 @@ const STEPS = {
     '1/4 Deploy backend stacks (app origins pre-resolved — CORS never transiently broken)',
   ),
 
+  // A pending deadline schedule fires the router's workflows function, which alone serves it (DESIGN-ROUTER-DECOMPOSITION 5).
+  retargetDeadlineSchedules: async () => {
+    const { resolveInstanceName } = require('./lib/stack-lookup.cjs');
+    await retargetDeadlineSchedulesInAccount({ region: REGION, instance: resolveInstanceName(process.env) });
+  },
   recordAnalyticsMode: () => recordAnalyticsMode(),
   recordDeployedCommits: async () => {
     await recordDeployedCommits({ stacks: ourStacks, state: deployState, region: REGION, by: 'deploy.mjs' });

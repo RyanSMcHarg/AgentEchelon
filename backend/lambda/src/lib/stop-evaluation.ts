@@ -42,7 +42,7 @@
 
 import { LambdaClient, InvokeCommand, InvocationType } from '@aws-sdk/client-lambda';
 import { resolveRouterArn } from './turn-triage.js';
-import type { TurnRequest } from '../router-agent-handler.js';
+import type { TurnRequest } from './router/turn-request.js';
 import { stopEvaluationCorrelationId } from './correlation.js';
 import { sessionClient } from './assistant-session.js';
 
@@ -283,7 +283,7 @@ export async function dispatchStopEvaluationTurn(args: StopEvaluationDispatch): 
     channelArn, botArn, classification, correlationId, senderArn, cancelledLabels, precedingMessage,
   } = args;
 
-  const routerArn = await resolveRouterArn(classification);
+  const routerArn = await resolveRouterArn(classification, 'turns');
   if (!routerArn) {
     console.error('[stop-evaluation] no router for this classification; the stop goes unexplained', {
       classification,

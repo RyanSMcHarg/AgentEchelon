@@ -13,7 +13,7 @@ vi.mock('../../providers/MessagingProvider', () => ({ useMessaging: () => ({ inc
 vi.mock('../../providers/ConversationProvider.chime', () => ({ useConversations: () => ({ conversations: [{ conversationArn: ROOM, title: 'Checkout latency' }] }) }));
 const mockOpen = vi.fn();
 vi.mock('../../utils/meetingWindow', () => ({ openMeetingWindow: (...a: unknown[]) => mockOpen(...a) }));
-vi.mock('../../services/meetingPresence', () => ({ ringInOneTab: (start: () => () => void) => start() }));
+vi.mock('@ae/shared/meeting/services/meetingPresence.ts', () => ({ ringInOneTab: (start: () => () => void) => start() }));
 
 const resume = vi.fn(() => Promise.resolve());
 class SuspendedAudio {
@@ -58,7 +58,8 @@ describe('a meeting ringing', () => {
 
   it("tries again on each later gesture, a phone's touchend and click included, until the sound runs, then stops listening", async () => {
     let made: SuspendedAudio | undefined;
-    vi.stubGlobal('AudioContext', class extends SuspendedAudio { constructor() { super(); made = this; } });
+    const record = (audio: SuspendedAudio) => { made = audio; };
+    vi.stubGlobal('AudioContext', class extends SuspendedAudio { constructor() { super(); record(this); } });
     render(<IncomingRing />);
     // The browser did not count the first gesture: the sound stays held.
     window.dispatchEvent(new Event('pointerdown'));

@@ -64,6 +64,8 @@ import { runWelcomePromptTurn } from '../../lambda/src/lib/welcome-prompt-turn';
 import { resolveContextSources } from '../../lambda/src/lib/context-sources-runtime';
 import { parseTemplate } from '../../lambda/src/lib/document-template';
 import { shippedMessageTemplates } from '../../lambda/src/lib/shipped-message-templates';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 function routed(botArn: string, classification = 'premium', expiresAt = nowSec() + 600) {
@@ -310,21 +312,29 @@ describe('work a turn stopped waiting for still runs on its session', () => {
 
   it('the router ends every invocation through releaseAfterHeldWork, never a bare release', () => {
     const src = (p: string) => require('fs').readFileSync(require('path').join(__dirname, '../../lambda/src', p), 'utf8') as string;
-    const router = src('router-agent-handler.ts');
-    const handler = router.slice(router.indexOf('export const handler = async (rawEvent'), router.indexOf('const handleTurn = async'));
-    // One per event kind the handler routes that adopts a session, and the turn's own.
-    expect(handler.match(/await releaseAfterHeldWork\(\);/g)?.length).toBeGreaterThanOrEqual(10);
-    expect(handler).not.toMatch(/releaseAssistantSession\(\)/);
+    const router = routerSource();
+    // Every router function's entry (DESIGN-ROUTER-DECOMPOSITION section 4) releases through one helper, `released`, which waits
+    // for held work; each kind that adopts a session is run inside it.
+    const entry = src('lib/router/router-entry.ts');
+    expect(entry).toMatch(/export async function released<T>\(work: \(\) => Promise<T>\): Promise<T> \{\n\s+try \{\n\s+return await work\(\);\n\s+\} finally \{\n\s+await releaseAfterHeldWork\(\);/);
+    for (const file of ['router-agent-handler.ts', 'router-workflows.ts', 'router-notices-entry.ts']) {
+      const text = src(file);
+      const handler = text.slice(text.indexOf('export const handler = async (rawEvent'));
+      expect(handler).toMatch(/released\(/);
+      expect(handler).not.toMatch(/releaseAssistantSession\(\)/);
+    }
+    // The turns function runs five kinds, each released; the workflows function one table of them; notices one.
+    expect(src('router-agent-handler.ts').match(/return released\(/g)?.length).toBe(5);
   });
 
   it('the processor ends every turn through endAssistantTurn, which waits for held work before releasing', () => {
     const src = (p: string) => require('fs').readFileSync(require('path').join(__dirname, '../../lambda/src', p), 'utf8') as string;
     const processor = src('assistant-async-processor.ts');
-    const core = src('lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).toMatch(/export async function endAssistantTurn\(\): Promise<void> \{\s*await releaseAfterHeldWork\(\);/);
-    // The three ends of a turn that acted (a turn, a resumed parked turn, the room's naming run); the release below
+    // The four ends of a turn that acted (a turn, a resumed parked turn, the room's naming run, a fan-out's settle); the release below
     // refuses a mismatched bot before any work started.
-    expect(processor.match(/await endAssistantTurn\(\);/g)).toHaveLength(3);
+    expect(processor.match(/await endAssistantTurn\(\);/g)).toHaveLength(4);
     expect(processor.match(/releaseAssistantIdentity\(\);/g)).toHaveLength(1);
   });
 });

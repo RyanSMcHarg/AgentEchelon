@@ -61,12 +61,12 @@ describe('the presigner holds only the key families it signs', () => {
     }
   });
 
-  it('reads the five key families it serves, a meeting transcript only as its Markdown and a recording only as its composited file, and no whole-bucket grant', () => {
+  it('reads the four key families it serves, a recording only as its composited file, no transcript family, and no whole-bucket grant', () => {
     const reads = s3.filter((s) => s.actions.includes('s3:GetObject'));
     const families = reads.flatMap((s) => s.resources)
       .map((r) => /\/(attachments|generated-docs|battle-images)\/\*/.exec(r)?.[1] ?? (/\/transcripts\/\*\/\*\.md/.test(r) ? 'transcripts'
         : /\/recordings\/\*\/media\/composited-video\/\*\.mp4/.test(r) ? 'recordings' : r));
-    expect(new Set(families)).toEqual(new Set(['attachments', 'generated-docs', 'battle-images', 'transcripts', 'recordings']));
+    expect(new Set(families)).toEqual(new Set(['attachments', 'generated-docs', 'battle-images', 'recordings']));
     for (const s of s3) {
       expect(s.resources.some((r) => /\/\*"?\]?\}?$/.test(r) && !/(attachments|generated-docs|battle-images)\/\*/.test(r))).toBe(false);
       expect(s.actions.some((a) => a === 's3:*' || a.startsWith('s3:List') || a.startsWith('s3:Delete'))).toBe(false);
@@ -87,10 +87,10 @@ describe('the presigner holds only the key families it signs', () => {
     expect(moderation.length).toBeGreaterThan(0);
     for (const s of moderation) {
       expect(s.actions.every((a) => a.startsWith('chime:Describe') || a.startsWith('chime:List'))).toBe(true);
-      // The resources are the app instance's own ARN (a CDK token) joined with `/channel/*` or `/user/*`, nothing wider.
+      // The resources are the app instance's own ARN (a CDK token) joined with `/channel/*` or the service admin's exact id, nothing wider.
       for (const r of s.resources) {
         expect(r).toContain('appInstanceArn');
-        expect(r).toMatch(/"\/(channel|user)\/\*"\]\]\}$/);
+        expect(r).toMatch(/"(\/channel\/\*|\/user\/agent-echelon-admin)"\]\]\}$/);
       }
     }
   });

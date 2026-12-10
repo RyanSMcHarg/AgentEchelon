@@ -9,6 +9,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { taskStepErrors, MAX_TASK_REMINDERS } from '../../lambda/src/lib/task-step';
 import { taskReminderFiringOf } from '../../lambda/src/lib/event-deadlines';
+import { routerSource } from '../helpers/router-source';
 
 const step = (deadline: unknown) => ({ machine: 'acknowledgement', for: 'subject', by: 'subject', deadline });
 const errs = (deadline: unknown) => taskStepErrors(step(deadline), 's', { personErrors: () => [] });
@@ -29,7 +30,7 @@ describe('a deadline\'s kind', () => {
   });
 
   it('only a timeout is scheduled to end the task; a due time is shown; a reminder moves nothing and stops at its cap', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/kind === 'timeout' \? \{ deadlineAt: dueAt, ttlSeconds:/);
     expect(router).toMatch(/kind === 'due' \? \{ dueBy: new Date\(dueAt \* 1000\)\.toISOString\(\) \}/);
     expect(router).toMatch(/if \(kind === 'remind' && dueAt !== undefined\) await scheduleTaskReminder\(ctx\.channelArn, task\.taskId, 1, dueAt\);/);

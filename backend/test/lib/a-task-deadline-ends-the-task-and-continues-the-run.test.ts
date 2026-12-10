@@ -15,6 +15,7 @@ import {
 import { continueAfter, type EventRunDeps, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
 import { settlementOutcome, TASK_DEADLINE_ENDING } from '../../lambda/src/lib/workflow-task';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -57,8 +58,8 @@ describe('firing means nothing until the router checks it, and the run continues
   });
 
   it('the router checks the conversation and the task, and has the task service cancel it; settled and archived delete the schedule', () => {
-    const router = read('router-agent-handler.ts');
-    const fired = router.slice(router.indexOf('export async function handleTaskDeadlineFired('), router.indexOf('export async function handleDeadlineFired('));
+    const router = routerSource();
+    const fired = router.slice(router.indexOf('export async function handleTaskDeadlineFired('), router.indexOf('\n}\n', router.indexOf('export async function handleTaskDeadlineFired(')));
     expect(fired).toContain('roomRefusal(await readChannelTags(chimeClient, firing.channelArn)');
     expect(fired.indexOf('settlementOutcome(')).toBeLessThan(fired.indexOf('cancelForDeadline('));
     const settled = router.slice(router.indexOf('export async function handleTaskNaming('));
@@ -89,8 +90,8 @@ describe('firing means nothing until the router checks it, and the run continues
   const ctx = { event: 'assistant-joined' as const, channelArn: CH, subject: 'arn:x/user/s', values: {} };
 
   it('a deadline that fires on a task already settled continues a run whose naming was lost, once (ADR-067 OPEN 10, WT15)', () => {
-    const router = read('router-agent-handler.ts');
-    const fired = router.slice(router.indexOf('export async function handleTaskDeadlineFired('), router.indexOf('export async function handleDeadlineFired('));
+    const router = routerSource();
+    const fired = router.slice(router.indexOf('export async function handleTaskDeadlineFired('), router.indexOf('\n}\n', router.indexOf('export async function handleTaskDeadlineFired(')));
     // Settled: the run goes on through the naming's own path, whose continuation claim takes it once.
     expect(fired).toMatch(/if \(settlementOutcome\(task, machinesForTask\(task\)\)\) \{[\s\S]*handleTaskNaming\(\{ kind: 'settled', channelArn: firing\.channelArn, taskId: firing\.taskId \}\)/);
     // The naming deletes the schedule before it continues, so only a lost naming leaves one to fire.

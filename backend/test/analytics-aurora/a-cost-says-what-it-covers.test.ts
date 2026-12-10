@@ -65,8 +65,10 @@ const localeLabel = (column: string): string => {
  * passed for the wrong reason. A vacuous pass on the honesty test is the one failure that matters most
  * here.
  */
-const HAIKU = { in: 0.00025, out: 0.00125 };
-const OPUS = { in: 0.015, out: 0.075 };
+const HAIKU = { in: 0.0011, out: 0.0055 };
+const OPUS = { in: 0.0055, out: 0.0275 };
+/** Claude 3 Haiku, retired, priced at its own published rate rather than the family's current one. */
+const CLAUDE3_HAIKU = { in: 0.00025, out: 0.00125 };
 
 describe('a mixed intent is priced slice by slice', () => {
   it('blends two models instead of charging both at the commoner one', () => {
@@ -224,13 +226,13 @@ describe('the console says what the number is not', () => {
  * comparison.
  */
 describe('a retired model still prices', () => {
-  it('prices claude-3-haiku at the haiku family rate', () => {
+  it('prices claude-3-haiku at its own rate, not the newer family rate', () => {
     const cost = resolveReplyCostUsd({
       dominant_model: 'anthropic.claude-3-haiku-20240307-v1:0',
       avg_input_tokens: 1000,
       avg_output_tokens: 1000,
     });
-    expect(cost).toBeCloseTo(HAIKU.in + HAIKU.out, 6);
+    expect(cost).toBeCloseTo(CLAUDE3_HAIKU.in + CLAUDE3_HAIKU.out, 6);
   });
 
   it('prices it through an inference-profile id too', () => {
@@ -239,7 +241,7 @@ describe('a retired model still prices', () => {
       avg_input_tokens: 1000,
       avg_output_tokens: 1000,
     });
-    expect(cost).toBeCloseTo(HAIKU.in + HAIKU.out, 6);
+    expect(cost).toBeCloseTo(CLAUDE3_HAIKU.in + CLAUDE3_HAIKU.out, 6);
   });
 
   it('still refuses a model nobody can identify', () => {

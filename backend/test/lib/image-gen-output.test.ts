@@ -45,6 +45,7 @@ describe('persistImageGenOutput', () => {
       images: [],
       bucket: 'b',
       channelArn: ARN,
+      classification: 'premium',
       modelId: 'amazon.titan-image-generator-v2:0',
       s3,
       presign,
@@ -62,6 +63,7 @@ describe('persistImageGenOutput', () => {
       images: [b64],
       bucket: 'battle-bkt',
       channelArn: ARN,
+      classification: 'premium',
       modelId: 'amazon.nova-canvas-v1:0',
       urlTtlSeconds: 900,
       s3,
@@ -69,7 +71,7 @@ describe('persistImageGenOutput', () => {
       now: FIXED,
     });
 
-    const key = `battle-images/chan-1/${TS}-0.png`;
+    const key = `battle-images/premium/chan-1/${TS}-0.png`;
     // `size` is the decoded PNG byte length — feeds the delivered attachment's size.
     expect(out).toEqual({ persisted: [{ key, url: `signed:${key}:900`, size: 8 }] });
 
@@ -95,14 +97,15 @@ describe('persistImageGenOutput', () => {
       images: ['QQ==', 'Qg=='],
       bucket: 'b',
       channelArn: ARN,
+      classification: 'premium',
       modelId: 'm',
       s3,
       presign,
       now: FIXED,
     });
     expect(out.persisted.map((p) => p.key)).toEqual([
-      `battle-images/chan-1/${TS}-0.png`,
-      `battle-images/chan-1/${TS}-1.png`,
+      `battle-images/premium/chan-1/${TS}-0.png`,
+      `battle-images/premium/chan-1/${TS}-1.png`,
     ]);
     expect(mockS3Send).toHaveBeenCalledTimes(2);
     expect(presign).toHaveBeenCalledTimes(2);
@@ -113,6 +116,7 @@ describe('persistImageGenOutput', () => {
       images: ['', null as unknown as string, undefined as unknown as string],
       bucket: 'b',
       channelArn: ARN,
+      classification: 'premium',
       modelId: 'm',
       s3,
       presign,
@@ -123,10 +127,10 @@ describe('persistImageGenOutput', () => {
 
   it('rejects missing bucket/channelArn without an S3 call', async () => {
     await expect(
-      persistImageGenOutput({ images: ['x'], bucket: '', channelArn: ARN, modelId: 'm', s3, presign }),
+      persistImageGenOutput({ images: ['x'], bucket: '', channelArn: ARN, classification: 'premium', modelId: 'm', s3, presign }),
     ).rejects.toThrow(/required/);
     await expect(
-      persistImageGenOutput({ images: ['x'], bucket: 'b', channelArn: '', modelId: 'm', s3, presign }),
+      persistImageGenOutput({ images: ['x'], bucket: 'b', channelArn: '', classification: 'premium', modelId: 'm', s3, presign }),
     ).rejects.toThrow(/required/);
     expect(mockS3Send).not.toHaveBeenCalled();
   });
@@ -190,12 +194,12 @@ describe('buildImageGenAttachment', () => {
   it('attaches the first persisted image as an image/png {fileKey,name,size,type}', () => {
     const att = buildImageGenAttachment({
       persisted: [
-        { key: 'battle-images/chan-1/x-0.png', url: 'signed:0', size: 42 },
-        { key: 'battle-images/chan-1/x-1.png', url: 'signed:1', size: 99 },
+        { key: 'battle-images/premium/chan-1/x-0.png', url: 'signed:0', size: 42 },
+        { key: 'battle-images/premium/chan-1/x-1.png', url: 'signed:1', size: 99 },
       ],
     });
     expect(att).toEqual({
-      fileKey: 'battle-images/chan-1/x-0.png',
+      fileKey: 'battle-images/premium/chan-1/x-0.png',
       name: 'generated-image.png',
       size: 42,
       type: 'image/png',

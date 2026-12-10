@@ -20,6 +20,7 @@
  */
 
 import * as cdk from 'aws-cdk-lib';
+import { DATA_PLANE_ALIAS_NAMES, type DataPlaneAlias } from '../../lambda/src/lib/data-plane-aliases';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as rds from 'aws-cdk-lib/aws-rds';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
@@ -59,7 +60,8 @@ import type { Classification } from '../config/model-strategy';
 import { UTILITY_MODEL_ID, utilityModelArns } from '../config/model-strategy';
 import { AgentGuardrails } from '../constructs/bedrock-guardrails';
 import { deidentifyGuardrailPolicy } from '../config/deidentify-guardrail';
-import { alertEmitterWiring, RES_PREFIX, modelArnsForClassification, SSM_ROOT } from './agent-classification-common';
+import { alertEmitterWiring, alertRaiserRole, RES_PREFIX, modelArnsForClassification, SSM_ROOT } from './agent-classification-common';
+import { personGrantsTablePrefix } from '../config/connectors';
 import { BOUNDARY_REFUSAL_METRIC, BOUNDARY_REFUSAL_NAMESPACE } from '../../lambda/src/lib/access-denial';
 
 /**
@@ -876,6 +878,8 @@ export class ArchiveStackAurora extends cdk.Stack implements IArchiveStackOutput
           ...dbEnvironment,
           // Phase 1: read the out-of-band analytics row by message id.
           MESSAGE_ANALYTICS_TABLE: messageAnalyticsTable.tableName,
+          // A person vend's grant record, read for a person message whose metadata names one (`connector-grant-read.ts`).
+          PERSON_GRANTS_TABLE_PREFIX: personGrantsTablePrefix(RES_PREFIX),
         },
         bundling: {
           externalModules: ['@aws-sdk/*'],
@@ -895,6 +899,11 @@ export class ArchiveStackAurora extends cdk.Stack implements IArchiveStackOutput
 
     // Read-only: archival merges the out-of-band analytics over the slim inline metadata.
     messageAnalyticsTable.grantReadData(archivalLambda);
+    // A PERSON VEND'S GRANT RECORDS, read one item by its key: how a person message a vend posted arrived (migration 111).
+    archivalLambda.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadsAPersonVendsGrant', actions: ['dynamodb:GetItem'],
+      resources: [`arn:aws:dynamodb:${this.region}:${this.account}:table/${personGrantsTablePrefix(RES_PREFIX)}*`],
+    }));
 
     // THE ARCHIVE KEEPS ITS OWN COPY OF A DELIVERED DOCUMENT (SPEC-EVALUATION FR22,
     // `delivered-document-archive.ts`). Archival reads the file from the conversation's deliverables
@@ -1477,6 +1486,15 @@ export class ArchiveStackAurora extends cdk.Stack implements IArchiveStackOutput
     );
     dataPlaneLambda.node.addDependency(iamAuthSetup);
     this.dataPlaneLambdaArn = dataPlaneLambda.functionArn;
+    // ONE ALIAS PER CALLER'S OPERATIONS (`data-plane-aliases.ts`): each role is granted the aliases of the operations it sends,
+    // and the handler refuses any other through them. No deployed role is granted the unqualified function.
+    for (const aliasName of DATA_PLANE_ALIAS_NAMES) {
+      new lambda.Alias(this, `DataPlaneAlias-${aliasName}`, { aliasName, version: dataPlaneLambda.currentVersion });
+    }
+    /** Invoke the shared data plane through these aliases alone. */
+    const grantDataPlaneAliases = (fn: lambda.IFunction, aliases: readonly DataPlaneAlias[]): void => {
+      fn.addToRolePolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: aliases.map((a) => `${dataPlaneLambda.functionArn}:${a}`) }));
+    };
 
     // ── EACH CLASSIFICATION'S OWN FUNCTIONS IN THIS VPC ARE ITS OWN STACK'S ───────────────────────────
     //
@@ -1543,10 +1561,10 @@ export class ArchiveStackAurora extends cdk.Stack implements IArchiveStackOutput
       },
       bundling: { externalModules: ['@aws-sdk/*'], minify: true, sourceMap: true },
     });
-    dataPlaneLambda.grantInvoke(clientEventsFn);
+    grantDataPlaneAliases(clientEventsFn, ['events']);
     // Who called is the edge authorizer's context, read through the registry (callerPersonId): the person
     // and the classification their issuer clears them for, for any issuer (A5).
-    grantIssuerRegistry(clientEventsFn, props.userPoolId ?? '');
+    grantIssuerRegistry(clientEventsFn);
     clientEventsFn.addEnvironment('APP_INSTANCE_ARN', props.appInstanceArn);
 
     // =====================================================
@@ -1561,7 +1579,10 @@ export class ArchiveStackAurora extends cdk.Stack implements IArchiveStackOutput
     });
     this.deidentifyGuardrail = { id: deidentifyGuardrail.guardrailId, version: deidentifyGuardrail.guardrailVersion, arn: deidentifyGuardrail.guardrailArn };
     const cleanCopyAlert = alertEmitterWiring(this);
+    // Both raisers here run on the raiser path, so the admin notice bus admits their puts (DESIGN-EVENT-TARGETS 13.2).
+    const cleanCopyRole = alertRaiserRole(this, 'CleanCopyBatchFunctionServiceRole');
     const cleanCopyFn = new lambdaNodeJs.NodejsFunction(this, 'CleanCopyBatchFunction', {
+      role: cleanCopyRole,
       entry: path.join(__dirname, '../../lambda/src/clean-copy-batch.ts'),
       handler: 'handler',
       runtime: lambda.Runtime.NODEJS_20_X,
@@ -1582,8 +1603,8 @@ export class ArchiveStackAurora extends cdk.Stack implements IArchiveStackOutput
       },
       bundling: { externalModules: ['@aws-sdk/*'], minify: true, sourceMap: true },
     });
-    dataPlaneLambda.grantInvoke(cleanCopyFn);
-    cleanCopyAlert.grant(cleanCopyFn.role!);
+    grantDataPlaneAliases(cleanCopyFn, ['clean-copy']);
+    cleanCopyAlert.grant(cleanCopyRole, ['clean-copy-run']);
     // The same detector de-identifies a golden-set upload, on each classification's golden run (ADR-065 decision 7).
     for (const [id, parameterName, stringValue] of [
       ['DeidentifyGuardrailIdParam', SHARED_SSM.deidentifyGuardrailId, deidentifyGuardrail.guardrailId],
@@ -1635,7 +1656,9 @@ export class ArchiveStackAurora extends cdk.Stack implements IArchiveStackOutput
     const cleanCopyAlarmTopic = new sns.Topic(this, 'CleanCopyAlarmTopic', {
       displayName: 'De-identified copy: run never started',
     });
+    const alarmNotifierRole = alertRaiserRole(this, 'AlarmToAdminChannelFunctionServiceRole');
     const alarmNotifierFn = new lambdaNodeJs.NodejsFunction(this, 'AlarmToAdminChannelFunction', {
+      role: alarmNotifierRole,
       entry: path.join(__dirname, '../../lambda/src/alarm-to-admin-channel.ts'),
       handler: 'handler',
       runtime: lambda.Runtime.NODEJS_20_X,
@@ -1643,7 +1666,7 @@ export class ArchiveStackAurora extends cdk.Stack implements IArchiveStackOutput
       environment: { ...cleanCopyAlert.env },
       bundling: { externalModules: ['@aws-sdk/*'], minify: true, sourceMap: true },
     });
-    cleanCopyAlert.grant(alarmNotifierFn.role!);
+    cleanCopyAlert.grant(alarmNotifierRole, ['alarm']);
     cleanCopyAlarmTopic.addSubscription(new snsSubs.LambdaSubscription(alarmNotifierFn));
     const cleanCopyNeverStarted = new cloudwatch.Alarm(this, 'CleanCopyNeverStartedAlarm', {
       alarmDescription:

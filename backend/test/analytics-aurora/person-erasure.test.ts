@@ -59,7 +59,9 @@ describe('erasePerson', () => {
     jest.doMock('../../lambda/src/analytics-aurora/person-erasure', () => ({ erasePersonProjection: erase }));
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { handler } = require('../../lambda/src/analytics-aurora/data-plane-handler');
-    expect(await handler({ op: 'erasePerson', input: { personId: 'person-1' } })).toEqual({ removed: 1, byTable: {} });
+    // THROUGH THE ERASE ALIAS, the only one that serves it (`data-plane-aliases.ts`).
+    const viaErase = { invokedFunctionArn: 'arn:aws:lambda:us-east-1:111122223333:function:AgentEchelonArchive-DataPlaneLambda1A2B:erase' };
+    expect(await handler({ op: 'erasePerson', input: { personId: 'person-1' } }, viaErase)).toEqual({ removed: 1, byTable: {} });
     expect(erase).toHaveBeenCalledWith({ personId: 'person-1' });
   });
 });

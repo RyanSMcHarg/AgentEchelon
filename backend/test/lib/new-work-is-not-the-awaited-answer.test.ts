@@ -81,12 +81,8 @@ describe('whether a message opens other work than the task waiting on its sender
 
 /** The router is not invocable from a unit test, so what is held here is where the rule is applied. */
 describe('the router applies the rule to both waiting lookups', () => {
-  const fs = require('fs') as typeof import('fs');
-  const path = require('path') as typeof import('path');
-  const router: string = fs.readFileSync(
-    path.resolve(__dirname, '../..', 'lambda/src/router-agent-handler.ts'),
-    'utf8',
-  );
+  const { routerSource } = require('../helpers/router-source') as typeof import('../helpers/router-source');
+  const router: string = routerSource();
 
   it("the person's waiting tasks are tried in order, and one the message is other work for is passed over", () => {
     expect(router).toContain('for (const t of waitingCandidates) {');
@@ -110,7 +106,7 @@ describe('the router applies the rule to both waiting lookups', () => {
   });
 
   it("a placement elsewhere that names the waiting task's own work continues that task, so no second one of its kind opens", () => {
-    const { placementSetsAside } = require('../../lambda/src/router-agent-handler');
+    const { placementSetsAside } = require('../../lambda/src/lib/router/channel-lookup');
     const A = { taskId: 'task-a', taskType: 'report_generation' };
     expect(placementSetsAside({ waitingWorkDecided: ['task-a'] }, A, { opens: 'report_generation', keptHere: 'report_generation' })).toBe(false);
     expect(placementSetsAside({ waitingWorkDecided: ['task-a'] }, A, { opens: 'data_extraction', keptHere: 'data_extraction' })).toBe(true);
@@ -118,7 +114,7 @@ describe('the router applies the rule to both waiting lookups', () => {
   });
 
   it("a message the classifier placed in one of two waiting tasks of a kind is that one's, never the newer one's", () => {
-    const { placementSetsAside } = require('../../lambda/src/router-agent-handler');
+    const { placementSetsAside } = require('../../lambda/src/lib/router/channel-lookup');
     const newer = { taskId: 'task-a', taskType: 'report_generation' };
     const older = { taskId: 'task-b', taskType: 'report_generation' };
     const decision = { waitingWorkDecided: ['task-a', 'task-b'], continuesTask: { taskId: 'task-b', taskType: 'report_generation' } };

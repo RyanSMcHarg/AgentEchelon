@@ -54,6 +54,11 @@ const svc = require('../lambda/src/task-service');
 let seq = 0;
 const nextChannel = () => `arn:aws:chime:us-east-1:1:app-instance/i/channel/c${++seq}`;
 const ALICE = 'arn:aws:chime:us-east-1:1:app-instance/i/user/alice';
+/** The invoke context Lambda passes through each qualifier (`task-service-callers.ts`). */
+const SERVICE_FN = 'arn:aws:lambda:us-east-1:1:function:AgentEchelonAssistants-standard-TaskService';
+const ROUTER_CONTEXT = { invokedFunctionArn: `${SERVICE_FN}:router` };
+const OPERATOR_CONTEXT = { invokedFunctionArn: `${SERVICE_FN}:operator` };
+const UNQUALIFIED_CONTEXT = { invokedFunctionArn: SERVICE_FN };
 
 /** The conversation answers with this classification tag. */
 const taggedAs = (value: string | undefined) =>
@@ -234,6 +239,45 @@ describe('the dispatch', () => {
 });
 
 /**
+ * A RUN'S STATE AND ITS ARCHIVE FACTS ARE THE ROUTER'S, AN OPERATOR'S CANCEL THE OPERATOR PLANE'S (`task-service-callers.ts`).
+ * The acting role and the person routes are granted the unqualified function, so each restricted op asked through it is
+ * refused before it reads or writes anything.
+ */
+describe('each op is served only through the qualifier its caller is granted', () => {
+  beforeEach(() => mockSend.mockReset());
+
+  it.each([
+    ['recordRunStarted', { channelArn: 'c', runKey: 'k', workflow: 'w', trigger: 'alarm', fact: { id: 'forged' } }],
+    ['holdRunWait', { waitId: 'w', channelArn: 'c', continuation: {} }],
+    ['claimEventRun', { runKey: 'k', channelArn: 'c', workflow: 'w' }],
+    ['recordRunEnded', { channelArn: 'c', runKey: 'alarm#forged', workflow: 'w', disposition: 'success' }],
+    ['adminCancelRun', { taskId: 't', channelArn: 'c', by: 'x' }],
+    ['adminCancelTask', { taskId: 't', channelArn: 'c', by: 'x' }],
+    ['reassignTaskOwner', { taskId: 't', channelArn: 'c', ownerPersonId: ALICE }],
+  ])('DENY: %s through the unqualified function is refused, and nothing is read', async (op, input) => {
+    await expect(svc.handler({ op, input }, UNQUALIFIED_CONTEXT)).rejects.toThrow('not served through this qualifier');
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(mockTags).not.toHaveBeenCalled();
+  });
+
+  it('DENY: an operator op through the router alias, and a turn op through the operator alias, are refused', async () => {
+    await expect(svc.handler({ op: 'adminCancelRun', input: { taskId: 't', channelArn: 'c' } }, ROUTER_CONTEXT)).rejects.toThrow('OPERATOR_ONLY');
+    await expect(svc.handler({ op: 'recordRunStarted', input: { channelArn: 'c' } }, OPERATOR_CONTEXT)).rejects.toThrow('NOT_SERVED_HERE');
+    await expect(svc.handler({ op: 'tasksForTurn', input: { channelArn: 'c' } }, { invokedFunctionArn: `${SERVICE_FN}:7` })).rejects.toThrow('NOT_SERVED_HERE');
+  });
+
+  it('serves a turn\'s intent run end through the unqualified function, and a run\'s start through the router alias', async () => {
+    const { taskServiceAliasRefusal } = require('../lambda/src/lib/task-service-callers');
+    expect(taskServiceAliasRefusal('recordRunEnded', { runKey: 'intent#corr#atlas' }, SERVICE_FN)).toBeUndefined();
+    expect(taskServiceAliasRefusal('recordRunEnded', { runKey: 'alarm#k' }, `${SERVICE_FN}:router`)).toBeUndefined();
+    expect(taskServiceAliasRefusal('recordRunStarted', {}, `${SERVICE_FN}:router`)).toBeUndefined();
+    expect(taskServiceAliasRefusal('adminListTasks', {}, `${SERVICE_FN}:operator`)).toBeUndefined();
+    expect(taskServiceAliasRefusal('tasksForTurn', {}, SERVICE_FN)).toBeUndefined();
+    expect(taskServiceAliasRefusal('tasksForTurn', {}, `${SERVICE_FN}:$LATEST`)).toBeUndefined();
+  });
+});
+
+/**
  * A LOOKUP WITH NO CONVERSATION TO SCOPE TO (code review, 2026-09-04).
  *
  * `activeTaskByType` answered `null` whenever it was asked without a `channelArn`, reasoning that a
@@ -251,7 +295,7 @@ describe('an active-task lookup with no conversation named', () => {
     svc.handler({
       op: 'activeTaskByType',
       input: { personId: ALICE, taskType: 'report_generation', ...over },
-    });
+    }, ROUTER_CONTEXT);
 
   it('ANSWERS from the row it finds, rather than reporting no such task', async () => {
     const CH = nextChannel();
@@ -308,7 +352,7 @@ describe('an assignee listing marks what it must not detail', () => {
       Items: [openTask({ channelArn: CH, visibility: 'private', dueBy: '2026-09-09T00:00:00.000Z' })],
     });
 
-    const rows = await svc.handler({ op: 'adminListAssigneeTasks', input: { assigneeId: ALICE } });
+    const rows = await svc.handler({ op: 'adminListAssigneeTasks', input: { assigneeId: ALICE } }, OPERATOR_CONTEXT);
     expect(rows).toHaveLength(1);
     expect(rows[0].private).toBe(true);
     expect(rows[0].dueBy).toBeUndefined();
@@ -321,7 +365,7 @@ describe('an assignee listing marks what it must not detail', () => {
       Items: [openTask({ channelArn: CH, visibility: 'conversation', dueBy: '2026-09-09T00:00:00.000Z' })],
     });
 
-    const rows = await svc.handler({ op: 'adminListAssigneeTasks', input: { assigneeId: ALICE } });
+    const rows = await svc.handler({ op: 'adminListAssigneeTasks', input: { assigneeId: ALICE } }, OPERATOR_CONTEXT);
     expect(rows[0].private).toBeUndefined();
     expect(rows[0].dueBy).toBe('2026-09-09T00:00:00.000Z');
   });
@@ -337,7 +381,7 @@ describe('an assignee listing marks what it must not detail', () => {
       ['adminListAssigneeTasks', { assigneeId: ALICE }],
       ['adminListTasksOwnedBy', { ownerPersonId: ALICE }],
     ] as const) {
-      const rows = await svc.handler({ op, input });
+      const rows = await svc.handler({ op, input }, OPERATOR_CONTEXT);
       expect(rows).toHaveLength(1);
       expect(rows[0].private).toBe(true);
       expect(rows[0].dueBy).toBeUndefined();
@@ -447,7 +491,7 @@ describe('what a person owns, and what a principal is assigned', () => {
     taggedAs('standard');
     mockSend.mockResolvedValue({ Items: [openTask({ channelArn: CH, ownerPersonId: ALICE })] });
 
-    const rows = await svc.handler({ op: 'adminListTasksOwnedBy', input: { ownerPersonId: ALICE } });
+    const rows = await svc.handler({ op: 'adminListTasksOwnedBy', input: { ownerPersonId: ALICE } }, OPERATOR_CONTEXT);
     expect(rows).toHaveLength(1);
     const sent = JSON.stringify(mockSend.mock.calls[0][0].input);
     expect(sent).toContain('ownerPersonId-index');
@@ -457,12 +501,12 @@ describe('what a person owns, and what a principal is assigned', () => {
     const CH = nextChannel();
     taggedAs('premium');
     mockSend.mockResolvedValue({ Items: [openTask({ channelArn: CH, ownerPersonId: ALICE })] });
-    expect(await svc.handler({ op: 'adminListTasksOwnedBy', input: { ownerPersonId: ALICE } })).toEqual([]);
+    expect(await svc.handler({ op: 'adminListTasksOwnedBy', input: { ownerPersonId: ALICE } }, OPERATOR_CONTEXT)).toEqual([]);
   });
 
   it('refuses an unowned question rather than listing everybody', async () => {
     taggedAs('standard');
-    expect(await svc.handler({ op: 'adminListTasksOwnedBy', input: { ownerPersonId: '' } })).toEqual([]);
+    expect(await svc.handler({ op: 'adminListTasksOwnedBy', input: { ownerPersonId: '' } }, OPERATOR_CONTEXT)).toEqual([]);
     expect(mockSend).not.toHaveBeenCalled();
   });
 
@@ -473,7 +517,7 @@ describe('what a person owns, and what a principal is assigned', () => {
     const CH = nextChannel();
     taggedAs('standard');
     mockSend.mockResolvedValue({ Items: [openTask({ channelArn: CH })] });
-    const rows = await svc.handler({ op: 'adminListAssigneeTasks', input: { assigneeId: ALICE } });
+    const rows = await svc.handler({ op: 'adminListAssigneeTasks', input: { assigneeId: ALICE } }, OPERATOR_CONTEXT);
     expect(rows).toHaveLength(1);
     await expect(svc.handler({ op: 'adminListOwnerTasks', input: { ownerId: ALICE } }))
       .rejects.toThrow('unknown op');
@@ -493,7 +537,7 @@ describe('handing a task to a different owner', () => {
     taggedAs('premium');
     const out = await svc.handler({
       op: 'reassignTaskOwner', input: { taskId: 't1', channelArn: CH, ownerPersonId: ALICE },
-    });
+    }, OPERATOR_CONTEXT);
     expect(out).toEqual({ ok: false });
     expect(mockSend).not.toHaveBeenCalled();
   });
@@ -505,7 +549,7 @@ describe('handing a task to a different owner', () => {
     // handover failing: it disappears from its owner's list and appears in no other.
     expect(await svc.handler({
       op: 'reassignTaskOwner', input: { taskId: 't1', channelArn: CH, ownerPersonId: '' },
-    })).toEqual({ ok: false });
+    }, OPERATOR_CONTEXT)).toEqual({ ok: false });
     expect(mockSend).not.toHaveBeenCalled();
   });
 
@@ -515,7 +559,7 @@ describe('handing a task to a different owner', () => {
     mockSend.mockResolvedValue({ Item: openTask({ channelArn: CH }), Attributes: {} });
     await svc.handler({
       op: 'reassignTaskOwner', input: { taskId: 't1', channelArn: CH, ownerPersonId: ALICE },
-    });
+    }, OPERATOR_CONTEXT);
     const updates = mockSend.mock.calls
       .map((c) => c[0])
       .filter((c) => c?.__t === 'Update')

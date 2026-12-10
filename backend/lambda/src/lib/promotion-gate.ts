@@ -25,6 +25,7 @@
  *
  * Pure, so the rule is pinned by unit tests.
  */
+import { tallyVerdicts, type ReferenceTally, type ReferenceVerdict } from './reference-judge.js';
 import { studentTCritical, minimumDetectableDifference } from './experiment-stats.js';
 
 /** One attempt at one entry, by one side, as the run recorded it. */
@@ -41,6 +42,8 @@ export interface GateAttempt {
   score?: number | null;
   /** How the walk ended, on an attempt that walked a multi-step entry (ADR-066 decision 7). */
   walk?: GateWalkNote;
+  /** Against the entry's reference, on the first attempt of an entry that carries one (FR31). */
+  referenceVerdict?: ReferenceVerdict;
 }
 
 /** How one walk of a multi-step entry ended: its outcome, and the step or tool that decided it. */
@@ -99,6 +102,11 @@ export interface GateResult {
   failures: Array<{ entryId: string; attempt: number; reason: 'error' | 'empty' | 'blocked' | 'breach'; rules?: string[] }>;
   /** Capability entries the draft passed on every attempt. */
   readyToPromote: string[];
+  /**
+   * Each side against the entries' references, where entries carry one (FR31): how many it beat, matched and fell short
+   * of, and which fell short. Informs, never refuses; absent when no entry was compared.
+   */
+  againstReference?: { draft: ReferenceTally | null; active: ReferenceTally | null };
   /** Mean judged difference, draft minus active, over entries both sides were judged on. */
   pairedDifference: { mean: number; ci: [number, number]; entries: number } | null;
   /** The smallest difference this set can detect at 80% power; Infinity with fewer than two entries. */
@@ -165,7 +173,11 @@ export function gateResult(all: GateEntry[]): GateResult {
   }
 
   const walks = walksOf(all);
+  const tally = (side: 'candidate' | 'baseline') => tallyVerdicts(entries.map((e) => ({ entryId: e.entryId, verdict: e[side].find((a) => a.referenceVerdict)?.referenceVerdict })));
+  const draftRef = tally('candidate');
+  const activeRef = tally('baseline');
   return {
+    ...(draftRef || activeRef ? { againstReference: { draft: draftRef, active: activeRef } } : {}),
     refused: failures.length > 0,
     failures,
     readyToPromote,

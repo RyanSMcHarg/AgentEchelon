@@ -20,6 +20,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { botMessageMetadata } from '../../lambda/src/lib/bot-message-attribution';
+import { routerSource } from '../helpers/router-source';
 
 const src = (rel: string) => fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', rel), 'utf8');
 
@@ -77,7 +78,7 @@ describe('no sender stamps a bare bot-response metadata', () => {
   // discovered: a file that stops posting drops off it, and one that starts has to be added
   // deliberately.
   // The channel flow is not a poster: it speaks as no assistant.
-  const POSTERS = ['router-agent-handler.ts'];
+  const POSTERS = ['lib/router/run-turn.ts', 'lib/router/turn-replies.ts', 'lib/router/router-notices.ts'];
 
   it.each(POSTERS)('%s builds its message metadata through the shared shape', (file) => {
     const text = src(file);
@@ -91,7 +92,7 @@ describe('no sender stamps a bare bot-response metadata', () => {
   // so `ASSISTANT_TURN_SQL` counts it; declaring nothing there made every flow-dispatched turn report
   // an unknown assistant, and flow dispatch is the standard path rather than an edge.
   it('the handler posts its acknowledgment with the turn identity it validated', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     const post = router.slice(router.indexOf('async function postAsAssistant('));
     expect(post).toMatch(/Metadata: botMessageMetadata\(\s*spoke\.attribution\b/);
     // Declared where the identity is VALIDATED, not rebuilt at the send from an ARN.
@@ -104,8 +105,8 @@ describe('no sender stamps a bare bot-response metadata', () => {
   // THE ASSISTANT SAYING WHO IT IS MUST SURVIVE THE ASSISTANT FAILING TO SPEAK. When the handler
   // cannot post, the flow posts on its behalf - and that message is still the turn's.
   it('a handed-back message carries the turn identity to the caller that posts it', () => {
-    const router = src('router-agent-handler.ts');
-    expect(router).toContain('aeAttribution?: BotMessageAttribution;');
+    const router = routerSource();
+    expect(src('lib/lex-envelope.ts')).toContain('aeAttribution?: BotMessageAttribution;');
     expect(router).toContain('aeAttribution: spoke.attribution');
     // The flow does not post a handed-back reply; the processor posts the answer itself.
     expect(src('channel-flow-processor.ts')).not.toContain('sendBotMessage(');
@@ -120,8 +121,8 @@ describe('no sender stamps a bare bot-response metadata', () => {
     expect(flow).not.toContain('new UpdateChannelMessageCommand(');
     expect(flow).toContain('aeNotice: { kind, channelArn, botArn, to');
     // The router declares the speaking assistant and the notice kind on what it posts.
-    const router = src('router-agent-handler.ts');
-    const say = router.slice(router.indexOf('export async function sayNotice('));
+    const notices = src('lib/router/router-notices.ts');
+    const say = notices.slice(notices.indexOf('export async function sayNotice('));
     expect(say).toContain('agentType: assistant.profile.name,');
     expect(say).toContain('turnKind: noticeTurnKind(req.kind),');
   });

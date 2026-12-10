@@ -71,6 +71,28 @@ describe('the inbox', () => {
     expect(second).toBe(false);
   });
 
+  it('a take its caller gave up on leaves the queue, so the next assertion reaches the take still waiting', async () => {
+    const { win, parentWin } = frame();
+    const inbox = new HostAssertionInbox(HOSTS, win);
+    const giveUp = new AbortController();
+    const abandonedTake = inbox.take(giveUp.signal);
+    const live = inbox.take();
+    giveUp.abort();
+    await expect(abandonedTake).rejects.toMatchObject({ name: 'AbortError' });
+    win.dispatch(post(assertion, HOST, parentWin));
+    expect((await live).assertion).toBe('header.payload.signature');
+  });
+
+  it('a take already given up is refused at once, and leaves a posted assertion for the next take', async () => {
+    const { win, parentWin } = frame();
+    const inbox = new HostAssertionInbox(HOSTS, win);
+    win.dispatch(post(assertion, HOST, parentWin));
+    const gone = new AbortController();
+    gone.abort();
+    await expect(inbox.take(gone.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect((await inbox.take()).assertion).toBe('header.payload.signature');
+  });
+
   it('ignores refused posts, and counts them by reason', async () => {
     const { win, parentWin } = frame();
     const inbox = new HostAssertionInbox(HOSTS, win);

@@ -41,7 +41,8 @@ const SIGN_UP_CONFIRMED = 'PostConfirmation_ConfirmSignUp';
 
 exports.handler = async (event) => {
   TIER_GROUPS = (await loadAdmission()).clearanceGroups || [];
-  console.log('Post-confirmation trigger:', JSON.stringify(event, null, 2));
+  // WHICH TRIGGER, FOR WHOM, AND NOTHING THE PERSON TYPED: the event carries their email, names and requested tier.
+  console.log('Post-confirmation trigger:', JSON.stringify({ triggerSource: event.triggerSource, userName: event.userName }));
 
   // SIGN-UP ONLY. Cognito also runs this trigger after a password reset
   // (`PostConfirmation_ConfirmForgotPassword`), and `custom:tier` is self-writable, because sign-up sends

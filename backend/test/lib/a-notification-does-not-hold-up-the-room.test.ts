@@ -130,7 +130,7 @@ describe('the person waits for the callback and nothing else', () => {
   it('the email bridge on the stream runs the fan-out, and post-processing does not', () => {
     const bridge = fs.readFileSync(path.join(SRC, 'notification-bridge.ts'), 'utf8');
     // Called, not merely imported: an import nothing runs would be the same silence by a longer route.
-    expect(bridge).toMatch(/await notifyOnDelivery\(message\)/);
+    expect(bridge).toMatch(/await notifyOnDelivery\(message(, surfaceLink \? \{ surfaceLink \} : \{\})?\)/);
     const pp = fs.readFileSync(path.join(SRC, 'message-post-processing.ts'), 'utf8');
     expect(pp).not.toMatch(/notifyOnDelivery/);
   });

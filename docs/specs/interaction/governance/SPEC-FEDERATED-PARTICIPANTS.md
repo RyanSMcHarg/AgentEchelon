@@ -187,7 +187,7 @@ An external issuer is an entry in the trusted-issuer registry, `issuers` in `dep
 
 | Concern | Where |
 |---|---|
-| Declare the issuer, its subject claim, its clearance source and the classifications it may grant | `backend/lib/config/issuers.ts`, read by the stacks through `backend/lib/constructs/trusted-issuers.ts` and by each function as `TRUSTED_ISSUERS` (`backend/lambda/src/lib/trusted-issuers.ts`) |
+| Declare the issuer, its subject claim, its clearance source and the classifications it may grant | `backend/lib/config/issuers.ts`, read by the stacks through `backend/lib/constructs/trusted-issuers.ts`, published by `Identity` as one parameter, and read by each function with the classification rows (`backend/lambda/src/lib/trusted-issuers.ts`) |
 | Verify the host pool's token and vend a capped, bearer-pinned credential | `backend/lambda/src/credential-exchange.ts`, at `POST /exchange-credentials` on `PersonApi`, behind the edge authorizer, which admits every issuer the registry declares there |
 | Mint or resolve the external person's id | `backend/lambda/src/lib/person-identity.ts` |
 | Create a conversation for a host context | `membershipHandler` with `op: 'add'` in `backend/lambda/src/conversation-management.ts`, invoked by the host's backend, which creates it at the registry's `contextClassification` and at the deterministic id `contextChannelId` derives (`createConversationForContext`, `backend/lambda/src/lib/channel-creation.ts`), with the host's grounding |

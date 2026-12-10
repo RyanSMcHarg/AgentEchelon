@@ -40,6 +40,8 @@ related:
   - "../../../backend/lambda/src/lib/de-identify.ts"
   - "../../../backend/lambda/src/lib/golden-upload.ts"
   - "../../../backend/lambda/src/lib/golden-generate.ts"
+  - "../../../backend/lambda/src/lib/reference-judge.ts"
+  - "../../../backend/lambda/src/analytics-aurora/schema/116-an-attempt-is-compared-with-its-entrys-reference.sql"
   - "../../../backend/lambda/src/analytics-aurora/schema/095-a-deployment-uploads-golden-entries.sql"
   - "../../../frontend/packages/admin/src/components/admin/GoldenUploadPanel.tsx"
   - "../../../backend/lambda/src/lib/auth.ts"
@@ -227,6 +229,7 @@ sequenceDiagram
 7. **A deployment may upload entries**, as JSON Lines or CSV, de-identified by the same detector as the clean copy, under `import-golden-set`; they enter as capability. Built and verified on dev on 2026-11-01.
 8. **Entries may be generated from the draft's intent pack**, as capability entries marked generated, never regression until the active version passes them and a person promotes them. Built and verified on dev on 2026-11-01.
 9. **Retention.** A run record is kept while its draft is the one under edit and for the version it activated; older runs of a superseded draft may be deleted, with a period the deployment chooses (**NOT BUILT**: no sweep deletes them yet). Offboarding has nothing to erase in either table: their inputs are de-identified.
+10. **An answer is compared with the entry's reference** (SPEC-EVALUATION FR31). A reference is an answer a person judged good, or the answer of the assistant a deployment replaces; the relevance score says whether an attempt answers the request, never whether it answers as well as the reference. On an entry that carries one, the first attempt of each side is judged against it, asked in both orders because a judge choosing between two answers favors a position: better or worse stands only when both orders agree, and any disagreement is the same. The result tallies each side and names the entries the draft fell short on. It informs and never refuses, as the paired difference does, and costs two judge calls per entry and side (`lib/reference-judge.ts`, `golden_run_attempts.reference_verdict`, migration 116). Built and unit tested; not yet run on dev.
 
 ## Before the set is adequate
 

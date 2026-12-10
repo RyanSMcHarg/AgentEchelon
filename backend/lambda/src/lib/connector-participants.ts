@@ -23,6 +23,10 @@
  *    V8): pre-assigned through the connector subject provisioner (`provisionSubject`, P-13), which writes
  *    a `pending` row naming a new person. They are reported as `pending`: a pre-provisioned person reaches
  *    nothing, and is admitted nowhere, until their first sign-in binds the row;
+ *  - under the `personIssuer` of the deployment's own app connector that declares `createsPeople` (an issuer that mints
+ *    at first sign-in): made known now, as their first sign-in would make them, through the apps provisioner
+ *    (`admitBeforeSignIn`, DESIGN-EVENT-TARGETS section 14.5), then admitted like anyone else. The app's sign-up is
+ *    where its people begin, so its events reach a person who has not signed in yet;
  *  - otherwise (the connector's own namespace, an issuer that mints at first sign-in): reached by an
  *    invitation (M-10). A connector issuing one is **NOT BUILT**, so they are reported as `unresolved` and
  *    nothing is created.
@@ -38,7 +42,7 @@
  * `undetermined`, never admitted.
  */
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
-import type { RuntimeConnector } from '../../../lib/config/connectors.js';
+import type { RuntimeConnector } from '../../../lib/config/connectors';
 import { resolvePerson, type PersonSubject } from './person-identity.js';
 import { accountStateOfPerson, type Directory } from './membership-source.js';
 import type { VendorPerson } from './connectors/vendors.js';
@@ -67,17 +71,29 @@ export interface ParticipantDeps {
     /** Pre-assign the subject. True when a `pending` row now exists for it (written now, or before). */
     subject(namespace: string, subject: string, connectorId: string): Promise<boolean>;
   };
+  /**
+   * The namespaces whose unknown subjects the deployment's own app makes known (its `createsPeople` connectors' issuers), and the call
+   * that does it, answering the person. Absent: nobody is made known. A failure throws, so the event is retried rather than dropped.
+   */
+  admit?: {
+    namespaces: readonly string[];
+    person(namespace: string, subject: string, connectorId: string): Promise<string>;
+  };
 }
 
 /** Resolve one vendor-named person through `Identities`, then admit them against `classification`. */
 export async function resolveParticipant(
-  connector: Pick<RuntimeConnector, 'namespace'> & Partial<Pick<RuntimeConnector, 'id'>>,
+  connector: Pick<RuntimeConnector, 'namespace'> & Partial<Pick<RuntimeConnector, 'id' | 'createsPeople'>>,
   person: VendorPerson,
   classification: string,
   deps: ParticipantDeps,
 ): Promise<ParticipantOutcome> {
   const resolve = deps.resolve ?? ((ns: string, subject: string) => resolvePerson(ns, subject));
-  const personArn = await resolve(connector.namespace, person.subject);
+  let personArn = await resolve(connector.namespace, person.subject);
+  // THE APP'S OWN PERSON, MADE KNOWN: only for a connector that declares it, in the issuer its provisioner serves.
+  if (!personArn && connector.createsPeople === true && deps.admit?.namespaces.includes(connector.namespace)) {
+    personArn = await deps.admit.person(connector.namespace, person.subject, connector.id ?? connector.namespace);
+  }
   if (!personArn) {
     // PRE-ASSIGNED, NEVER ADMITTED: a provisioned person reaches nothing until they sign in (V8).
     if (deps.provision?.namespaces.includes(connector.namespace)) {
@@ -89,30 +105,39 @@ export async function resolveParticipant(
     }
     return { role: person.role, state: 'unresolved' };
   }
+  return { role: person.role, state: await admitPerson(personArn, classification, deps), personArn };
+}
+
+/**
+ * WHETHER A KNOWN PERSON IS ADMITTED AT `classification` NOW: their account active at an issuer, and their clearance now reaching the
+ * classification. `undetermined` where either could not be read, which no caller treats as admitted.
+ */
+export async function admitPerson(
+  personArn: string,
+  classification: string,
+  deps: Pick<ParticipantDeps, 'directory' | 'subjectsOf'>,
+): Promise<'admitted' | 'refused' | 'undetermined'> {
   try {
-    if (await accountStateOfPerson(personArn, deps.directory, deps.subjectsOf ? { subjectsOf: deps.subjectsOf } : {}) !== 'active') {
-      return { role: person.role, state: 'refused', personArn };
-    }
+    if (await accountStateOfPerson(personArn, deps.directory, deps.subjectsOf ? { subjectsOf: deps.subjectsOf } : {}) !== 'active') return 'refused';
   } catch (err) {
     console.warn('[connector-participants] whether a resolved person may sign in could not be read; not admitted', { message: (err as Error)?.message });
-    return { role: person.role, state: 'undetermined', personArn };
+    return 'undetermined';
   }
   let clearance;
   try {
     clearance = await deps.directory.clearanceOf(personArn);
   } catch (err) {
     console.warn('[connector-participants] a resolved person\'s clearance could not be read; not admitted', { message: (err as Error)?.message });
-    return { role: person.role, state: 'undetermined', personArn };
+    return 'undetermined';
   }
-  if (clearance.state === 'undetermined') return { role: person.role, state: 'undetermined', personArn };
+  if (clearance.state === 'undetermined') return 'undetermined';
   return clearance.state === 'held' && profiles.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true }, classification)
-    ? { role: person.role, state: 'admitted', personArn }
-    : { role: person.role, state: 'refused', personArn };
+    ? 'admitted' : 'refused';
 }
 
 /** Every person an event names, each resolved and admitted on its own. One failing read never admits another. */
 export async function resolveParticipants(
-  connector: Pick<RuntimeConnector, 'namespace'> & Partial<Pick<RuntimeConnector, 'id'>>,
+  connector: Pick<RuntimeConnector, 'namespace'> & Partial<Pick<RuntimeConnector, 'id' | 'createsPeople'>>,
   people: readonly VendorPerson[],
   classification: string,
   deps: ParticipantDeps,

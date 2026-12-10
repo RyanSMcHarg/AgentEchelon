@@ -9,6 +9,7 @@
  */
 import { DeliveryOption } from '../../lambda/src/lib/delivery-options';
 import { DEFAULT_TASK_STATE_MACHINES, type TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const mockSend = jest.fn();
 jest.mock('@aws-sdk/lib-dynamodb', () => ({
@@ -104,7 +105,7 @@ describe('the run records where it started', () => {
   it('the task step opens on the run version\'s machine and records the run\'s origin, and the hand-off carries it back', () => {
     const fs = jest.requireActual('fs') as typeof import('fs');
     const path = jest.requireActual('path') as typeof import('path');
-    const router = fs.readFileSync(path.resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     // The run's own version's machine; a request to another assistant's role is that assistant's own run (WT118).
     expect(router).toMatch(/const machineVersion: WorkflowRunner\['version'\] = who\.version;/);
     expect(router).toMatch(/const machineDef = versionDeclaredMachines\(machineVersion\?\.intentPack\)\?\.\[def\.machine\];/);

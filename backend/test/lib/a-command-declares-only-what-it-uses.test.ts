@@ -176,7 +176,7 @@ describe('every conditional write of the conversation store declares only what i
     jest.doMock('@aws-sdk/lib-dynamodb', () => ({
       DynamoDBDocumentClient: { from: () => ({
         send: async (cmd: { kind: string; input: Update }) => {
-          if (cmd.kind === 'Update') {
+          if (cmd.kind === 'Update' || cmd.kind === 'Delete') {
             made.push(cmd.input);
             if (failNext > 0) { failNext -= 1; throw Object.assign(new Error('held'), { name: 'ConditionalCheckFailedException' }); }
             return {};
@@ -211,6 +211,18 @@ describe('every conditional write of the conversation store declares only what i
     item = { room: OTHER, classification: 'premium' };
     failNext = 1;
     await s.claimRefWatch('watch#ref#premium#ticket#7', { room: ROOM, classification: 'premium' }, async () => true);
+    // A KEY THAT NAMES ONE MEMBER (an SMS route), and its release: the item while it names this room, then the room's list.
+    item = undefined;
+    await s.claimRefWatch('watch#ref#premium#sms-route#15550100001:ab', { room: ROOM, classification: 'premium', member: 'arn:member' }, async () => true);
+    item = { room: ROOM, classification: 'premium', watchedRefs: ['sms-route#15550100001:ab'] };
+    await s.releaseRefWatch('watch#ref#premium#sms-route#15550100001:ab', ROOM, 'sms-route#15550100001:ab');
+    // A HELD CALLER'S TIMED-OUT HOLD, claimed once on the leg's own item.
+    await s.claimRefWatchOnce(`watch#ref#premium#call-leg#CA${'c'.repeat(32)}`, ROOM, 'arn:member', 'timedOutAt');
+    // A LEG'S CONSENT, ITS KEY ADDED TO THE ROOM'S LIST, AND A CALL RECORDED ON ITS TRANSCRIPT CONVERSATION.
+    await s.consentToRefWatch(`watch#ref#premium#call-leg#CA${'c'.repeat(32)}`, ROOM, 'arn:member');
+    await s.addWatchedRef(ROOM, `call-leg#CA${'c'.repeat(32)}`, 10);
+    await s.recordCallOn(OTHER, { roomArn: ROOM, callId: `CA${'c'.repeat(32)}`, createdBy: 'p-1', createdAt: 'x' });
+    item = undefined;
     await s.claimOpening('opened#ops#0#e-1');
     await s.claimActiveMeeting(ROOM, { meetingId: 'm', meeting: {}, classification: 'premium', createdAt: 'x', createdBy: 'p' });
     await s.releaseActiveMeeting(ROOM, 'm');
@@ -225,10 +237,19 @@ describe('every conditional write of the conversation store declares only what i
     await s.releaseMeetingConversation(ROOM, 'tok', OTHER);
     await s.releaseMeetingConversation(ROOM, 'tok');
     await s.recordMeetingOf(OTHER, ROOM);
+    await s.claimTranscriptConversation(OTHER, ROOM);
+    await s.recordTranscriptOf(ROOM, OTHER);
     await s.recordEndedMeetingCard(OTHER, 'm', 'msg', 'arn:bot', ROOM);
     await s.recordMeetingInvites(OTHER, { 'p-1': { brief: 'b' } });
     await s.claimArrivalBrief(OTHER, 'p-1');
     await s.claimPatternCreation('premium', 'ticket', 25);
+    // THE CONVERSATION'S STATUS MESSAGE: claimed, recorded by its claimant, rewritten at a revision (and at none), released, forgotten.
+    await s.claimStatusMessage(ROOM, 'arn:bot');
+    await s.recordStatusMessage(ROOM, 'arn:bot', 'msg', 'open', {}, 'premium', { stageAt: 'x' });
+    await s.rewriteStatusMessage(ROOM, 'msg', 'resolved', {}, 'premium', 1, { stageAt: 'x' });
+    await s.rewriteStatusMessage(ROOM, 'msg', 'resolved', {}, 'premium', 0, { stageAt: 'x' });
+    await s.releaseStatusClaim(ROOM, 'arn:bot');
+    await s.forgetStatusMessage(ROOM, 'msg');
     item = { channelArn: ROOM, generation: 2, participantRoles: {} };
     await s.resetPatternRoomContext(ROOM, 2);
     item = undefined;

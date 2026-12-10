@@ -27,10 +27,12 @@
 import { ChimeSDKMessagingClient, type ChimeSDKMessagingClientConfig } from '@aws-sdk/client-chime-sdk-messaging';
 import { ChimeSDKIdentityClient, type ChimeSDKIdentityClientConfig } from '@aws-sdk/client-chime-sdk-identity';
 import { GetParameterCommand } from '@aws-sdk/client-ssm';
+import { userArnFor } from '../person-arn.js';
+import { sendARefusedConversationCallOnceMore } from './refused-once.js';
 
-/** A messaging client that sends as the function's own role. */
+/** A messaging client that sends as the function's own role. A conversation call refused once is sent once more (`./refused-once.ts`). */
 export function chimeMessagingClient(config: ChimeSDKMessagingClientConfig = {}): ChimeSDKMessagingClient {
-  return new ChimeSDKMessagingClient(config);
+  return sendARefusedConversationCallOnceMore(new ChimeSDKMessagingClient(config));
 }
 
 /** An identity client that sends as the function's own role. */
@@ -50,6 +52,21 @@ export interface AdminBearerOptions {
   errors?: { read: (err: Error) => Error; empty: () => Error };
   /** Called with a read error before `retry` or `cache` returns ''. */
   log?: (err: unknown) => void;
+}
+
+/**
+ * THE SERVICE ADMIN, BY ITS EXACT ARN (`SERVICE_ADMIN_ARN`, set by the stack from `serviceAdminArnOf`): the identity a
+ * service reads a conversation's members and moderators, and a person's memberships, bearing, so no role bears the person
+ * it serves (tenet D1). An app-instance admin reads every channel's members and moderators and any user's memberships, so
+ * a read bearing it returns what the same read bearing the person returned. Where the function carries no `SERVICE_ADMIN_ARN`
+ * it is derived from names already present, exactly as the stack derives it (`serviceAdminArnOf`): the app instance
+ * (`APP_INSTANCE_ARN`) and the instance name the SSM root is (`SSM_ROOT` is `/<instance>`, the admin is `<instance>-admin`).
+ * '' when neither is set, and a caller then refuses.
+ */
+export function serviceAdminArn(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.SERVICE_ADMIN_ARN) return env.SERVICE_ADMIN_ARN;
+  const instance = (env.SSM_ROOT || '').replace(/^\//, '');
+  return env.APP_INSTANCE_ARN && /^[A-Za-z0-9_.-]+$/.test(instance) ? userArnFor(env.APP_INSTANCE_ARN, `${instance}-admin`) : '';
 }
 
 /** A reader of the app-instance admin's ARN, cached per container. */

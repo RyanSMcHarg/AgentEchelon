@@ -27,7 +27,7 @@
 import {
   getModelCatalog,
   type BackendModelKey,
-} from '../../../lib/config/model-strategy.js';
+} from '../../../lib/config/model-strategy';
 import {
   IMAGE_GEN_RATE_USD_PER_IMAGE as IMAGE_GEN_RATES,
   imageGenModelIdToKey,
@@ -38,6 +38,16 @@ export interface TextModelRate {
   inputPer1kUsd: number;
   /** USD per 1,000 output tokens. APPROXIMATE — verify against AWS pricing. */
   outputPer1kUsd: number;
+  /** USD per 1,000 input tokens read from the prompt cache, where the model caches. */
+  cacheReadPer1kUsd?: number;
+  /** USD per 1,000 input tokens written to the prompt cache (five-minute cache), where the model caches. */
+  cacheWritePer1kUsd?: number;
+  /**
+   * THE MODEL THIS RATE WAS TAKEN FOR, as the catalog's id names it. The table is keyed by family, and a family's catalog entry
+   * moves to newer models (Haiku 3 to Haiku 4.5, Opus 4 to Opus 4.6) whose prices differ; a test holds each rate to the model
+   * the catalog runs, so the catalog cannot move on without the price following it.
+   */
+  pricedFor?: string;
 }
 
 /**
@@ -45,11 +55,16 @@ export interface TextModelRate {
  * order-of-magnitude defaults for the scorecard estimate, NOT a billing
  * source. A deployer should reconcile against current AWS Bedrock
  * pricing for their region. Edit here only.
+ *
+ * THE CLAUDE RATES ARE THE REGIONAL RATES, the ones the catalog's ids invoke (an in-region model id, or a `us.` geographic
+ * inference profile), which is priced 10% above the global cross-region rates for Claude 4.5 models and later. Published
+ * per-million prices at those rates (Anthropic's Bedrock price list, May 2026): Haiku 4.5 $1.10 in / $5.50 out, Sonnet 4.6
+ * $3.30 / $16.50, Opus 4.6 $5.50 / $27.50. A cache read is a tenth of the input price, a five-minute cache write 1.25 times it.
  */
 export const MODEL_RATE_TABLE: Record<BackendModelKey, TextModelRate> = {
-  haiku: { inputPer1kUsd: 0.00025, outputPer1kUsd: 0.00125 },
-  sonnet: { inputPer1kUsd: 0.003, outputPer1kUsd: 0.015 },
-  opus: { inputPer1kUsd: 0.015, outputPer1kUsd: 0.075 },
+  haiku: { inputPer1kUsd: 0.0011, outputPer1kUsd: 0.0055, cacheReadPer1kUsd: 0.00011, cacheWritePer1kUsd: 0.001375, pricedFor: 'claude-haiku-4-5' },
+  sonnet: { inputPer1kUsd: 0.0033, outputPer1kUsd: 0.0165, cacheReadPer1kUsd: 0.00033, cacheWritePer1kUsd: 0.004125, pricedFor: 'claude-sonnet-4-6' },
+  opus: { inputPer1kUsd: 0.0055, outputPer1kUsd: 0.0275, cacheReadPer1kUsd: 0.00055, cacheWritePer1kUsd: 0.006875, pricedFor: 'claude-opus-4-6' },
   titan: { inputPer1kUsd: 0.0005, outputPer1kUsd: 0.0015 },
   // gpt_oss_* on Bedrock — approximate placeholders; verify before relying on them.
   gpt_oss_20b: { inputPer1kUsd: 0.0002, outputPer1kUsd: 0.0006 },
@@ -127,10 +142,27 @@ function profileIdFromArn(s: string): string {
  * these are approximate and a deployer reconciles them against AWS pricing.
  */
 const RETIRED_MODEL_IDS: Record<string, BackendModelKey> = {
-  // Claude 3 Haiku: $0.00025 / $0.00125 per 1k, the same published rate as the haiku entry.
   'anthropic.claude-3-haiku-20240307-v1:0': 'haiku',
   'us.anthropic.claude-3-haiku-20240307-v1:0': 'haiku',
 };
+
+/**
+ * A RETIRED MODEL IS PRICED AT ITS OWN RATE, not its family's: Claude 3 Haiku cost $0.25 / $1.25 per million tokens, a quarter of
+ * what Haiku 4.5 costs, so pricing its history at the family's current rate would read it four times dearer than it was.
+ */
+const RETIRED_MODEL_RATES: Record<string, TextModelRate> = {
+  'anthropic.claude-3-haiku-20240307-v1:0': { inputPer1kUsd: 0.00025, outputPer1kUsd: 0.00125, cacheReadPer1kUsd: 0.00003, cacheWritePer1kUsd: 0.0003 },
+  'us.anthropic.claude-3-haiku-20240307-v1:0': { inputPer1kUsd: 0.00025, outputPer1kUsd: 0.00125, cacheReadPer1kUsd: 0.00003, cacheWritePer1kUsd: 0.0003 },
+};
+
+/** The rate a recorded model id is priced at: a retired model's own, else its family's in the table. */
+export function rateForModelId(modelId: string | undefined | null): TextModelRate | null {
+  if (!modelId) return null;
+  const retired = RETIRED_MODEL_RATES[modelId] ?? RETIRED_MODEL_RATES[profileIdFromArn(modelId)];
+  if (retired) return retired;
+  const key = bedrockModelIdToKey(modelId);
+  return key ? MODEL_RATE_TABLE[key] ?? null : null;
+}
 
 export function bedrockModelIdToKey(modelId: string | undefined | null): BackendModelKey | null {
   if (!modelId) return null;
@@ -150,6 +182,10 @@ export interface StepCostInput {
   modelKey?: BackendModelKey | null;
   tokensIn?: number | null;
   tokensOut?: number | null;
+  /** Input tokens read from the prompt cache (not counted in tokensIn). */
+  cacheReadTokens?: number | null;
+  /** Input tokens written to the prompt cache (not counted in tokensIn). */
+  cacheWriteTokens?: number | null;
   /** generation-out only */
   imageCount?: number | null;
 }
@@ -169,16 +205,19 @@ export function estimateStepCostUsd(input: StepCostInput): number | null {
     return round6(input.imageCount * IMAGE_GEN_RATES[ik]);
   }
 
-  const key = input.modelKey ?? bedrockModelIdToKey(input.modelId);
-  if (!key) return null;
-  const rate = MODEL_RATE_TABLE[key];
+  const rate = input.modelKey ? MODEL_RATE_TABLE[input.modelKey] ?? null : rateForModelId(input.modelId);
   if (!rate) return null;
 
   const tin = input.tokensIn ?? 0;
   const tout = input.tokensOut ?? 0;
-  if (tin <= 0 && tout <= 0) return null; // no usable usage -> no estimate
+  const cread = input.cacheReadTokens ?? 0;
+  const cwrite = input.cacheWriteTokens ?? 0;
+  if (tin <= 0 && tout <= 0 && cread <= 0 && cwrite <= 0) return null; // no usable usage -> no estimate
 
-  const cost = (tin / 1000) * rate.inputPer1kUsd + (tout / 1000) * rate.outputPer1kUsd;
+  // Cached tokens are priced at the cache's own rates; a model with no cache rate prices them as input, never as free.
+  const cost = (tin / 1000) * rate.inputPer1kUsd + (tout / 1000) * rate.outputPer1kUsd
+    + (cread / 1000) * (rate.cacheReadPer1kUsd ?? rate.inputPer1kUsd)
+    + (cwrite / 1000) * (rate.cacheWritePer1kUsd ?? rate.inputPer1kUsd);
   return round6(cost);
 }
 

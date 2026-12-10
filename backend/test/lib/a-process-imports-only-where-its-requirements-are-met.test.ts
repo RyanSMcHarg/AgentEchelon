@@ -7,6 +7,7 @@
  *  - `/activate` checks a draft's processes again, so a draft whose process needs what the deployment no longer has (an
  *    assistant's intent withdrawn since the import) is refused with the same codes and nothing serving changes.
  */
+import { EVERY_EDITION_CONVERSATION_TYPES } from '../../../demo/portable-assistants/service-team';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 import { DeleteParameterCommand, GetParameterCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { fakeSsmStore } from '../helpers/fake-ssm-store';
@@ -56,6 +57,13 @@ import { stratumIntentPack } from '../../../demo/stratum-company/intent-packs';
 import { getModelCatalog } from '../../lib/config/model-strategy';
 import { defaultProfileRegistry } from '../../lib/profile-registry';
 import { handler } from '../../lambda/src/manage-profiles';
+import { SERVICE_TEAM, SERVICE_TEAM_CONVERSATION_TYPES } from '../../../demo/portable-assistants/service-team';
+import { installDeploymentConversationTypes } from '../../lib/config/conversation-types';
+
+// THE DEMO'S INCIDENT RUNS ON THE SERVICE TEAM'S TYPES, which the deployment declares and every handler installs from its rows.
+beforeAll(() => installDeploymentConversationTypes(EVERY_EDITION_CONVERSATION_TYPES));
+afterAll(() => installDeploymentConversationTypes({}));
+const SERVICE_TEAM_INCIDENT = SERVICE_TEAM.incidentType;
 
 const ROOT = '/agent-echelon';
 const CATALOG = getModelCatalog('us-east-1', '123456789012');
@@ -211,7 +219,7 @@ describe('/activate checks a draft\'s processes again', () => {
     expect(parse(res).code).toBe('PROCESS_REQUIREMENTS_UNMET');
     expect(parse(res).refusals).toEqual(expect.arrayContaining([
       { code: 'PROCESS_REQ_INTENT', type: 'customer-messaging', role: 'primary', intent: 'customer_notice_draft', assistant: 'advisor', process: 'incident-response' },
-      { code: 'PROCESS_REQ_INTENT', type: 'ops', role: 'primary', intent: 'impacted_accounts', assistant: 'advisor', process: 'incident-response' },
+      { code: 'PROCESS_REQ_INTENT', type: SERVICE_TEAM_INCIDENT, role: 'primary', intent: 'impacted_accounts', assistant: 'advisor', process: 'incident-response' },
     ]));
     expect((await listProfile(client(), ROOT, OPS_ASSISTANT)).activeVersion).toBe(before);
     expect((await getDraft(client(), ROOT, OPS_ASSISTANT))?.configId).toBe(parse(imported).configId);

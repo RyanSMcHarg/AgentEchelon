@@ -7,7 +7,12 @@
  * Synth refuses, in production: the captcha vendor's test keys, a missing captcha secret, any setting the
  * block does not know (there is no bypass), and a per-address limit of 0.
  */
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { CONVERSATION_TYPES } from '../lib/config/conversation-types';
 import {
+  GUEST_LIFETIME_DAYS,
+  GUEST_LIFETIME_HOURS,
   GUEST_TOKEN_MAX_MINUTES,
   NOT_BUILT_KINDS,
   TURNSTILE_TEST_SITE_KEYS,
@@ -129,5 +134,20 @@ describe('the guest at runtime', () => {
     expect(issuerForClaims(runtime, { iss: guestIssuerUri('other', 'guest'), sub: 's' })).toBeNull();
     expect(registry.guest()?.id).toBe('guest');
     expect(issuerRegistry([self()], profiles).guest()).toBeUndefined();
+  });
+});
+
+describe('a visitor outlives the window their conversation is kept for', () => {
+  it('the visitor expires no sooner than the visitor conversation does, so a returning visitor can still join it', () => {
+    const window = CONVERSATION_TYPES['guest-visitor'].expiration!;
+    // The conversation goes `days` after its last message; the visitor, GUEST_LIFETIME_DAYS after it was created.
+    expect(window.criterion).toBe('LAST_MESSAGE_TIMESTAMP');
+    expect(GUEST_LIFETIME_DAYS).toBeGreaterThanOrEqual(window.days);
+    expect(GUEST_LIFETIME_HOURS).toBe(GUEST_LIFETIME_DAYS * 24);
+  });
+
+  it('guest start sets the visitor to expire GUEST_LIFETIME_DAYS after its creation, the only expiry a user can have', () => {
+    const source = readFileSync(join(__dirname, '..', 'lambda', 'src', 'guest-session.ts'), 'utf8');
+    expect(source).toContain("ExpirationSettings: { ExpirationDays: GUEST_LIFETIME_DAYS, ExpirationCriterion: 'CREATED_TIMESTAMP' }");
   });
 });

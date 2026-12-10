@@ -12,6 +12,7 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import { Template } from 'aws-cdk-lib/assertions';
 import { ownerTeamOf, OWNER_TEAM_CLEARED, OWNER_TEAM_TAG } from '../../lambda/src/lib/assistant-ownership';
 import { readOwnAssistantsTagsStatement } from '../../lib/stacks/agent-classification-common';
+import { routerSource } from '../helpers/router-source';
 
 const BOT = 'arn:aws:chime:us-east-1:111122223333:app-instance/ai/bot/ops-1';
 const client = (tags: Array<{ Key: string; Value: string }>) => ({ send: async () => ({ Tags: tags }) }) as never;
@@ -25,7 +26,7 @@ describe('the owner team is the bot\'s own tag', () => {
     expect(await ownerTeamOf(client([]), BOT)).toBeUndefined();
   });
   it('the router reads it, with no registry fallback', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('async function runProcessFor('), router.indexOf('let identityClient'));
     expect(fn).toMatch(/await ownerTeamOf\(identityClient, who\.botArn\)/);
     expect(fn).not.toMatch(/profileByName|ownerTeam\s*\?\?/);
@@ -56,6 +57,6 @@ describe('the router\'s grant: its own classification\'s assistants only (synth 
 
   it('is on the router\'s own role', () => {
     const stack = readFileSync(resolve(__dirname, '../../lib/stacks/assistant-profile-stack.ts'), 'utf8');
-    expect(stack).toMatch(/handlerRole\.addToPrincipalPolicy\(readOwnAssistantsTagsStatement\(props\.appInstanceArn, classification\)\);/);
+    expect(stack).toMatch(/workflowsRole\.addToPrincipalPolicy\(readOwnAssistantsTagsStatement\(props\.appInstanceArn, classification\)\);/);
   });
 });

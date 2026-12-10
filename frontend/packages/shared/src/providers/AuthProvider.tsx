@@ -4,6 +4,7 @@ import {
   SignUpCommand,
   ConfirmSignUpCommand,
   InitiateAuthCommand,
+  type InitiateAuthCommandOutput,
   RespondToAuthChallengeCommand,
   ForgotPasswordCommand,
   ConfirmForgotPasswordCommand,
@@ -19,6 +20,7 @@ import { resolvePersonIdentity, IdentitySupersededError } from '../services/pers
 import { ExchangeRefusedError } from '../services/credentialExchange';
 import {
   parseSignInIssuers,
+  passwordPools,
   beginRedirectSignIn,
   completeRedirectSignInOnce,
   foreignSessionIssuer,
@@ -35,6 +37,61 @@ const cognitoClient = new CognitoIdentityProviderClient({ region: REGION });
 
 /** The redirect issuers this build offers, from `VITE_ISSUERS`. Empty: password sign-in only. */
 const SIGN_IN_ISSUERS: readonly SignInIssuer[] = parseSignInIssuers(SIGN_IN_ISSUERS_JSON);
+
+/** A pool the email form signs in: its client id, and the issuer its session is recorded under (null: the deployment's own). */
+interface PasswordPool {
+  clientId: string;
+  issuerId: string | null;
+}
+
+/**
+ * THE POOLS THE EMAIL FORM SIGNS IN, IN ORDER: the deployment's own, then every other pool that declares password sign-in
+ * (`passwordPools`). A person is signed in wherever their email and password match, so nobody chooses a pool.
+ */
+const PASSWORD_POOLS: readonly PasswordPool[] = [
+  { clientId: CLIENT_ID, issuerId: null },
+  ...passwordPools(SIGN_IN_ISSUERS).map((p) => ({ clientId: p.clientId, issuerId: p.issuerId })),
+];
+
+/** Cognito's answers that mean this pool holds no usable password account for the email: ask the next pool. */
+const NO_ACCOUNT_HERE = new Set(['NotAuthorizedException', 'UserNotFoundException', 'InvalidParameterException']);
+
+/**
+ * Sign in at the pool whose account the email and password match. Each pool is asked in turn, and the first that signs the person
+ * in (or answers with a challenge for them) is theirs. A pool with no such account, or a password it does not hold, passes to the
+ * next; any other answer stops here, as one pool's would. With no pool matching, the answer is a wrong password where any pool
+ * said so, and otherwise the last refusal: which pool's refusal comes last never decides what the person is told.
+ */
+async function signInAtTheAccountsPool(email: string, password: string): Promise<{ response: InitiateAuthCommandOutput; pool: PasswordPool }> {
+  let refusal: unknown = null;
+  let wrongPassword: unknown = null;
+  for (const pool of PASSWORD_POOLS) {
+    try {
+      const response = await cognitoClient.send(new InitiateAuthCommand({
+        AuthFlow: 'USER_PASSWORD_AUTH',
+        ClientId: pool.clientId,
+        AuthParameters: { USERNAME: email, PASSWORD: password },
+      }));
+      return { response, pool };
+    } catch (error: any) {
+      if (!NO_ACCOUNT_HERE.has(error?.name)) throw error;
+      refusal = error;
+      if (error?.name === 'NotAuthorizedException') wrongPassword ??= error;
+    }
+  }
+  throw wrongPassword ?? refusal;
+}
+
+/**
+ * The one refusal a password sign-in that no pool accepted gives: the same for a wrong password and for an email no pool
+ * holds, so the form never says whether an account exists. The sign-in screen shows it from `auth.login.invalidCredentials`.
+ */
+export class InvalidCredentialsError extends Error {
+  constructor() {
+    super('Invalid email or password');
+    this.name = 'InvalidCredentialsError';
+  }
+}
 
 /**
  * Persist Cognito tokens. The refresh token goes in sessionStorage (tab-scoped) to shrink the XSS
@@ -247,7 +304,8 @@ interface AuthContextType {
   /** The redirect issuers the sign-in screen offers (`VITE_ISSUERS`), beside the password form. */
   signInIssuers: readonly SignInIssuer[];
   /** Send the tab to an issuer's sign-in (authorization code with PKCE). */
-  signInWithIssuer: (issuerId: string) => Promise<void>;
+  /** A redirect sign-in at a declared issuer, or straight to one of the providers it declares. */
+  signInWithIssuer: (issuerId: string, provider?: string) => Promise<void>;
   /** Why the last redirect sign-in did not finish; the screen shows its localized message. */
   redirectError: RedirectFailure | null;
   /** Dismiss `redirectError`, back to the sign-in screen. */
@@ -276,6 +334,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // NEW_PASSWORD_REQUIRED challenge session (opaque, single-use) — held in a ref,
   // not exposed to consumers.
   const challengeSessionRef = useRef<string | null>(null);
+  // The pool a challenge (a new password, a one-time code) came from, which its answer goes back to.
+  const challengePoolRef = useRef<PasswordPool>(PASSWORD_POOLS[0]);
   const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // A refresh that never reached Cognito is retried instead of ending the session. Held in refs
   // rather than state because nothing renders from them and a re-render must not restart the wait.
@@ -593,7 +653,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const href = window.location.href;
     try {
       const tokens = await completeRedirectSignInOnce(href, SIGN_IN_ISSUERS, { ownClientId: CLIENT_ID, federatedClientId: FEDERATED_CLIENT_ID });
-      window.history.replaceState(null, '', '/');
+      // BACK WHERE THE SIGN-IN STARTED (a link into a conversation, its dashboard, a message), before the session is adopted, so what
+      // reads the address once it is signed in reads the link's.
+      window.history.replaceState(null, '', tokens.returnTo ?? '/');
       storeTokens({ AccessToken: tokens.accessToken, IdToken: tokens.idToken, RefreshToken: tokens.refreshToken }, tokens.issuerId);
       trackEvent('signin_succeeded', { method: 'redirect' });
       await checkAuthState();
@@ -627,7 +689,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [checkAuthState, finishRedirectSignIn]);
 
   /** Start a redirect sign-in at a declared issuer. A failure to start is shown like a failed callback. */
-  const signInWithIssuer = useCallback(async (issuerId: string): Promise<void> => {
+  const signInWithIssuer = useCallback(async (issuerId: string, provider?: string): Promise<void> => {
     const issuer = SIGN_IN_ISSUERS.find((i) => i.id === issuerId);
     if (!issuer) {
       setRedirectError('undeclared-issuer');
@@ -636,7 +698,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setRedirectError(null);
     trackEvent('signin_submitted', { method: 'redirect' });
     try {
-      await beginRedirectSignIn(issuer, { ownClientId: CLIENT_ID, federatedClientId: FEDERATED_CLIENT_ID });
+      await beginRedirectSignIn(issuer, { ownClientId: CLIENT_ID, federatedClientId: FEDERATED_CLIENT_ID }, provider);
     } catch (error) {
       console.error('[Auth] the redirect sign-in could not start:', error);
       setRedirectError(error instanceof RedirectSignInError ? error.code : 'unavailable');
@@ -668,16 +730,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = async (email: string, password: string): Promise<void> => {
     try {
-      const response = await cognitoClient.send(
-        new InitiateAuthCommand({
-          AuthFlow: 'USER_PASSWORD_AUTH',
-          ClientId: CLIENT_ID,
-          AuthParameters: {
-            USERNAME: email,
-            PASSWORD: password,
-          },
-        })
-      );
+      const { response, pool } = await signInAtTheAccountsPool(email, password);
+      challengePoolRef.current = pool;
 
       // First-login (admin onboarding): account created with a temporary
       // password lands here. Stash the challenge session + surface it to the
@@ -698,7 +752,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (response.AuthenticationResult) {
-        storeTokens(response.AuthenticationResult);
+        storeTokens(response.AuthenticationResult, pool.issuerId);
         // THE FUNNEL'S SUCCESS STEP, recorded where the tokens arrive and before the session is adopted,
         // so it travels in the flush that signing in triggers, with the form view and submit held before it.
         trackEvent('signin_succeeded');
@@ -708,8 +762,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (error: any) {
       if (error.name === 'UserNotConfirmedException') {
         throw new Error('Please verify your email address before logging in. Check your inbox for the verification code.');
-      } else if (error.name === 'NotAuthorizedException') {
-        throw new Error('Invalid email or password');
+      } else if (NO_ACCOUNT_HERE.has(error.name)) {
+        throw new InvalidCredentialsError();
       } else if (error.message?.includes('pending administrator approval')) {
         throw new Error('Your account is pending administrator approval. Please check back later.');
       }
@@ -725,7 +779,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const response = await cognitoClient.send(
         new RespondToAuthChallengeCommand({
-          ClientId: CLIENT_ID,
+          ClientId: challengePoolRef.current.clientId,
           ChallengeName: 'NEW_PASSWORD_REQUIRED',
           Session: challengeSessionRef.current,
           ChallengeResponses: {
@@ -735,7 +789,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         })
       );
       if (response.AuthenticationResult) {
-        storeTokens(response.AuthenticationResult);
+        storeTokens(response.AuthenticationResult, challengePoolRef.current.issuerId);
         trackEvent('signin_succeeded');
         challengeSessionRef.current = null;
         setPasswordChallenge(null);
@@ -762,7 +816,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const responseKey = mfaChallenge.type === 'SMS_MFA' ? 'SMS_MFA_CODE' : 'SOFTWARE_TOKEN_MFA_CODE';
       const response = await cognitoClient.send(
         new RespondToAuthChallengeCommand({
-          ClientId: CLIENT_ID,
+          ClientId: challengePoolRef.current.clientId,
           ChallengeName: mfaChallenge.type,
           Session: challengeSessionRef.current,
           ChallengeResponses: {
@@ -772,7 +826,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         })
       );
       if (response.AuthenticationResult) {
-        storeTokens(response.AuthenticationResult);
+        storeTokens(response.AuthenticationResult, challengePoolRef.current.issuerId);
         trackEvent('signin_succeeded');
         challengeSessionRef.current = null;
         setMfaChallenge(null);
@@ -792,34 +846,55 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  /** Start a self-service password reset: Cognito emails a confirmation code. */
+  /**
+   * Start a self-service password reset: Cognito emails a confirmation code. Asked of every pool the email form signs in, because
+   * the person's account is in one of them and they are never asked which; only the pool that holds it sends a code.
+   */
   const forgotPassword = async (email: string): Promise<void> => {
-    try {
-      await cognitoClient.send(
-        new ForgotPasswordCommand({ ClientId: CLIENT_ID, Username: email })
-      );
-    } catch (error: any) {
-      // Do not reveal whether an account exists — surface a generic success-shaped
-      // message for UserNotFound so the reset screen advances to the code step either way.
-      if (error.name === 'UserNotFoundException') return;
-      if (error.name === 'LimitExceededException') {
-        throw new Error('Too many attempts. Please wait a few minutes and try again.');
+    const failures: any[] = [];
+    let anyAnswered = false;
+    for (const pool of PASSWORD_POOLS) {
+      try {
+        await cognitoClient.send(new ForgotPasswordCommand({ ClientId: pool.clientId, Username: email }));
+        anyAnswered = true;
+      } catch (error: any) {
+        // Do not reveal whether an account exists: a pool without it says nothing, and the reset screen advances either way.
+        if (NO_ACCOUNT_HERE.has(error.name)) continue;
+        failures.push(error);
       }
-      throw error;
     }
+    if (anyAnswered || !failures.length) return;
+    if (failures.some((e) => e.name === 'LimitExceededException')) {
+      throw new Error('Too many attempts. Please wait a few minutes and try again.');
+    }
+    throw failures[0];
   };
 
-  /** Complete a password reset with the emailed code + a new password. */
+  /** Complete a password reset with the emailed code + a new password, at whichever pool sent the code. */
   const confirmForgotPassword = async (email: string, code: string, newPassword: string): Promise<void> => {
     try {
-      await cognitoClient.send(
-        new ConfirmForgotPasswordCommand({
-          ClientId: CLIENT_ID,
-          Username: email,
-          ConfirmationCode: code,
-          Password: newPassword,
-        })
-      );
+      let lastError: any = null;
+      for (const pool of PASSWORD_POOLS) {
+        try {
+          await cognitoClient.send(
+            new ConfirmForgotPasswordCommand({
+              ClientId: pool.clientId,
+              Username: email,
+              ConfirmationCode: code,
+              Password: newPassword,
+            })
+          );
+          return;
+        } catch (error: any) {
+          // A pool that sent no code answers as if the code were wrong; the pool that sent it decides.
+          if (NO_ACCOUNT_HERE.has(error.name) || error.name === 'CodeMismatchException' || error.name === 'ExpiredCodeException') {
+            if (!lastError || lastError.name === 'UserNotFoundException' || lastError.name === 'NotAuthorizedException') lastError = error;
+            continue;
+          }
+          throw error;
+        }
+      }
+      throw lastError ?? Object.assign(new Error('That code is incorrect.'), { name: 'CodeMismatchException' });
     } catch (error: any) {
       if (error.name === 'CodeMismatchException') {
         throw new Error('That code is incorrect. Please check your email and try again.');

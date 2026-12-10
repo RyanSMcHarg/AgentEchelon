@@ -477,12 +477,13 @@ describe('the router and the processor wire the order and the voice (source text
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const fs = require('fs') as typeof import('fs');
   const read = (p: string) => fs.readFileSync(require.resolve(p), 'utf8');
-  const router = read('../../lambda/src/router-agent-handler.ts');
+  const router = (require('../helpers/router-source') as typeof import('../helpers/router-source')).routerSource();
   const processor = read('../../lambda/src/assistant-async-processor.ts');
-  const send = router.slice(router.indexOf('async function sayWorkflowSend('), router.indexOf('async function sendLanguages('));
+  const send = router.slice(router.indexOf('async function sayWorkflowSend('), router.indexOf('async function dispatchVoiceSend('));
 
   it('a send reads the conversation\'s language from the server-only row and the one reader\'s preference, and chooses by the order', () => {
-    const languages = router.slice(router.indexOf('async function sendLanguages('), router.indexOf('async function dispatchVoiceSend('));
+    const from = router.indexOf('async function sendLanguages(');
+    const languages = router.slice(from, router.indexOf('\n}\n', from));
     expect(languages).toContain('getChannelContext(channelArn)');
     expect(languages).toContain('to.length === 1 ? getReplyPreferences(');
     expect(languages).toContain('PREFERRED_LANGUAGE_KEY');

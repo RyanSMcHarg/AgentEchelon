@@ -73,8 +73,8 @@ const allows = (s: Statement, action: string) => s.Effect !== 'Deny' && names(s,
 const mayTake = (ss: Statement[], action: string) => ss.some((s) => allows(s, action))
   && !ss.some((s) => s.Effect === 'Deny' && names(s, action) && list(s.Resource).includes('*'));
 const reaches = (s: Statement, arn: string) => list(s.Resource).some((r) => glob(flat(r)).test(arn));
-/** The registry read and write denial every role carries (`profile-registry-readers.ts`), and nothing of its own. */
-const appWide = (s: Statement) => s.Effect === 'Deny' || /^ReadTheProfileRegistry/.test(s.Sid ?? '');
+/** The registry reads (the rows and the issuer registry) and write denial every role carries (`profile-registry-readers.ts`), and nothing of its own. */
+const appWide = (s: Statement) => s.Effect === 'Deny' || /^ReadThe(ProfileRegistry|IssuerRegistry)/.test(s.Sid ?? '');
 
 const memo = new Map<string, SynthesizedApp>();
 function synth(capabilities: string[]): SynthesizedApp {

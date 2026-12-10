@@ -1,0 +1,20 @@
+{
+  "document": "Stratum Edge Gateway EG-400 and EG-600 field service manual",
+  "revision": "R7",
+  "audience": "Stratum field technicians and help-center specialists",
+  "fictional": "Stratum Technologies and the Edge Gateway are fictional; no real product is described.",
+  "models": [
+    { "model": "EG-400", "description": "Four-port edge gateway for a single site", "nameplate": { "location": "Underside, near the power inlet", "fields": ["Model", "Serial (EG4-YYWW-NNNNN)", "Firmware at shipment", "Input rating 12 V DC 3 A"] } },
+    { "model": "EG-600", "description": "Six-port edge gateway with a cellular backup modem", "nameplate": { "location": "Rear panel, left of the SIM tray", "fields": ["Model", "Serial (EG6-YYWW-NNNNN)", "Firmware at shipment", "Input rating 24 V DC 2.5 A", "IMEI"] } }
+  ],
+  "sections": [
+    { "id": "2.1", "title": "Safety before service", "hazardous": false, "steps": ["Confirm the site contact knows service is starting.", "Wear the ESD strap clipped to the chassis ground point.", "Never open the enclosure while the DC input is connected."] },
+    { "id": "3.2", "title": "Reading the status display", "hazardous": false, "steps": ["The display cycles through the error code, the uplink state and the firmware version.", "An error code is E followed by three digits; note it and look it up in the error-code table."] },
+    { "id": "4.1", "title": "Power cycle", "hazardous": false, "steps": ["Hold the front button for 10 seconds until the display reads OFF.", "Wait 30 seconds.", "Press the button once; the display shows BOOT, then the uplink state."] },
+    { "id": "4.3", "title": "Reseat the uplink cable", "hazardous": false, "steps": ["Unplug the uplink cable from port U1.", "Check the connector for bent pins.", "Plug it back until it clicks, and watch the U1 light turn green within 60 seconds."] },
+    { "id": "5.2", "title": "Replace the DC power supply", "hazardous": true, "confirmation": "Disconnect the DC input at the breaker and confirm the display is dark before opening the enclosure.", "steps": ["Switch off the site breaker that feeds the gateway.", "Confirm the display is dark.", "Remove the four enclosure screws and the supply's two retaining screws.", "Fit the replacement supply of the same input rating as the nameplate.", "Close the enclosure before restoring power."] },
+    { "id": "6.4", "title": "Firmware recovery", "hazardous": false, "steps": ["Connect the service laptop to port S1.", "Open the recovery page at the address printed on the service card.", "Load the firmware image the help center names for the model, never one from another model.", "Wait for the display to read OK before disconnecting."] },
+    { "id": "7.1", "title": "Cellular backup check (EG-600 only)", "hazardous": false, "steps": ["Check the SIM is seated in the rear tray.", "Unplug U1 for 60 seconds and confirm the display shows CELL.", "Plug U1 back in."] },
+    { "id": "9.0", "title": "When no section matches", "hazardous": false, "steps": ["Do not improvise a repair.", "Escalate to the help center with the model, the serial and the error code."] }
+  ]
+}

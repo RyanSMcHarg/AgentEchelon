@@ -68,3 +68,44 @@ describe('the email section of Account settings', () => {
     expect(screen.queryByRole('switch')).toBeNull();
   });
 });
+
+describe('the consent to texts in Account settings', () => {
+  const withSms = (sms: { available: boolean; consented: boolean }): NoticePreferencesView => ({ ...viewOf(), sms });
+
+  it('shows no texts setting where the deployment sends none', async () => {
+    render(<EmailPreferences deps={{ load: async () => viewOf() }} />);
+    await screen.findByRole('heading', { name: 'Optional emails' });
+    expect(screen.queryByRole('heading', { name: 'Texts' })).toBeNull();
+  });
+
+  it('gives the consent beside its wording, then withdraws it', async () => {
+    const user = userEvent.setup();
+    const setSms = vi.fn()
+      .mockResolvedValueOnce(withSms({ available: true, consented: true }))
+      .mockResolvedValueOnce(withSms({ available: true, consented: false }));
+    render(<EmailPreferences deps={{ load: async () => withSms({ available: true, consented: false }), setSms }} />);
+    expect(await screen.findByRole('heading', { name: 'Texts' })).toBeInTheDocument();
+    const toggle = screen.getByRole('switch', { name: /Send me texts from my conversations/ });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    await user.click(toggle);
+    expect(setSms).toHaveBeenLastCalledWith(true);
+    expect(await screen.findByText('Texting')).toBeInTheDocument();
+    await user.click(screen.getByRole('switch', { name: /Send me texts from my conversations/ }));
+    expect(setSms).toHaveBeenLastCalledWith(false);
+    expect(await screen.findByText('Not texting')).toBeInTheDocument();
+  });
+
+  it('says there is no number to text, and offers no switch', async () => {
+    render(<EmailPreferences deps={{ load: async () => withSms({ available: false, consented: false }) }} />);
+    expect(await screen.findByText('Your account has no phone number, so no texts are sent to you.')).toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: /Send me texts/ })).toBeNull();
+  });
+
+  it('says a refusal in its own words', async () => {
+    const user = userEvent.setup();
+    const setSms = vi.fn().mockRejectedValue(new NoticePreferencesError('NO_NUMBER', 'no number'));
+    render(<EmailPreferences deps={{ load: async () => withSms({ available: true, consented: false }), setSms }} />);
+    await user.click(await screen.findByRole('switch', { name: /Send me texts/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your account has no phone number to text.');
+  });
+});

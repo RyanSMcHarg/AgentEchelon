@@ -242,9 +242,11 @@ describe('every path that speaks for a room resolves its bot through the resolve
   // A service that names a notice (`sayThroughRouter`) does not speak, so it is not here.
   const SPEAKERS: Record<string, 'room' | 'sanctioned'> = {
     // Unaddressed turns resolve the room's primary; addressed, owned and duel turns are sanctioned sources.
-    'src/router-agent-handler.ts': 'room',
+    'src/lib/router/run-turn.ts': 'room',
     // A queue notice is said by the assistant whose queue it is.
     'src/lib/triage-on-arrival.ts': 'sanctioned',
+    // A router notice is said by the sanctioned assistant it names (`sayNotice`, through `speakingAs`).
+    'src/lib/router/router-notices.ts': 'sanctioned',
   };
 
   it('the speaker list is complete', () => {
@@ -276,8 +278,8 @@ describe('every path that speaks for a room resolves its bot through the resolve
       'src/group-membership-reconcile.ts',
       'src/membership-audit.ts',
       'src/user-tasks-api.ts',
-      // The router's own bot: sanction checks, read bearers, and an invocation with no conversation.
-      'src/router-agent-handler.ts',
+      // The router's own bot (`getBotArn`): sanction checks, read bearers, and an invocation with no conversation.
+      'src/lib/router/router-env.ts',
     ]);
     const found: string[] = [];
     const walk = (dir: string) => {
@@ -294,7 +296,7 @@ describe('every path that speaks for a room resolves its bot through the resolve
     walk(lambda);
     expect(found.sort()).toEqual([...READERS].sort());
     for (const f of READERS) {
-      if (f === 'src/router-agent-handler.ts' || f === 'src/membership-audit.ts') continue;
+      if (f === 'src/membership-audit.ts') continue;
       expect([f, /SendChannelMessage/.test(read(f))]).toEqual([f, false]);
     }
   });

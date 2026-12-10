@@ -13,9 +13,10 @@
  * `placeholder` is optional. Carrying both here makes them pack-configurable and localizable (§4).
  */
 
-import { PARTICIPANT_ROLE_NAME } from '../../../lib/config/participant-roles.js';
+import { PARTICIPANT_ROLE_NAME } from '../../../lib/config/participant-roles';
 import { TOOL_REGISTRY } from './tool-registry.js';
 import { toolListErrors } from './step-fields.js';
+import { DELEGATE_SUBTASKS_TOOL_NAME } from './fan-out-delegation.js';
 import { parseBinding } from './step-bindings.js';
 import {
   buildSourceTable, evaluateWhen, sourceKindOf, sourceLookup, whenErrors, withUnreadCatalog,
@@ -294,6 +295,12 @@ export interface TaskStateDef {
    * last entered the state. For a tool whose arguments need the model's judgment (a search, a lookup by what the person
    * described), which an `action` cannot run. Each name is in the step's `tools` where it declares them; a state that
    * declares an `action` declares none.
+   *
+   * A FAN-OUT MAY BE REQUIRED (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.5): `delegate_subtasks` here means the step is
+   * left only once a fan-out was dispatched from it, by the same record and the same refusal as any required tool. The
+   * version's `delegation` block offers the delegate tool for the intent, so it needs no place in the step's `tools`, and a
+   * version that requires it on an intent it does not delegate is refused at validate and activate (`requiredFanOutErrors`).
+   * A state that declares `auto` takes that move only once every tool it requires ran (`takeDeclaredAutoMove`).
    */
   requiresTool?: string[];
   /**
@@ -828,6 +835,10 @@ export const PLATFORM_MACHINE_KEYS = [
   'form',
   // A meeting's action item (SPEC-ASSISTANT-MEETINGS FR67): what a person was given to do in a recorded meeting.
   'meeting_action_item',
+  // A rating from one to five, pressed on a card and recorded as the task's ending.
+  'rating',
+  // A callback: the person who holds it calls somebody back and says whether they reached them.
+  'callback',
 ] as const;
 
 /** Whether a machine key is one of the platform's own (`PLATFORM_MACHINE_KEYS`). */
@@ -1026,29 +1037,41 @@ Do NOT propose solutions yet. Focus on understanding the problem.`,
    * ops room (`EVENT_TASK_MACHINES`). Nobody asked for it, so no step awaits a requester: the turn that opened it runs
    * `reading_health`, the runtime takes its one transition once that turn posted, and the task rests on
    * `findings_shared` as the room's work, where anyone in the room may ask for another read or say it is resolved.
+   *
+   * EVERY READ IS A FAN-OUT (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.5): `reading_health` requires `delegate_subtasks`,
+   * so the task leaves it only once the read's two investigations were dispatched from it, and its declared move is taken
+   * when their collated answer is posted (`takeTaskOutcome`). A version that runs this intent declares its `delegation`.
    */
   incident_first_look: {
     initial: 'reading_health',
     states: {
       reading_health: {
         transitions: ['findings_shared'],
-        // THE DECLARED MOVE (G39): once the first look's turn has answered, the task rests on its findings.
+        // THE DECLARED MOVE (G39): once the read's answer is posted, the task rests on its findings.
         auto: 'findings_shared',
+        // THE READ IS ITS INVESTIGATIONS: the step is left only once they were dispatched (ADR-064 decision 3).
+        requiresTool: ['delegate_subtasks'],
         // THE ASSISTANT MAY PUBLISH THE ROOM'S DASHBOARD here, where its version declares the tool (DESIGN-CONVERSATION-DASHBOARDS).
         tools: ['read_deployment_health', 'publish_dashboard'],
-        prompt: `This is the first step of the incident's first look. Read the deployment's health with read_deployment_health and report:
-- Customer experience: what a customer of the affected service sees right now, in one or two plain sentences, read from the watched alarm's figures (its metric and the metrics beside it, before the change and now) and its description of what the service does. Name the actions users cannot take or that are slow (for example signing in, or starting a workflow), as the description names them. Turn each figure into what a person notices, with the figure beside it: for example "about 4 in 10 requests to the customer API fail (success rate 62%, normally 99.9%)" or "pages that load take 3 seconds instead of 0.2". Name the service and Region from where the alarm measures, and since when. Say only what the figures show; where they show no customer-facing signal, say so.
+        prompt: `This is the read of the incident's health. It is made by two investigations that run in parallel, and the step is done once they have run.
+1. Where publish_dashboard is available, publish the conversation's dashboard first, so everyone here shares one current view. The dashboard is its own message in the conversation.
+2. Then call delegate_subtasks once, with two subtasks, naming the alarm and its service in each:
+- one reads the deployment's telemetry for the alarm's service with read_deployment_health: the watched alarm's figures (its metric and the metrics beside it, before the change and now), its description of what the service does, and which alarms are firing or recently changed state;
+- one reads the runbook and known issues for that service with load_company_context.
+Do not read the health yourself on this step and do not answer before the investigations: their results come back to you, and you answer once from them.
+The answer, written from the investigations' results:
+- Customer experience: what a customer of the affected service sees right now, in one or two plain sentences, read from the watched alarm's figures and its description of what the service does. Name the actions users cannot take or that are slow (for example signing in, or starting a workflow), as the description names them. Turn each figure into what a person notices, with the figure beside it: for example "about 4 in 10 requests to the customer API fail (success rate 62%, normally 99.9%)" or "pages that load take 3 seconds instead of 0.2". Name the service and Region from where the alarm measures, and since when. Say only what the figures show; where they show no customer-facing signal, say so.
 - Which alarms are firing or recently changed state, and what each points at
-- The one thing worth checking first
-Where publish_dashboard is available, publish the conversation's dashboard so everyone here shares one current view, and say so in one line.
+- The one thing worth checking first, from the runbook where it names one
 Say plainly when the read shows nothing wrong or could not be made. Do not guess at causes the data does not show.`,
       },
       // RESTS: the first look is in the room, and the next read is asked for, never taken up by itself.
       findings_shared: {
         rests: true,
         transitions: ['reading_health', 'resolved'],
-        prompt: `Your first look is in the conversation. When someone asks for another read, or the situation changes, read the health again
-(reading_health). When the conversation says the incident is over, advance to resolved.`,
+        prompt: `Your first look is in the conversation. When someone asks for another read, or the situation changes, move to reading_health,
+which reads the health again with its two investigations. A short question about a figure already posted is answered directly, without a new read.
+When the conversation says the incident is over, advance to resolved.`,
       },
       resolved: { transitions: [], terminal: 'success' },
     },
@@ -1516,19 +1539,30 @@ your job now is to record their decision, not to make it again:
   // RESOLVING WHILE THE RUNBOOK HAS STEPS OPEN IS CONFIRMED FIRST: the `ops-room` step that opens it
   // names `confirming_resolve` as its `confirmEnd`, so a press of Resolved while its run is mid-way moves the task there, and
   // the on-call is asked, naming the steps still open, to resolve it or keep it open. Kept open, they are handed its card again.
+  // ACKNOWLEDGED IS A STAGE OF AN OPEN INCIDENT, never its end: the lead says they are on it, by a press of the owner card or by a
+  // vendor's own acknowledgement where an edition declares one (`movedBy`), and the card goes on offering the resolve.
   incident_ownership: {
     initial: 'open',
     states: {
       open: {
-        transitions: ['resolved', 'confirming_resolve'],
+        transitions: ['acknowledged', 'resolved', 'confirming_resolve'],
         awaits: { party: 'worker' },
-        choices: ['resolved'],
+        choices: ['acknowledged', 'resolved'],
         resolvedByOneResponse: true,
         prompt: `This incident stays open until the on-call resolves it, once the work in its conversation is done.`,
         notice: { to: 'worker', template: 'incident-kept-open' },
       },
+      acknowledged: {
+        transitions: ['resolved', 'confirming_resolve'],
+        awaits: { party: 'worker' },
+        choices: ['resolved'],
+        resolvedByOneResponse: true,
+        prompt: `The on-call acknowledged this incident. It stays open until they resolve it, once the work in its conversation is done.`,
+        notice: { to: 'worker', template: 'incident-acknowledged-owner' },
+      },
       confirming_resolve: {
-        transitions: ['resolved', 'open'],
+        // KEPT OPEN, IT RETURNS TO THE STAGE IT WAS IN (`keptTarget`): acknowledged, where the lead had acknowledged it.
+        transitions: ['resolved', 'open', 'acknowledged'],
         awaits: { party: 'worker' },
         choices: ['resolved', 'open'],
         resolvedByOneResponse: true,
@@ -1606,6 +1640,44 @@ your job now is to record their decision, not to make it again:
       },
       start: { transitions: [], terminal: 'success' },
       declined: { transitions: [], terminal: 'success' },
+    },
+  },
+
+  // A RATING FROM ONE TO FIVE: asked on a card of the person it is for, whose press is the rating, recorded as the task's ending
+  // and never read from what anyone wrote (D11). Every rating is a success: the person answered, and the run branches on which
+  // (`task:state`). A rating nobody gives ends at the step's deadline.
+  rating: {
+    initial: 'asking',
+    states: {
+      asking: {
+        transitions: ['rated_1', 'rated_2', 'rated_3', 'rated_4', 'rated_5'],
+        awaits: { party: 'worker' },
+        choices: ['rated_1', 'rated_2', 'rated_3', 'rated_4', 'rated_5'],
+        resolvedByOneResponse: true,
+        prompt: 'This task asks for a rating from 1 to 5 on its card. Advance to the rating the person you are waiting on gives: rated_1 for 1 up to rated_5 for 5. If their reply is not a clear rating, ask them to press one on the card.',
+      },
+      rated_1: { transitions: [], terminal: 'success' },
+      rated_2: { transitions: [], terminal: 'success' },
+      rated_3: { transitions: [], terminal: 'success' },
+      rated_4: { transitions: [], terminal: 'success' },
+      rated_5: { transitions: [], terminal: 'success' },
+    },
+  },
+
+  // A CALLBACK: the person holding it calls somebody back, then presses whether they reached them. Both endings are a success:
+  // the call was made either way, and the run branches on which (`task:state`). A callback nobody makes ends at its deadline.
+  callback: {
+    initial: 'to_call',
+    states: {
+      to_call: {
+        transitions: ['called', 'not_reached'],
+        awaits: { party: 'worker' },
+        choices: ['called', 'not_reached'],
+        resolvedByOneResponse: true,
+        prompt: 'This task asks the person you are waiting on to call somebody back. When they say they reached them, advance to called; when they say they could not, advance to not_reached. If their reply is not a clear answer, ask for one.',
+      },
+      called: { transitions: [], terminal: 'success' },
+      not_reached: { transitions: [], terminal: 'success' },
     },
   },
 
@@ -2228,11 +2300,15 @@ export function isActionTool(tool: string): boolean {
 function validateStepAction(name: string, machine: TaskStateMachine, state: string, def: TaskStateDef): void {
   const fail = (msg: string) => { throw new TaskMachineValidationError(name, `state "${state}" ${msg}`); };
   // A REQUIRED TOOL (ADR-064 decision 3) is a registered tool the step offers; the platform already runs an action's.
+  // A REQUIRED FAN-OUT is the delegate tool, which the version's `delegation` block offers rather than the registry or the
+  // step's `tools`, so it is held by the version's check (`requiredFanOutErrors`) and the rest of the list as before.
   if (def.requiresTool !== undefined) {
-    const listErrs = toolListErrors(def.requiresTool, 'requiresTool');
+    const registered = Array.isArray(def.requiresTool) ? def.requiresTool.filter((t) => t !== DELEGATE_SUBTASKS_TOOL_NAME) : def.requiresTool;
+    const listErrs = toolListErrors(registered, 'requiresTool');
     if (listErrs.length) fail(listErrs[0]);
+    if (new Set(def.requiresTool).size !== def.requiresTool.length) fail('requiresTool names the same tool twice');
     if (def.action !== undefined) fail('declares both an action and requiresTool; the platform already runs the action\'s tool');
-    for (const t of def.requiresTool) {
+    for (const t of registered) {
       if (def.tools && !def.tools.includes(t)) fail(`requiresTool names \`${t}\`, which \`${state}\` does not offer`);
     }
   }

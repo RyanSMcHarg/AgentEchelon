@@ -14,6 +14,8 @@ import { taskIntentOf } from '../../lambda/src/lib/step-models';
 import { routedModel } from '../../lambda/src/lib/resolve-model-plan';
 import { buildIntentStrategy } from '../../lambda/src/lib/active-profile';
 import { getModelCatalog, type BackendModelDefinition, type BackendModelKey } from '../../lib/config/model-strategy';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const mockSend = jest.fn();
 jest.mock('@aws-sdk/lib-dynamodb', () => ({
@@ -113,7 +115,7 @@ describe('the task records it, once, from the platform only', () => {
 });
 
 describe('every door that opens a task for a classified request records its intent', () => {
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
   it('the router, on the ordinary and the duel branch, and the drain it opens for a queued message', () => {
     expect(router.match(/openingIntent: classification\.intent,/g)?.length).toBe(3);
     expect(router).toContain('enqueueMessage({ channelArn, responderId, messageId: queuedMessageId, intent: classification.intent })');
@@ -122,7 +124,7 @@ describe('every door that opens a task for a classified request records its inte
   it('a reading opens each queued request under the intent its message queued with', () => {
     const proposal = read('lambda/src/lib/turn-triage-proposal.ts');
     expect(proposal).toContain('...(args.intentsById?.[item.messageId] ? { openingIntent: args.intentsById[item.messageId] } : {}),');
-    const core = read('lambda/src/lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).toContain('intentsById: stageState.queuedIntents,');
   });
 
@@ -145,7 +147,7 @@ describe('the turn routes and is attributed under it', () => {
   });
 
   it('counts a task turn toward an intent experiment by the task intent', () => {
-    expect(read('lambda/src/router-agent-handler.ts'))
+    expect(routerSource())
       .toContain('countsTowardExperiment(enrolledResolution, classification.intent, !!classification.classifierModelId, activeTaskIntent)');
   });
 });

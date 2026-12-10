@@ -3,15 +3,17 @@
  *
  *  - every synchronous call to a meetings entry is made once: an entry that ran past its bound may have acted (a start is
  *    not idempotent), and a second attempt would outlast the router's 30 seconds;
- *  - a meeting's summary writes its transcript and reads its figures at once, so the two entries' bounds do not add up;
+ *  - a meeting's summary calls one entry, the figures', so its bound is the router's whole wait: the transcript is the
+ *    transcript conversation the meeting conversation's record names;
  *  - a workflow's start that was not answered announces the meeting the records say it started, with what is left of
  *    its ring, rather than leaving a meeting running unannounced.
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
-const router = fs.readFileSync(path.join(SRC, 'router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const fnOf = (name: string): string => {
   const start = router.search(new RegExp(`\\n(export )?(async )?function ${name}[(<]`));
   expect(start).toBeGreaterThan(-1);
@@ -28,9 +30,13 @@ describe('a meetings entry is called once', () => {
 });
 
 describe("a meeting's summary", () => {
-  it('writes the transcript and reads the figures at once', () => {
+  it("calls the figures' entry alone, and reads its transcript conversation from the record", () => {
     const fn = fnOf('handleMeetingSummaryFired');
-    expect(fn).toMatch(/const \[t, s\] = await Promise\.all\(\[\s*runFn && last\.transcription\?\.everOn \? transcribeEndedMeeting\(/);
+    expect(fn).toContain('const transcriptArn = transcriptConversationOf(record);');
+    // A CALL HAS NO MEETING EVENTS, as its record says (`startedVia: 'call'`): its figures' entry is not called, and its summary reads its lines.
+    expect(fn).toContain("const isCall = last?.startedVia === 'call';");
+    expect(fn).toContain('const s = isCall ? null : await summarizeConversationMeeting(fn, firing.channelArn, firing.meetingId);');
+    expect(fn).not.toMatch(/transcribeEndedMeeting|MEETING_RUN_FUNCTION/);
   });
 });
 

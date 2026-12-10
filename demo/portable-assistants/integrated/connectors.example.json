@@ -1,0 +1,102 @@
+{
+  "connectors": [
+    {
+      "id": "pagerduty",
+      "vendor": "pagerduty",
+      "subscribes": [
+        "incident.trigger",
+        "incident.acknowledge",
+        "incident.unacknowledge",
+        "incident.resolve",
+        "incident.assign",
+        "incident.escalate",
+        "incident.delegate",
+        "incident.annotate"
+      ],
+      "eventSource": "aws.partner/pagerduty.com/<subdomain>-<the Checkout service's event source name>",
+      "classification": "premium",
+      "link": {
+        "redirectUri": "https://<chat app host>/connectors/link",
+        "surfaceRedirectUri": "https://<PersonPages host>/pages/connectors/pagerduty/link/return"
+      },
+      "sends": {
+        "events": [
+          "resolve",
+          "acknowledge",
+          "add_note"
+        ],
+        "from": "incident-integration@example.com"
+      },
+      "services": [
+        {
+          "id": "<the Checkout service's PagerDuty service id, P...>",
+          "alarms": [
+            "arn:aws:cloudwatch:<region>:<account>:alarm:Customer-API-availability"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "slack",
+      "vendor": "slack",
+      "slack": {
+        "classification": "premium",
+        "teamIds": [
+          "<your Slack workspace id, T...>"
+        ],
+        "appIds": [
+          "<the Ops app id, A...>",
+          "<the Advisor app id, A...>",
+          "<the platform app id, A...>"
+        ],
+        "assistants": {
+          "<the Ops assistant id>": "<the Ops app id, A...>",
+          "<the Advisor assistant id>": "<the Advisor app id, A...>"
+        },
+        "platformAppId": "<the platform app id, A...>",
+        "channels": [
+          {
+            "conversationType": "integrated-checkout-team",
+            "channelId": "<the Checkout team's private channel id, C... or G...>"
+          },
+          {
+            "conversationType": "integrated-checkout-incident",
+            "create": {
+              "prefix": "inc"
+            }
+          },
+          {
+            "conversationType": "integrated-customer-messaging",
+            "create": {
+              "prefix": "cust"
+            }
+          }
+        ],
+        "signIn": {
+          "redirectUri": "https://<chat app host>/connectors/link"
+        }
+      }
+    },
+    {
+      "id": "zoom",
+      "vendor": "zoom",
+      "zoom": {
+        "classification": "premium",
+        "accountIds": [
+          "<the Zoom account id>"
+        ],
+        "hostUserId": "<the Zoom user id that hosts the incident calls>"
+      },
+      "link": {
+        "redirectUri": "https://<chat app host>/connectors/link",
+        "surfaceRedirectUri": "https://<PersonPages host>/pages/connectors/zoom/link/return"
+      },
+      "sends": {
+        "events": [
+          "create_meeting",
+          "end_meeting"
+        ]
+      }
+    }
+  ]
+}

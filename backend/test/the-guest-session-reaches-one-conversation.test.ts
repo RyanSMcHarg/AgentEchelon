@@ -15,7 +15,14 @@
 import { Template } from 'aws-cdk-lib/assertions';
 import { conversationsTemplate, identityTemplate } from './helpers/synth';
 import { SSM_ROOT } from '../lib/stacks/agent-classification-common';
-import { GUEST_REFRESH_THROTTLE, GUEST_START_THROTTLE } from '../lib/constructs/guest-issuer';
+import { GUEST_REFRESH_THROTTLE, GUEST_WARM_THROTTLE, GUEST_START_THROTTLE } from '../lib/constructs/guest-issuer';
+
+/** Every policy attached to a role: inline (`AWS::IAM::Policy`) and managed (a stack grants a role it imports through a managed
+ *  policy of its own, `importedRoleGrantedByManagedPolicy`). A boundary is a managed policy attached to no role, and is not one. */
+const attachedPolicies = (t: { findResources(type: string): Record<string, any> }): any[] => [
+  ...Object.values(t.findResources('AWS::IAM::Policy')),
+  ...Object.values(t.findResources('AWS::IAM::ManagedPolicy')).filter((m: any) => m.Properties.Roles),
+];
 
 const ALL = ['basic', 'standard', 'premium', 'admin'];
 const ISSUERS = [
@@ -34,7 +41,7 @@ function statementsOf(t: Template, roleId: string): Statement[] {
   const out: Statement[] = [];
   const role = t.findResources('AWS::IAM::Role')[roleId] as any;
   for (const p of role.Properties.Policies ?? []) out.push(...p.PolicyDocument.Statement);
-  for (const p of Object.values(t.findResources('AWS::IAM::Policy')) as any[]) {
+  for (const p of attachedPolicies(t) as any[]) {
     if ((p.Properties.Roles ?? []).some((r: any) => r.Ref === roleId)) out.push(...p.Properties.PolicyDocument.Statement);
   }
   return out;
@@ -133,16 +140,22 @@ describe('Identity, with a guest issuer', () => {
     // The routes are on PersonApi; their declaration is Identity's, as data.
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { identityStacks } = require('./helpers/synth') as typeof import('./helpers/synth');
-    const routes = identityStacks(CONTEXT).identity.routes.map((r) => ({ key: `${r.method} ${r.path}`, auth: r.auth ?? 'person', throttle: r.throttle }));
+    const identity = identityStacks(CONTEXT).identity;
+    const routes = identity.routes.map((r) => ({ key: `${r.method} ${r.path}`, auth: r.auth ?? 'person', throttle: r.throttle }));
+    // No vendor-account link route: they exist only where a declared connector links (lib/constructs/vendor-account-link.ts).
     expect(routes).toEqual([
       { key: 'POST /exchange-credentials', auth: 'person', throttle: undefined },
       { key: 'POST /guest/start', auth: 'none', throttle: GUEST_START_THROTTLE },
       { key: 'POST /guest/refresh', auth: 'none', throttle: GUEST_REFRESH_THROTTLE },
+      // The frame's warm-up, which carries nothing and is passed on at most once a minute an instance.
+      { key: 'POST /guest/warm', auth: 'none', throttle: GUEST_WARM_THROTTLE },
       // The invitation landing page's read, on the same exchange (M-5).
       { key: 'POST /invitations/peek', auth: 'none', throttle: { rate: 10, burst: 20 } },
     ]);
-    const fns = identityStacks(CONTEXT).identity.routes.map((r) => r.handler);
-    expect(new Set(fns).size).toBe(1);
+    // Every route with no authorizer, and the exchange itself, is served by the one exchange function.
+    const exchangeFns = identity.routes.filter((r) => !r.path.startsWith('/connectors/')).map((r) => r.handler);
+    expect(new Set(exchangeFns).size).toBe(1);
+    expect(identity.routes.filter((r) => r.path.startsWith('/connectors/')).every((r) => r.handler === identity.vendorAccountLink?.function)).toBe(true);
   });
 
   it('builds none of it without a guest issuer', () => {
@@ -169,7 +182,7 @@ describe('Conversations: the token store and its grants', () => {
   });
 
   it('grants every Tokens write only under the writer\'s own kinds', () => {
-    const statements = (Object.values(t.findResources('AWS::IAM::Policy')) as any[]).flatMap((p) => p.Properties.PolicyDocument.Statement as Statement[]);
+    const statements = (attachedPolicies(t) as any[]).flatMap((p) => p.Properties.PolicyDocument.Statement as Statement[]);
     const writes = /^(dynamodb:(PutItem|UpdateItem|DeleteItem|BatchWriteItem|\*)|\*)$/;
     const onTokens = statements.filter((s) => text(s.Resource).includes('TokensTable') && [].concat(s.Action as never).some((a) => writes.test(String(a))));
     expect(onTokens.length).toBeGreaterThan(0);
@@ -182,23 +195,22 @@ describe('Conversations: the token store and its grants', () => {
         .toContainEqual(kindsOf(st));
     }
     // The apply endpoint writes proposals and no other kind.
-    const proposals = (Object.values(t.findResources('AWS::IAM::Policy')) as any[])
+    const proposals = (attachedPolicies(t) as any[])
       .filter((p) => text(p.Properties.Roles).includes('ProposalsFunctionServiceRole'))
       .flatMap((p) => p.Properties.PolicyDocument.Statement as Statement[])
       .filter((s) => onTokens.includes(s));
     expect(proposals.map(kindsOf)).toEqual([['proposal#*']]);
     expect(onTokens.filter((s) => text(kindsOf(s)) === text(['proposal#*']))).toEqual(proposals);
-    const exchange = (Object.values(t.findResources('AWS::IAM::Policy')) as any[])
+    const exchange = (attachedPolicies(t) as any[])
       .filter((p) => text(p.Properties.Roles).includes('CredentialExchangeRole'))
       .flatMap((p) => p.Properties.PolicyDocument.Statement as Statement[])
       .filter((s) => text(s.Resource).includes('TokensTable'));
-    // The registration kind is a READ: a bind seeds its continuation from the visit's registration.
-    expect(exchange.map(kindsOf)).toEqual([['guest-refresh#*', 'guest-family#*', 'guest-bind#*'], ['registration#*'], ['invitation#*']]);
-    expect(exchange.find((s) => text(kindsOf(s)) === text(['registration#*']))!.Action).toEqual('dynamodb:GetItem');
+    // NO REGISTRATION: a bind carries the visit over by the person's record, and reads nothing the visitor registered.
+    expect(exchange.map(kindsOf)).toEqual([['guest-refresh#*', 'guest-family#*', 'guest-bind#*'], ['invitation#*']]);
   });
 
   it('lets the exchange count an address under `guest-ip#` alone, and invoke the guest creator, which the person API cannot', () => {
-    const policies = Object.values(t.findResources('AWS::IAM::Policy')) as any[];
+    const policies = attachedPolicies(t) as any[];
     const imported = policies.filter((p) => text(p.Properties.Roles).includes('CredentialExchangeRole'));
     const st = imported.flatMap((p) => p.Properties.PolicyDocument.Statement as Statement[]);
     expect(st.find((s) => s.Sid === 'GuestAddressLimit')?.Condition).toEqual({ 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['guest-ip#*'] } });
@@ -206,10 +218,12 @@ describe('Conversations: the token store and its grants', () => {
     const creator = st.find((s) => s.Sid === 'GuestConversationCreate')!;
     expect(text(creator.Resource)).toContain('Assistants-*-ConversationCreator');
     expect((creator.Condition as any).StringEquals['aws:ResourceTag/classification']).toBe('guest');
-    // The person API reaches a member classification's creator alone, by the creator's audience tag.
+    // The person API reaches a member or a shared classification's creator, by the creator's audience tag, and never an
+    // outside one's. A guest never reaches a shared conversation through it: a visitor classification grants only itself
+    // (`issuers.ts`), and the guest-session role above is pinned to its one channel at the guest classification.
     const api = t.findResources('AWS::IAM::Role')[idOf(t, 'AWS::IAM::Role', 'CreateConversationApiRole')] as any;
     const apiInvoke = (api.Properties.Policies as any[]).flatMap((p) => p.PolicyDocument.Statement).find((s: any) => s.Action === 'lambda:InvokeFunction');
-    expect(apiInvoke.Condition.StringEquals['aws:ResourceTag/audience']).toBe('members');
+    expect(apiInvoke.Condition.StringEquals['aws:ResourceTag/audience']).toEqual(['members', 'shared']);
     expect(text(api.Properties.Policies)).not.toContain('guest');
   });
 });

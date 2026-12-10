@@ -232,6 +232,8 @@ describe('an intent with nothing to show', () => {
       const { unmount } = render(<Harness initial={{ view: 'intent', key } as PerfView} />);
       expect(screen.getByTestId('perf-intent-empty')).toHaveTextContent(`No turns for ${key} in this period.`);
       expect(screen.queryByRole('region', { name: /flow/i })).toBeNull();
+      // THE FILTERS STAY, so the one that emptied the intent can be changed back from here.
+      expect(document.querySelector('.admin-filter-bar')).not.toBeNull();
       fireEvent.click(screen.getByTestId('perf-intent-empty-back'));
       expect(screen.queryByTestId('perf-intent-empty')).toBeNull();
       expect(screen.getByRole('region', { name: /flow/i })).toHaveTextContent('report_request');

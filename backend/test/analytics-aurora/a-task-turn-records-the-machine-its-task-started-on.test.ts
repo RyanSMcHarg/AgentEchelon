@@ -30,6 +30,8 @@ import { buildAnalyticsMetadata } from '../../lambda/src/lib/analytics-metadata'
 import { DEFAULT_TASK_STATE_MACHINES, type TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
 import { machineHashOf, machinesForVersion, __clearVersionMachines } from '../../lambda/src/lib/version-machines';
 import { buildDefinition, bodyFrom } from '../../lambda/src/lib/active-profile';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const read = (rel: string) => fs.readFileSync(path.resolve(__dirname, '../..', rel), 'utf8');
 const CHANNEL = 'arn:aws:chime:us-east-1:1:app-instance/i/channel/c-premium';
@@ -67,9 +69,9 @@ describe('the hash of the machine a task starts on', () => {
   });
 
   it('is recorded by the router beside the origin version, and carried onto the turn from the task row', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toContain('const originMachineHash = taskType ? machineHashOf(turnMachines[taskType]) : undefined;');
-    const core = read('lambda/src/lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).toContain('...(params.taskContext?.task.originConfigId && { taskOriginConfigId: params.taskContext.task.originConfigId }),');
     expect(core).toContain('...(params.taskContext?.task.originMachineHash && { taskOriginMachineHash: params.taskContext.task.originMachineHash }),');
   });

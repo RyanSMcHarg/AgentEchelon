@@ -34,6 +34,7 @@ import {
   adminListMessages,
   adminMembershipHistory,
   adminCleanConversation,
+  adminFanOutExchange,
 } from './data-plane-client.js';
 import type {
   AdminConvSummary,
@@ -75,6 +76,8 @@ export interface ArchiveReader {
   participants(channelArn: string): Promise<Array<{ arn?: string | null; name?: string | null }>>;
   /** The de-identified copy. Projection only. */
   cleanConversation(channelArn: string): Promise<CleanConversation>;
+  /** One fan-out's archived exchange in this conversation (`AE_FAN_OUT`), or null: never another conversation's. */
+  fanOutExchange(channelArn: string, fanOutId: string): Promise<Record<string, unknown> | null>;
 }
 
 // ── Selection ─────────────────────────────────────────────────────────────────────────────────────
@@ -119,6 +122,7 @@ const dataPlaneReader: ArchiveReader = {
     return out;
   },
   cleanConversation: (channelArn) => adminCleanConversation(channelArn),
+  fanOutExchange: (channelArn, fanOutId) => adminFanOutExchange(channelArn, fanOutId),
 };
 
 // ── Athena, over the archive ──────────────────────────────────────────────────────────────────────
@@ -409,5 +413,17 @@ const athenaReader: ArchiveReader = {
   },
   async cleanConversation() {
     throw new Error('The de-identified copy needs Aurora analytics mode');
+  },
+  async fanOutExchange(channelArn, fanOutId) {
+    // The fact as the Firehose copied it into the S3 archive, matched on its conversation and its id together.
+    const r = await runAthena(
+      `SELECT json_extract(line, '$.Payload') AS payload FROM conversations
+         WHERE json_extract_scalar(line, '$.EventType') = 'AE_FAN_OUT'
+           AND json_extract_scalar(line, '$.Payload.channelArn') = '${quoted(channelArn)}'
+           AND json_extract_scalar(line, '$.Payload.fanOutId') = '${quoted(fanOutId)}'
+         LIMIT 1`,
+    );
+    const raw = r.rows[0]?.[r.columns.indexOf('payload')];
+    return raw ? (safeJsonParse(raw) as Record<string, unknown> | null) ?? null : null;
   },
 };

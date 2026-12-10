@@ -37,6 +37,7 @@ jest.mock('../../lambda/src/lib/abuse-controls.js', () => ({
 }));
 
 import { TURN_KINDS, turnDeclarationOf, RECEIPT_TURN_KIND, QUEUE_ACK_TURN_KIND } from '../../lambda/src/lib/turn-declaration';
+import { processorSource } from '../helpers/processor-source';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const notice = require('../../lambda/src/lib/turn-queue-notice');
@@ -114,7 +115,7 @@ describe('every queue notice write declares queue_ack', () => {
 
 describe('the receipt close-out declares receipt', () => {
   it('rides the update that closes the placeholder out, after the attribution', () => {
-    const core = read('lambda/src/lib/async-processor-core.ts');
+    const core = processorSource();
     const at = core.indexOf('const closeOutAcknowledgement = async');
     expect(at).toBeGreaterThan(-1);
     const body = core.slice(at, core.indexOf('\n  };\n', at));
@@ -125,7 +126,7 @@ describe('the receipt close-out declares receipt', () => {
 
 describe('an answer written into the notice stays the answer', () => {
   it('is declared on the answer when posting it at the end failed', () => {
-    const core = read('lambda/src/lib/async-processor-core.ts').replace(/\s+/g, ' ');
+    const core = processorSource().replace(/\s+/g, ' ');
     expect(core).toContain('const answersInTheNotice = placeholderIsNotice && !event.triage && !delivery.broadcastTheAnswer && !delivery.targetTheAnswer && deliveryMessageId === messageId;');
     expect(core).toContain('...(answersInTheNotice ? { answeredInNotice: true } : {}),');
   });
@@ -175,7 +176,7 @@ describe('an answer written into the notice stays the answer', () => {
   });
 
   it('takes the notice pointer off the turn record once the answer lands in it', () => {
-    const core = read('lambda/src/lib/async-processor-core.ts').replace(/\s+/g, ' ');
+    const core = processorSource().replace(/\s+/g, ' ');
     const update = core.indexOf('await updateMessage(event.channelArn, deliveryMessageId, finalContent, event.botArn, closingPhase, messageMetadata);');
     expect(update).toBeGreaterThan(-1);
     const forget = core.indexOf('if (answersInTheNotice) { await forgetNoticeHoldingAnswer({ channelArn: event.channelArn, responderId: principalIdFromArn(event.botArn), noticeId: messageId, })', update);

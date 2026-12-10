@@ -413,7 +413,7 @@ describe('the file picker', () => {
     const input = document.querySelector('.file-input-hidden') as HTMLInputElement;
     const file = pdf();
     Object.defineProperty(input, 'files', { configurable: true, value: [file] });
-    Object.defineProperty(input, 'value', { configurable: true, writable: true, value: 'C:\fakepath\q3.pdf' });
+    Object.defineProperty(input, 'value', { configurable: true, writable: true, value: 'C:\\fakepath\\q3.pdf' });
     fireEvent.change(input);
     expect(input.value).toBe('');
   });

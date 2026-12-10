@@ -19,16 +19,38 @@
  * branches on the id's shape.
  */
 
-export type PrincipalKind = 'person' | 'assistant';
+/**
+ * A person (an AppInstanceUser), an assistant (an AppInstanceBot), or a classification's TRANSCRIBER: an AppInstanceUser the
+ * platform holds to post a meeting's lines (`meeting-transcriber.ts`), never a person, so it is never counted, listed or
+ * keyed as one.
+ */
+export type PrincipalKind = 'person' | 'assistant' | 'transcriber';
 
 export interface Principal {
   kind: PrincipalKind;
   id: string;
 }
 
+/**
+ * A classification's transcriber's AppInstanceUser id prefix (`meeting-transcriber.ts`). A person's id is the platform's UUID v7,
+ * so no person's id starts with it.
+ */
+export const TRANSCRIBER_ID_PREFIX = 'ae-transcriber-';
+
 const PERSON_SEGMENT = '/user/';
 const ASSISTANT_SEGMENT = '/bot/';
 const CHANNEL_SEGMENT = '/channel/';
+
+/**
+ * THE ROLE AN IAM-SIGNED CALLER'S SESSION IS OF, read from the caller ARN the gateway's IAM authorizer gives: an STS assumed-role session
+ * of a twelve-digit account, in any partition, with a role name and a session name of IAM's own characters, or null for any other
+ * principal (an IAM user, the root, a federated user, a malformed ARN). The one strict reader the routes that decide by their caller's
+ * role use (`surface-press.ts`, `vendor-account-link.ts`).
+ */
+const ASSUMED_ROLE_SESSION = /^arn:aws[a-z-]*:sts::\d{12}:assumed-role\/([\w+=,.@-]{1,64})\/[\w+=,.@-]{1,64}$/;
+export function assumedRoleOf(callerArn: string | null | undefined): string | null {
+  return typeof callerArn === 'string' ? ASSUMED_ROLE_SESSION.exec(callerArn)?.[1] ?? null : null;
+}
 
 /** The id after `segment`, or null when the ARN has no such segment or names nothing after it. */
 function idAfter(arn: string | null | undefined, segment: string): string | null {
@@ -39,9 +61,21 @@ function idAfter(arn: string | null | undefined, segment: string): string | null
   return id && !id.includes('/') ? id : null;
 }
 
-/** The AppInstanceUser id a person ARN names. Null for an assistant ARN, a non-ARN, or a malformed one. */
-export function personIdFromArn(arn: string | null | undefined): string | null {
+/** The AppInstanceUser id a `/user/` ARN names, whoever bears it: a person or a classification's transcriber. */
+export function appInstanceUserIdFromArn(arn: string | null | undefined): string | null {
   return idAfter(arn, PERSON_SEGMENT);
+}
+
+/** Whether an AppInstanceUser id is a classification's transcriber's (`TRANSCRIBER_ID_PREFIX`). */
+export const isTranscriberUserId = (id: string | null | undefined): boolean => typeof id === 'string' && id.startsWith(TRANSCRIBER_ID_PREFIX);
+
+/**
+ * The AppInstanceUser id a person ARN names. Null for an assistant ARN, a classification's transcriber, a non-ARN, or a
+ * malformed one: the transcriber is no person, so it is never a person's key.
+ */
+export function personIdFromArn(arn: string | null | undefined): string | null {
+  const id = appInstanceUserIdFromArn(arn);
+  return id && !isTranscriberUserId(id) ? id : null;
 }
 
 /** The AppInstanceBot id an assistant ARN names. Null for a person ARN, a non-ARN, or a malformed one. */
@@ -64,6 +98,8 @@ export function principalFromArn(arn: string | null | undefined): Principal | nu
   if (personId) return { kind: 'person', id: personId };
   const botId = botIdFromArn(arn);
   if (botId) return { kind: 'assistant', id: botId };
+  const userId = appInstanceUserIdFromArn(arn);
+  if (userId && isTranscriberUserId(userId)) return { kind: 'transcriber', id: userId };
   return null;
 }
 

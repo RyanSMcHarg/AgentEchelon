@@ -52,6 +52,7 @@ import {
   speakAsAssistantStatements,
   speakAsAssistantEnv,
   EVERY_CLASSIFICATION,
+  serviceAdminArnOf,
 } from './agent-classification-common';
 import { defaultProfileRegistry as profiles } from '../profile-registry';
 
@@ -114,8 +115,13 @@ export class PostProcessingStack extends cdk.Stack {
         ChimeRead: new iam.PolicyDocument({
           statements: [
             new iam.PolicyStatement({
-              actions: ['chime:ListTagsForResource', 'chime:ListChannelMemberships'],
-              resources: [`${props.appInstanceArn}/*`],
+              actions: ['chime:ListTagsForResource'],
+              resources: [`${props.appInstanceArn}/channel/*`],
+            }),
+            // The member count, read bearing the service admin by its exact ARN, never a person or an assistant (tenet D1).
+            new iam.PolicyStatement({
+              actions: ['chime:ListChannelMemberships'],
+              resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
             }),
           ],
         }),
@@ -181,7 +187,7 @@ export class PostProcessingStack extends cdk.Stack {
         // classification's router and need no other function there: the router's construct id, bounded to
         // this instance's functions that carry a classification, read by name (`routerByNameStatements`).
         RouterInvoke: new iam.PolicyDocument({
-          statements: routerByNameStatements(this, EVERY_CLASSIFICATION),
+          statements: routerByNameStatements(this, EVERY_CLASSIFICATION, ['turns']),
         }),
       },
     });
@@ -199,6 +205,8 @@ export class PostProcessingStack extends cdk.Stack {
       memorySize: 256,
       role: postProcessingRole,
       environment: {
+        // The service admin's exact ARN, which the member count reads bearing.
+        SERVICE_ADMIN_ARN: serviceAdminArnOf(props.appInstanceArn),
         ...speakAsAssistantEnv(),
         PROFILE_BODY_BUCKET: props.profileBucketName,
         ...routerByNameEnvironment(),

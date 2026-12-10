@@ -27,7 +27,7 @@ import type { TemplateStoreDeps } from './template-store.js';
  * `language` is the tag the lines are written in.
  */
 export const EMAIL_COPY_KEYS = [
-  'language', 'greeting', 'unnamedRecipient', 'signOff', 'unnamedAssistant', 'openConversation', 'joinMeeting', 'viewItHere',
+  'language', 'greeting', 'unnamedRecipient', 'signOff', 'unnamedAssistant', 'openConversation', 'joinMeeting', 'viewItHere', 'openOnSurface', 'viewItOnSurface',
   'replyHint', 'manageEmail', 'defaultSubject', 'briefingSubject', 'briefingBody', 'invitationSubject', 'invitationBody', 'openInvitation', 'invitationLinkLine', 'invitationOnce', 'nudgeSubject', 'nudgeBody', 'nudgeNote',
   'claimSubject', 'claimBody', 'openClaim', 'claimLinkLine', 'claimOnce', 'someone', 'untitled', 'preferencesTitle',
   'preferenceKind', 'stopKind', 'resumeKind', 'stopAll', 'saved', 'linkInvalid', 'expiredOffer', 'expiredStopped',

@@ -35,6 +35,21 @@ export async function recentChannelMessages(
 }
 
 /**
+ * HOW MANY MESSAGES THE CHANNEL HOLDS, as `bearer` sees them, counted page by page up to `max` and never past it. Throws when a
+ * read fails: a caller decides whether an uncounted history is an empty one.
+ */
+export async function countChannelMessages(client: MessageLister, channelArn: string, bearer: string, max: number): Promise<number> {
+  let counted = 0;
+  let NextToken: string | undefined;
+  do {
+    const res = await client.send(new ListChannelMessagesCommand({ ChannelArn: channelArn, ChimeBearer: bearer, MaxResults: MAX_LISTED_MESSAGES, NextToken }));
+    counted += res?.ChannelMessages?.length ?? 0;
+    NextToken = res?.NextToken;
+  } while (NextToken && counted < max);
+  return Math.min(counted, max);
+}
+
+/**
  * EVERY message of the channel, page by page, as `bearer` sees them: for erasure, which must reach the
  * oldest message as well as the newest (`lib/offboarding.ts`). Throws when a read fails.
  */
@@ -46,6 +61,27 @@ export async function everyChannelMessage(client: MessageLister, channelArn: str
     out.push(...(res?.ChannelMessages || []));
     NextToken = res?.NextToken;
   } while (NextToken);
+  return out;
+}
+
+/**
+ * The channel's messages, newest first, page by page as `bearer` sees them: at most `maxPages` pages of fifty, and no
+ * further once `enough` says the messages read hold what the caller needs. Throws when a read fails.
+ */
+export async function newestChannelMessages(
+  client: MessageLister, channelArn: string, bearer: string,
+  opts: { maxPages: number; enough?: (read: readonly ChannelMessageSummary[]) => boolean },
+): Promise<ChannelMessageSummary[]> {
+  const out: ChannelMessageSummary[] = [];
+  let NextToken: string | undefined;
+  let pages = 0;
+  do {
+    const res = await client.send(new ListChannelMessagesCommand({
+      ChannelArn: channelArn, ChimeBearer: bearer, MaxResults: MAX_LISTED_MESSAGES, SortOrder: 'DESCENDING', ...(NextToken ? { NextToken } : {}),
+    }));
+    out.push(...(res?.ChannelMessages || []));
+    NextToken = res?.NextToken;
+  } while (NextToken && ++pages < opts.maxPages && !opts.enough?.(out));
   return out;
 }
 

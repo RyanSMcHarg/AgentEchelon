@@ -95,6 +95,7 @@
 import { createPublicKey } from 'crypto';
 import type { Holder, ProfileRegistry } from '../profile-registry';
 import { CONVERSATION_TYPES, GUEST_VISITOR_TYPE, admittedIssuersOf, invitationPolicyOf } from './conversation-types';
+import { accountProvisioningErrors, type AccountProvisioning } from './idp-provisioning';
 
 /**
  * The outside classifications an anonymous visitor's conversation is opened at: those the
@@ -163,9 +164,7 @@ export const PROVISIONING = ['on-first-sign-in', 'provisioned-only', 'scim'] as 
 export type Provisioning = (typeof PROVISIONING)[number];
 
 /** Provisioning modes synth refuses, with why. */
-const NOT_BUILT_PROVISIONING: Readonly<Partial<Record<Provisioning, string>>> = {
-  scim: 'provisioning "scim" is NOT BUILT: this deployment has no SCIM receiver',
-};
+const NOT_BUILT_PROVISIONING: Readonly<Partial<Record<Provisioning, string>>> = {};
 
 /**
  * How an entry's people come into being: `on-first-sign-in` (the exchange mints the person at their first
@@ -197,14 +196,13 @@ export type Lifecycle = 'cloudtrail-cognito' | 'none' | 'scim' | `connector:${st
  *
  * The others parse and synth refuses them, each with why.
  */
-export const DIRECTORIES = ['cognito', 'claims', 'none'] as const;
+export const DIRECTORIES = ['cognito', 'claims', 'none', 'scim'] as const;
 export type DirectoryAdapter = (typeof DIRECTORIES)[number];
 
 /** Directory adapters the registry parses but synth refuses. `connector:<id>` is matched by its prefix. */
 export const NOT_BUILT_DIRECTORIES: Readonly<Record<string, string>> = {
   'identity-store': 'no IAM Identity Center adapter exists',
   graph: 'no Microsoft Graph connector exists',
-  scim: 'this deployment has no SCIM receiver',
   'connector:': 'no connector serves as a directory adapter',
 };
 
@@ -273,7 +271,7 @@ export type ClearanceConfig =
 export type ReachEntry = { clearance: ClearanceConfig; admin?: boolean };
 
 /** What the no-list reach is read from in the registry the caller holds. */
-export type ReachRegistry = Pick<ProfileRegistry, 'memberClassificationValues' | 'adminPlaneValues'>;
+export type ReachRegistry = Pick<ProfileRegistry, 'memberClassificationValues' | 'adminPlaneValues'> & Partial<Pick<ProfileRegistry, 'sharedClassificationValues'>>;
 
 /**
  * THE CLASSIFICATIONS AN ISSUER MAY GRANT: the ones its entry lists, or, for a `groups` source that lists none,
@@ -287,7 +285,10 @@ export function issuerClassificationsOf(e: ReachEntry, profiles: ReachRegistry):
   const c = e.clearance;
   if (c.classifications) return c.classifications;
   const plane = new Set(profiles.adminPlaneValues());
-  return profiles.memberClassificationValues().filter((v) => e.admin === true || !plane.has(v));
+  // NEVER A SHARED CLASSIFICATION BY DEFAULT: people from outside the deployment are in its conversations, so an issuer reaches
+  // one only by listing it (`outsidePeople`, or beside a member classification it lists).
+  const shared = new Set(profiles.sharedClassificationValues?.() ?? []);
+  return profiles.memberClassificationValues().filter((v) => (e.admin === true || !plane.has(v)) && !shared.has(v));
 }
 
 /**
@@ -324,9 +325,40 @@ export interface GuestIssuerSettings {
    * `approval: 'none'` (the default) sends the claim email the moment the visitor registers; `'admin'` holds
    * the registration until an operator approves it from the admin console (`approve-registrations`), and
    * only then sends it. A declaration, read at synth: `'admin'` needs the `admin` capability.
+   *
+   * `phoneVerification` names what rings the number a visitor registered with, once the account that claimed the
+   * registration asks, and says a one-time code; the right code writes the number to that account's own pool as verified
+   * (`POST /upgrade/phone/call`, `/upgrade/phone/confirm`). Either `{ endUserMessaging: { from } }`, an AWS End User
+   * Messaging voice number by its id (`phone-...`), which says the code with `SendVoiceMessage`, and with `text: true` also
+   * texts it with `SendTextMessage` from the same number (`POST /upgrade/phone/text`), so the person chooses a text or a call;
+   * or `{ connector }`, a declared twilio connector carrying the claim target's classification, whose sender rings from the
+   * connector's own `telephony.verificationNumber`. Either way the code comes from a number that carries no conversation, so a
+   * person never mistakes a code for the conversation's line. Absent, a registered number is never verified and goes with the
+   * registration.
    */
-  registration?: { approval?: RegistrationApproval };
+  registration?: {
+    approval?: RegistrationApproval;
+    /**
+     * The one country a registered number may be in, as an ISO 3166 alpha-2 code (`US`, `GB`): a number typed without + and a
+     * country code is read in it, and a number in any other country is refused. Absent, any valid international number is one.
+     */
+    phoneCountry?: string;
+    phoneVerification?: ({ connector: string } | { endUserMessaging: { from: string; text?: true } }) & PhoneVerificationReach;
+  };
 }
+
+/**
+ * WHO A VERIFICATION CALL MAY REACH, AND HOW OFTEN: a call is placed at a visitor's word to a number they typed, so the deployment
+ * bounds it. `destinations` (required) lists the E.164 prefixes a call may go to (`+1`, `+44`, or narrower, `+1206`); a number
+ * outside them is refused before a code is issued. `callsPerDay` caps the deployment's verification calls a day (default
+ * `DEFAULT_VERIFICATION_CALLS_PER_DAY`), beside the platform's own caps of 3 a number and 3 an account.
+ */
+export interface PhoneVerificationReach {
+  destinations: string[];
+  callsPerDay?: number;
+}
+export const DEFAULT_VERIFICATION_CALLS_PER_DAY = 20;
+const DESTINATION_PREFIX = /^\+[1-9]\d{0,5}$/;
 
 /** Whether a registration waits for an operator before its claim email is sent. */
 export type RegistrationApproval = 'none' | 'admin';
@@ -341,10 +373,27 @@ export interface ResolvedGuestSettings {
   captcha: { vendor: 'turnstile'; siteKey: string; secretName?: string; secretParameter?: string; testKeys: boolean };
   noticeVersion: string;
   registrationApproval: RegistrationApproval;
+  /** The one country a registered number may be in, or undefined where any international number is one. */
+  registrationPhoneCountry?: string;
+  /** The twilio connector that rings a registered number to verify it, or undefined where none is declared. */
+  phoneVerificationConnector?: string;
+  /** The AWS End User Messaging voice number (`phone-...`) that rings a registered number to verify it, or undefined. */
+  phoneVerificationFrom?: string;
+  /** Whether that End User Messaging number also texts the code, so the person chooses a text or a call. */
+  phoneVerificationText?: boolean;
+  /** Where a verification call may go and how many a day, where verification is declared. */
+  phoneVerificationReach?: { destinations: string[]; callsPerDay: number };
 }
 
-/** How long a visitor exists: their AppInstanceUser expires this long after it is created. */
-export const GUEST_LIFETIME_HOURS = 24;
+/**
+ * HOW LONG A VISIT MAY LAST: the visitor's AppInstanceUser expires this many days after it is created, and the visit's
+ * credentials end with it. An AppInstanceUser expires only by its creation time, so this is the longest a returning
+ * visitor can still be the same visitor. It is never shorter than the visitor conversation's window (two days from its
+ * last message, `guest-visitor` in `conversation-types.ts`), or a returning visitor would find a conversation they can no
+ * longer join. A registration does not need the visitor to last: the claim opens the account's own conversation.
+ */
+export const GUEST_LIFETIME_DAYS = 7;
+export const GUEST_LIFETIME_HOURS = GUEST_LIFETIME_DAYS * 24;
 export const GUEST_TOKEN_MAX_MINUTES = 15;
 
 /**
@@ -360,11 +409,14 @@ export const TURNSTILE_TEST_SECRET_PASS = '1x0000000000000000000000000000000AA';
 export const isTurnstileTestKey = (k: string): boolean => TURNSTILE_TEST_SITE_KEYS.includes(k) || /^[123]x0{10,}[A-F]{2}$/.test(k);
 
 const GUEST_FIELDS = ['signingKeys', 'tokenMinutes', 'refreshMinutes', 'perIpLimit', 'captcha', 'noticeVersion', 'registration'];
-const REGISTRATION_FIELDS = ['approval'];
+const REGISTRATION_FIELDS = ['approval', 'phoneCountry', 'phoneVerification'];
+/** An AWS End User Messaging phone number's id, the form its IAM resource names. */
+const PHONE_NUMBER_ID = /^phone-[0-9a-f]{32}$/;
 const CAPTCHA_FIELDS = ['vendor', 'siteKey', 'secretName', 'secretParameter'];
 
 /** The guest settings of an entry with every default applied. */
 export function guestSettingsOf(e: Pick<IssuerConfig, 'guest'>): ResolvedGuestSettings {
+  const pv = e.guest?.registration?.phoneVerification;
   const g = e.guest ?? {};
   const captcha = g.captcha;
   const testKeys = !captcha?.siteKey && !captcha?.secretName && !captcha?.secretParameter;
@@ -382,6 +434,11 @@ export function guestSettingsOf(e: Pick<IssuerConfig, 'guest'>): ResolvedGuestSe
     },
     noticeVersion: g.noticeVersion ?? 'sample-1',
     registrationApproval: g.registration?.approval ?? 'none',
+    ...(g.registration?.phoneCountry ? { registrationPhoneCountry: g.registration.phoneCountry } : {}),
+    ...(pv && 'connector' in pv && pv.connector ? { phoneVerificationConnector: pv.connector } : {}),
+    ...(pv && 'endUserMessaging' in pv && pv.endUserMessaging?.from ? { phoneVerificationFrom: pv.endUserMessaging.from } : {}),
+    ...(pv && 'endUserMessaging' in pv && pv.endUserMessaging?.from && pv.endUserMessaging.text === true ? { phoneVerificationText: true } : {}),
+    ...(pv ? { phoneVerificationReach: { destinations: [...(pv.destinations ?? [])], callsPerDay: pv.callsPerDay ?? DEFAULT_VERIFICATION_CALLS_PER_DAY } } : {}),
   };
 }
 
@@ -434,6 +491,31 @@ function guestErrors(e: IssuerConfig, at: string, environment: string): string[]
       if (r.approval !== undefined && !REGISTRATION_APPROVALS.includes(r.approval as RegistrationApproval)) {
         errors.push(`${at}: guest.registration.approval is ${REGISTRATION_APPROVALS.map((a) => `"${a}"`).join(' or ')}: `
           + 'straight through, or held until an operator approves it');
+      }
+      if (r.phoneCountry !== undefined && (typeof r.phoneCountry !== 'string' || !/^[A-Z]{2}$/.test(r.phoneCountry))) {
+        errors.push(`${at}: guest.registration.phoneCountry is an ISO 3166 alpha-2 country code ("US", "GB"): the one country a registered number may be in`);
+      }
+      if (r.phoneVerification !== undefined) {
+        const v = r.phoneVerification as Record<string, unknown> | null;
+        const all = v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v) : [];
+        const keys = all.filter((k) => k !== 'destinations' && k !== 'callsPerDay');
+        const dest = v && typeof v === 'object' ? (v as Record<string, unknown>).destinations : undefined;
+        if (!Array.isArray(dest) || !dest.length || !dest.every((p) => typeof p === 'string' && DESTINATION_PREFIX.test(p))) {
+          errors.push(`${at}: guest.registration.phoneVerification.destinations lists the E.164 prefixes a verification call may go to ("+1", "+44", "+1206"); a number outside them is never called`);
+        }
+        const perDay = v && typeof v === 'object' ? (v as Record<string, unknown>).callsPerDay : undefined;
+        if (perDay !== undefined && !(Number.isInteger(perDay) && (perDay as number) >= 1 && (perDay as number) <= 10_000)) {
+          errors.push(`${at}: guest.registration.phoneVerification.callsPerDay is a whole number from 1 to 10000`);
+        }
+        const eum = keys.length === 1 && keys[0] === 'endUserMessaging' ? (v!.endUserMessaging as Record<string, unknown> | null) : undefined;
+        const twilio = keys.length === 1 && keys[0] === 'connector' && typeof v!.connector === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(v!.connector);
+        const eumOk = !!eum && typeof eum === 'object' && !Array.isArray(eum)
+          && Object.keys(eum).every((k) => k === 'from' || k === 'text') && (eum.text === undefined || eum.text === true)
+          && typeof eum.from === 'string' && PHONE_NUMBER_ID.test(eum.from);
+        if (!twilio && !eumOk) {
+          errors.push(`${at}: guest.registration.phoneVerification is { endUserMessaging: { from, text? } }, an AWS End User Messaging number's id (phone-...) that calls with the code, and with text: true also texts it, `
+            + 'or { connector }, the id of the twilio connector whose verification number rings a registered number to verify it');
+        }
       }
     }
   }
@@ -538,6 +620,30 @@ export function invitationLinkSettingsOf(e: Pick<IssuerConfig, 'invitationLink'>
     perIpLimit: s.perIpLimit ? { ...s.perIpLimit } : { max: 10, windowMinutes: 60 },
     captcha: resolvedCaptcha(s.captcha),
   };
+}
+
+const SIGN_IN_FIELDS = ['providers', 'password'];
+const LOCALE_NAMES = (v: unknown): boolean => !!v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v as object).length > 0
+  && Object.entries(v as Record<string, unknown>).every(([locale, name]) => /^[a-z]{2}(-[A-Z]{2})?$/.test(locale) && typeof name === 'string' && name.length > 0);
+
+/** Every reason an entry's `signIn` cannot be offered: it is another pool's, and each of its parts is what it says. */
+function signInErrors(e: IssuerConfig, at: string): string[] {
+  const s = e.signIn as unknown as Record<string, unknown> | null;
+  if (e.kind !== 'cognito-pool' || e.pool === 'self') return [`${at}: signIn is declared by another pool's cognito-pool entry, whose people sign in on this deployment's screen`];
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return [`${at}: signIn is { providers, password }`];
+  const errors: string[] = [];
+  for (const k of Object.keys(s)) if (!SIGN_IN_FIELDS.includes(k)) errors.push(`${at}: signIn.${k} is not a sign-in setting; the settings are ${SIGN_IN_FIELDS.join(', ')}`);
+  if (s.password !== undefined && typeof s.password !== 'boolean') errors.push(`${at}: signIn.password is true or false`);
+  if (s.providers !== undefined) {
+    const list = s.providers;
+    if (!Array.isArray(list) || !list.length) errors.push(`${at}: signIn.providers lists the providers configured on the pool, each { name, displayName }`);
+    else list.forEach((p, i) => {
+      const r = p as Record<string, unknown> | null;
+      if (!r || typeof r !== 'object' || typeof r.name !== 'string' || !/^[A-Za-z0-9_.-]{1,32}$/.test(r.name)) errors.push(`${at}: signIn.providers[${i}].name is the provider's name on the pool (LinkedIn)`);
+      else if (r.displayName !== undefined && !LOCALE_NAMES(r.displayName)) errors.push(`${at}: signIn.providers[${i}].displayName maps a locale (en, zh, pt-BR) to a name`);
+    });
+  }
+  return errors;
 }
 
 /** Every reason an invitation-link entry cannot be synthesized. */
@@ -713,6 +819,13 @@ export interface IssuerConfig {
   clearance: ClearanceConfig;
   /** May this issuer's people hold an admin role (A6). Default false; `self` defaults to true. */
   admin?: boolean;
+  /**
+   * THIS ISSUER'S PEOPLE ARE FROM OUTSIDE THE DEPLOYMENT (a customer pool). Declared, never inferred from what it reaches: an
+   * entry declaring it lists its classifications, every one an outside or a shared classification, and never declares
+   * `admin: true`; an entry reaching an outside classification declares it; and an entry that does not declare it reaches a
+   * shared classification only beside a member classification it lists. The guest issuer is outside by its kind.
+   */
+  outsidePeople?: boolean;
   /** The group values that mark an admin, for a `groups` source. Default `admins`. */
   adminGroups?: string[];
   /** The claim the issuer's groups arrive in. Default `cognito:groups` for Cognito kinds, `groups` otherwise. */
@@ -721,6 +834,13 @@ export interface IssuerConfig {
   allowedOrigins?: string[];
   /** What the sign-in screen calls this issuer, per locale. Default `{ en: <id> }`. */
   displayName?: Record<string, string>;
+  /**
+   * HOW ANOTHER POOL'S PEOPLE SIGN IN ON THIS DEPLOYMENT'S SCREEN (`cognito-pool` other than `self`), so a person picks the way
+   * they signed up, never the pool. `providers`: a button per provider configured on that pool (`LinkedIn`), reaching it straight
+   * through the pool's managed login, in place of one button for the pool. `password`: the screen's one email form also signs in
+   * this pool's people, and its password reset reaches them. Absent: one button for the pool, as before.
+   */
+  signIn?: { providers?: { name: string; displayName?: Record<string, string> }[]; password?: boolean };
   /** The directory adapter a person's name and contact are read through. */
   directory?: string;
   provisioning?: string;
@@ -728,6 +848,11 @@ export interface IssuerConfig {
   lifecycle?: string;
   /** `guest`: the guest issuer's settings (`GuestIssuerSettings`). Refused on any other kind. */
   guest?: GuestIssuerSettings;
+  /**
+   * The vendor accounts this provider provisions are linked from its assignments (SPEC-CONNECTORS, "Linking from the identity
+   * provider's assignment"): its adapter, the partner event source its System Log streams to, and its API's origin.
+   */
+  accountProvisioning?: AccountProvisioning;
   /** `host-assertion`: its pinned keys and assertion lifetime (`HostAssertionSettings`). Refused on any other kind. */
   hostAssertion?: HostAssertionSettings;
   /** `invitation-link`: the link session and its abuse controls (`InvitationLinkSettings`). Refused on any other kind. */
@@ -781,7 +906,7 @@ const POOL_ID = /^[a-z]{2}-[a-z]+-\d_[A-Za-z0-9]+$/;
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type Profiles = Pick<ProfileRegistry, 'classificationValues' | 'isKnownClassification' | 'isConversational' | 'grantsFor'>
-  & Partial<Pick<ProfileRegistry, 'memberClassificationValues' | 'outsideClassificationValues' | 'adminPlaneValues' | 'groupClearance' | 'membershipGroups'>>;
+  & Partial<Pick<ProfileRegistry, 'memberClassificationValues' | 'outsideClassificationValues' | 'sharedClassificationValues' | 'adminPlaneValues' | 'groupClearance' | 'membershipGroups'>>;
 
 /** The kinds whose people's groups arrive on their token in the provider's own terms, and are translated. */
 const TRANSLATING_KINDS: readonly IssuerKind[] = ['cognito-federated', 'oidc', 'oidc-entra'];
@@ -950,6 +1075,11 @@ function entryErrors(e: IssuerConfig, profiles: Profiles, environment = 'dev'): 
         || !isStringList(declared) || declared.length !== 1 || declared[0] !== fixed[0]) {
         errors.push(`${at}: a guest issuer's clearance is fixed at one visitor classification and bound to it: `
           + `{ "fixed": ["<c>"], "classifications": ["<c>"] }, where <c> is one of ${visitor.join(', ') || '(none declared)'}`);
+      } else if (profiles.grantsFor(fixed[0]).some((g) => g !== fixed[0])) {
+        // AN ANONYMOUS VISITOR REACHES THEIR OWN CONVERSATION ALONE: a visitor classification granting a shared one would
+        // put them in conversations the deployment's people and its customers share.
+        errors.push(`${at}: the visitor classification "${fixed[0]}" grants ${profiles.grantsFor(fixed[0]).filter((g) => g !== fixed[0]).join(', ')}; `
+          + 'a visitor classification grants only itself');
       }
     } else {
       // A VISITOR'S CLASSIFICATION IS THE GUEST ISSUER'S ALONE. Another outside one (the customer) is
@@ -963,12 +1093,32 @@ function entryErrors(e: IssuerConfig, profiles: Profiles, environment = 'dev'): 
       for (const v of reached) {
         if (visitor.includes(v)) errors.push(`${at}: classifications name "${v}", a visitor's classification; only a guest issuer reaches it`);
       }
+      // WHO AN ISSUER'S PEOPLE ARE IS DECLARED (`outsidePeople`), never inferred from its reach, so a customer pool declared with
+      // a member classification by mistake is refused rather than read as the deployment's own people.
+      const shared = profiles.sharedClassificationValues?.() ?? [];
+      const plane = new Set(r.adminPlaneValues?.() ?? []);
       const named = reached.filter((v) => outside.includes(v) && !visitor.includes(v));
-      if (named.length && named.length !== reached.length) {
-        errors.push(`${at}: classifications name the outside classification "${named[0]}" beside the deployment's own; `
-          + 'an issuer for outside people reaches outside classifications alone');
+      const own = reached.filter((v) => !outside.includes(v) && !shared.includes(v));
+      const ownListed = isStringList(declared) ? declared.filter((v) => !outside.includes(v) && !shared.includes(v) && !plane.has(v)) : [];
+      if (e.outsidePeople !== undefined && typeof e.outsidePeople !== 'boolean') errors.push(`${at}: outsidePeople is true or false`);
+      if (e.outsidePeople === true) {
+        if (!isStringList(declared)) errors.push(`${at}: an issuer for outside people lists its classifications`);
+        if (own.length) {
+          errors.push(`${at}: classifications name "${own[0]}", one of the deployment's own; an issuer for outside people reaches outside and shared classifications alone`);
+        }
+        if (!reached.length) errors.push(`${at}: an issuer for outside people reaches at least one outside or shared classification`);
+        if (e.admin === true) errors.push(`${at}: an issuer for outside people cannot declare admin: true`);
+      } else {
+        if (named.length) {
+          errors.push(`${at}: classifications name the outside classification "${named[0]}"${own.length ? ` beside the deployment's own ("${own[0]}")` : ''}; `
+            + 'an issuer for outside people declares outsidePeople: true and reaches outside and shared classifications alone');
+        }
+        const sharedReached = reached.filter((v) => shared.includes(v));
+        if (sharedReached.length && !ownListed.length) {
+          errors.push(`${at}: classifications name the shared classification "${sharedReached[0]}" and no classification of the deployment's own; `
+            + 'an issuer whose people are from outside the deployment declares outsidePeople: true, and one for its own people lists a member classification beside it');
+        }
       }
-      if (named.length && e.admin === true) errors.push(`${at}: an issuer for outside people cannot declare admin: true`);
     }
     if (e.kind === 'host-assertion' && source !== 'mapping' && source !== 'fixed') {
       errors.push(`${at}: a host-assertion issuer's clearance is a mapping (its permission-set claim) or a fixed set, within its declared classifications`);
@@ -1084,6 +1234,7 @@ function entryErrors(e: IssuerConfig, profiles: Profiles, environment = 'dev'): 
       if (environment === 'production') errors.push(`${at}: "${WIDGET_HOST_ORIGIN}" is a sample page for testing the widget, refused in production`);
     }
   }
+  if (e.signIn !== undefined) errors.push(...signInErrors(e, at));
   if (e.displayName !== undefined) {
     const ok = e.displayName && typeof e.displayName === 'object'
       && Object.entries(e.displayName).every(([locale, name]) => /^[a-z]{2}(-[A-Z]{2})?$/.test(locale) && typeof name === 'string' && name.length > 0);
@@ -1106,6 +1257,17 @@ function entryErrors(e: IssuerConfig, profiles: Profiles, environment = 'dev'): 
       errors.push(`${at}: a ${e.kind} entry reads its pool (directory "cognito"), which is where the vend asks whether the account is enabled`);
     }
   }
+  // A SCIM ISSUER (ADR-070 decision 0): the provider pushes its people and groups to the receiver, which is then its directory. One
+  // without the other is refused: a receiver whose store nothing reads, or a directory nothing writes. It is an OIDC issuer whose groups
+  // are translated, so the clearance map names the groups that hold members, and nothing else is kept.
+  if ((e.directory === 'scim') !== (e.provisioning === 'scim')) {
+    errors.push(`${at}: directory "scim" and provisioning "scim" go together: the SCIM receiver writes the directory the platform reads`);
+  } else if (e.directory === 'scim') {
+    if (e.kind !== 'oidc') errors.push(`${at}: a SCIM issuer is an oidc issuer, whose token's sub is the provider's user id`);
+    if (!e.clearance || !('groups' in e.clearance) || !isTranslation(e.clearance.groups)) {
+      errors.push(`${at}: a SCIM issuer's clearance translates the provider's groups (clearance.groups.map), which names the groups whose members are kept`);
+    }
+  }
   if (e.provisioning !== undefined) {
     if (!(PROVISIONING as readonly string[]).includes(e.provisioning)) errors.push(`${at}: provisioning is one of ${PROVISIONING.join(', ')}`);
     else if (NOT_BUILT_PROVISIONING[e.provisioning as Provisioning]) errors.push(`${at}: ${NOT_BUILT_PROVISIONING[e.provisioning as Provisioning]}`);
@@ -1116,10 +1278,13 @@ function entryErrors(e: IssuerConfig, profiles: Profiles, environment = 'dev'): 
   }
   if (e.lifecycle !== undefined) {
     const l = String(e.lifecycle);
-    if (l === 'scim' || l.startsWith('connector:')) errors.push(`${at}: lifecycle "${l}" is NOT BUILT: no ${l === 'scim' ? 'SCIM receiver' : 'connector lifecycle source'} exists`);
-    else if (l !== 'cloudtrail-cognito' && l !== 'none') errors.push(`${at}: lifecycle is cloudtrail-cognito or none`);
+    if (l.startsWith('connector:')) errors.push(`${at}: lifecycle "${l}" is NOT BUILT: no connector lifecycle source exists`);
+    else if (l === 'scim' && e.directory !== 'scim') errors.push(`${at}: lifecycle scim is the SCIM receiver's, for an entry whose directory is "scim"`);
+    else if (l !== 'cloudtrail-cognito' && l !== 'none' && l !== 'scim') errors.push(`${at}: lifecycle is cloudtrail-cognito, scim or none`);
     else if (l === 'cloudtrail-cognito' && !COGNITO_KINDS.includes(e.kind)) errors.push(`${at}: lifecycle cloudtrail-cognito reads a Cognito pool's events`);
   }
+  // THE PROVIDER LINKS THE VENDOR ACCOUNTS IT PROVISIONS (SPEC-CONNECTORS, "Linking from the identity provider's assignment").
+  errors.push(...accountProvisioningErrors(e, at));
   return errors;
 }
 
@@ -1146,6 +1311,25 @@ export function issuerErrors(raw: unknown[], profiles: Profiles, options: readon
   }
   const pools = entries.filter((e) => e.kind === 'cognito-pool').map((e) => e.pool);
   if (new Set(pools).size !== pools.length) errors.push('a user pool is declared by two cognito-pool entries');
+  // ONE ENTRY PER OIDC ISSUER URL: a token is matched to its entry by `iss` alone (`issuerForClaims`), so a second entry on the same
+  // URL would never be chosen, and its people would be checked against the first entry's audience and refused. Each identity
+  // provider, or each authorization server of one, is its own URL and its own entry.
+  const oidcUrls = new Map<string, string>();
+  for (const e of entries) {
+    const url = e.kind === 'oidc' ? (e as { issuer?: unknown }).issuer : undefined;
+    if (typeof url !== 'string' || !url) continue;
+    if (oidcUrls.has(url)) errors.push(`issuers "${oidcUrls.get(url)}" and "${e.id}" both declare the issuer ${url}; a token is matched to one entry by its issuer, so one issuer URL is one entry`);
+    else oidcUrls.set(url, e.id);
+  }
+  // ONE ISSUER PER PROVISIONING SOURCE: the linker resolves an event to its issuer by its source, so a source two issuers declare would
+  // be read as the first's alone.
+  const sources = new Map<string, string>();
+  for (const e of entries) {
+    const source = (e.accountProvisioning as { eventSource?: unknown } | undefined)?.eventSource;
+    if (typeof source !== 'string') continue;
+    if (sources.has(source)) errors.push(`issuers "${sources.get(source)}" and "${e.id}" both declare accountProvisioning.eventSource ${source}; one event source feeds one issuer`);
+    else sources.set(source, e.id);
+  }
   for (const e of entries) errors.push(...entryErrors(e, profiles, environment));
   // ONE GUEST ISSUER: guest start signs with one key set and opens one kind of visitor conversation.
   const guests = entries.filter((e) => e.kind === 'guest');
@@ -1326,6 +1510,11 @@ export interface TrustedIssuer {
   /** Cognito kinds and `oidc`: the exact `iss`. */
   iss?: string;
   providerName?: string;
+  /**
+   * `cognito-pool` on another pool: the providers its `signIn` declares. A token from a sign-in through one of them is
+   * this entry's, because its people sign in the way they signed up (`issuerForClaims`).
+   */
+  providers?: string[];
   tenants?: string[];
   tokenVersion?: 1 | 2;
   subject: string[];
@@ -1369,6 +1558,7 @@ export function runtimeIssuers(registry: IssuerRegistry, selfPoolId: string, reg
       ...(pool ? { pool } : {}),
       ...(iss ? { iss } : {}),
       ...(e.providerName ? { providerName: e.providerName } : {}),
+      ...(e.kind === 'cognito-pool' && e.signIn?.providers?.length ? { providers: e.signIn.providers.map((p) => p.name) } : {}),
       ...(e.tenants ? { tenants: e.tenants } : {}),
       ...(e.tokenVersion ? { tokenVersion: e.tokenVersion } : {}),
       subject: e.subject ?? defaultSubject(e.kind),
@@ -1393,8 +1583,21 @@ const defaultGroupsClaim = (kind: IssuerKind, clearance?: Partial<ClearanceConfi
 };
 
 /**
- * THE RUNTIME FORM AS IT TRAVELS, every default left out. A Lambda's environment is 4 KB in all, and a
- * router's is close to it, so what the loader can derive is not written: a Cognito entry's `iss` (from
+ * WHAT A FUNCTION'S `TRUSTED_ISSUERS` HOLDS WHEN THE REGISTRY IS READ FROM ITS PARAMETER: this prefix and a hash of the
+ * registry (`issuerRegistryMarker`, `lib/constructs/trusted-issuers.ts`). The registry is read with the classification
+ * rows (`loadProfileRegistry`); the hash changes whenever the registry does, so a deploy that changes it replaces
+ * every warm container, as when the registry itself travelled in the environment.
+ */
+export const ISSUER_REGISTRY_FROM_PARAMETER = 'parameter:';
+
+/** Whether a function's `TRUSTED_ISSUERS` names the parameter rather than holding the registry. */
+export function readsIssuerRegistryParameter(value: string | undefined): boolean {
+  return typeof value === 'string' && value.startsWith(ISSUER_REGISTRY_FROM_PARAMETER);
+}
+
+/**
+ * THE RUNTIME FORM AS IT TRAVELS, every default left out: the issuer registry's parameter is read by every function
+ * that keys a person at each cold start, so what the loader can derive is not written: a Cognito entry's `iss` (from
  * its pool id), the default subject and groups claim, and `admin: false`. `expandIssuer` restores them.
  */
 export function compactIssuers(issuers: readonly TrustedIssuer[]): Array<Partial<TrustedIssuer> & { id: string; kind: IssuerKind }> {
@@ -1463,15 +1666,15 @@ function federatedProviders(claims: Claims): string[] {
  * `iss` is matched exactly (Entra: its template, with a tenant on the allowlist and `tid` agreeing). A
  * token naming an issuer the registry does not declare matches nothing. A Cognito pool user who signed
  * in through a provider on the pool carries an `identities` claim; it matches the `cognito-federated`
- * entry declaring that provider and never the pool's own entry, so a provider nobody declared reaches
- * nothing.
+ * entry declaring that provider, or another pool's own entry when that entry's `signIn` declares it
+ * (`providers`), and nothing else, so a provider nobody declared reaches nothing.
  */
 export function issuerForClaims(issuers: readonly TrustedIssuer[], claims: Claims): TrustedIssuer | null {
   const iss = typeof claims.iss === 'string' ? claims.iss : '';
   if (!iss) return null;
   const providers = federatedProviders(claims);
   for (const t of issuers) {
-    if (t.kind === 'cognito-pool' && t.iss === iss && providers.length === 0) return t;
+    if (t.kind === 'cognito-pool' && t.iss === iss && providers.every((p) => t.providers?.includes(p))) return t;
     if (t.kind === 'cognito-federated' && t.iss === iss && t.providerName && providers.includes(t.providerName)) return t;
     if (t.kind === 'oidc' && t.iss === iss) return t;
     if (t.kind === 'guest' && t.iss === iss) return t;

@@ -63,7 +63,7 @@ describe('the incident call card as the room is sent it', () => {
   }));
 
   it('reads its card from the metadata the router writes', async () => {
-    const { meetingCardFromMetadata } = await import('../../services/meetingService');
+    const { meetingCardFromMetadata } = await import('@ae/shared/meeting/services/meetingService.ts');
     const card = meetingCardFromMetadata(METADATA, BOT);
     expect(card).toEqual({ event: 'meeting-started', meetingId: METADATA.meetingCard.meetingId, conversationId: MEETING_CONVERSATION });
     expect(startedCardOf({ meetingCard: card })).toBe(card);

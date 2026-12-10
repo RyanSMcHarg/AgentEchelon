@@ -36,8 +36,8 @@
  * their first credential exchange mints them. A source whose group cannot be listed at all throws, and
  * the caller refuses the creation or skips the conversation.
  */
-import { typeAdmitsIssuers, type MembershipSource } from '../../../lib/config/conversation-types.js';
-import { clearanceRecordMaxAgeMs, heldWithinIssuer, isTranslation, type TrustedIssuer } from '../../../lib/config/issuers.js';
+import { typeAdmitsIssuers, type MembershipSource } from '../../../lib/config/conversation-types';
+import { clearanceRecordMaxAgeMs, heldWithinIssuer, isTranslation, type TrustedIssuer } from '../../../lib/config/issuers';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
 import { DescribeAppInstanceUserCommand } from '@aws-sdk/client-chime-sdk-identity';
 import { isPersonArn, personIdFromArn, userArnFor } from './person-arn.js';
@@ -47,7 +47,7 @@ import { selectedSeams, type IssuerSeam, type SeamFactory } from './issuer-seams
 import { chimeIdentityClient } from './chime/clients.js';
 
 /** The one route a contact is resolved for. Email only: no SMS, no preferences. */
-export type ContactRoute = 'email';
+export type ContactRoute = 'email' | 'sms';
 
 /** Where to reach a person on one route, resolved at send time and never stored. */
 export interface Contact {
@@ -223,8 +223,11 @@ export function createDirectory(config: DirectoryConfig): Directory {
    * federated person's account is not one they hold, and a listing by group leaves the entry out
    * (SPEC-CREDENTIAL-EXCHANGE §4b).
    */
+  // A TRANSLATED ISSUER'S STORE IS LISTED ONLY WHERE ITS ADAPTER TRANSLATES (a SCIM store, ADR-070 decision 0): asked for an
+  // AgentEchelon group, it answers the members of the provider groups the issuer's map translates to it. Any other translated
+  // issuer's store holds the provider's own group names, which are not this deployment's.
   const readsStoreGroups = (s: IssuerSeam | undefined): boolean =>
-    !!s && !('groups' in s.issuer.clearance && isTranslation(s.issuer.clearance.groups));
+    !!s && (!('groups' in s.issuer.clearance && isTranslation(s.issuer.clearance.groups)) || s.directory.translates === true);
 
   /** Whether an entry declares its store's own groups as its people's clearance (`groups: true`). */
   const clearedByStoreGroups = (s: IssuerSeam): boolean => 'groups' in s.issuer.clearance && readsStoreGroups(s);
@@ -397,12 +400,14 @@ export function createDirectory(config: DirectoryConfig): Directory {
     },
 
     async contactFor(personArn, route) {
-      if (route !== 'email') return null;
+      if (route !== 'email' && route !== 'sms') return null;
       try {
         for (const { seam, subject } of (await subjectsWithSeams(personArn)).trusted) {
           if (!seam.directory.contactOf) continue;
           const contact = await seam.directory.contactOf(subject, personArn);
-          if (contact?.email) return { route, address: contact.email, name: contact.name };
+          // SMS: the number the issuer holds for the person now, read at send time and never kept (DESIGN-TELEPHONY section 7).
+          const address = route === 'sms' ? contact?.phone : contact?.email;
+          if (address) return { route, address, name: contact!.name };
         }
       } catch (err) {
         console.warn('[directory] a contact could not be read', {

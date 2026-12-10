@@ -17,7 +17,9 @@ import { applyProposal } from '../../lambda/src/proposals-api';
 import { tokenKey } from '../../lambda/src/lib/tokens';
 import { DEFAULT_NOTICE_COPY, NOTICE_AUDIENCE } from '../../lambda/src/lib/notice-copy';
 import { CONVERSATION_TYPES } from '../../lib/config/conversation-types';
-import { participantRoleDeclarationErrors } from '../../lib/config/participant-roles';
+import { participantRoleDeclarationErrors, type ParticipantRoleContext } from '../../lib/config/participant-roles';
+import { DEFAULT_PROFILES_CONFIG, resolveDeploymentProfiles, type ProfilesConfig } from '../../lib/config/profiles';
+import { FIELD_SERVICE_CONVERSATION_TYPES, FIELD_SERVICE_PROFILES } from '../../../demo/field-service/deployment-config';
 import type { ChannelContext, MeetingInviteRecord } from '../../lambda/src/lib/channel-context-client';
 import { edgeContext } from '../helpers/edge-context';
 import { ACCOUNT_TEAM, ACCOUNT_TEAM_GROUP, withAccountTeamPeople } from '../../../demo/stratum-company/account-teams';
@@ -64,7 +66,37 @@ describe('the types declare who joins muted and that a meeting takes people from
   it('an ops room speaks by its roles, and a meeting conversation takes added people', () => {
     expect(CONVERSATION_TYPES.ops.participants?.meetingSpeakers).toEqual(['lead', 'on-call:ops', 'secondary:ops', 'responder']);
     expect(CONVERSATION_TYPES.meeting.meeting).toEqual({ parentMembersJoin: true, addedPeople: true });
-    expect(participantRoleDeclarationErrors(CONVERSATION_TYPES as never, { membershipGroups: { ops: 'premium', 'ops-on-call': 'premium', 'ops-secondary': 'premium', 'account-management': 'premium', 'account-team-lead': 'premium' } })).toEqual([]);
+    expect(DEFAULT_PROFILES_CONFIG.membershipGroups).toMatchObject({ ops: 'premium', 'ops-on-call': 'premium', 'ops-secondary': 'premium', 'account-management': 'premium', 'account-team-lead': 'premium' });
+  });
+
+  // EVERY TYPE A DEPLOYMENT SYNTHESIZES names only membership groups that deployment declares, each with the clearance it
+  // requires, as synthesis checks it (`assertParticipantRolesAreDeclared`, the context `assistant-profile-stack.ts` builds).
+  const synthesisContext = (config: ProfilesConfig): ParticipantRoleContext => ({
+    membershipGroups: config.membershipGroups ?? {},
+    outside: config.classifications.filter((c) => c.audience === 'outside').map((c) => c.value),
+    shared: config.classifications.filter((c) => c.audience === 'shared').map((c) => c.value),
+    classifications: config.classifications.map((c) => c.value),
+  });
+
+  // The field-service demo synthesizes the core types and the types it declares itself (`conversationTypes`).
+  const FIELD_SERVICE_TYPES = { ...CONVERSATION_TYPES, ...FIELD_SERVICE_CONVERSATION_TYPES };
+
+  it.each([
+    ['the shipped catalog', DEFAULT_PROFILES_CONFIG, CONVERSATION_TYPES],
+    ['the field-service demo', resolveDeploymentProfiles(FIELD_SERVICE_PROFILES), FIELD_SERVICE_TYPES],
+  ])('%s declares every membership group its types name', (_name, config, types) => {
+    expect(participantRoleDeclarationErrors(types as never, synthesisContext(config as ProfilesConfig))).toEqual([]);
+  });
+
+  it("the field-service demo declares its types' groups with the clearance each requires", () => {
+    const groups = resolveDeploymentProfiles(FIELD_SERVICE_PROFILES).membershipGroups ?? {};
+    expect(groups).toMatchObject({ 'support-on-duty': 'shared', 'fs-help-center-on-duty': 'field', 'help-center-on-duty': 'support' });
+    // Without them, synthesis would refuse the types that name them.
+    const without = Object.fromEntries(Object.entries(groups).filter(([g]) => !['support-on-duty', 'fs-help-center-on-duty', 'help-center-on-duty'].includes(g)));
+    const errs = participantRoleDeclarationErrors(FIELD_SERVICE_TYPES as never, { ...synthesisContext(resolveDeploymentProfiles(FIELD_SERVICE_PROFILES)), membershipGroups: without });
+    expect(errs.join('\n')).toMatch(/group 'support-on-duty' is not a declared membership group/);
+    expect(errs.join('\n')).toMatch(/group 'fs-help-center-on-duty' is not a declared membership group/);
+    expect(errs.join('\n')).toMatch(/group 'help-center-on-duty' is not a declared membership group/);
   });
 
   it('refuses a speaking role the type does not declare', () => {
@@ -234,7 +266,7 @@ function applyWorld(record: ProposalRecord, opts: { moderators?: string[]; membe
         return { ChannelMembership: {} };
       }
       if (name === 'DescribeChannelModeratorCommand') {
-        if (cmd.input.ChimeBearer !== cmd.input.ChannelModeratorArn || !(opts.moderators ?? []).includes(cmd.input.ChannelModeratorArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
+        if (cmd.input.ChimeBearer !== process.env.SERVICE_ADMIN_ARN || !(opts.moderators ?? []).includes(cmd.input.ChannelModeratorArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
         return { ChannelModerator: {} };
       }
       return { Tags: [{ Key: 'classification', Value: 'premium' }] };

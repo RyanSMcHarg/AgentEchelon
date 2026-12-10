@@ -20,10 +20,10 @@
  * (`ENABLE_LIVE_DRIFT && HAS_AURORA`) is false and this is a no-op.
  */
 
-import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { templateLine, type VersionWords } from './message-lines.js';
-import { ChimeSDKMessagingClient, GetChannelMessageCommand } from '@aws-sdk/client-chime-sdk-messaging';
-import type { Classification } from '../../../lib/config/model-strategy.js';
+import { ChimeSDKMessagingClient, GetChannelMessageCommand, ChannelMessagePersistenceType, ChannelMessageType } from '@aws-sdk/client-chime-sdk-messaging';
+import { InvokeCommand, InvocationType, LambdaClient } from '@aws-sdk/client-lambda';
+import type { Classification } from '../../../lib/config/model-strategy';
 // Drift's Aurora + Bedrock work runs in the VPC-attached data-plane Lambda
 // (ADR-013); this flow runs in the non-VPC handler and invokes it
 // via the client seam. Same signatures; only the import source changes. The
@@ -42,22 +42,24 @@ import { resolveScopedChannelArns } from './scoped-channels.js';
 import { findInboundMessage, type InboundMessage } from './inbound-message.js';
 import { withTurnDeclarationLine } from './turn-declaration.js';
 import { readDriftOfferAnswer } from './drift-offer-answer.js';
-import { createConversationFromDrift } from './channel-creation.js';
+import { sanitizeTitle, topicMovedLink } from './channel-creation.js';
+import { SPLIT_MOVE_ALIAS } from './creator-callers.js';
+import { sendInParts } from './chime/send.js';
+import type { ConversationMoveRequest, ConversationMoveResult } from '../conversation-split.js';
 import { stripAtAll, stripMentionOf } from './flow-bypass.js';
 import { stripPrivatePrefix } from './private-prefix.js';
 import { decodeContent } from './chime/history.js';
 import { resolveChannelSize } from './channel-size.js';
-import { resolveServiceAdminBearer } from './service-admin-bearer.js';
 import { getChannelContext } from './channel-context-client.js';
 import { resolveActiveBattle, readBattleRows, duelIsLive } from './battle-state.js';
 import { claimCorrelation } from './abuse-controls.js';
 import {
   resolveConversationTypeKey,
   getConversationTypeConfig,
-} from '../../../lib/config/conversation-types.js';
+} from '../../../lib/config/conversation-types';
 import { BOUNDED_REQUEST_HANDLER } from './bounded-request-handler.js';
 import { sessionClient } from './assistant-session.js';
-import { chimeMessagingClient } from './chime/clients.js';
+import { chimeMessagingClient, serviceAdminArn } from './chime/clients.js';
 
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 
@@ -75,7 +77,6 @@ const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 const ENABLE_LIVE_DRIFT = process.env.ENABLE_LIVE_DRIFT === 'true';
 const HAS_AURORA = !!process.env.AURORA_DATA_PLANE_ARN;
 const APP_INSTANCE_ARN = process.env.APP_INSTANCE_ARN || '';
-const CHANNEL_FLOW_ARN_PARAM = process.env.CHANNEL_FLOW_ARN_PARAM || '';
 
 if (ENABLE_LIVE_DRIFT && !HAS_AURORA) {
   console.warn(
@@ -84,19 +85,28 @@ if (ENABLE_LIVE_DRIFT && !HAS_AURORA) {
   );
 }
 
-const ssmClient = sessionClient(SSMClient, { region: AWS_REGION, requestHandler: BOUNDED_REQUEST_HANDLER });
 // ROUTING READS: drift scoping asks which conversations this one's members share, as the router
 // deciding where work goes, so it stays on the router's own role rather than the assistant's session.
 const messagingClient = chimeMessagingClient({ region: AWS_REGION, requestHandler: BOUNDED_REQUEST_HANDLER });
+/** This assistant's own turn session, which the parent-side link of a moved subject is posted on. */
+const conversationClient = sessionClient(ChimeSDKMessagingClient, { requestHandler: BOUNDED_REQUEST_HANDLER });
+const lambdaClient = new LambdaClient({ region: AWS_REGION, requestHandler: BOUNDED_REQUEST_HANDLER });
 
-async function getSsmValue(paramName: string): Promise<string | null> {
-  try {
-    const resp = await ssmClient.send(new GetParameterCommand({ Name: paramName }));
-    return resp.Parameter?.Value || null;
-  } catch (err) {
-    console.warn(`[Drift] SSM lookup failed for ${paramName}:`, err);
-    return null;
-  }
+/**
+ * A MOVED SUBJECT'S CONVERSATION, OPENED BY THIS CLASSIFICATION'S SPLIT FUNCTION through the router's alias (`SPLIT_MOVE_ALIAS`):
+ * the router decides the move and holds no channel creation and none of the facts a creation records. Throws where it is
+ * refused or cannot be asked, which every caller already answers as a move that did not happen.
+ */
+async function openMovedConversation(move: ConversationMoveRequest['aeMove']): Promise<{ channelArn: string; channelId: string }> {
+  const fn = process.env.CONVERSATION_SPLIT_FUNCTION_NAME;
+  if (!fn) throw new Error('no conversation split is deployed for this classification');
+  const res = await lambdaClient.send(new InvokeCommand({
+    FunctionName: fn, Qualifier: SPLIT_MOVE_ALIAS, InvocationType: InvocationType.RequestResponse,
+    Payload: Buffer.from(JSON.stringify({ aeMove: move } satisfies ConversationMoveRequest)),
+  }));
+  const answer = (res.FunctionError || !res.Payload ? null : JSON.parse(Buffer.from(res.Payload).toString('utf8'))) as ConversationMoveResult | null;
+  if (!answer || !('channelArn' in answer)) throw new Error(`the moved subject's conversation was not opened (${answer && 'refused' in answer ? answer.refused : res.FunctionError ?? 'no answer'})`);
+  return answer;
 }
 
 /**
@@ -743,6 +753,7 @@ export async function runLiveDriftFlow(input: LiveDriftFlowInput): Promise<LiveD
       const scopedChannelArns = await resolveScopedChannelArns({
         currentChannelArn: channelArn,
         bearerArn: input.botArn,
+        fallbackBearerArn: serviceAdminArn(),
         client: messagingClient,
       });
       driftMark('scope');
@@ -826,7 +837,7 @@ export async function runLiveDriftFlow(input: LiveDriftFlowInput): Promise<LiveD
       // CLAIM BEFORE POSTING, because the router's duplicate guard is too late to help here.
       //
       // The router collapses a duplicate fulfillment of the same turn with a correlation claim -
-      // but that runs at router-agent-handler.ts:1709, roughly 200 lines AFTER this flow has already
+      // but that runs at lambda/src/lib/router/run-turn.ts:4258, roughly 200 lines AFTER this flow has already
       // posted its suggestion. So a second invocation posts a SECOND suggestion and only then
       // discovers it was a duplicate and returns idempotently. The ANSWER is protected by that
       // claim; the suggestion is not, because it has already gone out.
@@ -939,9 +950,6 @@ export async function moveSubject(m: {
   privateMessage?: boolean;
 }): Promise<{ channelArn: string; reply: string } | null> {
   if (m.kind === 'confirm') {
-    const channelFlowArn = CHANNEL_FLOW_ARN_PARAM
-      ? await getSsmValue(CHANNEL_FLOW_ARN_PARAM)
-      : undefined;
     // The person's own words, read back by reference now that they are needed (see
     // readOriginatingMessageText). Nothing about the offer stored them.
     const originatingMessageText = await readOriginatingMessageText({
@@ -949,31 +957,32 @@ export async function moveSubject(m: {
       messageId: m.originatingMessageId,
       botArn: m.botArn,
     });
-    const created = await createConversationFromDrift({
-      // As above: the admin creates, every assistant is added after the flow association.
-      creatorBearerArn: await resolveServiceAdminBearer(),
-      appInstanceArn: APP_INSTANCE_ARN,
-      botArn: m.botArn,
-      userArn: m.senderArn,
-      // The spawned channel carries THE PARENT CONVERSATION'S classification, the one this turn
-      // is running at, never one read off the parent's type entry: a type need not name a
-      // classification, and a conversation whose type names none still has one. IAM Layer-1 gates
-      // the new channel on this tag, so it must be the parent's own.
-      modelTier: m.classification,
-      modelId: '',
-      modelName: '',
-      // The topic derives from what the person actually said, not a fixed string.
-      topicLabel: driftTopicLabel(originatingMessageText),
-      channelFlowArn: channelFlowArn || undefined,
+    const topicLabel = driftTopicLabel(originatingMessageText);
+    const created = await openMovedConversation({
       parentChannelArn: m.channelArn,
       originatingMessageId: m.originatingMessageId,
+      botArn: m.botArn,
+      senderArn: m.senderArn,
+      // The topic derives from what the person actually said, not a fixed string.
+      topicLabel,
       // Their own words, quoted back in the new conversation's welcome.
-      originatingMessageText,
+      ...(originatingMessageText ? { originatingMessageText } : {}),
       ...(m.typeKey ? { typeKey: m.typeKey } : {}),
-      ...(m.memberArns?.length ? { additionalMemberArns: m.memberArns } : {}),
-      // A PRIVATE MESSAGE'S SUBJECT IS NOT ANNOUNCED TO THE ROOM: the parent-side link would title it from the private text.
-      ...(m.privateMessage ? { postParentLink: false } : {}),
+      ...(m.memberArns?.length ? { memberArns: m.memberArns } : {}),
     });
+    // THE LINK IN THE PARENT, posted by this assistant on its own turn session; a private message's subject is not announced
+    // to the room, since the link would title it from the private text.
+    if (!m.privateMessage) {
+      const link = topicMovedLink(sanitizeTitle(topicLabel), created.channelArn, undefined, m.originatingMessageId);
+      try {
+        await sendInParts(conversationClient, {
+          ChannelArn: m.channelArn, text: link.content, Metadata: JSON.stringify(link.metadata),
+          Type: ChannelMessageType.STANDARD, Persistence: ChannelMessagePersistenceType.PERSISTENT, ChimeBearer: m.botArn,
+        });
+      } catch (err) {
+        console.error('[drift] the parent-side link message failed; the redirect is not followable:', (err as Error)?.name);
+      }
+    }
     // THE NEW CONVERSATION KNOWS ITS TOPIC BEFORE ITS FIRST MESSAGE, and this is where that is
     // written down. The person was asked whether to move this subject somewhere else and said
     // yes, so the subject is settled and in their own words.

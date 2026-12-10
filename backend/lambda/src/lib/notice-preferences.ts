@@ -25,9 +25,11 @@
  * ── CONSENT, PER ROUTE ───────────────────────────────────────────────────────────────────────────
  *
  * Email: a member of a deployment receives the notices of the conversations they are in until they mute a
- * kind or every kind (`email:*`). SMS: nothing is sent without a consent record naming the number, the
- * wording shown, the time, the surface and the person (M-7). **NOT BUILT:** no SMS sender is deployed, so
- * an SMS consent record is never written and `mayNotify` refuses every SMS send.
+ * kind or every kind (`email:*`). SMS: nothing is sent, transactional or not, without the person's consent
+ * record for the number they are texted at (M-7, FR19, SPEC-TELEPHONY FR17), keyed by the salted hash of that
+ * number so the number is never stored, and naming the time, the surface and the template id of the wording
+ * shown (`recordSmsConsent`). A carrier opt-out reported on a signed webhook removes it (`withdrawSmsConsent`),
+ * and a muted SMS kind is honored as a muted email kind is.
  *
  * A read that fails answers "muted everything" for a non-transactional kind: an unreadable preference must
  * not become an email the person asked not to receive.
@@ -63,11 +65,31 @@ export const NOTICE_KINDS = {
   claim: { transactional: true },
   /** The receipt for a reply sent by email. **NOT BUILT:** no receipt is sent. */
   'reply-receipt': { transactional: true },
+  /**
+   * The sign-in link a person's own email reply asked for by trying a decision (DESIGN-CONNECTOR-PERSON-MESSAGES section 7).
+   * Transactional: it is the one way to make the choice they asked to make.
+   */
+  'step-up': { transactional: true },
+  /** An account of a vendor was linked to the person. Transactional: it is how a link they did not make is noticed. */
+  'account-linked': { transactional: true },
+  /**
+   * An accepted meeting's confirmation with its calendar invitation (DESIGN-MEETING-REQUESTS decision 1), to the person who asked and
+   * the owner who accepted. Transactional: it is the record of a meeting each of them agreed to.
+   */
+  'meeting-invitation': { transactional: true },
+  'meeting-cancellation': { transactional: true },
 } as const;
 export type NoticeKind = keyof typeof NOTICE_KINDS;
 
-/** The routes a notice travels. Only email has a sender today. */
-export type NoticeRoute = 'email' | 'sms';
+/**
+ * The routes a person is reached on: email, SMS through the twilio connector (`lib/telephony/sms-fan-out.ts`), and a call placed
+ * from a conversation (`lib/telephony/call-legs.ts`).
+ */
+export type NoticeRoute = 'email' | 'sms' | 'call';
+
+/** The routes that reach a phone number, each with its own consent per number hash. */
+export type PhoneRoute = 'sms' | 'call';
+const CONSENT_ATTRIBUTE: Record<PhoneRoute, 'smsConsent' | 'callConsent'> = { sms: 'smsConsent', call: 'callConsent' };
 
 export const isNoticeKind = (v: unknown): v is NoticeKind => typeof v === 'string' && Object.prototype.hasOwnProperty.call(NOTICE_KINDS, v);
 export const isTransactional = (kind: NoticeKind): boolean => NOTICE_KINDS[kind].transactional;
@@ -81,17 +103,36 @@ export const ALL_KINDS = '*';
 /** What is stored: the mutes, as `<route>:<kind>` or `<route>:*`, each with when it was set. */
 export interface NoticePreferences {
   muted: Record<string, string>;
-  /** SMS consent records, by number. **NOT BUILT:** never written. */
-  smsConsent?: Record<string, unknown>;
+  /** SMS consent records, by the salted hash of the number each was given for (`numberHash`), never the number. */
+  smsConsent?: Record<string, SmsConsent>;
+  /** Consent to be called from a conversation, by the salted hash of the number, never the number. */
+  callConsent?: Record<string, SmsConsent>;
+}
+
+/** One SMS consent: when it was given, on which surface, and the template id of the wording the person was shown. */
+export interface SmsConsent {
+  at: string;
+  surface: string;
+  wording: string;
 }
 
 export const noticePreferencesKey = (personId: string): string => `${personId}#notices`;
 const muteKey = (route: NoticeRoute, kind: NoticeKind | typeof ALL_KINDS): string => `${route}:${kind}`;
 
 /** Whether this kind may go to this person over this route. Pure, so the rule is testable whole. */
-export function mayNotify(prefs: NoticePreferences | null, route: NoticeRoute, kind: NoticeKind): { ok: true } | { ok: false; reason: 'muted' | 'no-consent' | 'unreadable' } {
+export function mayNotify(
+  prefs: NoticePreferences | null, route: NoticeRoute, kind: NoticeKind, sms?: { numberHash: string },
+): { ok: true } | { ok: false; reason: 'muted' | 'no-consent' | 'unreadable' } {
+  // A TEXT OR A CALL NEEDS ITS NUMBER'S CONSENT FOR THAT ROUTE, whatever its kind: no record for the hash of the number it would
+  // reach sends nothing and rings nothing. Consent to texts is never consent to calls.
+  if (route === 'sms' || route === 'call') {
+    if (!prefs) return { ok: false, reason: 'unreadable' };
+    const c = sms?.numberHash ? prefs[CONSENT_ATTRIBUTE[route]]?.[sms.numberHash] : undefined;
+    if (!c || typeof c.at !== 'string' || !c.at) return { ok: false, reason: 'no-consent' };
+    if (!isTransactional(kind) && (prefs.muted[muteKey(route, ALL_KINDS)] || prefs.muted[muteKey(route, kind)])) return { ok: false, reason: 'muted' };
+    return { ok: true };
+  }
   if (isTransactional(kind)) return { ok: true };
-  if (route === 'sms') return { ok: false, reason: 'no-consent' };
   if (!prefs) return { ok: false, reason: 'unreadable' };
   if (prefs.muted[muteKey(route, ALL_KINDS)] || prefs.muted[muteKey(route, kind)]) return { ok: false, reason: 'muted' };
   return { ok: true };
@@ -110,8 +151,13 @@ export async function readNoticePreferences(doc: Sender, table: string, personAr
   const personId = personIdFromArn(personArn);
   if (!personId || !table) return null;
   try {
-    const r = await doc.send(new GetCommand({ TableName: table, Key: { personId: noticePreferencesKey(personId) } }));
-    const item = r?.Item as { muted?: unknown; personArn?: unknown } | undefined;
+    // ITS OWN FIELDS ALONE, named, so a reader whose grant names the attributes it may read is answered (`dynamodb:Attributes`).
+    const r = await doc.send(new GetCommand({
+      TableName: table, Key: { personId: noticePreferencesKey(personId) },
+      ProjectionExpression: '#m, #p, #s, #c',
+      ExpressionAttributeNames: { '#m': 'muted', '#p': 'personArn', '#s': 'smsConsent', '#c': 'callConsent' },
+    }));
+    const item = r?.Item as { muted?: unknown; personArn?: unknown; smsConsent?: unknown; callConsent?: unknown } | undefined;
     if (!item) return { muted: {} };
     // An item naming another person is not this person's; it mutes nothing and is reported.
     if (item.personArn !== personArn) {
@@ -119,7 +165,9 @@ export async function readNoticePreferences(doc: Sender, table: string, personAr
       return null;
     }
     const muted = item.muted && typeof item.muted === 'object' ? (item.muted as Record<string, string>) : {};
-    return { muted };
+    const smsConsent = item.smsConsent && typeof item.smsConsent === 'object' ? (item.smsConsent as Record<string, SmsConsent>) : undefined;
+    const callConsent = item.callConsent && typeof item.callConsent === 'object' ? (item.callConsent as Record<string, SmsConsent>) : undefined;
+    return { muted, ...(smsConsent ? { smsConsent } : {}), ...(callConsent ? { callConsent } : {}) };
   } catch (err) {
     console.warn('[notice-preferences] preferences could not be read; muting non-transactional mail', { err: (err as Error)?.name });
     return null;
@@ -157,6 +205,62 @@ export async function setNoticeMute(
     ExpressionAttributeNames: { '#k': muteKey(args.route, args.kind) },
     ExpressionAttributeValues: { ':at': at, ':p': args.personArn },
   }));
+}
+
+const NUMBER_HASH = /^[0-9a-f]{32}$/;
+
+/**
+ * RECORD A PERSON'S CONSENT ON A PHONE ROUTE (`sms` by default, or `call`) for the number whose salted hash is `numberHash` (FR19):
+ * the time, the surface and the template id
+ * of the wording shown. The item is created on first use and never taken over from another person.
+ */
+export async function recordSmsConsent(
+  doc: Sender,
+  table: string,
+  args: { personArn: string; numberHash: string; surface: string; wording: string; now?: Date; route?: PhoneRoute },
+): Promise<void> {
+  const attr = CONSENT_ATTRIBUTE[args.route ?? 'sms'];
+  const personId = personIdFromArn(args.personArn);
+  if (!personId) throw new Error('notice-preferences: not a person ARN');
+  if (!NUMBER_HASH.test(args.numberHash)) throw new Error('notice-preferences: not a number hash');
+  if (!args.surface || !args.wording) throw new Error('notice-preferences: a consent names its surface and its wording');
+  const at = (args.now ?? new Date()).toISOString();
+  const Key = { personId: noticePreferencesKey(personId) };
+  await doc.send(new UpdateCommand({
+    TableName: table,
+    Key,
+    UpdateExpression: `SET muted = if_not_exists(muted, :empty), ${attr} = if_not_exists(${attr}, :empty), personArn = :p, updatedAt = :at`,
+    ConditionExpression: 'attribute_not_exists(personArn) OR personArn = :p',
+    ExpressionAttributeValues: { ':empty': {}, ':p': args.personArn, ':at': at },
+  }));
+  await doc.send(new UpdateCommand({
+    TableName: table,
+    Key,
+    UpdateExpression: `SET ${attr}.#h = :c, updatedAt = :at`,
+    ConditionExpression: 'personArn = :p',
+    ExpressionAttributeNames: { '#h': args.numberHash },
+    ExpressionAttributeValues: { ':c': { at, surface: args.surface, wording: args.wording }, ':at': at, ':p': args.personArn },
+  }));
+}
+
+/** WITHDRAW A PERSON'S CONSENT ON A PHONE ROUTE for one number hash: a carrier opt-out, or the person's own choice. */
+export async function withdrawSmsConsent(doc: Sender, table: string, args: { personArn: string; numberHash: string; now?: Date; route?: PhoneRoute }): Promise<void> {
+  const attr = CONSENT_ATTRIBUTE[args.route ?? 'sms'];
+  const personId = personIdFromArn(args.personArn);
+  if (!personId || !NUMBER_HASH.test(args.numberHash)) throw new Error('notice-preferences: not a person ARN and a number hash');
+  try {
+    await doc.send(new UpdateCommand({
+      TableName: table,
+      Key: { personId: noticePreferencesKey(personId) },
+      UpdateExpression: `REMOVE ${attr}.#h SET updatedAt = :at`,
+      ConditionExpression: `personArn = :p AND attribute_exists(${attr})`,
+      ExpressionAttributeNames: { '#h': args.numberHash },
+      ExpressionAttributeValues: { ':at': (args.now ?? new Date()).toISOString(), ':p': args.personArn },
+    }));
+  } catch (err) {
+    // No item, or no consent recorded: nothing to withdraw.
+    if ((err as Error).name !== 'ConditionalCheckFailedException') throw err;
+  }
 }
 
 /** Delete the person's preferences. Returns 1 when an item existed. */

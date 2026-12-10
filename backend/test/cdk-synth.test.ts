@@ -27,7 +27,7 @@ describe('CDK Synthesis', () => {
 
   /**
    * IDENTITY AND EVERY CONVERSATIONAL MEMBER CLASSIFICATION'S OWN STACK, as bin builds them. A person's vend roles
-   * are Identity's (the `restricted` role and the admin plane's chat identity) and each classification
+   * are Identity's (the admin plane's chat identity) and each classification
    * stack's own (`ExchangeRole`, `lib/constructs/exchange-role.ts`), and so are the clearance groups. Built once.
    */
   type VendRole = { token: string; id: string; template: Template };
@@ -706,14 +706,13 @@ describe('CDK Synthesis', () => {
         'chime:CreateChannel', 'chime:CreateChannelMembership', 'chime:CreateAppInstanceUser',
         'chime:RedactChannelMessage', 'chime:UpdateChannelMessage', 'chime:DeleteChannel',
       ];
-      for (const role of ['restricted', 'basic', 'standard', 'premium', 'admin']) {
+      for (const role of ['basic', 'standard', 'premium', 'admin']) {
         const acts = actionsFor(role);
         expect(acts.length).toBeGreaterThan(0); // role exists + has grants
         for (const f of FORBIDDEN) expect(acts).not.toContain(f);
         // Positive lock: the owner-rename cap must be present on every chat role (roles
         // are pinned to the caller's own ${sub}; Chime's moderator check is the real gate).
-        if (role === 'restricted') expect(acts).not.toContain('chime:UpdateChannel');
-        else expect(acts).toContain('chime:UpdateChannel');
+        expect(acts).toContain('chime:UpdateChannel');
       }
 
       // Two-plane admin identity (docs/SPEC-ADMIN-IDENTITY.md): the moderation
@@ -733,12 +732,6 @@ describe('CDK Synthesis', () => {
       expect(chatAdmin).not.toContain('chime:RedactChannelMessage');
       expect(chatAdmin).not.toContain('chime:CreateChannelModerator');
 
-      // The restricted/guest role holds the least: no discovery / self-membership / profile writes.
-      const restricted = actionsFor('restricted');
-      expect(restricted).not.toContain('chime:ListChannels');
-      expect(restricted).not.toContain('chime:DeleteChannelMembership');
-      expect(restricted).not.toContain('chime:UpdateAppInstanceUser');
-      expect(restricted).toContain('chime:SendChannelMessage');
 
       // The bearer is pinned to the caller's own AppInstanceUser via the session tag.
       const blob = JSON.stringify(template.toJSON());
@@ -750,7 +743,11 @@ describe('CDK Synthesis', () => {
       // throttle there would throttle sign-in for everyone at once). The stack holds no API itself.
       // The invitation landing page's read (M-5) is the exchange's too, and throttled like every unauthenticated route.
       expect(stack.routes.map((r) => `${r.api} ${r.method} ${r.path} ${r.throttle ? 'throttled' : 'unthrottled'}`))
-        .toEqual(['person POST /exchange-credentials unthrottled', 'person POST /invitations/peek throttled']);
+        .toEqual([
+          'person POST /exchange-credentials unthrottled',
+          // NO VENDOR-ACCOUNT LINK ROUTE: they exist only where a declared connector links (P-13, tenet D10), and none is here.
+          'person POST /invitations/peek throttled',
+        ]);
       template.resourceCountIs('AWS::ApiGateway::RestApi', 0);
     });
 
@@ -781,14 +778,13 @@ describe('CDK Synthesis', () => {
         return tagging[0].Condition ?? {};
       };
 
-      // Every vended classification's role, the `restricted` role, and the admin PLANE role (the admin
+      // Every vended classification's role and the admin PLANE role (the admin
       // backend's), which carries its own literal role rather than a classification's. An outside
       // classification no signed-in issuer reaches (the guest) has no role: its people are vended on the
       // guest-session role.
       expect(vendApp().roles.some((r) => r.token === 'guest')).toBe(false);
       const expected: Array<readonly [string, ReturnType<typeof trustOf>]> = [
         ...defaultProfileRegistry.memberClassificationValues().map((v) => [v, trustOf(vendRole(v).template, vendRole(v).id)] as const),
-        ['restricted', trustOf(vendRole('restricted').template, vendRole('restricted').id)] as const,
       ];
       const plane = Object.keys(adminServicesTemplate().findResources('AWS::IAM::Role')).filter((id) => id.startsWith('ExchangeRoleAdminPlane'));
       expect(plane).toHaveLength(1);
@@ -911,8 +907,9 @@ describe('CDK Synthesis', () => {
       // ELEVEN: the classification's row of the runtime registry, which every handler reads at runtime.
       // NINE since NO STACK OWNS AN ASSISTANT IDENTITY (ADR-048, amended 2026-10-23): the assignment record and
       // the name applier are the provisioner's, so neither is published here; the bot pointer is written from
-      // the seed's answer.
-      template.resourceCountIs('AWS::SSM::Parameter', 9);
+      // the seed's answer. ELEVEN with the router's workflows and notices functions, published beside its turn
+      // function (`routerArnKey`, DESIGN-ROUTER-DECOMPOSITION 4.2).
+      template.resourceCountIs('AWS::SSM::Parameter', 11);
       template.hasResourceProperties('AWS::SSM::Parameter', {
         Name: '/agent-echelon/registry/classification/basic',
       });
@@ -1176,7 +1173,8 @@ describe('CDK Synthesis', () => {
         // (`EventDeadlineAlarmTopic`, ADR-061), delivered by the same notifier code.
         const topics = Object.keys(t.findResources('AWS::SNS::Topic'));
         expect(topics.filter((id) => id.startsWith('ContextSourceAlarmTopic'))).toHaveLength(1);
-        expect(topics.filter((id) => !id.startsWith('ContextSourceAlarmTopic') && !id.startsWith('EventDeadlineAlarmTopic'))).toEqual([]);
+        // The router's workflows failure queue has its own topic and alarm function (DESIGN-ROUTER-DECOMPOSITION section 5).
+        expect(topics.filter((id) => !id.startsWith('ContextSourceAlarmTopic') && !id.startsWith('EventDeadlineAlarmTopic') && !id.startsWith('RouterWorkflowsFailedTopic'))).toEqual([]);
         const subs = Object.values(t.findResources('AWS::SNS::Subscription'));
         expect(subs.some((s) => (s.Properties as { Protocol?: string }).Protocol === 'lambda')).toBe(true);
         const notifier = Object.entries(t.findResources('AWS::Lambda::Function')).find(([id]) => id.startsWith('ContextSourceAlarmFunction'))!;
@@ -1607,17 +1605,21 @@ describe('CDK Synthesis', () => {
         Properties: { Policies: Array<{ PolicyName: string; PolicyDocument: { Statement: Array<Record<string, unknown>> } }> };
       };
       const invokes = orchestrator.Properties.Policies.flatMap((p) => p.PolicyDocument.Statement)
-        .filter((s) => ([] as unknown[]).concat(s.Action as unknown).includes('lambda:InvokeFunction'));
+        .filter((s) => s.Effect !== 'Deny' && ([] as unknown[]).concat(s.Action as unknown).includes('lambda:InvokeFunction'));
+      // Each pattern's Deny keeps it off the routers' aliases and versions (`invokeByPattern`).
+      expect(orchestrator.Properties.Policies.flatMap((p) => p.PolicyDocument.Statement).filter((s) => s.Effect === 'Deny').map((s) => s.Sid)).toEqual(['NameANoticeToTheRouterUnqualified', 'NameANoticeToTheRouterNoticesUnqualified']);
       const resources = invokes.flatMap((s) => ([] as unknown[]).concat(s.Resource as unknown)).map((r) => JSON.stringify(r));
       // No pattern over a whole assistant stack: it reaches every processor as well.
       expect(resources.some((r) => /Assistants-\*"$/.test(r))).toBe(false);
       // No vend: the router posts every line of a duel.
       expect(invokes.find((s) => s.Sid === 'AskTheVendForASession')).toBeUndefined();
       expect(resources.some((r) => /AssistantVend/.test(r))).toBe(false);
-      // The routers and nothing else: by the router's construct id, on this instance's classification
-      // functions, because Battle deploys before the classification stacks that publish their ARNs.
-      expect(invokes.map((s) => s.Sid)).toEqual(['NameANoticeToTheRouter']);
-      expect(resources.every((r) => r.endsWith(`:function:${STACK_PREFIX}*-AgentHandler*"`))).toBe(true);
+      // The routers' turn and notices functions and nothing else (a round's turn, a duel's notice; DESIGN-ROUTER-DECOMPOSITION
+      // Figure 1): by construct id, on this instance's classification functions, because Battle deploys before the
+      // classification stacks that publish their ARNs.
+      expect(invokes.map((s) => s.Sid)).toEqual(['NameANoticeToTheRouter', 'NameANoticeToTheRouterNotices']);
+      expect(resources.every((r) => r.endsWith(`:function:${STACK_PREFIX}*-AgentHandler*"`) || r.endsWith(`:function:${STACK_PREFIX}*-RouterNotices*"`))).toBe(true);
+      expect(resources.filter((r) => r.endsWith(`-RouterNotices*"`))).toHaveLength(1);
       expect(JSON.stringify(invokes[0].Condition)).toContain('aws:ResourceTag/Instance');
       // Read by name at call time, so no router-arn parameter is resolved at deploy.
       expect(JSON.stringify(template.toJSON().Parameters ?? {})).not.toContain('router-arn');
@@ -1886,7 +1888,7 @@ describe('CDK Synthesis', () => {
     });
 
     it('user-side: exchange roles fail-closed (basic→{basic}, standard→{basic,standard}, premium→all, admin→{admin}); legacy Identity-Pool roles grant NO Chime', () => {
-      // The person vend roles, wherever each is built: Identity's two and each classification stack's own.
+      // The person vend roles, wherever each is built: Identity's admin plane and each classification stack's own.
       const template = vendTemplate();
       // The person roles only. User deletion's leave (`UserDeleteLeaves`)
       // is a service grant bearing the service admin, conditioned on every declared classification; it
@@ -1906,7 +1908,7 @@ describe('CDK Synthesis', () => {
       // The Identity-Pool authenticated roles grant no Chime at all. So the ONLY
       // tier-gated allows come from the bearer-pinned Credential-Exchange roles
       // (SPEC-CREDENTIAL-EXCHANGE): one classification set each.
-      // (only the restricted exchange role uses an UNCONDITIONED channel/* allow.)
+      // NO exchange role uses an UNCONDITIONED channel/* send: membership alone never decides what a person's role reaches.
       // One role per member classification, counted from the registry so removing or adding one
       // re-reads this boundary instead of failing on arithmetic. `probe` was removed on 2026-09-17.
       // An outside classification (the guest) has no role: its people are vended on the guest-session role.
@@ -1928,7 +1930,7 @@ describe('CDK Synthesis', () => {
         expect(`${set.join(',')} outside the reach of ${widest}: ${outside.join(',') || 'none'}`)
           .toBe(`${set.join(',')} outside the reach of ${widest}: none`);
       }
-      expect(unconditionedChannelSendAllows(template).length).toBeGreaterThanOrEqual(1); // the restricted exchange role
+      expect(unconditionedChannelSendAllows(template)).toEqual([]);
       // A MEMBER ROLE REACHES ADMIN-PLANE CHANNELS ONLY WITH THE `adminPlane` PRINCIPAL TAG: every such statement
       // names the admin plane alone and conditions on the session tag.
       const plane = tierGatedAllows(template).filter((d) => d.Sid === 'AllowAdminPlaneChannelActionsWhenHeld');

@@ -2,18 +2,21 @@ import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AuthProvider, useAuth, LoginScreen, ForgotPasswordScreen, ErrorBoundary, takeInvitationOutcome, restorePendingInvitation,
-  peekPendingUpgrade, settlePendingUpgrade, takeUpgradeOutcome, type InvitationOutcome, type UpgradeOutcome,
+  peekPendingUpgrade, settlePendingUpgrade, requestClaimAccount, takeUpgradeOutcome, type InvitationOutcome, type UpgradeOutcome, type PhoneToVerify,
   useDeploymentClassificationsReady,
 } from '@ae/shared';
 import { ArrivalNotice } from './components/ArrivalNotice';
+import { PhoneVerification } from './components/PhoneVerification';
 import { AwsClientProvider, useAwsClient } from './providers/AwsClientProvider';
 import { MessagingProvider } from './providers/MessagingProvider';
 import { ConversationProvider, useConversations } from './providers/ConversationProvider.chime';
-import { MeetingProvider } from './providers/MeetingProvider';
-import { MeetingSignalsProvider } from './providers/meetingSignals';
+import { MeetingProvider } from '@ae/shared/meeting/providers/MeetingProvider.tsx';
+import { MeetingSignalsProvider } from '@ae/shared/meeting/providers/meetingSignals.tsx';
 import MeetingWindow from './components/meeting/MeetingWindow';
+import DashboardWindow, { dashboardWindowRequest } from './components/DashboardWindow';
+import './components/DashboardWindow.css';
 import IncomingRing from './components/meeting/IncomingRing';
-import { isMeetingEnabled } from './services/meetingService';
+import { isMeetingEnabled } from '@ae/shared/meeting/services/meetingService.ts';
 import { meetingWindowRequest } from './utils/meetingWindow';
 import RegistrationScreen from './components/RegistrationScreen';
 import EmailVerificationScreen from './components/EmailVerificationScreen';
@@ -26,8 +29,12 @@ import NewConversationModal from './components/NewConversationModal';
 import DeploymentStatusBanner from './components/DeploymentStatusBanner';
 import AccountSettingsModal from './components/AccountSettingsModal';
 import { isEmailPreferencesConfigured } from './services/noticePreferencesService';
+import { completeLink, isVendorLinkingConfigured, linkReturnOf, VendorLinkError } from './services/vendorLinkService';
 import '@ae/shared/styles/App.css';
 import { useConversationDeepLink } from './hooks/useConversationDeepLink';
+import { useStepUpLink } from './hooks/useStepUpLink';
+import { useSurfaceLink } from './hooks/useSurfaceLink';
+import SurfaceLinkConfirm from './components/SurfaceLinkConfirm';
 
 type AuthView = 'login' | 'register' | 'verify' | 'success' | 'forgot';
 
@@ -37,7 +44,7 @@ function AppContent() {
     mfaChallenge, completeMfa, forgotPassword, confirmForgotPassword, resendCode,
     signInIssuers, signInWithIssuer, redirectError, clearRedirectError, idToken, logout,
   } = useAuth();
-  const { isInitialized } = useAwsClient();
+  const { isInitialized, userArn } = useAwsClient();
   // THE DEPLOYMENT'S CLASSIFICATIONS, loaded once signed in (`GET /classifications`); the build's fallback serves
   // the registration screen before sign-in.
   const classificationsReady = useDeploymentClassificationsReady(isAuthenticated ? idToken : null);
@@ -50,29 +57,68 @@ function AppContent() {
   const [invitationOutcome, setInvitationOutcome] = useState<InvitationOutcome | null>(null);
   // WHAT KEEPING A WIDGET VISIT CAME TO (paths A and B): the conversation it continues in, or why not.
   const [upgradeOutcome, setUpgradeOutcome] = useState<UpgradeOutcome | null>(null);
+  // A NUMBER THE CLAIMED REGISTRATION HOLDS, offered for verification by a call until the person verifies it or sets it aside.
+  const [phoneToVerify, setPhoneToVerify] = useState<PhoneToVerify | null>(null);
   const [upgradeRetrying, setUpgradeRetrying] = useState(false);
   // One redemption at a time: a claim is single-use, so a second call in flight would read as used.
   const claiming = useRef(false);
   // ACCOUNT SETTINGS: opened from the account menu, or by `?settings=email-preferences`, the link an email's
   // preference page carries, which lands on the email section. Email is offered only when the deployment sends it.
   const emailPreferencesOffered = isEmailPreferencesConfigured();
-  const [settingsOpen, setSettingsOpen] = useState<null | 'account' | 'email'>(null);
+  const [settingsOpen, setSettingsOpen] = useState<null | 'account' | 'email' | 'linked'>(null);
+  // A VENDOR ACCOUNT LINK the vendor returned this tab from (`/connectors/link?code&state`): completed once, on the person's
+  // own session, and its outcome shown in Account settings.
+  const vendorLinkingOffered = isVendorLinkingConfigured();
+  const [linkOutcome, setLinkOutcome] = useState<string | null>(null);
+  const completingLink = useRef(false);
   // THE MEETING WINDOW (`?meeting=<conversation id>`): read once at load and kept through sign-in, where the deployment
   // serves meetings.
   const [meetingWindowFor] = useState(() => (isMeetingEnabled() ? meetingWindowRequest() : null));
+  // A CONVERSATION'S DASHBOARD ALONE (`?conversation=<id>&view=dashboard`, a client surface's link), read again once signed in: a
+  // sign-in through an issuer returns to the address it started from only then.
+  const [dashboardWindowFor, setDashboardWindowFor] = useState(() => dashboardWindowRequest());
+  useEffect(() => { if (isAuthenticated) setDashboardWindowFor(dashboardWindowRequest()); }, [isAuthenticated]);
 
   // A link that names a conversation opens it, once (share and proactive-briefing emails), and a conversation link in a
   // message opens in place. The meeting window shows its one meeting's conversation, so it opens neither.
-  useConversationDeepLink(isAuthenticated && isInitialized && !meetingWindowFor, selectConversation);
+  useConversationDeepLink(isAuthenticated && isInitialized && !meetingWindowFor && !dashboardWindowFor, selectConversation);
+  // A sign-in link (`?stepUp=<token>`) opens the decision a text or an email reply held, in its conversation's composer.
+  useStepUpLink(isAuthenticated && isInitialized && !meetingWindowFor, userArn, selectConversation);
+  // A link offer from a client surface (`?linkAccount=<connector>.<token>`) is read, never spent: the person confirms the account it
+  // names, which Sign in with Slack then proves is theirs, or says it is not them.
+  const surfaceLink = useSurfaceLink(isAuthenticated && isInitialized && !meetingWindowFor);
+  useEffect(() => {
+    if (!surfaceLink.error) return;
+    setLinkOutcome(surfaceLink.error);
+    setSettingsOpen('linked');
+    surfaceLink.clear();
+  }, [surfaceLink]);
 
-  // `?settings=email-preferences` opens the screen once the person is signed in, and the URL is cleaned.
+  // `?settings=email-preferences` opens the screen once the person is signed in, and the URL is cleaned; `?settings=accounts`, the
+  // link a client surface's app home carries, opens the account screen where linked accounts are.
   useEffect(() => {
     if (!isAuthenticated) return;
     const params = new URLSearchParams(window.location.search);
-    if (params.get('settings') !== 'email-preferences') return;
-    if (emailPreferencesOffered) setSettingsOpen('email');
+    const asked = params.get('settings');
+    if (asked !== 'email-preferences' && asked !== 'accounts') return;
+    if (asked === 'accounts') setSettingsOpen('account');
+    else if (emailPreferencesOffered) setSettingsOpen('email');
     window.history.replaceState({}, '', window.location.pathname);
   }, [isAuthenticated, emailPreferencesOffered]);
+
+  useEffect(() => {
+    if (!isAuthenticated || completingLink.current) return;
+    const returned = linkReturnOf(window.location);
+    if (!returned) return;
+    completingLink.current = true;
+    window.history.replaceState({}, '', '/');
+    const done = (outcome: string) => { setLinkOutcome(outcome); setSettingsOpen('linked'); };
+    if ('error' in returned) { done(returned.error); return; }
+    completeLink(returned.code, returned.state).then(
+      () => done('linked'),
+      (err: unknown) => done(err instanceof VendorLinkError ? err.code : 'generic'),
+    );
+  }, [isAuthenticated]);
 
   // A SIGN-IN INVITATION, once the first exchange has presented it: open its conversation, or say why not.
   useEffect(() => {
@@ -89,7 +135,8 @@ function AppContent() {
     if (!isAuthenticated || !isInitialized) return;
     const open = (outcome: UpgradeOutcome) => {
       setUpgradeOutcome(outcome);
-      if ('opened' in outcome) void selectConversation(outcome.opened.split('/').pop() || '');
+      if ('opened' in outcome && outcome.verifyPhone) setPhoneToVerify(outcome.verifyPhone);
+      if ('opened' in outcome && outcome.opened) void selectConversation(outcome.opened.split('/').pop() || '');
     };
     const recorded = takeUpgradeOutcome();
     if (recorded) open(recorded);
@@ -109,7 +156,8 @@ function AppContent() {
       takeUpgradeOutcome();
       if (outcome) {
         setUpgradeOutcome(outcome);
-        if ('opened' in outcome) void selectConversation(outcome.opened.split('/').pop() || '');
+        if ('opened' in outcome && outcome.verifyPhone) setPhoneToVerify(outcome.verifyPhone);
+        if ('opened' in outcome && outcome.opened) void selectConversation(outcome.opened.split('/').pop() || '');
       }
     } finally {
       claiming.current = false;
@@ -186,6 +234,8 @@ function AppContent() {
       );
     }
 
+    const pendingClaim = peekPendingUpgrade();
+    const pendingClaimToken = pendingClaim?.kind === 'claim' ? pendingClaim.token : null;
     return (
       <LoginScreen
         onLogin={login}
@@ -199,6 +249,8 @@ function AppContent() {
         onSignInWithIssuer={signInWithIssuer}
         redirectError={redirectError}
         onDismissRedirectError={clearRedirectError}
+        // OPENED FROM A CLAIM LINK: a person approved from the widget may have no account yet, so the link itself asks for one.
+        {...(pendingClaimToken ? { onRequestOneTimePassword: (address: string) => requestClaimAccount(pendingClaimToken, address) } : {})}
       />
     );
   }
@@ -217,12 +269,16 @@ function AppContent() {
     );
   }
 
+  if (dashboardWindowFor) return <DashboardWindow conversationId={dashboardWindowFor} />;
   if (meetingWindowFor) return <MeetingWindow conversationId={meetingWindowFor} />;
 
   return (
     <div className="app">
       <Header onOpenSettings={() => setSettingsOpen('account')} />
       {isMeetingEnabled() && <IncomingRing />}
+      {surfaceLink.pending && (
+        <SurfaceLinkConfirm pending={surfaceLink.pending} onDone={(outcome) => { surfaceLink.clear(); setLinkOutcome(outcome); setSettingsOpen('linked'); }} />
+      )}
       <ArrivalNotice
         invitation={invitationOutcome}
         upgrade={upgradeOutcome}
@@ -236,6 +292,7 @@ function AppContent() {
         }}
         onDismiss={() => { setInvitationOutcome(null); setUpgradeOutcome(null); }}
       />
+      {phoneToVerify && idToken && <PhoneVerification phone={phoneToVerify} idToken={idToken} onDone={() => setPhoneToVerify(null)} />}
       {/* `has-active` drives the mobile master-detail swap: below the breakpoint the
           list is shown until a conversation is active, then the detail pane takes over
           (the two panes stay side by side on desktop). */}
@@ -272,6 +329,8 @@ function AppContent() {
         onClose={() => setSettingsOpen(null)}
         emailOffered={emailPreferencesOffered}
         focusEmail={settingsOpen === 'email'}
+        linkingOffered={vendorLinkingOffered}
+        linkOutcome={linkOutcome}
       />
     </div>
   );

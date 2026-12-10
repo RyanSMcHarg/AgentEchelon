@@ -10,6 +10,10 @@
 
 ---
 
+## Problem
+
+Organizations need one way to define, execute, and measure multi-step work across conversations whether work starts from a user request, an external vendor event, or a schedule. Splitting event-driven automation and conversational tasks into separate engines fragments ownership, breaks per-assistant governance, and prevents teams from seeing how requests move through people and assistants. This design unifies triggers, workflows, and tasks under one classification-scoped model where every assistant keeps ownership of its own work.
+
 ## 1. The model
 
 A trigger starts a workflow; a workflow's steps may create tasks; a task runs its own steps.
@@ -70,7 +74,7 @@ flowchart LR
 
 | Term | What it is | Where it is stored |
 |---|---|---|
-| Trigger | A platform event, an intent label, an explicit command, or an inbound fact; all but the built events are **NOT BUILT** | Declared by the workflow: `on: <event>`, `on: { intent }`, `on: { command }`, `on: { fact }` |
+| Trigger | A platform event, an intent label, an explicit command, or an inbound fact; an inbound fact is an attached trigger on an `ae.connector` event (built, [DESIGN-EVENT-TARGETS](./DESIGN-EVENT-TARGETS.md); ADR-069 decision 1); the rest beyond the built events are **NOT BUILT** | Declared by the workflow: `on: <event>`, `on: { intent }`, `on: { command }`, `on: { fact }` |
 | Workflow | Acyclic, sequential run-level steps whose edges read step outcomes | The version's `eventWorkflows`; intent workflows in `intentWorkflows` (WT7, **NOT BUILT**) |
 | Task | A tracked record with a requester, an assignee, an assistant, a state, a card and a deadline | The task table; its machine on the version's `intentPack.machines` or the platform set |
 | Settlement and naming | A task reaching the ending its run waits on; the naming is the task service's notice that continues the run | The task's transition log; the archive fact (WT61) |
@@ -145,7 +149,7 @@ flowchart LR
   PER -->|"inbound fact names them"| ID
   ID -->|"the move records who decided<br/>(NOT BUILT)"| TASKS
   TASKS -->|"outbound event carries a reference,<br/>never a copy (NOT BUILT)"| OUT
-  ID -->|"add the named person<br/>as a role's holder (NOT BUILT)"| CONV
+  ID -->|"add the named person<br/>as a role's holder (built, WT127)"| CONV
 ```
 
 | A run started by | Takes the visibility of | On a private run |
@@ -159,7 +163,7 @@ A text to a member who joined by phone is the one exception to "only a reference
 
 ## 5. Events in and out
 
-The receiver is built up to a fact; the consumer, outbound actions and the add step are **NOT BUILT**. They are the next design record, proven with the PagerDuty connector.
+The receiver is built up to a fact. A fact starts a workflow through an attached trigger ([DESIGN-EVENT-TARGETS](./DESIGN-EVENT-TARGETS.md)), and the add step is built (WT127). A fact moving a running run or task, and outbound actions, are **NOT BUILT**; they are ADR-069, proven with the PagerDuty connector.
 
 ```mermaid
 sequenceDiagram
@@ -169,7 +173,7 @@ sequenceDiagram
   participant V as Vendor tool
   participant RX as Receiver (built)
   participant ID as Identities (built)
-  participant CS as Consumer (NOT BUILT)
+  participant CS as Consumer (start built, move NOT BUILT)
   participant T as Task service
   WF->>CN: create the job, ticket or page, after a person confirmed it
   CN->>V: request, with the run's external reference
@@ -297,7 +301,7 @@ A task finishes on the version it started on (`originConfigId`), and a run conti
 | ADR-067 stage 3 | An intent triggers a workflow (WT3), its later steps (WT19), the requester (WT71), the audience rules (WT72, WT110, WT111), `task-reopened` (WT104), a new request mid-task (WT106), `continue: opened` refused on an intent (WT113), a requester's move on another's task (WT114), the roommate's version (WT78), a queued request's workflow (WT115), the exits (WT28), run cancel's task half (WT27), run fields, run end and Effectiveness per edition and rework (WT60, WT62, WT105, WT109), run records to 45 days (WT26). Prerequisites, one list: stage 2 on dev, `intentWorkflows` (WT7), declared types (WT4), the settlement facts (WT61), the reconciliation sweep (WT15), the duel rule recorded in SPEC-BATTLE (WT107) | Proposed. **NOT BUILT** |
 | ADR-067 stage 4 | One step schema over both levels: the agent step that opened a task retired into a task step (WT52), a task's steps edited on the same builder | Built 2026-11-06, proven by unit tests; its dev run is owed |
 | ADR-067 stage 5 | The run-level `wait` for a time (WT20), three kinds of deadline (WT21), typed values (WT22), notices on entry (WT23), the form machine (WT50) | Built 2026-11-06, proven by unit tests; WT20 for a duration, WT21 for a task step, WT22 inside a task. Its dev run is owed |
-| Events in and out (next record) | The `ae.connector` consumer and `on: { fact }` (WT82), outbound actions (WT83), the add step (WT76), the indirect worker (WT74), who decided (WT75), the own app (WT84), the outbound undo (WT27), references after erasure (WT116), admission at the conversation's classification (WT81), what leaves the platform (WT73) and the phone transport (WT77). Done when a PagerDuty e2e on dev opens a room from an alert, adds the named responder and settles on the acknowledgement | **NOT BUILT** |
+| Events in and out (ADR-069) | The `ae.connector` consumer and `on: { fact }` (WT82), outbound actions (WT83), the add step (WT76), the indirect worker (WT74), who decided (WT75), the own app (WT84), the outbound undo (WT27), references after erasure (WT116), admission at the conversation's classification (WT81), what leaves the platform (WT73) and the phone transport (WT77). Done when a PagerDuty e2e on dev opens a conversation from a page, leads it with the paged responder and records the acknowledgement | Partly: a fact starts a workflow (DESIGN-EVENT-TARGETS), the add step (WT127) and the own app (WT84) are built; the rest is **NOT BUILT** |
 | Drift as a workflow event | `subject-changed` (WT88), the `drift_offer` machine (WT89), the open and go steps (WT90). Done when a drift e2e on dev moves a subject through a team's workflow | Built, awaiting the drift e2e on dev |
 | A child's relation to its parent | `relation: move \| thread` on the conversation type; a `thread` child listed on its parent, its summary read under the membership rule, its end reported by a declared step (section 6) | Built, awaiting dev verification, the meeting half included |
 

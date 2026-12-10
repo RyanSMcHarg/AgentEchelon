@@ -10,12 +10,12 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, ScanCommand, PutCommand, UpdateCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
 import { createHash } from 'crypto';
-import type { BackendModelDefinition, BackendModelKey, Classification } from '../../../lib/config/model-strategy.js';
-import { bedrockInvokeId } from '../../../lib/config/model-strategy.js';
+import type { BackendModelDefinition, BackendModelKey, Classification } from '../../../lib/config/model-strategy';
+import { bedrockInvokeId } from '../../../lib/config/model-strategy';
 import { IMAGE_GEN_MODELS, type ImageGenModelKey } from './image-gen-models.js';
 import { imagePrimaryForIntent } from './image-route.js';
 import { imageRouteKeyOf } from './experiment-image-route.js';
-import { modelFits } from '../../../lib/config/model-availability.js';
+import { modelFits } from '../../../lib/config/model-availability';
 import { answersThroughGeneral, GENERAL_ROUTE_KEY, retiredRouteKeyError } from './model-resolver.js';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
 import { SSMClient } from '@aws-sdk/client-ssm';

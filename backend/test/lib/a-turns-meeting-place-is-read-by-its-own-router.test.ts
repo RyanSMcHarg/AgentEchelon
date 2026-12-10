@@ -23,7 +23,7 @@ process.env.AWS_LAMBDA_FUNCTION_NAME = 'router';
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { handleMeetingPlaceRead } from '../../lambda/src/router-agent-handler';
+import { handleMeetingPlaceRead } from '../../lambda/src/lib/router/meetings';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/ai';
 const ROOM = `${APP}/channel/ops-room`;
@@ -87,7 +87,8 @@ describe("the router answers a turn's meeting place", () => {
 describe('the processor asks its router, and reads no row itself', () => {
   it('reaches the place through the router, and holds no context-table read of its own', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'assistant-async-processor.ts'), 'utf8');
-    expect(src).toContain('meetingPlaceThroughRouter((await resolveRouterArn(CLASSIFICATION))');
+    // The place is the turn function's to read (DESIGN-ROUTER-DECOMPOSITION section 4).
+    expect(src).toContain("meetingPlaceThroughRouter((await resolveRouterArn(CLASSIFICATION, 'turns'))");
     expect(src).not.toMatch(/CHANNEL_CONTEXT_TABLE/);
     expect(src).not.toMatch(/readMeetingRow/);
   });

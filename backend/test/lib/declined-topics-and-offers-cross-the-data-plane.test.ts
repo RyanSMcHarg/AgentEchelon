@@ -19,6 +19,11 @@ import * as path from 'path';
 
 // ── the data-plane dispatch ─────────────────────────────────────────────────────────────────────────
 const mockAdopt = jest.fn();
+// A TURN OPERATION IS SERVED BY ITS CLASSIFICATION'S TURN DATA PLANE (`turn-data-plane-binding.ts`, tested on its own): the binding
+// is taken as passed here, so this test reads the dispatch alone.
+jest.mock('../../lambda/src/analytics-aurora/turn-data-plane-binding', () => ({ bindTurnRequest: async (r: unknown) => r }));
+process.env.DATA_PLANE_CLASSIFICATION = 'premium';
+
 jest.mock('../../lambda/src/analytics-aurora/db-client', () => ({
   ensureSchema: jest.fn(async () => undefined),
   query: jest.fn(),

@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, act } from '@testing-library/react';
 import type { AudioVideoObserver } from 'amazon-chime-sdk-js';
 import '@ae/shared/i18n';
-import { MeetingProvider, useMeeting } from './MeetingProvider';
+import { MeetingProvider, useMeeting } from '@ae/shared/meeting/providers/MeetingProvider.tsx';
 
 let observers: AudioVideoObserver[] = [];
 let calls: string[] = [];
@@ -55,12 +55,12 @@ vi.mock('amazon-chime-sdk-js', () => {
 });
 
 const joinMeeting = vi.fn();
-vi.mock('../services/meetingService', () => ({
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({
   meetingService: { joinMeeting: (a: string) => joinMeeting(a), reportEvents: () => Promise.resolve() },
   isMeetingEnabled: () => true,
 }));
 vi.mock('../services/chimeService', () => ({ chimeService: { sendRing: () => Promise.resolve() } }));
-vi.mock('./meetingKeepalive', () => ({ startKeepalive: () => Promise.resolve({ stop: vi.fn(), resume: vi.fn() }) }));
+vi.mock('@ae/shared/meeting/providers/meetingKeepalive.ts', () => ({ startKeepalive: () => Promise.resolve({ stop: vi.fn(), resume: vi.fn() }) }));
 
 const CHANNEL = 'arn:aws:chime:us-east-1:111122223333:app-instance/abc/channel/c1';
 const JOIN = {

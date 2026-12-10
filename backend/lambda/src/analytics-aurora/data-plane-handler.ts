@@ -16,6 +16,7 @@
  */
 
 import { ensureSchema } from './db-client.js';
+import { isWarmUp } from '../lib/warm-up.js';
 import { retrieveContext } from './document-retrieval.js';
 import {
   detectDrift,
@@ -52,6 +53,7 @@ import {
 import {
   adminListConversations,
   adminListMessages,
+  adminFanOutExchange,
   adminMembershipHistory,
 } from './admin-conversations-aurora.js';
 // Client-events ingest (Aurora mode has no Firehose pipeline; /events writes here
@@ -82,6 +84,8 @@ import { readMeetingEvents, type MeetingEventsQuery } from './meeting-events-rea
 // The RAG sync's read of which corpus objects hold chunks (rag-coverage.ts): Aurora work, so it rides this seam.
 import { ragSourceCoverage, type RagSourceCoverageInput } from './rag-coverage.js';
 import { loadProfileRegistry } from '../../../lib/profile-registry';
+import { sharedDataPlaneServes } from '../lib/data-plane-aliases.js';
+import { invokedAliasOf } from '../lib/profile-direct-callers.js';
 
 /** The request envelope the client sends. `input` is the op's own input type. */
 export interface DataPlaneRequest {
@@ -104,6 +108,7 @@ export interface DataPlaneRequest {
     | 'complianceAgreement'
     | 'adminListConversations'
     | 'adminListMessages'
+    | 'adminFanOutExchange'
     | 'adminMembershipHistory'
     | 'ingestClientEvents'
     | 'listClassifierReplays'
@@ -136,13 +141,28 @@ export interface DataPlaneRequest {
  * FunctionError, which the client treats as an infra failure and degrades from
  * (honest-empty retrieval, no-fire drift). Keep this thin: no business logic.
  */
-export async function handler(incoming: DataPlaneRequest): Promise<unknown> {
+export async function handler(incoming: DataPlaneRequest, context?: { invokedFunctionArn?: string }): Promise<unknown> {
+  // A VISITOR'S PATH WARMED (lib/warm-up.ts): the instance opens its database connection, the slow part of its first
+  // call, by the same schema check every cold start makes, and returns. No row is read or written.
+  if (isWarmUp(incoming)) {
+    await ensureSchema();
+    return { warmed: true };
+  }
   // The deployment's set, read at runtime from the rows its stacks publish (lib/profile-registry.ts).
   await loadProfileRegistry();
   // A CLASSIFICATION'S TURN DATA PLANE serves only a turn routed to that classification, at that
   // classification, in the conversation the turn names (`turn-data-plane-binding.ts`). Checked before
   // any database work, so a refused call costs nothing. The shared data plane passes through unchanged.
   const req = await bindTurnRequest(incoming);
+  // THE SHARED DATA PLANE SERVES EACH CALLER ITS OWN OPERATIONS (`data-plane-aliases.ts`): an operation outside the alias it was
+  // invoked through is refused before any database work. A turn data plane was bound above, to its classification's turns alone.
+  if (!(process.env.DATA_PLANE_CLASSIFICATION || '').trim()) {
+    const alias = invokedAliasOf(context?.invokedFunctionArn) || undefined;
+    if (!sharedDataPlaneServes(alias, String(req?.op ?? ''))) {
+      console.warn(JSON.stringify({ _auditEvent: 'data_plane_op_refused', op: String(req?.op ?? '').slice(0, 64), alias: alias ?? 'unqualified' }));
+      throw new Error(`the shared data plane does not serve '${String(req?.op ?? '').slice(0, 64)}' through ${alias ? `its '${alias}' alias` : 'the unqualified function'}`);
+    }
+  }
   // Apply any pending migration before dispatching, exactly as the other two DB Lambdas do
   // (`analytics-query.ts`, `kinesis-archival.ts`). Memoized per instance, so this is one no-op check
   // per cold start on the hot path.
@@ -225,6 +245,10 @@ export async function handler(incoming: DataPlaneRequest): Promise<unknown> {
     }
     case 'adminListMessages':
       return adminListMessages((req.input as { channelArn: string }).channelArn);
+    case 'adminFanOutExchange': {
+      const { channelArn, fanOutId } = req.input as { channelArn: string; fanOutId: string };
+      return adminFanOutExchange(channelArn, fanOutId);
+    }
     case 'adminMembershipHistory':
       return adminMembershipHistory((req.input as { channelArn: string }).channelArn);
     case 'cleanCopyPending':

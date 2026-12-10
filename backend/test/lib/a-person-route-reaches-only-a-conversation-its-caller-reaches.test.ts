@@ -76,16 +76,17 @@ const messaging = {
     switch (name) {
       case 'DescribeChannelMembershipCommand':
         if (state.outage) throw Object.assign(new Error('slow down'), { name: 'ThrottlingException' });
-        // Only the caller's own membership in a conversation they are in answers.
+        // Only the caller's membership in a conversation they are in answers; the bearer is asserted where it is read.
         if (!state.member || !(MEMBER_OF.has(cmd.input.ChannelArn) || cmd.input.ChannelArn.startsWith(poolChannel(0).slice(0, -1)))
-          || cmd.input.MemberArn !== cmd.input.ChimeBearer) {
+          || cmd.input.MemberArn !== arnOf(state.person)) {
           throw Object.assign(new Error('not a member'), { name: state.person === OUTSIDER ? 'ForbiddenException' : 'NotFoundException' });
         }
         return {};
       case 'ListChannelMembershipsForAppInstanceUserCommand': {
-        // THE SERVICE'S RULE: a person reads only their own memberships, so the bearer is the user asked about.
+        // Read bearing the service admin alone (tenet D1), about the caller the edge verified.
         if (state.outage) throw Object.assign(new Error('slow down'), { name: 'ThrottlingException' });
-        if (cmd.input.AppInstanceUserArn !== cmd.input.ChimeBearer) throw Object.assign(new Error('not your memberships'), { name: 'ForbiddenException' });
+        if (cmd.input.ChimeBearer !== process.env.SERVICE_ADMIN_ARN) throw Object.assign(new Error('not the service admin'), { name: 'AccessDeniedException' });
+        if (cmd.input.AppInstanceUserArn !== arnOf(state.person)) throw Object.assign(new Error('not the caller'), { name: 'ForbiddenException' });
         const all = state.member && state.person !== OUTSIDER
           ? [...MEMBER_OF, ...Array.from({ length: state.pooled }, (_, i) => poolChannel(i))]
           : [];
@@ -105,6 +106,9 @@ const messaging = {
         return { ChannelModerators: [{ Moderator: { Arn: arnOf(state.person) } }] };
       case 'ListChannelMembershipsCommand':
         return { ChannelMemberships: [] };
+      case 'GetChannelMessageCommand':
+        // A voted message: an assistant's reply in the conversation it is read in.
+        return { ChannelMessage: { MessageId: cmd.input.MessageId, Sender: { Arn: BOT }, Metadata: '{}' } };
       default:
         return {};
     }
@@ -252,6 +256,10 @@ const conversationManagement = require('../../lambda/src/conversation-management
 const { applyProposal } = require('../../lambda/src/proposals-api');
 const share = require('../../lambda/share-conversation/index.js').handler;
 const membershipSource = require('../../lambda/src/lib/membership-source');
+// Conversation management reads a conversation's row (its transcript conversation) on archive, leave and removal, through
+// the document client above, as its deployed function does (`conversations-stack.ts`); an unset table fails those closed.
+// Set after the share handler loads, which reads its own table name once at load and its row through a client not mocked here.
+process.env.CHANNEL_CONTEXT_TABLE = 'channel-context';
 const { taskStateMachines, DEFAULT_INTENT_PACK } = require('../../lambda/src/lib/intent-pack');
 /* eslint-enable @typescript-eslint/no-require-imports */
 
@@ -423,9 +431,9 @@ describe.each(ROUTES)('$name', ({ call, served }) => {
     const r = await call();
     expect(r).toMatchObject({ status: 403, body: { code: 'NOT_A_MEMBER' } });
     expectNothingDone();
-    // Asked as them: their own AppInstanceUser is the bearer, so only their own membership could have answered.
+    // Asked about them, bearing the service admin, never them (tenet D1).
     const lookup = sent.find((s) => s.name === 'DescribeChannelMembershipCommand');
-    expect(lookup?.input).toMatchObject({ ChannelArn: CHANNEL, MemberArn: arnOf(MEMBER), ChimeBearer: arnOf(MEMBER) });
+    expect(lookup?.input).toMatchObject({ ChannelArn: CHANNEL, MemberArn: arnOf(MEMBER), ChimeBearer: process.env.SERVICE_ADMIN_ARN });
   });
 
   it('DENIED: a member whose clearance does not reach the conversation', async () => {
@@ -457,7 +465,7 @@ describe('GET /tasks/mine lists only items from conversations the caller still r
     // ONE READ OF THE CALLER'S OWN MEMBERSHIPS, bearing the caller, and no lookup per conversation.
     const reads = sent.filter((s) => s.name === 'ListChannelMembershipsForAppInstanceUserCommand');
     expect(reads.length).toBeGreaterThanOrEqual(1);
-    expect(reads[0].input).toMatchObject({ ChimeBearer: arnOf(MEMBER), AppInstanceUserArn: arnOf(MEMBER) });
+    expect(reads[0].input).toMatchObject({ ChimeBearer: process.env.SERVICE_ADMIN_ARN, AppInstanceUserArn: arnOf(MEMBER) });
     expect(sent.filter((s) => s.name === 'DescribeChannelMembershipCommand')).toEqual([]);
   });
 
@@ -606,7 +614,7 @@ describe('GET /tasks/mine costs one membership read, however many conversations 
     const r = answer(await tasks(event('GET', '/tasks/mine')));
     expect(r.body.items.map((i: { taskId: string }) => i.taskId)).toEqual(['t-far']);
     expect(reads()).toHaveLength(LIST_MEMBERSHIP_MAX_PAGES);
-    expect(lookups().map((s) => s.input)).toEqual([expect.objectContaining({ ChannelArn: last, MemberArn: arnOf(MEMBER), ChimeBearer: arnOf(MEMBER) })]);
+    expect(lookups().map((s) => s.input)).toEqual([expect.objectContaining({ ChannelArn: last, MemberArn: arnOf(MEMBER), ChimeBearer: process.env.SERVICE_ADMIN_ARN })]);
   });
 });
 

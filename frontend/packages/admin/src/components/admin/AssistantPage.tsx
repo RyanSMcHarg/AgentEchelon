@@ -46,10 +46,13 @@ import GoldenUploadPanel from './GoldenUploadPanel';
 import { areaSummary, type DraftArea } from './draftAreas';
 import {
   CREATION_STEPS, SECTIONS, SECTION_AREAS, WIZARD_SECTIONS, changedSections, changesOtherFields, creationSteps, intentCards, intentsRunning, ownWorkflows, servedIntents,
-  hasOwnTextModel, inheritedImageModel, platformCopyConflict, platformIntentRows, platformRouteServing, refusedIntentKeys, workflowSelected, platformWorkflows, platformWorkflowsRunByDefault, withPlatformCopy, type IntentCard, type Section, type WizardSection,
+  hasOwnTextModel, inheritedImageModel, platformCopyConflict, platformIntentRows, platformRouteServing, refusedIntentKeys, workflowSelected, platformWorkflows, platformWorkflowsRunByDefault, withAdminNoticeCopy, withPlatformCopy, type IntentCard, type Section, type WizardSection,
 } from './assistantSections';
 import { linkSearch, type AssistantLink, type WorkflowEditorLink } from './assistantLinks';
 import EventWorkflowSummary from './EventWorkflowSummary';
+import AdminNoticeWorkflows from './AdminNoticeWorkflows';
+import { ADMIN_NOTICE_ASSISTANT } from '../../../../../../backend/lambda/src/lib/admin-notice-templates.ts';
+import { useDeclaredConversationTypes } from '../../declaredConversationTypes';
 import RoomTypeWorkflows from './RoomTypeWorkflows';
 import {
   DEFAULT_MODEL,
@@ -192,6 +195,8 @@ const ModelValue: React.FC<{ model?: string; classificationDefault?: string }> =
 };
 
 const AssistantPage: React.FC<AssistantPageProps> = (props) => {
+  // THE DEPLOYMENT'S DECLARED TYPES, installed beside the core types once read: the version's room types and workflows include them.
+  useDeclaredConversationTypes();
   const {
     selected, config, configLoading, draft, draftKey, catalog, tools, decisions, ctx, busy, validation, mode, onModeChange,
     onStartDraft, onSave, unsaved, onUnsavedPatch, onUnsavedDrop, onValidate, onActivate, onActivatePastGate, onGoldenOutcome, onDiscard, onBack, onOpenLink, canEdit, canValidate,
@@ -556,6 +561,14 @@ const AssistantPage: React.FC<AssistantPageProps> = (props) => {
     const { workflows: next } = withPlatformCopy(base.eventWorkflows, wfName, { replace: !!conflict });
     void onSave({ ...(unsaved.events ?? {}), eventWorkflows: next }).then((saved) => { if (saved) onUnsavedDrop(['events']); });
   };
+  /** Copy an operational notice's shipped workflow into the draft, from which the admin assistant's own starts (13.5). */
+  const copyNoticeIn = (key: string) => {
+    if (!draft) return;
+    const base = draftWith('events', draft, unsaved.events);
+    const copied = withAdminNoticeCopy(base.eventWorkflows, key);
+    if (!copied) return;
+    void onSave({ ...(unsaved.events ?? {}), eventWorkflows: copied.workflows }).then((saved) => { if (saved) onUnsavedDrop(['events']); });
+  };
   const ownChip = <span className={cx('admin-chip', 'admin-chip-own')}>{t('admin.assistantPage.ownedBy', { name })}</span>;
   const platformChip = <span className={cx('admin-chip', 'admin-chip-platform')}>{t('admin.assistantPage.platformChip')}</span>;
   /**
@@ -692,6 +705,12 @@ const AssistantPage: React.FC<AssistantPageProps> = (props) => {
           );
         })}
       </div>
+      {/* THE ADMIN ASSISTANT'S NOTICES (DESIGN-EVENT-TARGETS 13.6): one workflow per notice type, each run in the admin
+          notifications conversation and started by its own stack-owned rule. */}
+      {assistant === ADMIN_NOTICE_ASSISTANT && (
+        <AdminNoticeWorkflows body={body} name={name} editing={editing} canEdit={canEdit} canOpenDraft={canOpenDraft} busy={busy || (editing && !draft)}
+          onCopy={copyNoticeIn} onEdit={editInDraft} />
+      )}
       {/* THE SAME WORKFLOWS, BY THE ROOM THEY RUN IN: what runs in the ops team room, an ops room, a meeting's conversation. */}
       {!editing && <RoomTypeWorkflows name={name} workflows={body?.eventWorkflows} classification={selected.classification} />}
 

@@ -23,7 +23,7 @@ import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as path from 'path';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
-import { SHARED_SSM, SSM_ROOT, alertEmitterWiring, adminPlaneMembershipStatements, serviceAdminArnOf, EVERY_CLASSIFICATION } from '../stacks/agent-classification-common';
+import { SHARED_SSM, SSM_ROOT, alertEmitterWiring, alertRaiserRole, adminPlaneMembershipStatements, serviceAdminArnOf, EVERY_CLASSIFICATION } from '../stacks/agent-classification-common';
 import { grantDirectoryRead } from './directory-access';
 import { invitationIndexReadStatement } from './token-store';
 
@@ -98,7 +98,10 @@ export class MembershipAuditConstruct extends Construct {
     const tokensName = ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensName);
     const tokensArn = ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensArn);
 
+    // ON THE RAISER PATH, so the admin notice bus admits its findings (DESIGN-EVENT-TARGETS 13.2).
+    const auditRole = alertRaiserRole(this, 'FnServiceRole');
     this.fn = new lambdaNodeJs.NodejsFunction(this, 'Fn', {
+      role: auditRole,
       entry: path.join(__dirname, '../../lambda/src/membership-audit.ts'),
       handler: 'handler',
       functionName: MEMBERSHIP_AUDIT_FN_NAME,
@@ -158,7 +161,7 @@ export class MembershipAuditConstruct extends Construct {
     this.fn.addToRolePolicy(invitationIndexReadStatement(tokensArn));
 
     // Chime: read channel classification from the immutable `classification` tag and revoke membership,
-    // both as the service app-instance-admin (`/user/*`), the identity that reads and moderates across
+    // both as the service app-instance-admin (by its exact ARN), the identity that reads and moderates across
     // channels WITHOUT being a member. ListTagsForResource replaces the old DescribeChannel metadata read so
     // the clearance-vs-classification comparison keys on the tamper-proof tag, not mutable channel metadata.
     //
@@ -180,10 +183,11 @@ export class MembershipAuditConstruct extends Construct {
       channelClassifications: EVERY_CLASSIFICATION,
       actions: ['chime:DeleteChannelMembership'],
     })) this.fn.addToRolePolicy(stmt);
-    alert.grant(this.fn.role!);
+    alert.grant(auditRole, ['membership-audit']);
 
     // Enumeration for the sweep (#2) and the on-downgrade re-eval (#3): list channels (authorizes on the
-    // app-instance resource), list a channel's members (channel/*), and list a user's channels (user/*).
+    // app-instance resource), list a channel's members (channel/*), and list a user's channels, each bearing
+    // the service admin by its exact ARN, never any person (tenet D1); the user listed is a request parameter.
     this.fn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: [
@@ -191,7 +195,7 @@ export class MembershipAuditConstruct extends Construct {
           'chime:ListChannelMemberships',
           'chime:ListChannelMembershipsForAppInstanceUser',
         ],
-        resources: [props.appInstanceArn, `${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+        resources: [props.appInstanceArn, `${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
       }),
     );
 

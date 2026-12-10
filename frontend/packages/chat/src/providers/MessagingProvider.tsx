@@ -12,16 +12,17 @@ import { isAssistantArn, useAuth } from '@ae/shared';
 import { onSessionEnd } from '@ae/shared/services/sessionEpoch.ts';
 import { chimeService } from '../services/chimeService';
 import { markResponseReceived, markPlaceholderShown } from '../services/messageLatencyTracker';
-import { liftTurnStateFields } from '../services/turnStateFields';
+import { liftTurnStateFields } from '@ae/shared/services/turnStateFields.ts';
 import { proposalFromMetadata } from '../services/proposalService';
 import { taskCardFromMetadata } from '../services/taskCardService';
 import { dashboardFromMetadata } from '../services/dashboardService';
-import { MAX_RING_SECONDS, arrivingRingEndsAt, isRingOff, nextRing, parseRing, steadyNow } from '../services/meetingRing';
-import { claimMeetingRing, isRingSettled, onRingSettledElsewhere, ringOver, settleRingOnce, unlessInMeeting } from '../services/meetingPresence';
+import { MAX_RING_SECONDS, arrivingRingEndsAt, isRingOff, nextRing, parseRing, steadyNow } from '@ae/shared/meeting/services/meetingRing.ts';
+import { claimMeetingRing, isRingSettled, onRingSettledElsewhere, ringOver, settleRingOnce, unlessInMeeting } from '@ae/shared/meeting/services/meetingPresence.ts';
 import { conversationIdOf, meetingWindowRequest } from '../utils/meetingWindow';
-import { reportRingOutcome } from '../services/meetingEventReporter';
-import type { RingOutcome } from '../services/meetingEventNames';
-import { isMeetingEnabled, meetingCardFromMetadata, meetingService } from '../services/meetingService';
+import { reportRingOutcome } from '@ae/shared/meeting/services/meetingEventReporter.ts';
+import type { RingOutcome } from '@ae/shared/meeting/services/meetingEventNames.ts';
+import { isMeetingEnabled, meetingCardFromMetadata, meetingService, photoAskFromMetadata } from '@ae/shared/meeting/services/meetingService.ts';
+import { relayedLineFromMetadata, transcriptLineFromMetadata } from '../utils/transcriptLine';
 import { trackEvent } from '@ae/shared';
 import {
   parseMessageContent,
@@ -30,9 +31,10 @@ import {
   parseMessageFeedbackFromMetadata,
   isEmptyLexEnvelope,
   unwrapLexEnvelope,
-  declaresFinalAnswer,
 } from '@ae/shared';
 import type { Message } from '@ae/shared';
+// The async placeholder skips latency and analytics tracking, so the metric measures time to the answer.
+import { isAsyncPlaceholder } from '@ae/shared/utils/messageParser.ts';
 
 /**
  * Channel events, delivered for EVERY channel the user is a member of.
@@ -79,17 +81,9 @@ export interface GlobalMessageListener {
 }
 
 /** A meeting ringing for the viewer: which conversation, and when the ring stops (`meetingRing.ts`). */
-export interface IncomingRing {
-  channelArn: string;
-  /** Epoch milliseconds. */
-  endsAt: number;
-}
+import type { IncomingRing, RingHeard } from '@ae/shared/meeting/surface.tsx';
+export type { IncomingRing, RingHeard };
 
-/** The last ring or ring-off this window heard, in any window kind: which conversation, and when (epoch milliseconds). */
-export interface RingHeard {
-  channelArn: string;
-  at: number;
-}
 
 /**
  * MEETING NEWS PUSHED OVER THE MESSAGING CONNECTION (`meetingNews`): the platform's started or ended card, from an
@@ -161,23 +155,6 @@ const MessagingContext = createContext<MessagingContextType | undefined>(undefin
 
 // How long the page can be hidden before forcing a reconnect
 const STALE_SESSION_THRESHOLD_MS = 5 * 60 * 1000;
-
-// Detect the bot's async placeholder ("One moment... <!--corr:uuid-->").
-// The corr marker only appears on the initial placeholder CREATE — the async
-// processor's UpdateChannelMessage replaces content with the finalized
-// response and strips the marker. Used to skip latency/analytics tracking on
-// the placeholder so the metric measures time-to-actual-response, not
-// time-to-acknowledgment.
-// AND A TURN THAT DECLARED IT IS FINISHED IS NOT ONE, however it is marked (2026-09-11). A greeting
-// answered by the handler now carries a correlation marker so its pairing can be declared rather
-// than guessed at downstream, and it posts once with no update to follow. Read as a placeholder, the
-// clock is never stopped and the turn reports no answer at all - which is the same one-directional
-// bias `isQueueNotice` below records, on the turns that are fastest rather than slowest.
-function isAsyncPlaceholder(rawContent: string | undefined): boolean {
-  if (!rawContent) return false;
-  if (declaresFinalAnswer(rawContent)) return false;
-  return rawContent.includes('<!--corr:') || rawContent.includes('%3C!--corr%3A');
-}
 
 /**
  * The queue notice - "still working on your earlier message" - which is NOT an answer.
@@ -383,7 +360,13 @@ export function MessagingProvider({ children }: { children: ReactNode }) {
       taskCard: taskCardFromMetadata(metadata),
       // A meeting's started or ended card, by the function the history load uses too, only from an assistant.
       meetingCard: meetingCardFromMetadata(metadata, senderArn),
+      // A photo an assistant asked this person for, by the function the history load uses too.
+      asksPhoto: photoAskFromMetadata(metadata, senderArn, !!targetedToUser),
       dashboard: dashboardFromMetadata(metadata, senderArn),
+      // A meeting's transcript line, by the function the history load uses too, only from a transcriber.
+      transcriptLine: transcriptLineFromMetadata(metadata, senderArn),
+      // A relayed message (a text, an email reply, a call's line), by the function the history load uses too, only from a relay.
+      relayedLine: relayedLineFromMetadata(metadata, senderArn),
       // The answer's phase and the queue's depth and stage, lifted by the SAME function the history
       // load uses (`liftTurnStateFields`), so a reload shows exactly what the live event showed.
       ...liftTurnStateFields(metadata),

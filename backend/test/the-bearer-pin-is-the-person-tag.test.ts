@@ -23,8 +23,9 @@ interface Statement { Action?: string | string[]; Resource?: unknown; Condition?
 const actionsOf = (s: Statement): string[] => (Array.isArray(s.Action) ? s.Action : s.Action ? [s.Action] : []);
 
 describe('the bearer pin is the person tag', () => {
-  // The person exchange's roles (Identity's two, and a classification's own in its stack) and the admin plane's
-  // (AdminServices), read together.
+  // The person exchange's roles (each classification's own, in its stack) and the admin plane's (AdminServices), read
+  // together. No vend role exists but a classification's and the admin plane's: the `restricted` role is gone
+  // (`every-role-a-credential-is-minted-on-carries-a-boundary.test.ts`).
   type Json = { Resources: Record<string, { Type: string; Properties?: any }> };
   const json: Json = { Resources: {
     ...(identityTemplate().toJSON() as Json).Resources,
@@ -51,7 +52,8 @@ describe('the bearer pin is the person tag', () => {
   const adminPlaneIds = exchangeRoleIds.filter((id) => id.startsWith('ExchangeRoleAdminPlane'));
 
   it('finds the person roles and the admin-plane role, so the checks below are not vacuous', () => {
-    expect(personRoleIds.length).toBeGreaterThanOrEqual(3);
+    expect(personRoleIds.length).toBeGreaterThanOrEqual(2);
+    expect(personRoleIds.filter((id) => /Restricted/.test(id))).toEqual([]);
     expect(adminPlaneIds).toHaveLength(1);
   });
 

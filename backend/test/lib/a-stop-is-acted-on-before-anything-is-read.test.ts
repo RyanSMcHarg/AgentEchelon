@@ -13,8 +13,9 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
-const SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+const SRC = routerSource();
 const STOP = SRC.indexOf('const parsedStop = parseStopCommand(userMessage);');
 const at = (needle: string): number => {
   const i = SRC.indexOf(needle);

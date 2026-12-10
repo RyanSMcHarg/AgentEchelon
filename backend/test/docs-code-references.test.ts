@@ -37,6 +37,26 @@ const NOT_YET_BUILT: Record<string, string> = {
     'DESIGN-PERSON-ROUTE-AUTHORIZATION section 5.2 specifies this deployed deny test; its status line marks it NOT BUILT.',
   'backend/lambda/src/admin-notice-run.ts':
     'DESIGN-EVENT-TARGETS section 13 specifies the admin notice run; the section is marked NOT BUILT.',
+  'backend/lambda/src/router-turns.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/lambda/src/router-workflows.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/lambda/src/router-notices-entry.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/test/each-router-function-reaches-only-its-own-modules.test.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/test/lib/a-turn-hands-its-workflow-work-off-once.test.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/test/lib/each-router-function-accepts-only-its-own-kinds.test.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/test/lib/a-schedule-targets-the-workflows-function.test.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/test/each-caller-reaches-only-the-router-function-for-its-kind.test.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/test/scripts/a-pending-schedule-is-retargeted-not-dropped.test.ts':
+    'DESIGN-ROUTER-DECOMPOSITION section 7 specifies this file; its status line marks the design NOT BUILT.',
+  'backend/scripts/meeting-phone-switch.mjs':
+    'DESIGN-ASSISTANT-MEETINGS C.2.1 specifies the operator switch of the meeting phone path; the doc marks it NOT BUILT.',
 };
 
 /**

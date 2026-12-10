@@ -345,3 +345,27 @@
   opacity: 0.6;
   cursor: not-allowed;
 }
+
+/* The call button: always visible where the conversation's type relays calls, so it is found without hovering. */
+.channel-members-panel-call {
+  padding: 4px var(--space-2);
+  background: var(--surface-0);
+  color: var(--text-secondary);
+  border: 1px solid var(--surface-200);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.channel-members-panel-call:hover,
+.channel-members-panel-call:focus-visible {
+  color: var(--text-primary);
+  border-color: var(--surface-300);
+}
+
+.channel-members-panel-call:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

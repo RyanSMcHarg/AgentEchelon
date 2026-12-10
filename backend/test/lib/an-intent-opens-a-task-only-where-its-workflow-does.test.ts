@@ -17,6 +17,7 @@ import { inCurrentForm } from '../../lambda/src/lib/retired-fields';
 import { hydrateBodies, offloadBodies } from '../../lambda/src/lib/profile-bodies';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
 import type { ProfileDefinition } from '../../lambda/src/lib/active-profile';
+import { routerSource } from '../helpers/router-source';
 
 const SEND_ONLY: IntentWorkflow = {
   on: { intent: 'greeting' },
@@ -114,8 +115,10 @@ describe('the intent workflows are a body the store holds', () => {
 
 describe('the router', () => {
   it('runs a single-turn intent\'s workflow beside its one-turn answer, opening no task of its own', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
-    expect(router).toMatch(/if \(deliveryOption !== DeliveryOption\.TASK_MULTI_STEP && !battleSide && !hasActiveTask && channelArn\s+&& turnVersionForTasks\?\.intentWorkflows\?\.\[classification\.intent\]\) \{\s+\/\/[^\n]*\n\s+const sideVersion = turnVersionForTasks;\s+sideRun = inboundTaskFields\(\)\.then\(\(fields\) => startIntentRun\(/);
-    expect(router).toMatch(/open: async \(\) => \{ throw new Error\('a single-turn intent opens no task of its own'\); \}/);
+    const router = routerSource();
+    expect(router).toMatch(/if \(deliveryOption !== DeliveryOption\.TASK_MULTI_STEP && !battleSide && !hasActiveTask && channelArn\s+&& turnVersionForTasks\?\.intentWorkflows\?\.\[classification\.intent\]\) \{\s+\/\/[^\n]*\n\s+const sideVersion = turnVersionForTasks;\s+(?:\/\/[^\n]*\n\s+)*sideRun = correlationId \? inboundTaskFields\(\)\.then\(\(fields\) => handOffAsync\('aeTurnIntent', \{/);
+    // The workflows function opens no task where the hand-off carries no opening (\`handleTurnIntent\`).
+    expect(router).toMatch(/: async \(\) => \{ throw new Error\('a single-turn intent opens no task of its own'\); \}/);
+    expect(router).not.toMatch(/sideRun = [^\n]*task: \{/);
   });
 });

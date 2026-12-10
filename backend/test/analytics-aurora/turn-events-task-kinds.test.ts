@@ -12,6 +12,8 @@
  * event can now legitimately produce two rows, and under the old key the second was silently dropped.
  */
 import { ledgerRowsFor, terminalKindFor, type LedgerSourceRecord } from '../../lambda/src/analytics-aurora/turn-events-live';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const CHANNEL = 'arn:aws:chime:us-east-1:1:app-instance/i/channel/c';
 const BOT = 'arn:aws:chime:us-east-1:1:app-instance/i/bot/default';
@@ -176,13 +178,13 @@ describe('the open edge has a PRODUCER', () => {
   };
 
   it('the router declares taskCreated on BOTH create branches and ships it to the worker', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect((router.match(/taskCreated = true;/g) || []).length).toBe(2);
     expect(router).toMatch(/taskId,\s*taskType,\s*taskCreated,/);
   });
 
   it('the worker turns the declaration into the from-less open edge', () => {
-    const core = read('lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).toMatch(/event\.taskCreated \? '' : taskTx\[0\]\.from/);
     expect(core).toMatch(/event\.taskCreated && params\.taskContext\?\.task\.taskState/);
   });

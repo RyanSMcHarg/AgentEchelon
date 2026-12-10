@@ -183,7 +183,7 @@ Tenet D7 says to read current conversation state from Amazon Chime SDK rather th
 
 ## Consequences and risks
 
-- **A refusal must be classified, or this trades latency for alert noise.** An optimistic route that loses a race and an assistant that was never a member arrive as the same `ForbiddenException`. The precedent is on record: the duel rename at `async-processor-core.ts:3434` was forbidden **by design on every battle turn**, and because the log carried `Exception` the end-to-end guard reported a failed turn. Three in one duel. The expected refusal has to degrade visibly and be counted; the misconfiguration has to stay loud.
+- **A refusal must be classified, or this trades latency for alert noise.** An optimistic route that loses a race and an assistant that was never a member arrive as the same `ForbiddenException`. The precedent is on record: the duel rename at `async-processor-core.ts:709` was forbidden **by design on every battle turn**, and because the log carried `Exception` the end-to-end guard reported a failed turn. Three in one duel. The expected refusal has to degrade visibly and be counted; the misconfiguration has to stay loud.
 - **The silent branch needs a counter.** A stored bit saying group when the room is one-to-one produces no exception at all. It is the only outcome nothing else surfaces.
 - **Pagination leaves the common path.** Both facts come from one `GetItem`; a live fallback pages only when the store has no entry.
 - **A handed-over routing context becomes trivially bounded** (ADR-041 Appendix N): a bit and a short list of assistant ARNs, bounded by a constant rather than by the size of the room.

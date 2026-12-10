@@ -158,18 +158,18 @@ test.describe.serial('context source alarm delivers to a human', () => {
       + 'this whole path exists to prevent.',
     ).toContain('raised');
 
-    // AND THE ADMIN BACKEND POSTED IT: the one rule on the default bus delivers it to the poster.
+    // AND THE ADMIN BACKEND POSTED IT: the alarm notice's rule on the admin notice bus delivers it to the admin notice run.
     const [posterName] = physicalIdsIn([stackName('AdminServices')],
-      { type: 'AWS::Lambda::Function', logicalId: /^AdminAlertPosterFunction/ });
-    expect(posterName, 'the AdminServices alert poster is not deployed').toBeTruthy();
+      { type: 'AWS::Lambda::Function', logicalId: /^AdminNoticeRunFunction/ });
+    expect(posterName, 'the AdminServices admin notice run is not deployed').toBeTruthy();
     let posted = '';
     for (let attempt = 0; attempt < 12 && !posted; attempt++) {
       await new Promise((r) => setTimeout(r, 5_000));
       posted = await aws(
         `logs filter-log-events --log-group-name /aws/lambda/${posterName} --start-time ${invokedAt} `
-        + '--filter-pattern "\\"posted cloudwatch_alarm\\"" --query "events[].message" --output text',
+        + '--filter-pattern "{ $._event = \\"admin_notice_posted\\" && $.messageType = \\"cloudwatch_alarm\\" }" --query "events[].message" --output text',
       );
     }
-    expect(posted, 'the ae.alert reached no admin conversation: the poster logged no post').toContain('posted cloudwatch_alarm');
+    expect(posted, 'the ae.alert reached no admin conversation: the admin notice run logged no post').toContain('admin_notice_posted');
   });
 });

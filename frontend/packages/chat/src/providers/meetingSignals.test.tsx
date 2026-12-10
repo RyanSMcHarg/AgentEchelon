@@ -7,15 +7,14 @@ import { render, screen, act } from '@testing-library/react';
 import {
   MeetingSignalsProvider, useMeetingSignals, debouncedFlag, hostControlOf, HOST_CONTROL_TOPIC, CONTROL_LIFETIME_MS,
   SPEAKING_ON_MS, SPEAKING_OFF_MS, POOR_SIGNAL_ON_MS, POOR_SIGNAL_OFF_MS,
-} from './meetingSignals';
+} from '@ae/shared/meeting/providers/meetingSignals.tsx';
 
 const mockMeeting = vi.fn();
-vi.mock('./MeetingProvider', () => ({ useMeeting: () => mockMeeting() }));
-vi.mock('../services/chimeService', () => ({ chimeService: { getUserArn: () => 'arn:app/user/me' } }));
+vi.mock('@ae/shared/meeting/providers/MeetingProvider.tsx', () => ({ useMeeting: () => mockMeeting() }));
 const setSpeaking = vi.fn();
 const removePerson = vi.fn();
 const requestToSpeak = vi.fn();
-vi.mock('../services/meetingService', () => ({
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({
   meetingService: { setSpeaking: (...a: unknown[]) => setSpeaking(...a), removePerson: (...a: unknown[]) => removePerson(...a), requestToSpeak: (...a: unknown[]) => requestToSpeak(...a) },
 }));
 
@@ -32,7 +31,7 @@ const av = {
 };
 const holdMute = vi.fn();
 const state = (over: Record<string, unknown> = {}) => ({
-  status: 'joined', isHost: false, hostIds: ['host'], conversationId: 'meeting-conv', selfAttendeeId: 'a-me',
+  status: 'joined', isHost: false, hostIds: ['host'], conversationId: 'meeting-conv', selfAttendeeId: 'a-me', selfPersonId: 'me',
   attendees: [{ attendeeId: 'a-me', personId: 'me' }, { attendeeId: 'a-bo', personId: 'bo' }, { attendeeId: 'a-host', personId: 'host' }],
   removedIds: [], mutedByHost: false, holdMute, audioVideo: () => av, ...over,
 });

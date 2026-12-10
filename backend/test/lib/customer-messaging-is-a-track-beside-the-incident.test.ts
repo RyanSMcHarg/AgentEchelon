@@ -33,12 +33,13 @@ import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-tem
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
 import { routerHeldVariables } from '../../lambda/src/lib/variables';
 import { opsIncidentProcess } from '../../../demo/portable-assistants/ops-assistant-manifest';
+import { routerSource } from '../helpers/router-source';
 
 const room = SHIPPED_EVENT_WORKFLOWS['ops-room'];
 const team = SHIPPED_EVENT_WORKFLOWS['incident-triage'];
 const messaging = SHIPPED_EVENT_WORKFLOWS['customer-messaging'];
 const s = (wf: EventWorkflow) => wf.states as Record<string, any>;
-const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const creator = readFileSync(resolve(__dirname, '../../lambda/src/typed-conversation-from-event.ts'), 'utf8');
 
 const ROOM = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst/channel/conv-ops-1';
@@ -100,10 +101,10 @@ describe('customer impact is a card\'s ending, carried as data (O27)', () => {
     expect(customerImpactOf([{ step: card, outcome: 'task:success:impacted' }, { step: card, outcome: 'task:success:not_impacted' }], withCard)).toBe('not_impacted');
     expect(customerImpactOf([{ step: card, outcome: 'task:deadline' }, { step: card, outcome: 'task:success:acknowledged' }], withCard)).toBeUndefined();
     expect(customerImpactOf([{ step: card, outcome: 'task:failure:impacted' }], withCard)).toBeUndefined();
-    const open = router.slice(router.indexOf('async function openChildConversation('), router.indexOf('async function openWorkflowTaskStep('));
+    const open = router.slice(router.indexOf('async function openChildConversation('), router.indexOf('\n}\n', router.indexOf('async function openChildConversation(')));
     expect(open).toMatch(/const impact = customerImpactOf\(args\.transitions, workflowFor\(who\.version\?\.eventWorkflows, args\.name\)\);/);
     expect(creator).toMatch(/isCustomerImpact\(detail\.continueRun\?\.values\?\.customerImpact\) \? \{ customerImpact: detail\.continueRun\.values\.customerImpact \}/);
-    const opened = router.slice(router.indexOf('export async function handleConversationOpened('), router.indexOf('async function noticeSelection('));
+    const opened = router.slice(router.indexOf('export async function handleConversationOpened('), router.indexOf('\n}\n', router.indexOf('export async function handleConversationOpened(')));
     expect(opened).toMatch(/openedBy === 'workflow' && isCustomerImpact\(req\.customerImpact\)/);
   });
 });
@@ -229,12 +230,12 @@ describe('the incident\'s facts reach customer messaging, where the drafts read 
 
   it('is read from the event once and handed on by each open, to the incident and from it to customer messaging', () => {
     const ruleEvent = router.slice(router.indexOf('export async function handleRuleEvent('), router.indexOf('type WatchBinding'));
-    expect(ruleEvent).toContain('...incidentFactsOfEvent(str(r.at), resource)');
+    expect(ruleEvent).toContain('...incidentFactsOfEvent(at, resource)');
     // THE OPEN STEP HANDS ON ITS RUN'S VALUES; THE CREATOR NAMES ONLY THE FACTS; THE OPENED RUN KEEPS ONLY THEM, AND ONLY WHERE A WORKFLOW OPENED IT.
     expect(creator).toContain('...(detail.continueRun ? { facts: incidentFactsOf(detail.continueRun.values) } : {})');
-    const opened = router.slice(router.indexOf('export async function handleConversationOpened('), router.indexOf('async function noticeSelection('));
+    const opened = router.slice(router.indexOf('export async function handleConversationOpened('), router.indexOf('\n}\n', router.indexOf('export async function handleConversationOpened(')));
     expect(opened).toContain("const facts = openedBy === 'workflow' ? incidentFactsOf(req.facts) : {};");
-    expect(opened).toContain('...(customerImpact ? { customerImpact } : {}), ...facts }');
+    expect(opened).toContain('...(customerImpact ? { customerImpact } : {}), ...facts, ');
   });
 
   it('the account team\'s opening states them, and a fact the incident does not hold leaves its line out', () => {
@@ -297,19 +298,21 @@ describe('the final notice follows the resolve (O33)', () => {
 
 describe('one process, complete only when both tracks end (O31)', () => {
   const processes = opsIncidentProcess();
-  const own = { 'incident-triage': team, 'ops-room': room, 'customer-messaging': messaging };
+  // The version also carries the alarm watch, which the process joins without linking.
+  const own = { 'incident-triage': team, 'ops-room': room, 'customer-messaging': messaging, 'incident-watch': SHIPPED_EVENT_WORKFLOWS['incident-watch'] };
 
   it('links the messaging track beside the incident\'s workflows, with the missed-deadline metric', () => {
     expect(versionProcessesErrors(processes, own)).toEqual([]);
     expect(processes['incident-response'].workflows).toEqual(['incident-triage', 'ops-room', 'customer-messaging']);
+    expect(processes['incident-response'].joins).toEqual(['incident-watch']);
     expect(processes['incident-response'].metrics).toContainEqual(expect.objectContaining({ workflow: 'customer-messaging', step: 'initial-late' }));
   });
 
   it('the opened track inherits the process id, and a process ends only once every run of it has ended', () => {
-    const open = router.slice(router.indexOf('async function openChildConversation('), router.indexOf('async function openWorkflowTaskStep('));
+    const open = router.slice(router.indexOf('async function openChildConversation('), router.indexOf('\n}\n', router.indexOf('async function openChildConversation(')));
     expect(open).toMatch(/\.\.\.runIdentity\(ctx\),/);
     const query = readFileSync(resolve(__dirname, '../../lambda/src/analytics-aurora/analytics-query.ts'), 'utf8');
-    expect(query).toMatch(/BOOL_AND\(ended_at IS NOT NULL\) AS all_ended/);
+    expect(query).toMatch(/BOOL_AND\(r\.ended_at IS NOT NULL\) AND \(MAX\(pf\.final_step\) IS NULL OR EXISTS \(SELECT 1 FROM finals f WHERE f\.process_id = r\.process_id\)\) AS all_ended/);
   });
 
   it('every workflow validates, and the stages the view shows are labeled', () => {
@@ -370,7 +373,7 @@ describe('DENY: nesting stops one leaf below a child (O32)', () => {
 
   describe('the router (openIsNested)', () => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { openIsNested } = require('../../lambda/src/router-agent-handler') as typeof import('../../lambda/src/router-agent-handler');
+    const { openIsNested } = require('../../lambda/src/lib/router/workflow-runs') as typeof import('../../lambda/src/lib/router/workflow-runs');
     const TEAM = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst/channel/team-ops-team-premium';
     const rows: Record<string, unknown> = {
       [TEAM]: { conversationType: 'ops-team' },
@@ -402,9 +405,9 @@ describe('DENY: nesting stops one leaf below a child (O32)', () => {
     });
 
     it('the open step asks it before the creator is invoked, and a leaf takes no alarm watch from the incident', () => {
-      const open = router.slice(router.indexOf('async function openChildConversation('), router.indexOf('async function openWorkflowTaskStep('));
+      const open = router.slice(router.indexOf('async function openChildConversation('), router.indexOf('\n}\n', router.indexOf('async function openChildConversation(')));
       expect(open.indexOf('openIsNested(ctx.channelArn, def.type)')).toBeLessThan(open.indexOf('new InvokeCommand('));
-      expect(open).toMatch(/\.\.\.\(isLeafType\(def\.type\) \? \{\} : ctx\.alarm \? \{ watchesAlarm/);
+      expect(open).toMatch(/\.\.\.\(isLeafType\(def\.type\) \? \{\} : watchedAlarmOfRun\(ctx\) \? \{ watchesAlarm/);
     });
   });
 });

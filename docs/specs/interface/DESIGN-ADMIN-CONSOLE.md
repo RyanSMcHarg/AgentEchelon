@@ -10,6 +10,10 @@
 
 ---
 
+## Problem
+
+Platform administrators, assistant-owning teams, and compliance reviewers all need operational visibility over conversations, effectiveness, experiments, and access audits, yet each role must see only the slice its IAM permissions allow. Splitting those views across disconnected tools multiplies privileged access surfaces and guarantees conflicting metrics across teams. This design structures the standalone admin console around role-scoped, IAM-enforced APIs and per-question authoritative stores so every team works from one consistent control plane.
+
 ## 1. Architecture
 
 A standalone React app (`@ae/admin`) on its own origin. `AdminDashboard.tsx` (`frontend/packages/admin/src/components/admin/`) is the container: a section rail plus per-section sub-tabs over 7 sections and roughly 18 sub-views. `activeTab` (a `TabId`) is the single source of truth for both content and data loading; the `SECTIONS` array only groups sub-views for the rail, and is the authority on where a given view lives.
@@ -55,7 +59,7 @@ Read-mostly, with no store of its own.
 | Live Amazon Chime SDK Messaging | Current membership (`ListChannelMemberships`), read client-side under `${personId}-admin` rather than from the archive | Both |
 | Membership-audit table (DynamoDB) | Layer-6 findings and the `config/enforce` toggle item | Both |
 | Feedback table (DynamoDB) | Thumbs and approval, aggregated over a trailing window, 30 days by default and caller-selectable up to 180 | Both |
-| Conversation attachments (S3) | `generated-docs/<channelId>/*` (assistant deliverables) and `attachments/<channelId>/*` (user uploads), reached only through credentials vended per open | Both |
+| Conversation attachments (S3) | `generated-docs/<classification>/<channelId>/*` (assistant deliverables) and `attachments/<classification>/<channelId>/*` (user uploads), reached only through credentials vended per open | Both |
 | Assistant-profile registry (SSM version store, via `manage-profiles`) | Each profile's versions, active pointer, draft and resolved config body. Model keys are catalog keys, never ARNs, so the manifest is instance-agnostic | Both |
 | `metricTargets.ts` | The display-only registry of good / warn / bad bands, and the basis the alerts assembler reads | Both |
 

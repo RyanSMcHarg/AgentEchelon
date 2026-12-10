@@ -53,7 +53,7 @@ const synthAssistants = (classification: string): Record<string, Resource> => {
 describe('a deadline reaches only its own router (deny tests)', () => {
   const A = synthAssistants('standard');
   const B = synthAssistants('premium');
-  const routerOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::Lambda::Function' && /^AgentHandler[0-9A-F]{8}$/.test(id))!;
+  const routerOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::Lambda::Function' && /^RouterWorkflows[0-9A-F]{8}$/.test(id))!;
   const groupOf = (r: Record<string, Resource>) => Object.values(r).find((x) => x.Type === 'AWS::Scheduler::ScheduleGroup')?.Properties?.Name as string;
   const roleIdOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::IAM::Role' && /^EventDeadlineSchedulerRole/.test(id))!;
 
@@ -81,16 +81,18 @@ describe('a deadline reaches only its own router (deny tests)', () => {
     expect(st).toHaveLength(1);
     expect(list(st[0].Action)).toEqual(['lambda:InvokeFunction']);
     const targets = list(st[0].Resource).map(text);
-    expect(targets).toHaveLength(2);
+    // The router's unqualified ARN alone: never its `call-record` alias or a version.
+    expect(targets).toHaveLength(1);
     for (const t of targets) expect(t).toContain(routerOf(A));
+    for (const t of targets) expect(t).not.toContain(':*');
     // No wildcard function and no name pattern that another classification's router could match.
-    expect(text(st[0].Resource)).not.toMatch(/function:\*|AgentHandler\*|premium/);
+    expect(text(st[0].Resource)).not.toMatch(/function:\*|AgentHandler\*|RouterWorkflows\*|premium/);
     // Every target is this stack's own router by reference, never an ARN written out that could name another's.
     for (const t of list(st[0].Resource)) expect(typeof t).not.toBe('string');
   });
 
   it('DENY: the router creates and deletes schedules in its own group alone, and passes only its own scheduler role, to the scheduler', () => {
-    const st = statementsOfRole(A, /AgentHandlerRole/);
+    const st = statementsOfRole(A, /RouterWorkflowsRole/);
     const sched = st.filter((s) => list(s.Action).some((a) => String(a).startsWith('scheduler:')));
     expect(sched).toHaveLength(1);
     expect(list(sched[0].Action).sort()).toEqual(['scheduler:CreateSchedule', 'scheduler:DeleteSchedule']);

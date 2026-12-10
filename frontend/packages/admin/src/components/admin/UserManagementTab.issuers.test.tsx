@@ -64,12 +64,13 @@ describe('the Users view, by issuer', () => {
     expect(within(casey).queryByText('Disabled by their identity provider')).toBeNull();
   });
 
-  it('lists no visitor and offers no visitor toggle while the guest experience is hidden', async () => {
+  it('hides unbound visitors by default and lists them when the visitor toggle is on', async () => {
     render(<UserManagementTab />);
     fireEvent.click(await screen.findByRole('button', { name: /total/i }));
     await screen.findByText('Jane Doe');
     expect(screen.queryByText('Visitor', { selector: '.um-card-email' })).toBeNull();
-    expect(screen.queryByLabelText(/Show visitors/)).toBeNull();
+    fireEvent.click(screen.getByLabelText(/Show visitors/));
+    expect(await screen.findByText('Visitor', { selector: '.um-card-email' })).toBeTruthy();
   });
 
   it('exports a person by AppInstanceUser', async () => {

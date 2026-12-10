@@ -20,6 +20,7 @@
  * A schedule that survives what it timed is harmless for that reason (tenet D5), and is the expected end where an invitation
  * is redeemed or its people offboarded, which delete no schedule by decision: it fires, starts nothing and deletes itself.
  */
+import type { CallHoldingFiring } from './call-holdings.js';
 import { createHash } from 'crypto';
 import { isMeetingId } from './meeting-lifecycle.js';
 import {
@@ -238,6 +239,57 @@ export function meetingSummaryFiringOf(raw: unknown): MeetingSummaryFiring | nul
   return { kind: 'meeting', channelArn: r.channelArn, meetingId: r.meetingId };
 }
 
+/**
+ * A CALLER HELD FOR AN AGENT COMING DUE (DESIGN-AMAZON-CONNECT CC11): ids only, the conversation and the held leg's call id.
+ * Created once, before the caller's contact-center task is started (`startCallTask`), for the connector's declared hold
+ * (`telephony.limits.holdMinutes`), so no held caller waits unbounded and nothing polls.
+ */
+export interface CallHoldFiring {
+  kind: 'call-hold';
+  channelArn: string;
+  callId: string;
+}
+
+/**
+ * AN ACCEPTED MEETING REQUEST'S TIME COMING (DESIGN-MEETING-REQUESTS 3): ids only, the conversation and the request, which the
+ * router reads back from the requests table before it opens the meeting.
+ */
+export interface MeetingRequestFiring {
+  kind: 'meeting-request';
+  channelArn: string;
+  requestId: string;
+  /** Which of the request's timers: absent is the opening (section 3), else the reminder or the no-show check (section 4). */
+  timer?: MeetingRequestTimer;
+  /** The start it was set for: a timer fires only for a request still at this start, so one a move left behind does nothing. */
+  at?: string;
+}
+
+export const MEETING_REQUEST_TIMERS = ['reminder', 'no-show'] as const;
+export type MeetingRequestTimer = (typeof MEETING_REQUEST_TIMERS)[number];
+
+/** A meeting request firing, or null when the input is not one. */
+export function meetingRequestFiringOf(raw: unknown): MeetingRequestFiring | null {
+  const r = raw as Record<string, unknown> | null;
+  if (!r || typeof r !== 'object' || r.kind !== 'meeting-request') return null;
+  if (typeof r.channelArn !== 'string' || !r.channelArn.includes('/channel/')) return null;
+  if (typeof r.requestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(r.requestId)) return null;
+  if (r.timer !== undefined && !(MEETING_REQUEST_TIMERS as readonly unknown[]).includes(r.timer)) return null;
+  if (r.at !== undefined && (typeof r.at !== 'string' || Number.isNaN(Date.parse(r.at)))) return null;
+  return {
+    kind: 'meeting-request', channelArn: r.channelArn, requestId: r.requestId,
+    ...(r.timer ? { timer: r.timer as MeetingRequestTimer } : {}), ...(typeof r.at === 'string' ? { at: r.at } : {}),
+  };
+}
+
+/** A call hold firing, or null when the input is not one. */
+export function callHoldFiringOf(raw: unknown): CallHoldFiring | null {
+  const r = raw as Record<string, unknown> | null;
+  if (!r || typeof r !== 'object' || r.kind !== 'call-hold') return null;
+  if (typeof r.channelArn !== 'string' || !r.channelArn.includes('/channel/')) return null;
+  if (typeof r.callId !== 'string' || !/^CA[0-9a-f]{32}$/.test(r.callId)) return null;
+  return { kind: 'call-hold', channelArn: r.channelArn, callId: r.callId };
+}
+
 /** A task reminder firing, or null when the input is not one. */
 export function taskReminderFiringOf(raw: unknown): TaskReminderFiring | null {
   const r = raw as Record<string, unknown> | null;
@@ -276,10 +328,13 @@ export function taskDeadlineFiringOf(raw: unknown): TaskDeadlineFiring | null {
 }
 
 /** The key a schedule is named by, within its conversation. */
-function scheduleKeyOf(firing: TaskDeadlineFiring | RunWaitFiring | TaskReminderFiring | MeetingSummaryFiring | MeetingWatchFiring): string {
+function scheduleKeyOf(firing: TaskDeadlineFiring | RunWaitFiring | TaskReminderFiring | MeetingSummaryFiring | MeetingWatchFiring | CallHoldingFiring | CallHoldFiring | MeetingRequestFiring): string {
   if (firing.kind === 'remind') return `${firing.taskId}-r${firing.n}`;
   if (firing.kind === 'meeting') return `meeting-${firing.meetingId}`;
   if (firing.kind === 'meeting-watch') return `watch-${firing.meetingId}-${firing.at}`;
+  if (firing.kind === 'call-holding') return `hold-${firing.meetingId}`;
+  if (firing.kind === 'call-hold') return `call-hold-${firing.callId}`;
+  if (firing.kind === 'meeting-request') return `meeting-request-${firing.requestId}${firing.timer ? `-${firing.timer}` : ''}`;
   return firing.taskId;
 }
 
@@ -289,7 +344,7 @@ function scheduleKeyOf(firing: TaskDeadlineFiring | RunWaitFiring | TaskReminder
  * deadline (a redelivered event), left as it is.
  */
 export async function createTaskDeadlineSchedule(
-  wiring: DeadlineWiring, firing: TaskDeadlineFiring | RunWaitFiring | TaskReminderFiring | MeetingSummaryFiring | MeetingWatchFiring, at: Date, client?: Sender,
+  wiring: DeadlineWiring, firing: TaskDeadlineFiring | RunWaitFiring | TaskReminderFiring | MeetingSummaryFiring | MeetingWatchFiring | CallHoldingFiring | CallHoldFiring | MeetingRequestFiring, at: Date, client?: Sender,
 ): Promise<'created' | 'exists'> {
   try {
     await clientOf(client).send(new CreateScheduleCommand({

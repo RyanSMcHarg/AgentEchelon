@@ -23,6 +23,7 @@ import {
   type EventRunDeps,
   type EventWorkflow,
 } from '../../lambda/src/lib/event-workflow';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -64,7 +65,8 @@ describe('where an intake may be offered', () => {
   it('is a step of its own kind, and never the opening of an arrival', () => {
     const both = withIntake('person-joined', 'joined');
     (both.states.intake as Record<string, unknown>).send = { to: 'room', template: 'x' };
-    expect(eventWorkflowErrors('b', both).join()).toMatch(/exactly one of a send, an agent step, an action, an opening, a prompt, a task, a wait, an open, a hand-off, or a terminal disposition/);
+    // The step kinds include notify; an intake that is also a send is still refused as more than one kind.
+    expect(eventWorkflowErrors('b', both).join()).toMatch(/exactly one of a send, an agent step, an action, an opening, a prompt, a task, a wait, an open, a hand-off, an add, a notify, or a terminal disposition/);
     expect(eventWorkflowErrors('f', withIntake('person-joined', 'joined', 'intake')).join()).toMatch(/initial must be a send/);
   });
 });
@@ -118,15 +120,15 @@ describe('the welcome and the router', () => {
   });
 
   it('a welcome that runs owns the intake, so the join starts none of its own, except in a drift-spawned room', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/const workflowOwnsIntake = !driftCtx\?\.priorMessage && loaded\.plan\.runs;/);
     expect(router).toMatch(/\} else if \(isOnboardingEnabled\(intakeConfig\) && workflowOwnsIntake\) \{/);
   });
 
   it('records the intake as the person\'s before asking, only where no other person\'s is in progress, and asks them privately', () => {
-    const router = read('router-agent-handler.ts');
-    const fn = router.slice(router.indexOf('async function offerIntakeStep('), router.indexOf('export async function handleEventContinuation('));
-    const order = ['intakeForAssistant(args.assistant', 'onboardingStatus(personId)', 'startIntake(', 'startOnboardingIntake(args.channelArn', 'sendChannelMessage('].map((t) => fn.indexOf(t));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('async function offerIntakeStep('), router.indexOf('\n}\n', router.indexOf('async function offerIntakeStep(')));
+    const order = ['intakeForAssistant(args.assistant', 'onboardingStatus(personId)', 'startIntake(', 'startOnboardingIntake(args.channelArn', 'sendInParts(chimeClient, {'].map((t) => fn.indexOf(t));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(fn).toMatch(/Target: \[\{ MemberArn: args\.personArn \}\]/);

@@ -17,6 +17,7 @@ import {
   validateProfilesConfig,
   PROFILE_REGISTRY_PATH_ENV,
   PROFILE_REGISTRY_S3_ENV,
+  issuerRegistryKeyOf,
   profilesConfigFromPublishedRows,
   type RegistryDrop,
   requireTopology,
@@ -26,9 +27,12 @@ import {
   type AssistantTopology,
   type ClassificationModels,
   type ClientClassification,
+  type Audience,
 } from './config/profiles';
+import { readsIssuerRegistryParameter } from './config/issuers';
 
 import { imageModelsAllowedFor } from './config/model-availability';
+import { installDeploymentConversationTypes } from './config/conversation-types';
 import { emitEmfMetric } from '../lambda/src/lib/emf-metrics';
 
 /** The session tag a chat vend carries when the person holds the admin plane classification (`Holder.adminPlane`). */
@@ -742,7 +746,10 @@ export class ProfileRegistry {
     return this.config.classifications.map((c) => c.value);
   }
 
-  /** The classifications whose people are the deployment's own (every one but an outside audience). */
+  /**
+   * The classifications the deployment's own people may hold (every one but an outside audience). A shared one is
+   * among them: the deployment's own issuers reach it as they reach any member classification.
+   */
   memberClassificationValues(): string[] {
     return this.config.classifications.filter((c) => c.audience !== 'outside').map((c) => c.value);
   }
@@ -755,20 +762,33 @@ export class ProfileRegistry {
     return this.config.classifications.filter((c) => c.audience === 'outside').map((c) => c.value);
   }
 
+  /**
+   * The classifications whose conversations hold the deployment's own people and people from outside it at once
+   * (`audience: 'shared'`). Each grants only itself, and is reached by the classifications whose grants name it.
+   */
+  /** The shared classifications a classification declares it releases to (`releases`), and none where it declares none. */
+  releasesFor(value: string): string[] {
+    return [...(this.byValue.get(value)?.releases ?? [])];
+  }
+
+  sharedClassificationValues(): string[] {
+    return this.config.classifications.filter((c) => c.audience === 'shared').map((c) => c.value);
+  }
+
   /** The Cognito precedence a classification's clearance groups are created with (`groupPrecedence`), or undefined. */
   groupPrecedenceOf(value: string): number | undefined {
     return (this.byValue.get(value) ?? this.byAlias.get(value))?.groupPrecedence;
   }
 
   /**
-   * WHO A CONVERSATION AT `value` IS FOR, as its channel's immutable `audience` tag carries it: `outside` for
-   * a classification declaring that audience, `members` for every other (the admin plane included). Thrown
+   * WHO A CONVERSATION AT `value` IS FOR, as its channel's immutable `audience` tag carries it: `outside` or `shared`
+   * for a classification declaring that audience, `members` for every other (the admin plane included). Thrown
    * for an undeclared value, so a creator never stamps an audience it guessed.
    */
-  audienceOf(value: string): 'members' | 'outside' {
+  audienceOf(value: string): Audience {
     const c = this.byValue.get(value) ?? this.byAlias.get(value);
     if (!c) throw new Error(`audienceOf: unknown classification ${value}`);
-    return c.audience === 'outside' ? 'outside' : 'members';
+    return c.audience === 'outside' || c.audience === 'shared' ? c.audience : 'members';
   }
 
   /** Where a classification sits in the config, which is the only stable order left. */
@@ -848,8 +868,9 @@ export class ProfileRegistry {
   get failClosedContentValue(): string {
     // NEVER AN OUTSIDE CLASSIFICATION. The guest is reached by the fewest holders of all (its own people),
     // so counting reach would pick it, and content nobody could classify would be shown to anonymous
-    // visitors and to nobody else: the opposite of withholding it.
-    const conversational = this.config.classifications.filter((c) => !c.adminPlane && c.audience !== 'outside').map((c) => c.value);
+    // visitors and to nobody else: the opposite of withholding it. NOR A SHARED ONE, whose conversations people from
+    // outside the deployment read, so content stamped there would be shown to them.
+    const conversational = this.config.classifications.filter((c) => !c.adminPlane && (c.audience ?? 'members') === 'members').map((c) => c.value);
     // NOT OPTIONAL, because a stamp has to be some value and every caller is a WRITE that cannot
     // proceed without one. A deployment with no conversational classification has no conversations,
     // so nothing can reach these call sites; that is a broken config rather than a state to branch on.
@@ -910,9 +931,15 @@ export let defaultProfileRegistry: ProfileRegistry = (() => {
   return path ? unloadedRegistry(path) : new ProfileRegistry(DEFAULT_PROFILES_CONFIG);
 })();
 
-/** Install the deployment's set as {@link defaultProfileRegistry}. Called once by `bin/backend.ts`, and by the loader. */
+/**
+ * Install the deployment's set as {@link defaultProfileRegistry}, and its declared conversation types beside the core types
+ * (`installDeploymentConversationTypes`), so the types a process runs are always the set's. Called once by `bin/backend.ts`,
+ * and by the loader.
+ */
 export function useDeploymentProfiles(config: ProfilesConfig): ProfileRegistry {
-  defaultProfileRegistry = new ProfileRegistry(config);
+  const registry = new ProfileRegistry(config);
+  installDeploymentConversationTypes(config.conversationTypes);
+  defaultProfileRegistry = registry;
   return defaultProfileRegistry;
 }
 
@@ -1009,6 +1036,33 @@ export async function readRowsFromS3(location: string): Promise<string[]> {
   return values.filter((v): v is string => typeof v === 'string');
 }
 
+/** One read of the trusted-issuer registry's parameter. Replaceable by a test. */
+export type IssuerRegistryReader = (name: string) => Promise<string>;
+
+const readIssuerRegistryFromSsm: IssuerRegistryReader = async (name) => {
+  const { SSMClient, GetParameterCommand } = await import('@aws-sdk/client-ssm');
+  ssmClient ??= new SSMClient({ retryMode: 'adaptive', maxAttempts: 6 });
+  const value = (await ssmClient.send(new GetParameterCommand({ Name: name }))).Parameter?.Value;
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} holds no registry`);
+  return value;
+};
+
+/**
+ * WHERE THE TRUSTED-ISSUER REGISTRY READ WITH THE ROWS IS KEPT, for `trustedIssuers` (`lambda/src/lib/trusted-issuers.ts`):
+ * on the global object, like the test reader below, so every copy of either module a handler loads sees the same read.
+ */
+export const ISSUER_REGISTRY_READ = Symbol.for('agent-echelon.trusted-issuers.read');
+const TEST_ISSUER_READER = Symbol.for('agent-echelon.trusted-issuers.reader');
+const issuerReader = (): IssuerRegistryReader =>
+  ((globalThis as Record<symbol, unknown>)[TEST_ISSUER_READER] as IssuerRegistryReader | undefined) ?? readIssuerRegistryFromSsm;
+
+/** Test-only: replace the issuer registry's read (`undefined` restores the deployed read) and forget what was read. */
+export function __setIssuerRegistryReaderForTest(reader: IssuerRegistryReader | undefined): void {
+  if (reader) (globalThis as Record<symbol, unknown>)[TEST_ISSUER_READER] = reader;
+  else delete (globalThis as Record<symbol, unknown>)[TEST_ISSUER_READER];
+  delete (globalThis as Record<symbol, unknown>)[ISSUER_REGISTRY_READ];
+}
+
 /** A deployed handler's read: the S3 copy when it is told one (a VPC-attached handler), the parameters otherwise. */
 const readDeployedRows: RegistryRowReader = (path) => {
   const location = registryS3Location();
@@ -1098,7 +1152,15 @@ export async function loadProfileRegistry(): Promise<ProfileRegistry> {
 /** One read of the rows, assembled and installed. Throws when the read fails, after reporting it. */
 async function readAndInstall(path: string): Promise<ProfileRegistry> {
   try {
-    const values = await rowReader()(path);
+    // THE TRUSTED-ISSUER REGISTRY, read beside the rows and in the same call's time, by a function told to
+    // (`TRUSTED_ISSUERS`, `issuerRegistryMarker`). A read that fails fails the load, so it is kept or refused exactly
+    // as the rows are: a handler never trusts an issuer set it could not read.
+    const readsIssuers = readsIssuerRegistryParameter(process.env.TRUSTED_ISSUERS);
+    const [values, issuers] = await Promise.all([
+      rowReader()(path),
+      readsIssuers ? issuerReader()(issuerRegistryKeyOf(path)) : Promise.resolve(undefined),
+    ]);
+    if (issuers !== undefined) (globalThis as Record<symbol, unknown>)[ISSUER_REGISTRY_READ] = issuers;
     const { config, dropped } = profilesConfigFromPublishedRows(values);
     if (dropped.length) {
       console.error(`[profile-registry] ${path}: ${dropped.length} item(s) left out of the set`, JSON.stringify(dropped));

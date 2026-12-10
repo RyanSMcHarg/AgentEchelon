@@ -42,6 +42,7 @@ import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import { DEFAULT_PROFILES_CONFIG, validateProfilesConfig } from '../../lib/config/profiles';
 import { stratumIntentPack } from '../../../demo/stratum-company/intent-packs';
 import { ownWords } from '../helpers/own-templates';
+import { routerSource } from '../helpers/router-source';
 
 /** Basic's demo pack, resolved the way a reader resolves it: no `extends`, so it replaces. */
 const basicPack: IntentPack = { intents: stratumIntentPack('basic').intents as IntentPack['intents'] };
@@ -240,7 +241,7 @@ describe('what a classification produces is declared once', () => {
 });
 
 describe('where the router refuses', () => {
-  const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const at = (needle: string): number => {
     const i = router.indexOf(needle);
     expect(i).toBeGreaterThan(-1);

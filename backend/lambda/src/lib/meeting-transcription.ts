@@ -14,33 +14,17 @@
 import {
   StartMeetingTranscriptionCommand, StopMeetingTranscriptionCommand, type ChimeSDKMeetingsClient,
 } from '@aws-sdk/client-chime-sdk-meetings';
-import { S3Client, PutObjectCommand, ListObjectsV2Command, GetObjectCommand } from '@aws-sdk/client-s3';
-import { DescribeAppInstanceUserCommand } from '@aws-sdk/client-chime-sdk-identity';
-import { chimeIdentityClient } from './chime/clients.js';
-import { readWithRetry } from './transient-retry.js';
 import { recordMeetingFact, type ChannelContext } from './channel-context-client.js';
-import { userArnFor } from './person-arn.js';
 import { syncMediaCapture } from './meeting-media-capture.js';
 import type { EventBridgeClient } from '@aws-sdk/client-eventbridge';
 import type { MeetingLifecycleDetail } from './meeting-lifecycle.js';
 import { publishMeetingLifecycle, type LifecycleBus } from './meeting-lifecycle-publish.js';
 import {
-  MEETING_TRANSCRIPTION_CONFIGURATION, TRANSCRIPT_CLOCK_SKEW_MS, composeTranscript, readStoredSegment, segmentKey, segmentsPrefix, transcriptKey,
+  MEETING_TRANSCRIPTION_CONFIGURATION, TRANSCRIPT_CLOCK_SKEW_MS,
   type TranscriptSegment,
 } from './meeting-transcript.js';
 
 const LOG = '[meeting-transcription]';
-
-let s3: Pick<S3Client, 'send'> = new S3Client({});
-let identity: Pick<ReturnType<typeof chimeIdentityClient>, 'send'> | undefined;
-/** Test seam: the clients the transcript is written and named with. */
-export function __setTranscriptClients(c: { s3?: Pick<S3Client, 'send'>; identity?: Pick<ReturnType<typeof chimeIdentityClient>, 'send'> }): void {
-  if (c.s3) s3 = c.s3;
-  if (c.identity) identity = c.identity;
-}
-
-/** The conversation store's bucket the transcript family is in (`ATTACHMENTS_BUCKET`). */
-const bucket = (): string => process.env.ATTACHMENTS_BUCKET || '';
 
 type Meetings = Pick<ChimeSDKMeetingsClient, 'send'>;
 
@@ -229,103 +213,4 @@ export async function setTranscription(
   if (next.on === now.on && next.recording !== now.recording) await publishModeChange(meetingArn, meetingId, meeting.classification, next.recording);
   console.log(`${LOG} transcription ${next.on ? (next.recording ? 'recording' : 'captions') : 'off'}`, { meetingId, by: by === 'platform' ? 'platform' : 'host' });
   return next;
-}
-
-/**
- * KEEP WHAT AN ATTENDEE'S APP HEARD, each segment its own object under the meeting's segments, keyed by when it was spoken,
- * its speaker and the service's result id (`segmentKey`). WRITTEN ONCE: the write is conditional on no object at the key,
- * so a line once kept is never replaced, and a report sent again finds its segments already kept. Answers how many of
- * them are kept now.
- */
-export async function keepSegments(
-  where: { classification: string; conversationId: string; meetingId: string }, segments: readonly TranscriptSegment[],
-): Promise<number> {
-  const b = bucket();
-  if (!b) throw new Error('the transcript store is not configured');
-  await Promise.all(segments.map(async (s) => {
-    try {
-      await s3.send(new PutObjectCommand({
-        Bucket: b, Key: segmentKey(where.classification, where.conversationId, where.meetingId, s),
-        Body: JSON.stringify(s), ContentType: 'application/json', IfNoneMatch: '*',
-      }));
-    } catch (err) {
-      const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
-      // Kept already, by this report's earlier delivery; or written at this instant by the same report sent twice.
-      if (e?.name === 'PreconditionFailed' || e?.$metadata?.httpStatusCode === 412 || e?.name === 'ConditionalRequestConflict' || e?.$metadata?.httpStatusCode === 409) return;
-      throw err;
-    }
-  }));
-  return segments.length;
-}
-
-/** The most segments one transcript is written from: the latest, by when each was spoken. */
-export const MAX_TRANSCRIPT_SEGMENTS = 6_000;
-/** How many segments are read at once. */
-export const SEGMENT_READ_CONCURRENCY = 24;
-
-/**
- * THE SEGMENTS KEPT FOR THE MEETING, read page by page, IN BOUNDED TIME: at most {@link MAX_TRANSCRIPT_SEGMENTS}, the latest
- * by their key's time, read {@link SEGMENT_READ_CONCURRENCY} at a time, so a meeting with many lines is written inside the
- * run entry's timeout. A segment that cannot be read after its retries is left out and counted, and the rest stand.
- */
-async function segmentsOf(where: { classification: string; conversationId: string; meetingId: string }): Promise<TranscriptSegment[]> {
-  const b = bucket();
-  const prefix = segmentsPrefix(where.classification, where.conversationId, where.meetingId);
-  let keys: string[] = [];
-  let token: string | undefined;
-  do {
-    const page = await s3.send(new ListObjectsV2Command({ Bucket: b, Prefix: prefix, ...(token ? { ContinuationToken: token } : {}) }));
-    for (const o of page.Contents ?? []) if (o.Key) keys.push(o.Key);
-    token = page.IsTruncated ? page.NextContinuationToken : undefined;
-  } while (token);
-  if (keys.length > MAX_TRANSCRIPT_SEGMENTS) {
-    console.warn(`${LOG} the transcript is written from its latest segments`, { kept: MAX_TRANSCRIPT_SEGMENTS, listed: keys.length });
-    keys = keys.sort().slice(-MAX_TRANSCRIPT_SEGMENTS);
-  }
-  const out: Array<TranscriptSegment | null> = new Array(keys.length).fill(null);
-  let unread = 0;
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < keys.length) {
-      const i = next++;
-      try {
-        const got = await readWithRetry(() => s3.send(new GetObjectCommand({ Bucket: b, Key: keys[i] })), 100);
-        const text = await got.Body?.transformToString();
-        try { out[i] = readStoredSegment(JSON.parse(text ?? '')); } catch { out[i] = null; }
-      } catch (err) {
-        unread++;
-        console.warn(`${LOG} a segment could not be read; it is left out`, { err: (err as Error).name });
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(SEGMENT_READ_CONCURRENCY, keys.length) }, worker));
-  if (unread) console.warn(`${LOG} segments left out of the transcript`, { unread, of: keys.length });
-  return out.filter((s): s is TranscriptSegment => s !== null);
-}
-
-/** The name the room shows a person under: their AppInstanceUser's name. Their id where it cannot be read. */
-async function namesOf(appInstanceArn: string, personIds: readonly string[]): Promise<Map<string, string>> {
-  identity ??= chimeIdentityClient({});
-  const names = await Promise.all(personIds.map(async (id) => {
-    const r = await identity!.send(new DescribeAppInstanceUserCommand({ AppInstanceUserArn: userArnFor(appInstanceArn, id) })).catch(() => null);
-    return [id, r?.AppInstanceUser?.Name?.trim() || id] as const;
-  }));
-  return new Map(names);
-}
-
-/**
- * WRITE THE MEETING'S TRANSCRIPT from its segments, once it has ended: `transcripts/<classification>/<conversation>/<meeting>.md`.
- * Answers the key, or null where nothing was said that a transcript could hold.
- */
-export async function writeTranscript(
-  appInstanceArn: string, where: { classification: string; conversationId: string; meetingId: string },
-): Promise<string | null> {
-  const segments = await segmentsOf(where);
-  if (!segments.length) return null;
-  const names = await namesOf(appInstanceArn, [...new Set(segments.map((s) => s.personId))]);
-  const key = transcriptKey(where.classification, where.conversationId, where.meetingId);
-  await s3.send(new PutObjectCommand({
-    Bucket: bucket(), Key: key, Body: composeTranscript(segments, (id) => names.get(id) ?? id), ContentType: 'text/markdown; charset=utf-8',
-  }));
-  return key;
 }

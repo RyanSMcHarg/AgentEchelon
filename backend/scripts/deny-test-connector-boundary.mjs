@@ -17,9 +17,23 @@
  *      or with another purpose: the key seals grants and nothing else.
  *   5. `events:PutEvents` for any source but the role's own (`ae.connector` for the receiver, `ae.alert`
  *      for the revoker).
+ *   6. A sending connector's sender (ADR-069 decision 6; added 2026-11-24, UNPROVEN, awaiting deploy): its role reading another
+ *      connector's service secret, writing a vendor event's record or another connector's send record in the receiver's table, reading
+ *      a watched key of another kind, or invoking any function; and its invoke: the function unqualified, or through any alias but
+ *      `router`, by its own classification's router, and through any qualifier by every other classification's router.
+ *
+ *   7. The receiver's alarm read (ADR-069 decision 13; added 2026-12-03, UNPROVEN, awaiting deploy): `cloudwatch:DescribeAlarms` on
+ *      an alarm no connector declares, or on every alarm (`alarm:*`). Each declared alarm is its control.
+ *
+ *   8. Each classification's router's alarm read (ADR-069 decision 13; added 2026-12-03, UNPROVEN, awaiting deploy):
+ *      `cloudwatch:DescribeAlarms` on an alarm that is neither of this deployment's name prefixes nor declared by a connector whose
+ *      events concern that classification, an alarm another classification's connector declares, and every alarm (`alarm:*`). Its
+ *      control is each alarm its own `ALARM_READ_SCOPE` names: every declared alarm, and an alarm under each prefix. The same scope is
+ *      the router's code-side check, so IAM and the code are read from one place.
  *
  * The control: each role's own reach is ALLOWED - the receiver's replay write, the grant routes' seal under
- * the grant context, the revoker's alert. A role that the simulator denies everything would pass the
+ * the grant context, the revoker's alert, the sender's own service secret, send record and watched key, and its own router's invoke
+ * of its `router` alias. A role that the simulator denies everything would pass the
  * rows above while proving nothing, so a denied control fails the run.
  *
  * A simulation, not a live request: it proves what IAM decides for these roles, which is the boundary; the
@@ -31,12 +45,14 @@
  * Exit 0 = every refusal held; 1 = a gap; 2 = a setup error.
  */
 import { createRequire } from 'node:module';
-import { CloudFormationClient, DescribeStackResourcesCommand } from '@aws-sdk/client-cloudformation';
+import { CloudFormationClient } from '@aws-sdk/client-cloudformation';
 import { IAMClient, SimulatePrincipalPolicyCommand } from '@aws-sdk/client-iam';
 import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
-import { DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
+import { DescribeStacksCommand, ListStacksCommand } from '@aws-sdk/client-cloudformation';
+import { LambdaClient, GetFunctionConfigurationCommand } from '@aws-sdk/client-lambda';
 
 const require = createRequire(import.meta.url);
+const { listStackResources, roleArnNamed } = require('./lib/stack-resources.cjs');
 const { resolveStackPrefix, resolveInstanceName } = require('./lib/stack-lookup.cjs');
 const { connectorSecretNames } = require('../lib/config/connectors.js');
 
@@ -47,13 +63,14 @@ const RES_PREFIX = resolveInstanceName(process.env);
 const cfn = new CloudFormationClient({ region: REGION });
 const iam = new IAMClient({ region: REGION });
 const sts = new STSClient({ region: REGION });
+const lambda = new LambdaClient({ region: REGION });
 
 const failures = [];
 const pass = (m) => console.log(`  PASS  ${m}`);
 const fail = (m) => { failures.push(m); console.error(`  FAIL  ${m}`); };
 
 async function resourcesOf(stack) {
-  return (await cfn.send(new DescribeStackResourcesCommand({ StackName: stack }))).StackResources || [];
+  return await listStackResources(cfn, stack);
 }
 
 async function simulate(roleArn, action, resource, context = []) {
@@ -88,12 +105,12 @@ async function main() {
   if (!appInstanceArn || !identitiesTable) { console.error('could not read the app instance or the Identities table'); process.exit(2); }
   const roleArn = (logical) => {
     const r = connectors.find((x) => x.ResourceType === 'AWS::IAM::Role' && x.LogicalResourceId.startsWith(logical));
-    return r ? `arn:aws:iam::${account}:role/${r.PhysicalResourceId}` : null;
+    return r ? roleArnNamed(iam, r.PhysicalResourceId) : null;
   };
   const roles = {
-    receiver: roleArn('ConnectorEventReceiverRole'),
-    grantRoutes: roleArn('ConnectorGrantRoutesRole'),
-    revoker: roleArn('ConnectorGrantRevokerRole'),
+    receiver: await roleArn('ConnectorEventReceiverRole'),
+    grantRoutes: await roleArn('ConnectorGrantRoutesRole'),
+    revoker: await roleArn('ConnectorGrantRevokerRole'),
   };
   const present = Object.entries(roles).filter(([, arn]) => arn);
   if (!present.length) { console.error('the Connectors stack has no connector role'); process.exit(2); }
@@ -122,8 +139,104 @@ async function main() {
   }
 
   if (roles.receiver && replayTable) await expectAllowed('receiver', roles.receiver, 'dynamodb:PutItem', tableArn(replayTable));
+
+  // 7. THE RECEIVER'S ALARM READ (ADR-069 decision 13): `DescribeAlarms` on each alarm its connectors declare for their services, read
+  // from its own `CONNECTORS`, and on no other alarm: an undeclared name, and the listing ARN a composite or unfiltered read takes.
+  const receiverFn = connectors.find((r) => r.ResourceType === 'AWS::Lambda::Function' && r.LogicalResourceId.startsWith('ConnectorEventReceiver'));
+  if (roles.receiver && receiverFn) {
+    const env = (await lambda.send(new GetFunctionConfigurationCommand({ FunctionName: receiverFn.PhysicalResourceId }))).Environment?.Variables || {};
+    const declared = [...new Set(JSON.parse(env.CONNECTORS || '[]').flatMap((c) => (c.services || []).flatMap((s) => s.alarms || [])))];
+    for (const arn of declared) await expectAllowed('receiver', roles.receiver, 'cloudwatch:DescribeAlarms', arn);
+    await expectDenied('receiver', roles.receiver, 'cloudwatch:DescribeAlarms', `arn:aws:cloudwatch:${REGION}:${account}:alarm:deny-test-undeclared`);
+    await expectDenied('receiver', roles.receiver, 'cloudwatch:DescribeAlarms', `arn:aws:cloudwatch:${REGION}:${account}:alarm:*`);
+  }
+  // 8. EACH ROUTER'S ALARM READ (ADR-069 decision 13): the alarms its own `ALARM_READ_SCOPE` names, read from its function, and no other.
+  // An undeclared, unprefixed alarm is refused, and so is every alarm (`alarm:*`); an alarm another classification's connector declares
+  // is refused too, so one classification's declaration widens no other's router.
+  const assistantStackNames = [];
+  {
+    let token;
+    do {
+      const page = await cfn.send(new ListStacksCommand({ NextToken: token, StackStatusFilter: ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE'] }));
+      for (const st of page.StackSummaries || []) if (st.StackName?.startsWith(`${PREFIX}Assistants-`)) assistantStackNames.push(st.StackName);
+      token = page.NextToken;
+    } while (token);
+  }
+  const scopes = [];
+  for (const stack of assistantStackNames) {
+    const res = await resourcesOf(stack);
+    const fn = res.find((x) => x.ResourceType === 'AWS::Lambda::Function' && x.LogicalResourceId.startsWith('AgentHandler'));
+    const role = res.find((x) => x.ResourceType === 'AWS::IAM::Role' && x.LogicalResourceId.startsWith('AgentHandlerRole'));
+    if (!fn || !role) continue;
+    const env = (await lambda.send(new GetFunctionConfigurationCommand({ FunctionName: fn.PhysicalResourceId }))).Environment?.Variables || {};
+    const scope = JSON.parse(env.ALARM_READ_SCOPE || '{"prefixes":[],"alarms":[]}');
+    scopes.push({ stack, role: `arn:aws:iam::${account}:role/${role.PhysicalResourceId}`, prefixes: scope.prefixes || [], alarms: scope.alarms || [] });
+  }
+  const alarmArn = (name) => `arn:aws:cloudwatch:${REGION}:${account}:alarm:${name}`;
+  for (const s of scopes) {
+    const label = `${s.stack.slice(PREFIX.length)}'s router`;
+    // A ROUTER WHOSE SCOPE NAMES NOTHING HAS NO CONTROL, and is still refused the undeclared alarm and every alarm below.
+    console.log(`${label} (${s.role})${!s.prefixes.length && !s.alarms.length ? ': its scope names no alarm' : ''}`);
+    for (const arn of s.alarms) await expectAllowed(label, s.role, 'cloudwatch:DescribeAlarms', arn);
+    for (const p of s.prefixes) await expectAllowed(label, s.role, 'cloudwatch:DescribeAlarms', alarmArn(`${p}deny-test`));
+    await expectDenied(label, s.role, 'cloudwatch:DescribeAlarms', alarmArn('Deny-test-undeclared-unprefixed'));
+    await expectDenied(label, s.role, 'cloudwatch:DescribeAlarms', alarmArn('*'));
+    for (const other of scopes.filter((o) => o !== s).flatMap((o) => o.alarms).filter((a) => !s.alarms.includes(a))) {
+      await expectDenied(label, s.role, 'cloudwatch:DescribeAlarms', other);
+    }
+  }
   if (roles.grantRoutes && keyArn) await expectAllowed('grant routes', roles.grantRoutes, 'kms:Encrypt', keyArn, [ctx('kms:EncryptionContext:purpose', 'connector-grant')]);
   if (roles.revoker) await expectAllowed('revoker', roles.revoker, 'events:PutEvents', `arn:aws:events:${REGION}:${account}:event-bus/default`, [ctx('events:source', 'ae.alert')]);
+
+  // 6. EACH SENDING CONNECTOR'S SENDER: its role's reach, then who may invoke it.
+  const senders = connectors.filter((r) => r.ResourceType === 'AWS::Lambda::Function' && r.LogicalResourceId.startsWith('ConnectorSender'));
+  for (const fn of senders) {
+    const env = (await lambda.send(new GetFunctionConfigurationCommand({ FunctionName: fn.PhysicalResourceId }))).Environment?.Variables || {};
+    const config = JSON.parse(env.CONNECTOR_SENDER || '{}');
+    const role = config.connectorId ? await roleArn(`ConnectorSenderRole${config.connectorId}`) : null;
+    if (!config.connectorId || !config.classification || !role) { fail(`sender ${fn.PhysicalResourceId}: its configuration or role could not be read`); continue; }
+    const id = config.connectorId;
+    const label = `sender ${id}`;
+    console.log(`${label} (${role})`);
+    const own = connectorSecretNames(RES_PREFIX, id);
+    await expectAllowed(label, role, 'secretsmanager:GetSecretValue', secretArn(own.serviceSecret));
+    await expectDenied(label, role, 'secretsmanager:GetSecretValue', secretArn(other.serviceSecret));
+    await expectDenied(label, role, 'secretsmanager:GetSecretValue', secretArn(own.oauthClient));
+    for (const action of ['chime:SendChannelMessage', 'chime:CreateChannelMembership']) await expectDenied(label, role, action, `${appInstanceArn}/channel/deny-test`);
+    for (const action of ['dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem']) await expectDenied(label, role, action, tableArn(identitiesTable));
+    await expectDenied(label, role, 'events:PutEvents', `arn:aws:events:${REGION}:${account}:event-bus/default`, [ctx('events:source', 'ae.connector')]);
+    await expectDenied(label, role, 'lambda:InvokeFunction', `arn:aws:lambda:${REGION}:${account}:function:deny-test`);
+    if (replayTable) {
+      const key = (k) => [ctx('dynamodb:LeadingKeys', k)];
+      await expectAllowed(label, role, 'dynamodb:PutItem', tableArn(replayTable), key(`#send#${id}#deny-test`));
+      await expectDenied(label, role, 'dynamodb:PutItem', tableArn(replayTable), key(`${id}#a-vendor-event`));
+      await expectDenied(label, role, 'dynamodb:PutItem', tableArn(replayTable), key('#send#deny-test-other#x'));
+      await expectDenied(label, role, 'dynamodb:DeleteItem', tableArn(replayTable), key(`#send#${id}#deny-test`));
+    }
+    const store = `arn:aws:dynamodb:${REGION}:${account}:table/${PREFIX}Conversations-ChannelContextTable-deny-test`;
+    await expectAllowed(label, role, 'dynamodb:GetItem', store, [ctx('dynamodb:LeadingKeys', `watch#ref#${config.classification}#${id}#X`)]);
+    await expectDenied(label, role, 'dynamodb:GetItem', store, [ctx('dynamodb:LeadingKeys', `watch#ref#${config.classification}#alarm#X`)]);
+    await expectDenied(label, role, 'dynamodb:GetItem', store, [ctx('dynamodb:LeadingKeys', `${appInstanceArn}/channel/deny-test`)]);
+
+    // WHO MAY INVOKE IT: its classification's router, through `router` alone; every other classification's router, nothing.
+    const fnArn = `arn:aws:lambda:${REGION}:${account}:function:${fn.PhysicalResourceId}`;
+    const assistantStacks = [];
+    let token;
+    do {
+      const page = await cfn.send(new ListStacksCommand({ NextToken: token, StackStatusFilter: ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE'] }));
+      for (const st of page.StackSummaries || []) if (st.StackName?.startsWith(`${PREFIX}Assistants-`)) assistantStacks.push(st.StackName);
+      token = page.NextToken;
+    } while (token);
+    for (const stack of assistantStacks) {
+      const handler = (await resourcesOf(stack)).find((r) => r.ResourceType === 'AWS::IAM::Role' && r.LogicalResourceId.startsWith('AgentHandlerRole'));
+      if (!handler) continue;
+      const router = `arn:aws:iam::${account}:role/${handler.PhysicalResourceId}`;
+      const rlabel = `${label} invoked by ${stack.slice(PREFIX.length)}'s router`;
+      if (stack === `${PREFIX}Assistants-${config.classification}`) await expectAllowed(rlabel, router, 'lambda:InvokeFunction', `${fnArn}:router`);
+      else await expectDenied(rlabel, router, 'lambda:InvokeFunction', `${fnArn}:router`);
+      for (const q of ['', ':$LATEST', ':other']) await expectDenied(rlabel, router, 'lambda:InvokeFunction', `${fnArn}${q}`);
+    }
+  }
 
   console.log(failures.length ? `\n${failures.length} gap(s)` : '\nevery refusal held');
   process.exit(failures.length ? 1 : 0);

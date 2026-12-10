@@ -114,3 +114,54 @@ describe('the assistant CLI signs every call', () => {
     expect(invalid.output).toMatch(/not valid/);
   });
 });
+
+describe('import lands a manifest through the portable-profiles route, then validates and activates it', () => {
+  const MANIFEST = { schemaVersion: 1, kind: 'assistant-profile', profileName: 'dispatch-shared', body: { modelKey: 'haiku', persona: 'p' }, contentHash: 'h' };
+
+  /** A stub API answering each route in turn, recording what was sent. */
+  async function importing(argv: string[], answers: Array<{ status?: number; answer: unknown }>, deps: Record<string, unknown> = {}) {
+    const sent: Sent[] = [];
+    let i = 0;
+    const fetchImpl = async (url: string, init: Sent['init']) => {
+      sent.push({ url, init });
+      const { status = 200, answer } = answers[Math.min(i++, answers.length - 1)];
+      return { ok: status < 400, status, text: async () => JSON.stringify(answer) };
+    };
+    const result = await cli.run({
+      argv: [...argv, '--api', API], env: {}, credentials: async () => CREDS, fetchImpl,
+      readFile: () => JSON.stringify(MANIFEST), SignatureV4, Sha256, signingDate: AT, ...deps,
+    });
+    return { ...result, sent, routes: sent.map((x) => new URL(x.url).pathname.split('/').pop()), bodies: sent.map((x) => JSON.parse(x.init.body)) };
+  }
+
+  it('imports a JSON manifest as the draft, validates it, and activates the draft the import answered with', async () => {
+    const r = await importing(['import', 'dispatch-shared', '--manifest', 'm.json', '--replace', 'old-draft'], [
+      { answer: { configId: 'cfg-new' } }, { answer: { valid: true, configId: 'cfg-new' } }, { answer: { version: 1, configId: 'cfg-new' } },
+    ]);
+    expect(r.exitCode).toBe(0);
+    expect(r.routes).toEqual(['import', 'validate', 'activate']);
+    expect(r.bodies[0]).toEqual({ manifest: MANIFEST, targetProfileName: 'dispatch-shared', replaceConfigId: 'old-draft' });
+    expect(r.bodies[2]).toEqual({ profileName: 'dispatch-shared', configId: 'cfg-new' });
+  });
+
+  it('builds the manifest from a compiled module by its named export', async () => {
+    const r = await importing(['import', 'dispatch-shared', '--manifest', 'demo.js', '--export', 'dispatchAssistantManifest'], [
+      { answer: { configId: 'cfg-new' } }, { answer: { valid: true } }, { answer: { version: 2 } },
+    ], { loadModule: async () => ({ dispatchAssistantManifest: () => MANIFEST }) });
+    expect(r.exitCode).toBe(0);
+    expect(r.bodies[0].manifest).toEqual(MANIFEST);
+  });
+
+  it('activates nothing when the draft does not validate, and sends nothing for a manifest it cannot read', async () => {
+    const invalid = await importing(['import', 'dispatch-shared', '--manifest', 'm.json'], [{ answer: { configId: 'cfg-new' } }, { answer: { valid: false } }]);
+    expect(invalid.exitCode).toBe(1);
+    expect(invalid.routes).toEqual(['import', 'validate']);
+    expect(invalid.output).toMatch(/nothing was activated/);
+    for (const argv of [['import', 'dispatch-shared'], ['import', 'dispatch-shared', '--manifest', 'demo.js'], ['validate', 'x', '--manifest', 'm.json']]) {
+      const r = await importing(argv, [{ answer: {} }]);
+      expect([argv.join(' '), r.exitCode, r.sent.length]).toEqual([argv.join(' '), 2, 0]);
+    }
+    const notAManifest = await importing(['import', 'dispatch-shared', '--manifest', 'm.json'], [{ answer: {} }], { readFile: () => '{"kind":"process"}' });
+    expect([notAManifest.exitCode, notAManifest.sent.length]).toEqual([2, 0]);
+  });
+});

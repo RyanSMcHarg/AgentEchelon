@@ -11,6 +11,7 @@ import en from '@ae/shared/locales/en.json';
 
 const APP = 'arn:aws:chime:us-east-1:1:app-instance/i';
 // The deployment serves meetings at its person API, and the person is signed in.
+vi.mock('@ae/shared/services/ensureFreshToken.ts', async (orig) => ({ ...(await orig<typeof import('@ae/shared/services/ensureFreshToken.ts')>()), ensureFreshIdToken: async () => 'token' }));
 vi.mock('@ae/shared', async (orig) => ({
   ...(await orig<object>()),
   APP_INSTANCE_ARN: 'arn:aws:chime:us-east-1:1:app-instance/i',
@@ -34,7 +35,7 @@ vi.mock('../../utils/meetingWindow', async (orig) => ({
 const mockAskForward = vi.fn();
 /** The meetings this person is in, in a window of this browser, by any name the meeting goes by. */
 let inMeeting = new Set<string>();
-vi.mock('../../services/meetingPresence', () => ({
+vi.mock('@ae/shared/meeting/services/meetingPresence.ts', () => ({
   unlessInMeeting: (id: string, then: () => void) => { if (!inMeeting.has(id)) then(); },
   askMeetingWindowForward: (ids: readonly string[]) => mockAskForward(ids),
   watchMeetingPresenceAs: (ids: readonly string[], on: (here: boolean) => void) => {

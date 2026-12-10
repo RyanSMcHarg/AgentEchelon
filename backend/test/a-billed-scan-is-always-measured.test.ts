@@ -23,10 +23,11 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from './helpers/processor-source';
 
 const SRC = path.join(__dirname, '..', 'lambda', 'src');
 const processor = fs.readFileSync(path.join(SRC, 'assistant-async-processor.ts'), 'utf8');
-const core = fs.readFileSync(path.join(SRC, 'lib', 'async-processor-core.ts'), 'utf8');
+const core = processorSource();
 
 /** The delivery-side block: from the scan call to the end of its log line. */
 function deliveryScanBlock(): string {

@@ -34,6 +34,7 @@
  * addressed stop like `@Advisor /stop`.
  */
 import { delimitedMentionTokens } from './flow-bypass.js';
+import { manualStageNames } from '../../../lib/config/conversation-types';
 
 /**
  * A mention token. Deliberately narrow: letters, digits, dot, dash, underscore. Over-matching would
@@ -51,6 +52,31 @@ export interface ParsedStop {
    * silent single-target stop.
    */
   addressed: boolean;
+}
+
+/**
+ * IS THIS MESSAGE `/person` (WT28, "get me a person"), once any mentions around it are set aside? The remainder must be the
+ * command and nothing else, read as `/stop` is, so no phrase in prose ever asks for a person (D11).
+ */
+export function isPersonCommand(raw: string | undefined | null): boolean {
+  const text = (raw || '').trim();
+  if (!text) return false;
+  const { blanked } = delimitedMentionTokens(text);
+  return blanked.replace(MENTION, ' ').replace(/\s+/g, ' ').trim().toLowerCase() === '/person';
+}
+
+/**
+ * WHICH MANUAL STAGE THIS MESSAGE IS (`/<stage>`, a stage a declared type's `manualStages` names), once any mentions around it are
+ * set aside, or undefined. The remainder must be the command and nothing else, read as `/person` is, so no phrase sends a stage
+ * (D11). Whether the conversation's type takes that stage is the router's check (`sendManualStage`).
+ */
+export function manualStageCommand(raw: string | undefined | null): string | undefined {
+  const text = (raw || '').trim();
+  if (!text) return undefined;
+  const { blanked } = delimitedMentionTokens(text);
+  const command = blanked.replace(MENTION, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  const stage = command.startsWith('/') ? command.slice(1) : '';
+  return stage && manualStageNames().includes(stage) ? stage : undefined;
 }
 
 /** Is this message `/stop`, once any mentions around it are set aside? */

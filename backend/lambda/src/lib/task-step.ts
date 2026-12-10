@@ -20,7 +20,7 @@
  * Pure: no AWS call, no clock. The router opens the task (`router-agent-handler.ts`, `openWorkflowTask`), the task
  * service writes it, and the runner waits on it (`runEventWorkflow`).
  */
-import { PARTICIPANT_ROLE_NAME, participantRoleOf } from '../../../lib/config/participant-roles.js';
+import { PARTICIPANT_ROLE_NAME, participantRoleOf } from '../../../lib/config/participant-roles';
 import {
   DEFAULT_TASK_STATE_MACHINES, PLATFORM_TASK_MACHINE_KEYS, awaitedPartyOf, type TaskStateMachine,
 } from './task-state-machines.js';
@@ -126,7 +126,20 @@ export interface TaskStep {
    * settles the task as chosen.
    */
   confirmEnd?: string;
+  /**
+   * THE EDGES A CONNECTOR FACT MAY TAKE (ADR-069 decision 5): each confirmed fact type (`<vendor>.<event type>`) names one state of
+   * the step's machine. A fact of that type, confirmed against the receiver's record and reaching the conversation through the key
+   * it watches, moves the task there through the same transition check a press takes, once per vendor event, recorded with the
+   * connector and the vendor's event id as who decided. A type the step does not name, an edge the task's state does not declare,
+   * and a task already past it move nothing. Declared by the version on the step, never by the event.
+   */
+  movedBy?: Readonly<Record<string, string>>;
 }
+
+/** A connector fact's type as a step or a wait names it, the shape the receiver's record confirms (`<vendor>.<event type>`). */
+export const FACT_DETAIL_TYPE = /^[a-z0-9-]{1,40}\.[A-Za-z0-9_.:-]{1,128}$/;
+/** The most fact types one task step lets move its task. */
+export const MAX_MOVED_BY = 4;
 
 /** One field of a form: its name (lowercase, digits, underscores) and what it takes. */
 export interface FormField {
@@ -137,7 +150,12 @@ export interface FormField {
 }
 export const FORM_MACHINE = 'form';
 export const MAX_FORM_FIELDS = 8;
+/** The longest text answer, in characters (code points), so an answer is measured as every surface that takes it counts it. */
 export const MAX_FORM_TEXT = 2000;
+/** A form field's name: lowercase letters, digits and underscores, starting with a letter. */
+export const FORM_FIELD_NAME = /^[a-z][a-z0-9_]{0,39}$/;
+/** A text answer's length, in characters (code points): an emoji is one, as a person typing it counts it. */
+export const formTextLength = (s: string): number => Array.from(s).length;
 
 /** Why a form's fields are refused, or nothing. */
 export function formFieldErrors(fields: unknown, at: string): string[] {
@@ -146,7 +164,7 @@ export function formFieldErrors(fields: unknown, at: string): string[] {
   const seen = new Set<string>();
   fields.forEach((f, i) => {
     const o = f as Record<string, unknown> | null;
-    if (!o || typeof o !== 'object' || typeof o.name !== 'string' || !/^[a-z][a-z0-9_]{0,39}$/.test(o.name)
+    if (!o || typeof o !== 'object' || typeof o.name !== 'string' || !FORM_FIELD_NAME.test(o.name)
       || !['text', 'number', 'yes-no'].includes(String(o.type)) || (o.required !== undefined && typeof o.required !== 'boolean')
       || Object.keys(o).some((k) => k !== 'name' && k !== 'type' && k !== 'required')) {
       errs.push(`${at}[${i}] is { name, type: text, number or yes-no, required? }`);
@@ -166,7 +184,7 @@ export function formAnswersOf(fields: readonly FormField[], raw: unknown): Recor
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     const f = fields.find((x) => x.name === k);
     if (!f) return null;
-    if (f.type === 'text' && (typeof v !== 'string' || v.length > MAX_FORM_TEXT)) return null;
+    if (f.type === 'text' && (typeof v !== 'string' || formTextLength(v) > MAX_FORM_TEXT)) return null;
     if (f.type === 'number' && (typeof v !== 'number' || !Number.isFinite(v))) return null;
     if (f.type === 'yes-no' && typeof v !== 'boolean') return null;
     if (f.type === 'text' && !(v as string).trim()) continue;
@@ -201,7 +219,7 @@ export const DEFAULT_TASK_REMINDERS = 3;
 /** The most participant roles one step names as its deciders. */
 export const MAX_DECIDING_ROLES = 4;
 
-export const TASK_STEP_FIELDS = ['machine', 'for', 'by', 'visibility', 'priority', 'deadline', 'continue', 'fields', 'ask', 'notice', 'assigned', 'endsRun', 'movesTo', 'confirmEnd', 'deliver', 'pinned', 'decidedBy', 'takes'] as const;
+export const TASK_STEP_FIELDS = ['machine', 'for', 'by', 'visibility', 'priority', 'deadline', 'continue', 'fields', 'ask', 'notice', 'assigned', 'endsRun', 'movesTo', 'confirmEnd', 'deliver', 'pinned', 'decidedBy', 'takes', 'movedBy'] as const;
 
 /**
  * THE FIELDS A REQUEST TO ANOTHER ASSISTANT'S ROLE LEAVES TO THAT ASSISTANT (WT118, DESIGN-WORKFLOWS-AND-TASKS section 1): who
@@ -391,6 +409,7 @@ export function taskStepErrors(
     }
   }
   errs.push(...endsRunErrors(step, at, machine));
+  if (step.movedBy !== undefined) errs.push(...movedByErrors(step.movedBy, `${at}.movedBy`, machine, toRole));
   if (toRole) return errs;
   if (step.visibility !== undefined && !(TASK_VISIBILITIES as readonly unknown[]).includes(step.visibility)) errs.push(`${at}.visibility is ${TASK_VISIBILITIES.join(' or ')}`);
   if (step.priority !== undefined && !(TASK_PRIORITIES as readonly unknown[]).includes(step.priority)) errs.push(`${at}.priority is ${TASK_PRIORITIES.join(', ')}`);
@@ -455,6 +474,34 @@ export function endsRunErrors(step: Record<string, unknown>, at: string, machine
 }
 
 /**
+ * WHY A STEP'S `movedBy` IS REFUSED (ADR-069 decision 5): 1 to `MAX_MOVED_BY` entries, each a connector fact type naming a state of
+ * the step's own machine that some state declares an edge to, on a task of the run's own; a request to another assistant's role is
+ * that assistant's work, and no outside event moves it.
+ */
+export function movedByErrors(movedBy: unknown, at: string, machine: TaskStateMachine | undefined, toRole: boolean): string[] {
+  if (toRole) return [`${at} is on a task of the run's own; a request to another assistant's role is moved by that assistant`];
+  if (!isObject(movedBy) || !Object.keys(movedBy).length || Object.keys(movedBy).length > MAX_MOVED_BY) {
+    return [`${at} is { '<vendor>.<event type>': '<state>' }, 1 to ${MAX_MOVED_BY} connector fact types each naming a state of the step's machine`];
+  }
+  const errs: string[] = [];
+  for (const [type, state] of Object.entries(movedBy)) {
+    if (!FACT_DETAIL_TYPE.test(type)) errs.push(`${at} names ${type}, which is not a connector fact type (<vendor>.<event type>)`);
+    if (typeof state !== 'string' || !/^[a-z0-9_]{1,64}$/.test(state)) { errs.push(`${at}.${type} names a state of the step's machine`); continue; }
+    if (machine && !Object.values(machine.states).some((d) => d.transitions.includes(state))) {
+      errs.push(`${at}.${type} names ${state}, which no state of the step's machine declares an edge to`);
+    }
+  }
+  return errs;
+}
+
+/** The state a confirmed fact of this type moves a task to, where its step declared one (`movedBy`); undefined otherwise. */
+export function movedByTarget(run: { movedBy?: Readonly<Record<string, string>> } | undefined, detailType: string): string | undefined {
+  if (!FACT_DETAIL_TYPE.test(detailType) || !run?.movedBy || !Object.prototype.hasOwnProperty.call(run.movedBy, detailType)) return undefined;
+  const target = run.movedBy[detailType];
+  return typeof target === 'string' && /^[a-z0-9_]{1,64}$/.test(target) ? target : undefined;
+}
+
+/**
  * WHERE A SETTLING PRESS GOES: the step's `confirmEnd` state, where the press would settle the
  * task from another state while the run has not reached its end; else the choice as pressed.
  */
@@ -465,6 +512,25 @@ export function pressTarget(
   if (!machine || !confirm || runAtItsEnd || from === confirm) return choice;
   const settles = machine.states[choice]?.transitions.length === 0;
   return settles && machine.states[from]?.transitions.includes(confirm) ? confirm : choice;
+}
+
+/** The run value naming the state a settling press was made from, when it was asked to be confirmed: keeping it returns there. */
+export const CONFIRMED_FROM_VALUE = 'press:confirmedFrom';
+
+/**
+ * WHERE KEEPING IT GOES: from the run's `confirmEnd` state, a choice that does not settle the task returns it to the state the settling
+ * press was made from (`CONFIRMED_FROM_VALUE`), where the confirm state declares an edge there and it does not settle either; else the
+ * choice as pressed. So an incident acknowledged before its lead asked to resolve it is acknowledged again when they keep it open.
+ */
+export function keptTarget(
+  machine: TaskStateMachine | undefined, from: string, choice: string, run: { confirmEnd?: string; values?: Readonly<Record<string, unknown>> } | undefined,
+): string {
+  const confirm = run?.confirmEnd;
+  const back = run?.values?.[CONFIRMED_FROM_VALUE];
+  if (!machine || !confirm || from !== confirm || typeof back !== 'string' || back === choice || back === confirm) return choice;
+  const settles = (s: string) => machine.states[s]?.transitions.length === 0;
+  if (!machine.states[choice] || settles(choice) || !machine.states[back] || settles(back)) return choice;
+  return machine.states[confirm]?.transitions.includes(back) ? back : choice;
 }
 
 /**

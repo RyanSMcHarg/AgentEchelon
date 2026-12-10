@@ -1,0 +1,16 @@
+# Android / Gradle build output
+build/
+.gradle/
+.kotlin/
+.idea/
+*.iml
+/captures/
+.externalNativeBuild/
+.cxx/
+
+# Machine-specific SDK path and this deployment's configuration
+local.properties
+
+# Signing keys: never committed
+*.jks
+*.keystore

@@ -19,6 +19,7 @@ import {
   taskToolSpecsFor,
 } from '../../lambda/src/lib/task-tools';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
+import { processorSource } from '../helpers/processor-source';
 
 /** The report machine's collecting step is the one that declares needs, and it ships. */
 const REPORT_REQUIRES = DEFAULT_TASK_STATE_MACHINES.report_generation.states.collecting_requirements.requires!;
@@ -338,9 +339,7 @@ describe('what the tool wrote is handed back to the turn that wrote it', () => {
   // Converse turn. Pinned by source, in the style of the delivery-contract ratchets: the assignment
   // must exist, and it must be conditional so a call that recorded nothing cannot blank the details.
   it('the loop copies them onto the in-memory task', () => {
-    const core = require('fs').readFileSync(
-      require('path').join(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8',
-    );
+    const core = processorSource();
     // ONTO THE TARGET, which is `taskContext.task` unless the model named a different piece of
     // their open work this turn (ADR-024 D7). The rule is unchanged - what the tool wrote is
     // handed back to the turn that wrote it - and it now follows the task that was actually moved.

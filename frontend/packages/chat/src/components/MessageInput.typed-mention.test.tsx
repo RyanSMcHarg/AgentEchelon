@@ -134,12 +134,34 @@ describe('typing a mention by hand', () => {
     expect(textarea().value).toBe('@Ryan McHarg ');
 
     type('@Ryan McHarg @Ali');
-    await waitFor(() => expect(listbox()).not.toBeNull());
+    await waitFor(() => expect(optionNames()).toEqual(['@Alice']));
     fireEvent.mouseDown(document.querySelector('[role="option"]')!);
     expect(textarea().value).toBe('@Ryan McHarg @Alice ');
     key('Enter');
     await waitFor(() => expect(sendMessage).toHaveBeenCalled());
     expect(sendMessage.mock.calls[0][0]).toBe(`@<Ryan McHarg|ryan-id> @<Alice|${ALICE_ID}>`);
+  });
+
+  it('keeps the caret where the person typed when a pick placed it a frame earlier', async () => {
+    // Frames run only when the test says, so the person's next edit lands before the pick's caret placement.
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => frames.push(cb));
+    const caf = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => { frames[id - 1] = () => {}; });
+    try {
+      render(<MessageInput />);
+      type('@Ry');
+      await waitFor(() => expect(listbox()).not.toBeNull());
+      key('Tab');
+      type('@Ryan McHarg @Ali');
+      frames.splice(0).forEach((cb) => cb(0));
+      expect(textarea().selectionStart).toBe('@Ryan McHarg @Ali'.length);
+      await waitFor(() => expect(optionNames()).toEqual(['@Alice']));
+      fireEvent.mouseDown(document.querySelector('[role="option"]')!);
+      expect(textarea().value).toBe('@Ryan McHarg @Alice ');
+    } finally {
+      raf.mockRestore();
+      caf.mockRestore();
+    }
   });
 
   it('keeps matching a name typed with a space', async () => {

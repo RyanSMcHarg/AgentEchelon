@@ -54,11 +54,11 @@ Amazon Lex cannot answer it. The Lex entry receives the transcribed text of a me
 | Step | Where | As |
 |---|---|---|
 | The flow sets it on the dispatch | `channel-flow-processor.ts:977`, `:1608`, `:2288` | `userMessageId` |
-| The router forwards it as a request attribute | `router-agent-handler.ts:1091` | `AE.message.id` |
-| The router reads it back out | `router-agent-handler.ts:3397` | `userMessageId` |
-| The processor stamps what the turn answers | `async-processor-core.ts:763`, `:4611` | `answersMessageId` |
+| The router forwards it as a request attribute | `lambda/src/lib/router/turn-request.ts:593` | `AE.message.id` |
+| The router reads it back out | `lambda/src/lib/router/run-turn.ts:1618` | `userMessageId` |
+| The processor stamps what the turn answers | `turn-contract.ts:317`, `:4611` | `answersMessageId` |
 
-**The boundary is not flow against Lex. It is dispatched against natively invoked.** `router-agent-handler.ts:3393` states it exactly:
+**The boundary is not flow against Lex. It is dispatched against natively invoked.** `lambda/src/lib/router/run-turn.ts:1614` states it exactly:
 
 > WHEN A BYPASS CALLER DECLARED IT. The Lex path cannot: Amazon Chime SDK sends Lex three request attributes and the message id is not among them, and resolving it here would put a channel read on the one path whose whole promise is immediacy.
 
@@ -76,7 +76,7 @@ Read from the tree on 2026-09-17.
 
 ### The Lex entry pays to recover the id
 
-`router-agent-handler.ts:1832` and `async-processor-core.ts:956` and `:1083` all call `ListChannelMessages` to find the message a turn is answering. The file's own comment at `async-processor-core.ts:942` records the cost: it "is a billed API call, so this runs only when the mapping never appeared".
+`lambda/src/lib/router/run-turn.ts:3281` and `turn-contract.ts:510` and `:1083` all call `ListChannelMessages` to find the message a turn is answering. The file's own comment at `turn-contract.ts:496` records the cost: it "is a billed API call, so this runs only when the mapping never appeared".
 
 ### What was built because the id was missing
 
@@ -164,7 +164,7 @@ A turn that carried its own correlation would still need the projection to be qu
 
 ### 1. Nothing is built to carry the id. The population moves onto what exists
 
-`AsyncProcessorEvent.userMessageId` (`async-processor-core.ts:763`) is the carrying field and it is already populated on every dispatched turn. There is no transport change to make.
+`AsyncProcessorEvent.userMessageId` (`turn-contract.ts:317`) is the carrying field and it is already populated on every dispatched turn. There is no transport change to make.
 
 What changed the population is the entry configuration: under `StandardMessages: NONE`, an ordinary untargeted one-to-one turn is dispatched by the flow rather than invoked natively, and therefore carries its id. **That is ADR-036 option B, and this record's contribution is to say what option B buys beyond latency**: it moved the largest reconstructing population onto the carried path.
 

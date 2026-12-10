@@ -53,3 +53,17 @@ export async function requestVisibility(
   const read = await inboundTarget(client, channelArn, messageId, botArn).catch(() => 'unreadable' as const);
   return read === 'public' ? 'conversation' : 'private';
 }
+
+/**
+ * WHETHER AN EXCHANGE IS ONE EVERY MEMBER MAY READ: its task, where it works one, is not private, and the message it answers is
+ * sent to the room (`inbound` answers `private` for a targeted message, one with no id, and one that cannot be read). An answer
+ * posted where no Target holds it, a fan-out's reply or a message posted in place of a missing placeholder, is said only for such
+ * an exchange.
+ */
+export async function exchangeIsPublic(
+  task: { visibility?: unknown } | null | undefined,
+  inbound: () => Promise<'conversation' | 'private'>,
+): Promise<boolean> {
+  if (task && isPrivateVisibility(task.visibility)) return false;
+  return (await inbound().catch(() => 'private' as const)) === 'conversation';
+}

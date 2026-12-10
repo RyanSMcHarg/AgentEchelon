@@ -36,7 +36,9 @@ export type { VendedCredentials, ExchangeAnswer, ConsoleRole } from './services/
 export { resolvePersonIdentity, IdentitySupersededError } from './services/personIdentity';
 export { onSessionEnd, type SessionEndReason } from './services/sessionEpoch';
 export { capturePendingInvitation, takeInvitationOutcome, restorePendingInvitation, type InvitationOutcome } from './services/pendingInvitation';
-export { capturePendingUpgrade, peekPendingUpgrade, discardPendingUpgrade, requestPendingBindSecret, takeUpgradeOutcome, settlePendingUpgrade, type PendingUpgrade, type UpgradeOutcome, type UpgradePath } from './services/pendingUpgrade';
+export { requestClaimAccount, ClaimAccountError, type ClaimAccountOutcome } from './services/claimAccount';
+export { capturePendingUpgrade, peekPendingUpgrade, discardPendingUpgrade, requestPendingBindSecret, takeUpgradeOutcome, settlePendingUpgrade, type PendingUpgrade, type UpgradeOutcome, type UpgradePath, type PhoneToVerify } from './services/pendingUpgrade';
+export { requestVerificationCall, requestVerificationText, confirmVerificationCode, type VerificationAnswer } from './services/phoneVerification';
 export type { PersonIdentity } from './services/personIdentity';
 
 export {
@@ -79,9 +81,13 @@ export {
   isEmptyLexEnvelope,
   declaresFinalAnswer,
   decodeMessageText,
+  isAsyncPlaceholder,
+  isAnswerInFlight,
+  parseMessageActions,
+  stripActionMarkers,
 } from './utils/messageParser';
-export type { NavigateChannel, BattleMarker, BattleWaiting } from './utils/messageParser';
-export { personIdFromArn, botIdFromArn, userArnFor, botArnFor, isAssistantArn, isPersonArn } from './utils/principalArn';
+export type { NavigateChannel, BattleMarker, BattleWaiting, ApprovalAction, ContactFormKind, MessageActions } from './utils/messageParser';
+export { personIdFromArn, botIdFromArn, userArnFor, botArnFor, isAssistantArn, isPersonArn, isTranscriberArn } from './utils/principalArn';
 
 // Shared model-strategy reference data (used by the chat NewConversationModal +
 // BattleScorecard and the admin ModelStrategyTab).

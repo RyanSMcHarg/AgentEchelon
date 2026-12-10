@@ -24,7 +24,7 @@ import {
   BedrockRuntimeClient,
   InvokeModelCommand,
 } from '@aws-sdk/client-bedrock-runtime';
-import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy.js';
+import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy';
 import { renderPrompt } from './render-prompt.js';
 import { sessionClient } from './assistant-session.js';
 import { PLACEHOLDER_TITLE, namingSeed } from './conversation-name.js';

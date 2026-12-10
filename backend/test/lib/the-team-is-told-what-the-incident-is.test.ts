@@ -37,7 +37,7 @@ describe('an alarm opens the incident conversation at once, and the team is told
     expect(triage.initial).toBe('open');
     expect(triage.states.open.open).toEqual({ type: 'ops', for: { typeRole: 'on-call:ops' } });
     expect(triage.states.open.onSuccess).toBe('tell');
-    expect(triage.states.tell.send).toEqual({ template: 'incident-declared', to: 'room', mention: { lead: 'participantRole:on-call:ops' } });
+    expect(triage.states.tell.send).toEqual({ template: 'incident-declared', to: 'room', mention: { lead: 'participantRole:on-call:ops' }, ping: ['participantRole:on-call:ops'] });
     expect(Object.values(triage.states).some((s) => 'task' in s)).toBe(false);
     expect(eventWorkflowErrors('incident-triage', triage)).toEqual([]);
   });
@@ -52,7 +52,7 @@ describe('an alarm opens the incident conversation at once, and the team is told
     const text = render(VALUES);
     // ONE FACT A LINE, as a list under a blank line, so the chat renders each on its own line.
     expect(text).toBe([
-      '**Incident conversation opened for AgentEchelon demo incident:** [open it](?c=conv-ops-1)',
+      '**Incident conversation opened for AgentEchelon demo incident:** [Open the incident conversation](?c=conv-ops-1)',
       '',
       '- **Why:** SuccessRate crossed its alarm threshold of 90',
       '- **Latest value:** 9.02',

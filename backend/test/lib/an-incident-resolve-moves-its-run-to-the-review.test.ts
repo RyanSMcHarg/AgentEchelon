@@ -23,11 +23,12 @@ import { opsIncidentProcess } from '../../../demo/portable-assistants/ops-assist
 import { stratumIntentPack } from '../../../demo/stratum-company/intent-packs';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
+import { routerSource } from '../helpers/router-source';
 
 const room = SHIPPED_EVENT_WORKFLOWS['ops-room'];
 const team = SHIPPED_EVENT_WORKFLOWS['incident-triage'];
 const s = (wf: EventWorkflow) => wf.states as Record<string, any>;
-const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const service = readFileSync(resolve(__dirname, '../../lambda/src/task-service.ts'), 'utf8');
 
 /** Every step a step can lead to, through its edges. */
@@ -203,7 +204,7 @@ describe('a resolve that moves the run on (O15)', () => {
   it('claims the steps the run waits at before their tasks are cancelled, keeps what it went on alongside, and moves once', () => {
     const fn = router.slice(router.indexOf('async function moveRunOn('), router.indexOf('async function moveRunOn(') + 1200);
     expect(fn.indexOf('claimEventStep(')).toBeLessThan(fn.indexOf('endRunTasks('));
-    expect(fn).toMatch(/endRunTasks\(channelArn, run\.runKey, \{ keepAlongside: true \}\)/);
+    expect(fn).toMatch(/endRunTasks\(channelArn, run\.runKey, \{ keepAlongside: true, settledBy: taskId \}\)/);
     expect(router).toMatch(/deps\.claimStep\(`moved#\$\{str\(req\.step\)\}`/);
     expect(service).toMatch(/if \(input\.keepAlongside && task\.workflowRun\?\.holdsEnd\) continue;/);
   });
@@ -216,11 +217,13 @@ describe('a resolve that moves the run on (O15)', () => {
 
 describe('the incident as one process (P11, O22)', () => {
   const processes = opsIncidentProcess();
-  const own = { 'incident-triage': team, 'ops-room': room, 'customer-messaging': SHIPPED_EVENT_WORKFLOWS['customer-messaging'] };
+  // THE VERSION'S WORKFLOWS (`OPS_ROOM_WORKFLOW_KEYS`), the alarm watch the process joins among them.
+  const own = { 'incident-triage': team, 'ops-room': room, 'customer-messaging': SHIPPED_EVENT_WORKFLOWS['customer-messaging'], 'incident-watch': SHIPPED_EVENT_WORKFLOWS['incident-watch'] };
 
-  it('links its three workflows by one process id, with a declared metric, and nothing else', () => {
+  it('links its three workflows by one process id, joins the alarm watch, with a declared metric, and nothing else', () => {
     expect(versionProcessesErrors(processes, own)).toEqual([]);
-    expect(Object.keys(processes['incident-response']).sort()).toEqual(['description', 'label', 'metrics', 'workflows']);
+    expect(Object.keys(processes['incident-response']).sort()).toEqual(['description', 'finalStage', 'joins', 'label', 'metrics', 'workflows']);
+    expect(processes['incident-response'].joins).toEqual(['incident-watch']);
     expect(processes['incident-response'].workflows).toEqual(['incident-triage', 'ops-room', 'customer-messaging']);
   });
 

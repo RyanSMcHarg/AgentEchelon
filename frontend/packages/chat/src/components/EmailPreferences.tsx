@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  fetchNoticePreferences, setNoticeMuted, NoticePreferencesError, type NoticePreferencesView,
+  fetchNoticePreferences, setNoticeMuted, setSmsConsent, setCallConsent, NoticePreferencesError, type NoticePreferencesView,
 } from '../services/noticePreferencesService';
 
 /**
@@ -16,13 +16,15 @@ import {
  */
 interface Props {
   /** Injected for tests. */
-  deps?: { load?: typeof fetchNoticePreferences; set?: typeof setNoticeMuted };
+  deps?: { load?: typeof fetchNoticePreferences; set?: typeof setNoticeMuted; setSms?: typeof setSmsConsent; setCalls?: typeof setCallConsent };
 }
 
 const EmailPreferences: React.FC<Props> = ({ deps }) => {
   const { t } = useTranslation();
   const load = deps?.load ?? fetchNoticePreferences;
   const set = deps?.set ?? setNoticeMuted;
+  const setSms = deps?.setSms ?? setSmsConsent;
+  const setCalls = deps?.setCalls ?? setCallConsent;
   const [view, setView] = useState<NoticePreferencesView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
@@ -49,6 +51,22 @@ const EmailPreferences: React.FC<Props> = ({ deps }) => {
       setSaved(true);
     } catch (err) {
       say(err);
+    } finally {
+      setSaving(null);
+    }
+  };
+
+  // TEXTS: the person's own consent at the number their account holds, given or withdrawn here. The number is never shown.
+  const changeSms = async (consent: boolean, route: 'sms' | 'calls' = 'sms') => {
+    setSaving(route);
+    setError(null);
+    setSaved(false);
+    try {
+      setView(await (route === 'sms' ? setSms : setCalls)(consent));
+      setSaved(true);
+    } catch (err) {
+      const code = err instanceof NoticePreferencesError ? err.code : '';
+      setError(t(`smsPreferences.error.${code}`, { defaultValue: t('emailPreferences.error.generic') }));
     } finally {
       setSaving(null);
     }
@@ -101,6 +119,61 @@ const EmailPreferences: React.FC<Props> = ({ deps }) => {
           >
             {view.allMuted ? t('emailPreferences.optInAll') : t('emailPreferences.optOutAll')}
           </button>
+        </>
+      )}
+
+      {view?.sms && (
+        <>
+          <h4 className="settings-group-title">{t('smsPreferences.title')}</h4>
+          {view.sms.available ? (
+            <ul className="settings-list">
+              <li className="settings-row">
+                <span className="settings-row-label">{t('smsPreferences.consent')}</span>
+                <span className={`settings-row-state ${view.sms.consented ? 'is-on' : 'is-off'}`}>
+                  {t(view.sms.consented ? 'smsPreferences.on' : 'smsPreferences.off')}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={view.sms.consented}
+                  aria-label={t('smsPreferences.consent')}
+                  className="settings-switch"
+                  disabled={saving !== null}
+                  onClick={() => changeSms(!view.sms!.consented)}
+                >
+                  <span className="settings-switch-knob" aria-hidden="true" />
+                </button>
+              </li>
+            </ul>
+          ) : (
+            <p className="settings-muted">{t('smsPreferences.noNumber')}</p>
+          )}
+        </>
+      )}
+
+      {/* CALLS: the person's own consent to be called from a conversation at the same number, apart from texts. */}
+      {view?.calls?.available && (
+        <>
+          <h4 className="settings-group-title">{t('smsPreferences.callsTitle')}</h4>
+          <ul className="settings-list">
+            <li className="settings-row">
+              <span className="settings-row-label">{t('smsPreferences.callConsent')}</span>
+              <span className={`settings-row-state ${view.calls.consented ? 'is-on' : 'is-off'}`}>
+                {t(view.calls.consented ? 'smsPreferences.callsOn' : 'smsPreferences.callsOff')}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={view.calls.consented}
+                aria-label={t('smsPreferences.callConsent')}
+                className="settings-switch"
+                disabled={saving !== null}
+                onClick={() => changeSms(!view.calls!.consented, 'calls')}
+              >
+                <span className="settings-switch-knob" aria-hidden="true" />
+              </button>
+            </li>
+          </ul>
         </>
       )}
 

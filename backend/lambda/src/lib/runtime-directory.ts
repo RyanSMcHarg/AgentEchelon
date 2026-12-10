@@ -14,7 +14,7 @@
  */
 import { createHash } from 'crypto';
 import { GetParameterCommand, GetParametersByPathCommand, type SSMClient } from '@aws-sdk/client-ssm';
-import type { AssistantProfile } from '../../../lib/config/profiles.js';
+import type { AssistantProfile } from '../../../lib/config/profiles';
 import { defaultProfileRegistry } from '../../../lib/profile-registry';
 import { runtimeSeedFor, type AssignmentRecord, type RuntimeAssistantStatus } from './runtime-assistant.js';
 

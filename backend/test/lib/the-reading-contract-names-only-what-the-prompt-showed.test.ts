@@ -32,6 +32,7 @@ import {
   buildTriagePrompt,
   triageContractDirective,
 } from '../../lambda/src/lib/turn-triage-proposal';
+import { routerSource } from '../helpers/router-source';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 
@@ -92,7 +93,7 @@ describe('the reading contract names only what the prompt showed', () => {
    * that is a property of a file rather than of a function - so it is read from the source.
    */
   it('no handler between dispatch and the model call widens the contract', () => {
-    const FILES = ['lambda/src/router-agent-handler.ts'];
+    const FILES = ['lambda/src/router-agent-handler.ts', 'lambda/src/lib/router/run-turn.ts'];
 
     for (const file of FILES) {
       const src = fs.readFileSync(path.join(ROOT, file), 'utf8');
@@ -138,7 +139,7 @@ describe('the reading contract names only what the prompt showed', () => {
  * being scoped would leave that unit test green while the guard it protects was gone.
  */
 describe('the fulfillment claim is scoped to the attempt', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'lambda/src/router-agent-handler.ts'), 'utf8');
+  const src = routerSource();
 
   it('keys the claim on the attempt, so a re-entry is a different delivery from the first', () => {
     expect(src).toContain('const fulfilKey = `fulfil-${correlationId}${attemptSuffix}`;');
@@ -183,7 +184,7 @@ describe('the fulfillment claim is scoped to the attempt', () => {
  * went, which is why this survived every earlier run.
  */
 describe('a self-dispatched triage turn is not read as an answer', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'lambda/src/router-agent-handler.ts'), 'utf8');
+  const src = routerSource();
 
   it('is recognised from the request attribute, not the turn context', () => {
     // The turn context is assembled a thousand lines after these branches decide what the turn is.
@@ -222,7 +223,7 @@ describe('a self-dispatched triage turn is not read as an answer', () => {
  * the routing that swallowed the reading.
  */
 describe('a self-dispatched triage turn skips the task-resume region entirely', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'lambda/src/router-agent-handler.ts'), 'utf8');
+  const src = routerSource();
 
   it('gates the region entry, not just the writes inside it', () => {
     expect(src).toContain(

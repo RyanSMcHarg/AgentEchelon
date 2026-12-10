@@ -1,5 +1,5 @@
 /**
- * B10: A REPLY BY EMAIL IS POSTED ONLY THROUGH A VALID REPLY TOKEN, ONLY WITH DMARC, AND ONLY AS THE PERSON.
+ * B10: A REPLY BY EMAIL IS POSTED ONLY THROUGH A VALID REPLY TOKEN, ONLY WITH DMARC, AND ONLY ATTRIBUTED TO THE TOKEN'S PERSON.
  *
  *  - mail without a valid reply token posts nothing (no token, a token on another domain, an unknown or
  *    an expired token);
@@ -8,23 +8,14 @@
  *    offboarded or disabled at their pool (no address) posts nothing;
  *  - a person whose current clearance does not reach the conversation's classification posts nothing, and
  *    neither does one whose clearance or conversation classification cannot be read;
- *  - an accepted reply is posted to the token's conversation as the token's person, never as anyone a
- *    header names, on the person's own bearer-pinned session (the `restricted` role, `person` and
- *    `classification` tags, a session policy of one channel and `SendChannelMessage`);
+ *  - an accepted reply is posted to the token's conversation by the classification's relay, attributed to the token's person
+ *    (`relayed: { speaker, via: 'email' }`), never to anyone a header names, and only while that person is a member;
+ *  - DENY: the poster bears no person: no role trusts it with a `person` tag, and its grants name only the relays;
  *  - a reply token is valid 14 days, is minted per (conversation, person, notice), and is stored only as its hash;
  *  - the receipt rule and the poster's grants, at synth.
  */
 jest.unmock('../../lambda/src/lib/email-consent');
 
-const mockChimeSend = jest.fn();
-const mockChimeCtor = jest.fn();
-jest.mock('@aws-sdk/client-chime-sdk-messaging', () => {
-  const actual = jest.requireActual('@aws-sdk/client-chime-sdk-messaging');
-  return {
-    ...actual,
-    ChimeSDKMessagingClient: jest.fn().mockImplementation((cfg) => { mockChimeCtor(cfg); return { send: mockChimeSend }; }),
-  };
-});
 
 import * as cdk from 'aws-cdk-lib';
 import * as kinesis from 'aws-cdk-lib/aws-kinesis';
@@ -36,7 +27,8 @@ import {
 } from '../../lambda/src/lib/reply-tokens';
 import { newCaseFreeToken, tokenRecordOf, TOKEN_KINDS } from '../../lambda/src/lib/tokens';
 import { deployedEmailConsent } from '../../lambda/src/lib/email-consent';
-import { handleReceived, pinnedPoster, receivedMailOf, type EmailReplyDeps } from '../../lambda/src/email-reply';
+import { handleReceived, relayPoster, assumedRelaySession, replySessionPolicy, receivedMailOf, type EmailReplyDeps } from '../../lambda/src/email-reply';
+import type { RelayMembership } from '../../lambda/src/lib/relayed-message';
 import type { Directory } from '../../lambda/src/lib/membership-source';
 import { NotificationStack } from '../../lib/stacks/notification-stack';
 import { assistantClassifications } from '../../lib/config/profiles';
@@ -149,6 +141,7 @@ describe('the handler', () => {
     channelArn?: string;
     clearance?: () => Promise<Clearance>;
     tags?: () => Promise<{ Tags?: Array<{ Key?: string; Value?: string }> }>;
+    membership?: RelayMembership;
   } = {}) {
     const channelArn = opts.channelArn ?? CHANNEL;
     const record = tokenRecordOf('reply', TOKEN, { channelArn, personArn: RILEY, issuer: '', expiresAt: NOW + 60 });
@@ -156,7 +149,7 @@ describe('the handler', () => {
     const posted: any[] = [];
     const clearanceAsked: string[] = [];
     const d: EmailReplyDeps = {
-      replyDomain: DOMAIN, tokensTable: 'Tokens', inboundBucket: 'inbound', inboundPrefix: 'replies/', restrictedRoleArn: 'arn:aws:iam::111122223333:role/restricted',
+      replyDomain: DOMAIN, tokensTable: 'Tokens', inboundBucket: 'inbound', inboundPrefix: 'replies/',
       doc: { send: async (cmd: any) => ({ Item: cmd.input.Key.pk === record.pk ? record : undefined }) },
       s3: {
         send: async (cmd: any) => {
@@ -171,7 +164,8 @@ describe('the handler', () => {
         clearanceOf: async (arn: string) => { clearanceAsked.push(arn); return (opts.clearance ?? (async () => held('premium')))(); },
       } as never,
       tags: { send: async () => (opts.tags ?? (async () => ({ Tags: [{ Key: 'classification', Value: 'premium' }] })))() },
-      postAsPerson: async (a) => { posted.push(a); return 'msg-1'; },
+      membership: async () => opts.membership ?? 'member',
+      postRelayed: async (a) => { posted.push(a); return 'msg-1'; },
       now: () => NOW * 1000,
     };
     return { d, s3Calls, posted, clearanceAsked };
@@ -188,7 +182,7 @@ describe('the handler', () => {
     expect(w.s3Calls).toEqual(['DeleteObjectCommand replies/m-1']);
   });
 
-  it('an accepted reply is posted once per message, as the person, with the quoted thread removed', async () => {
+  it('an accepted reply is posted once per message, attributed to the token\'s person, with the quoted thread removed', async () => {
     const spies = quiet();
     const w = world();
     const res = await handleReceived(mail(), w.d);
@@ -197,6 +191,18 @@ describe('the handler', () => {
     expect(w.posted).toEqual([{ personArn: RILEY, channelArn: CHANNEL, classification: 'premium', text: 'Yes, Thursday works.', idempotencyKey: sha('m-1') }]);
     // The replier's clearance was read now, by person.
     expect(w.clearanceAsked).toEqual([RILEY]);
+  });
+
+  it('DENY: a person who is no longer a member, or a conversation with no relay, posts nothing, and the stored copy is deleted', async () => {
+    const spies = quiet();
+    for (const membership of ['not-a-member', 'relay-absent'] as const) {
+      const w = world({ membership });
+      const res = await handleReceived(mail(), w.d);
+      expect(res).toMatchObject({ post: true });
+      expect(w.posted).toEqual([]);
+      expect(w.s3Calls).toContain('DeleteObjectCommand replies/m-1');
+    }
+    spies.forEach((s) => s.mockRestore());
   });
 
   /**
@@ -259,41 +265,71 @@ describe('the handler', () => {
   });
 });
 
-describe('posted on the person\'s own bearer-pinned session, never as a service identity', () => {
-  it('assumes the restricted role with the person and classification tags, narrowed to one channel of the checked classification and SendChannelMessage', async () => {
-    const assumes: any[] = [];
-    const sts = { send: async (cmd: any) => { assumes.push(cmd.input); return { Credentials: { AccessKeyId: 'AK', SecretAccessKey: 'SK', SessionToken: 'ST' } }; } };
-    mockChimeSend.mockResolvedValue({ MessageId: 'msg-1' });
-    const id = await pinnedPoster('arn:aws:iam::111122223333:role/restricted', sts)({ personArn: RILEY, channelArn: CHANNEL, classification: 'premium', text: 'hi', idempotencyKey: 'k' });
+describe('posted by the classification\'s relay, attributed to the person, never as the person (tenet D1)', () => {
+  const RELAY = `${APP}/user/ae-transcriber-premium`;
+  it('reads the person\'s membership and posts bearing the relay of the conversation\'s classification, with the relayed marker', async () => {
+    const sent: any[] = [];
+    const client = { send: async (cmd: any) => { sent.push(cmd); return { MessageId: 'msg-1' }; } };
+    const sessions: any[] = [];
+    const relay = relayPoster(async (a) => { sessions.push(a); return client; });
+    expect(await relay.membership({ personArn: RILEY, channelArn: CHANNEL, classification: 'premium' })).toBe('member');
+    const id = await relay.postRelayed({ personArn: RILEY, channelArn: CHANNEL, classification: 'premium', text: 'Yes, Thursday works.', idempotencyKey: 'k' });
     expect(id).toBe('msg-1');
-    expect(assumes).toHaveLength(1);
-    expect(assumes[0].RoleArn).toBe('arn:aws:iam::111122223333:role/restricted');
-    expect(assumes[0].Tags).toEqual([{ Key: 'person', Value: PERSON_ID }, { Key: 'classification', Value: 'restricted' }]);
-    // The channel only while it carries the classification the clearance check decided on; the bearer, the person.
-    expect(JSON.parse(assumes[0].Policy).Statement).toEqual([
-      {
-        Sid: 'OneConversationReply', Effect: 'Allow', Action: ['chime:SendChannelMessage'], Resource: [CHANNEL],
-        Condition: { StringEquals: { 'aws:ResourceTag/classification': 'premium' } },
-      },
-      { Sid: 'AsThePerson', Effect: 'Allow', Action: ['chime:SendChannelMessage'], Resource: [RILEY] },
-    ]);
-    // The message is sent on the vended credentials, bearing the person.
-    expect(mockChimeCtor).toHaveBeenCalledWith(expect.objectContaining({ credentials: { accessKeyId: 'AK', secretAccessKey: 'SK', sessionToken: 'ST' } }));
-    expect(mockChimeSend.mock.calls[0][0].input).toMatchObject({ ChannelArn: CHANNEL, ChimeBearer: RILEY, Content: 'hi', ClientRequestToken: 'k' });
+    expect(sent[0].constructor.name).toBe('DescribeChannelMembershipCommand');
+    expect(sent[0].input).toEqual({ ChannelArn: CHANNEL, MemberArn: RILEY, ChimeBearer: RELAY });
+    expect(sent[1].constructor.name).toBe('SendChannelMessageCommand');
+    expect(sent[1].input).toMatchObject({ ChannelArn: CHANNEL, ChimeBearer: RELAY, Content: encodeURIComponent('Yes, Thursday works.'), ClientRequestToken: 'email-k' });
+    expect(JSON.parse(sent[1].input.Metadata)).toEqual({ relayed: { speaker: PERSON_ID, via: 'email' } });
+    // Nothing bears the person.
+    expect(JSON.stringify(sent.map((c) => c.input.ChimeBearer))).not.toContain(PERSON_ID);
+    // Each call is made on a session of the conversation's own classification, for its one conversation.
+    expect(sessions.map((s) => [s.classification, s.channelArn])).toEqual([['premium', CHANNEL], ['premium', CHANNEL]]);
   });
 
-  it('refuses a person and a conversation of different app instances', async () => {
-    const sts = { send: jest.fn() };
-    await expect(pinnedPoster('r', sts)({ personArn: RILEY, channelArn: 'arn:aws:chime:us-east-1:111122223333:app-instance/other/channel/c', classification: 'premium', text: 'x', idempotencyKey: 'k' }))
+  it('a member the service does not hold is not a member, and a relay that is not a member is relay-absent', async () => {
+    const failing = (name: string) => ({ send: async () => { const e = new Error(name); e.name = name; throw e; } });
+    expect(await relayPoster(async () => failing('NotFoundException')).membership({ personArn: RILEY, channelArn: CHANNEL, classification: 'premium' })).toBe('not-a-member');
+    expect(await relayPoster(async () => failing('ForbiddenException')).membership({ personArn: RILEY, channelArn: CHANNEL, classification: 'premium' })).toBe('relay-absent');
+    await expect(relayPoster(async () => failing('ThrottledClientException')).membership({ personArn: RILEY, channelArn: CHANNEL, classification: 'premium' })).rejects.toThrow();
+  });
+
+  it('refuses a person and a conversation of different app instances, and a reply that names no classification', async () => {
+    const client = { send: jest.fn() };
+    await expect(relayPoster(async () => client).postRelayed({ personArn: RILEY, channelArn: 'arn:aws:chime:us-east-1:111122223333:app-instance/other/channel/c', classification: 'premium', text: 'x', idempotencyKey: 'k' }))
       .rejects.toThrow(/one app instance/);
-    expect(sts.send).not.toHaveBeenCalled();
+    await expect(relayPoster(async () => client).postRelayed({ personArn: RILEY, channelArn: CHANNEL, classification: '', text: 'x', idempotencyKey: 'k' }))
+      .rejects.toThrow(/no classification/);
+    expect(await relayPoster(async () => client).membership({ personArn: 'arn:aws:chime:us-east-1:111122223333:app-instance/other/user/x', channelArn: CHANNEL, classification: 'premium' })).toBe('not-a-member');
+    expect(client.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('the session a reply is posted on is its conversation\'s classification\'s poster, for that one conversation (tenets D3, D12)', () => {
+  const ROLES = { premium: 'arn:aws:iam::111122223333:role/poster-premium', basic: 'arn:aws:iam::111122223333:role/poster-basic' };
+  const env = { RELAY_POSTER_ROLES: JSON.stringify(ROLES) } as NodeJS.ProcessEnv;
+  const creds = { Credentials: { AccessKeyId: 'AKIA', SecretAccessKey: 's', SessionToken: 't' } };
+
+  it('assumes the role of the conversation\'s classification alone, with a session policy naming the one conversation and its relay', async () => {
+    const asked: any[] = [];
+    const session = assumedRelaySession(env, { send: async (cmd: any) => { asked.push(cmd.input); return creds; } });
+    await session({ classification: 'premium', channelArn: CHANNEL, personArn: RILEY });
+    expect(asked).toHaveLength(1);
+    expect(asked[0].RoleArn).toBe(ROLES.premium);
+    expect(asked[0].RoleSessionName).toBe(`email-reply-${PERSON_ID}`);
+    expect(JSON.parse(asked[0].Policy)).toEqual(JSON.parse(replySessionPolicy(APP, { classification: 'premium', channelArn: CHANNEL })));
+    expect(JSON.parse(asked[0].Policy).Statement[0].Resource).toEqual([CHANNEL, `${APP}/user/ae-transcriber-premium`]);
   });
 
-  it('refuses a reply that names no classification for its conversation', async () => {
-    const sts = { send: jest.fn() };
-    await expect(pinnedPoster('r', sts)({ personArn: RILEY, channelArn: CHANNEL, classification: '', text: 'x', idempotencyKey: 'k' }))
-      .rejects.toThrow(/no classification/);
-    expect(sts.send).not.toHaveBeenCalled();
+  it('DENIED: a classification with no poster role posts nothing, and no session is asked for', async () => {
+    const asked: any[] = [];
+    const session = assumedRelaySession(env, { send: async (cmd: any) => { asked.push(cmd); return creds; } });
+    await expect(session({ classification: 'restricted', channelArn: CHANNEL, personArn: RILEY })).rejects.toThrow(/no reply poster/);
+    expect(asked).toEqual([]);
+  });
+
+  it('DENIED: a session that is not granted posts nothing', async () => {
+    const session = assumedRelaySession(env, { send: async () => { throw Object.assign(new Error('denied'), { name: 'AccessDenied' }); } });
+    await expect(relayPoster(session).postRelayed({ personArn: RILEY, channelArn: CHANNEL, classification: 'premium', text: 'x', idempotencyKey: 'k' })).rejects.toThrow();
   });
 });
 
@@ -319,7 +355,7 @@ describe('the receipt rule and the poster, at synth', () => {
     senderEmail: 'assistant@example.com', appUrl: 'https://app.example.com', notifyBridge: true,
     messageStream: kinesis.Stream.fromStreamArn(host, 'S', 'arn:aws:kinesis:us-east-1:111122223333:stream/s'),
     tokens: dynamodb.Table.fromTableArn(host, 'T', 'arn:aws:dynamodb:us-east-1:111122223333:table/tokens'),
-    replyPoster: { roleArn: 'arn:aws:iam::111122223333:role/poster', restrictedRoleArn: 'arn:aws:iam::111122223333:role/restricted' },
+    replyPoster: { roleArn: 'arn:aws:iam::111122223333:role/poster' },
   }));
 
   it('is a rule on the reply subdomain in the named active rule set: store, then invoke', () => {
@@ -338,13 +374,82 @@ describe('the receipt rule and the poster, at synth', () => {
     for (const f of senders) expect(f.Properties.Environment.Variables.REPLY_DOMAIN).toBe('replies.example.com');
   });
 
-  it('the poster reads `reply#*` tokens and nothing else in the store, and holds no send of its own', () => {
-    const statements = (Object.values(t.findResources('AWS::IAM::Policy')) as any[])
-      .filter((p) => JSON.stringify(p.Properties.Roles).includes('poster'))
-      .flatMap((p) => p.Properties.PolicyDocument.Statement);
+  const posterStatements = () => (Object.values(t.findResources('AWS::IAM::Policy')) as any[])
+    .filter((p) => JSON.stringify(p.Properties.Roles).includes('poster'))
+    .flatMap((p) => p.Properties.PolicyDocument.Statement);
+
+  it('the poster reads `reply#*` tokens and nothing else in the store, and sends no mail', () => {
+    const statements = posterStatements();
     const tokenReads = statements.filter((s) => JSON.stringify(s.Resource).includes('tokens'));
     expect(tokenReads).toEqual([expect.objectContaining({ Action: 'dynamodb:GetItem', Condition: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['reply#*'] } } })]);
-    expect(JSON.stringify(statements)).not.toMatch(/chime:SendChannelMessage|ses:Send/);
+    expect(JSON.stringify(statements)).not.toMatch(/ses:Send/);
+  });
+
+  it('DENY: the poster\'s own role sends nothing and reads no membership; it assumes its classifications\' reply posters alone', () => {
+    const statements = posterStatements();
+    expect(statements.filter((s) => [s.Action].flat().some((x: string) => x.startsWith('chime:Send') || x === 'chime:DescribeChannelMembership'))).toEqual([]);
+    const assume = statements.filter((s) => [s.Action].flat().includes('sts:AssumeRole'));
+    expect(assume).toHaveLength(1);
+    expect([assume[0].Resource].flat()).toHaveLength(assistantClassifications().length);
+    expect(JSON.stringify(statements)).not.toMatch(/sts:TagSession|PrincipalTag\/person/);
+    const fns = Object.values(t.findResources('AWS::Lambda::Function')) as any[];
+    expect(JSON.stringify(fns)).not.toContain('RESTRICTED_ROLE_ARN');
+    expect(JSON.stringify(fns)).toContain('RELAY_POSTER_ROLES');
+  });
+
+  // THE IAM EVALUATION OF ONE POST, as the Amazon Chime SDK asks it: the send is authorized on the channel (with its tags) and on
+  // the bearer, and each must be allowed by the role's policy and by its boundary.
+  type St = { Effect?: string; Action: string | string[]; Resource: unknown; Condition?: Record<string, Record<string, unknown>> };
+  const glob = (pattern: string, value: string) => new RegExp(`^${pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`).test(value);
+  const matches = (st: St, action: string, resource: string, tags: Record<string, string>) =>
+    [st.Action].flat().includes(action)
+    && [st.Resource].flat().some((r) => typeof r === 'string' && glob(r, resource))
+    && Object.entries(st.Condition?.StringEquals ?? {}).every(([k, v]) => k.startsWith('aws:ResourceTag/') ? [v].flat().includes(tags[k.slice('aws:ResourceTag/'.length)]) : true);
+  const allows = (sts: St[], action: string, resource: string, tags: Record<string, string> = {}) =>
+    sts.some((st) => (st.Effect ?? 'Allow') === 'Allow' && matches(st, action, resource, tags))
+    && !sts.some((st) => st.Effect === 'Deny' && matches(st, action, resource, tags));
+  const roles = () => Object.entries(t.findResources('AWS::IAM::Role') as Record<string, any>).filter(([id]) => id.startsWith('EmailReplyRelayPoster'));
+  const boundaryOf = (role: any): St[] => {
+    const ref = role.Properties.PermissionsBoundary?.Ref;
+    return (t.findResources('AWS::IAM::ManagedPolicy') as Record<string, any>)[ref].Properties.PolicyDocument.Statement;
+  };
+  const posts = (role: any, channelTag: string, bearer: string) => {
+    const policy: St[] = role.Properties.Policies.flatMap((p: any) => p.PolicyDocument.Statement);
+    const boundary = boundaryOf(role);
+    const channel = `${APP}/channel/c-${channelTag}`;
+    return ['chime:SendChannelMessage', 'chime:DescribeChannelMembership'].every((action) =>
+      allows(policy, action, channel, { classification: channelTag }) && allows(boundary, action, channel, { classification: channelTag })
+      && allows(policy, action, bearer) && allows(boundary, action, bearer));
+  };
+  const relay = (cls: string) => `${APP}/user/ae-transcriber-${cls}`;
+
+  it('builds one reply poster per declared classification, each trusting the poster\'s role alone and carrying its own boundary', () => {
+    expect(roles()).toHaveLength(assistantClassifications().length);
+    for (const [, role] of roles()) {
+      expect(JSON.stringify(role.Properties.AssumeRolePolicyDocument.Statement.map((st: any) => st.Principal))).toContain('role/poster');
+      expect(role.Properties.PermissionsBoundary).toBeDefined();
+    }
+  });
+
+  it('each reply poster posts into its own classification\'s conversation, bearing its own relay', () => {
+    for (const cls of assistantClassifications()) {
+      const [, role] = roles().find(([id]) => id.startsWith(`EmailReplyRelayPoster${cls.replace(/[^A-Za-z0-9]/g, '')}`))!;
+      expect(posts(role, cls, relay(cls))).toBe(true);
+    }
+  });
+
+  it('DENIED by IAM: a reply poster posting into a conversation of another classification, bearing another relay, or bearing a person', () => {
+    const all = [...assistantClassifications()];
+    for (const cls of all) {
+      const [, role] = roles().find(([id]) => id.startsWith(`EmailReplyRelayPoster${cls.replace(/[^A-Za-z0-9]/g, '')}`))!;
+      for (const other of all.filter((o) => o !== cls)) {
+        expect(posts(role, other, relay(cls))).toBe(false);
+        expect(posts(role, cls, relay(other))).toBe(false);
+        expect(posts(role, other, relay(other))).toBe(false);
+      }
+      expect(posts(role, cls, RILEY)).toBe(false);
+      expect(posts(role, cls, `${APP}/user/*`)).toBe(false);
+    }
   });
 
   it('the poster reads a conversation\'s tags and a person\'s groups, for the clearance check, and nothing broader', () => {
@@ -364,7 +469,7 @@ describe('the receipt rule and the poster, at synth', () => {
   });
 });
 
-describe('the poster may assume the restricted role only with the person pinned, at synth', () => {
+describe('DENY: the email-reply function bears no person and assumes no role, at synth', () => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { MessagingStack } = require('../../lib/stacks/messaging-stack');
   // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -374,20 +479,22 @@ describe('the poster may assume the restricted role only with the person pinned,
   const messaging = new MessagingStack(app, 'M', { env, appInstanceName: 'test-instance' });
   const identity = new IdentityStack(app, 'I', { env, appInstanceArn: messaging.appInstanceArn, emailReplies: true });
   const t = Template.fromStack(identity);
+  const roles = t.findResources('AWS::IAM::Role') as Record<string, any>;
+  const posterId = Object.keys(roles).find((id) => id.startsWith('EmailReplyPosterRole'))!;
 
-  it('the restricted role trusts the poster role with the same person and classification assertions as the exchange', () => {
-    const roles = t.findResources('AWS::IAM::Role') as Record<string, any>;
-    const restricted = Object.entries(roles).find(([id]) => id.startsWith('ExchangeRoleRestricted'))![1];
-    const posterId = Object.keys(roles).find((id) => id.startsWith('EmailReplyPosterRole'))!;
-    const trust = restricted.Properties.AssumeRolePolicyDocument.Statement
-      .filter((s: any) => JSON.stringify(s.Principal).includes(posterId));
-    expect(trust).toHaveLength(1);
-    expect(trust[0].Action.sort()).toEqual(['sts:AssumeRole', 'sts:TagSession']);
-    expect(trust[0].Condition).toEqual({
-      StringLike: { 'aws:RequestTag/person': '*' },
-      StringEquals: { 'aws:RequestTag/classification': 'restricted' },
-    });
-    expect(identity.replyPoster).toBeDefined();
+  it('no role trusts the poster role, and no membership-bounded vend role exists for it to reach', () => {
+    expect(posterId).toBeDefined();
+    expect(Object.keys(roles).some((id) => id.startsWith('ExchangeRoleRestricted'))).toBe(false);
+    for (const role of Object.values(roles)) {
+      for (const st of role.Properties.AssumeRolePolicyDocument?.Statement ?? []) expect(JSON.stringify(st.Principal ?? {})).not.toContain(posterId);
+    }
+    expect(identity.replyPoster).toEqual({ roleArn: expect.anything() });
+  });
+
+  it('the poster role holds no sts:AssumeRole or sts:TagSession here: its one assume, of its classifications\' reply posters, is the Notifications stack\'s', () => {
+    const policies = (Object.values(t.findResources('AWS::IAM::Policy')) as any[]).filter((p) => JSON.stringify(p.Properties.Roles).includes(posterId));
+    expect(JSON.stringify(policies)).not.toMatch(/sts:AssumeRole|sts:TagSession/);
+    expect(JSON.stringify(roles[posterId].Properties.Policies ?? [])).not.toMatch(/sts:AssumeRole|sts:TagSession/);
   });
 
   it('with no reply domain there is no poster role', () => {

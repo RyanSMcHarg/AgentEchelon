@@ -47,13 +47,35 @@
       "noAccountPrompt": "Don't have an account?",
       "createAccountLink": "Create account",
       "failureFallback": "Login failed",
+      "invalidCredentials": "Invalid email or password",
       "footerNote": "This deployment signs in with an Amazon Cognito user directory. AgentEchelon also supports federating a SAML/OIDC identity provider, which isn't enabled on this instance."
+    },
+    "claim": {
+      "intro": "Your conversation is ready. Sign in to continue it. New here? Enter your email below and we will send you a one-time password.",
+      "request": "Email me a one-time password",
+      "sending": "Sending…",
+      "emailFirst": "Enter your email address first.",
+      "sent": "We sent a one-time password to {{email}}. Enter it above and sign in. You will then choose your own password.",
+      "exists": "There is already an account for {{email}}. Sign in with its password, or use \"Forgot password\".",
+      "errors": {
+        "EMAIL_INVALID": "Check the email address.",
+        "CLAIM_UNKNOWN": "This link is not valid. Use the latest link we emailed you.",
+        "CLAIM_USED": "This link was already used. Sign in to find your conversation.",
+        "CLAIM_EXPIRED": "This link has expired.",
+        "REGISTRATION_CLAIMED": "This link was already used. Sign in to find your conversation.",
+        "TOO_MANY_ACCOUNT_REQUESTS": "Too many requests from this link. Sign in, or use \"Forgot password\".",
+        "NO_ACCOUNT_POOL": "This site does not create accounts this way. Sign in instead.",
+        "NOT_THE_CLAIMS_ADDRESS": "Use the email address this link was sent to.",
+        "UNAVAILABLE": "That did not work just now. Try again in a moment.",
+        "REFUSED": "That did not work. Try again, or sign in another way."
+      }
     },
     "redirect": {
       "providersLabel": "Sign in with your organization",
       "continueWith": "Continue with {{name}}",
       "redirecting": "Opening {{name}}…",
       "orPassword": "or sign in with email",
+      "usedProvider": "If you signed up with {{names}}, use that button above instead.",
       "failedTitle": "Sign-in did not finish",
       "backToSignIn": "Back to sign in",
       "errors": {
@@ -154,6 +176,15 @@
     }
   },
   "conversation": {
+    "relayedLine": {
+      "via": {
+        "sms": "via text",
+        "email": "via email",
+        "call": "via call"
+      },
+      "viaOther": "via {{via}}",
+      "unknownMember": "A member"
+    },
     "shareTitle": "Share conversation",
     "shareDisabledGroup": "People in this conversation come from the \"{{group}}\" group, so it can't be shared. Ask an administrator to add the person to that group.",
     "shareDisabledList": "People in this conversation come from a fixed list, so it can't be shared.",
@@ -172,6 +203,7 @@
     "placeholderMeeting": "Message the meeting",
     "scrollToBottom": "Scroll to bottom",
     "attachFile": "Attach file",
+    "takePhoto": "Take the photo asked for",
     "replyingTo": "Replying to",
     "privateTo": "Private to",
     "privateToHint": "Only they can see this message. The conversation stays as it is.",
@@ -230,10 +262,16 @@
     },
     "renameFailed": "That rename did not go through. Only a moderator of this conversation can rename it.",
     "placeholderOutside": "Visible to the customer",
+    "placeholderShared": "External people can see this conversation",
+    "getPerson": "Get a person",
+    "getPersonHelp": "Bring a support person into this conversation",
+    "alsoText": "Also text",
+    "alsoTextHelp": "Also send this message as a text to the people it mentions",
     "classificationLabel": "Classification: {{name}}",
     "audience": {
       "members": "Internal",
-      "outside": "Visible to the customer"
+      "outside": "Visible to the customer",
+      "shared": "External people can see this conversation"
     },
     "driftSuggestion": "Suggested redirect"
   },
@@ -278,7 +316,31 @@
       "error": "Failed to remove {{name}}: {{error}}",
       "moderatorOnly": "Only a moderator of this conversation can remove members."
     },
-    "loading": "Loading members…"
+    "call": {
+      "button": "Call",
+      "label": "Call {{name}}",
+      "help": "Rings your phone and theirs from this service's number. Each of you is asked before anything is transcribed.",
+      "message": "Calling {{mention}}"
+    },
+    "callHost": {
+      "title": "On the phone",
+      "load": "Show phone participants",
+      "help": "Mute or unmute someone on the phone in this conversation's call. Only a host can.",
+      "none": "Nobody is on the phone in this conversation.",
+      "mute": "Mute",
+      "unmute": "Unmute",
+      "muteLabel": "Mute {{name}}",
+      "unmuteLabel": "Unmute {{name}}",
+      "refused": "Only a host of this conversation can mute someone on the phone.",
+      "failed": "The call could not be changed. Try again."
+    },
+    "loading": "Loading members…",
+    "battle": {
+      "confirmDisable": "Turn off Battle Mode and remove the alternative assistant?"
+    }
+  },
+  "drift": {
+    "openConversation": "Open {{label}}"
   },
   "newConversation": {
     "title": "New Conversation",
@@ -486,7 +548,10 @@
       "answerTypes": "Answer Types",
       "accessLog": "Access Log",
       "processes": "Processes",
-      "meetings": "Meetings"
+      "meetings": "Meetings",
+      "meetingRequests": "Requests",
+      "email": "Email",
+      "sms": "SMS"
     },
     "tablistAria": "Admin console sections",
     "banners": {
@@ -2156,16 +2221,29 @@
         "unreadable": "The registrations could not be read.",
         "straightThrough": "This deployment sends each registration's sign-in link as soon as the visitor registers.",
         "none": "No registration is waiting.",
+        "waiting_one": "{{count}} registration is waiting.",
+        "waiting_other": "{{count}} registrations are waiting.",
+        "markedGone": "The registration the notice named is no longer waiting: it was approved, declined, or it lapsed.",
         "name": "Name",
         "company": "Company",
         "role": "Role",
+        "kind": "Kind",
+        "reason": "Reason",
         "note": "Note",
         "deliverTo": "Link goes to",
+        "phone": "Phone (not verified)",
         "registeredAt": "Registered",
         "approve": "Approve",
         "approving": "Approving...",
         "approved": "Approved: the sign-in link was emailed.",
-        "approveFailed": "The registration could not be approved ({{code}})."
+        "reject": "Decline",
+        "rejected": "Declined. Nothing was sent, and the address is forgotten.",
+        "rejectFailed": "The registration could not be declined ({{code}}).",
+        "rejectConfirmTitle": "Decline this registration?",
+        "rejectConfirmBody": "No sign-in link is sent, the address is forgotten, and this visit cannot register again.",
+        "cancel": "Cancel",
+        "approveFailed": "The registration could not be approved ({{code}}).",
+        "changed": "This registration changed after it was shown, so nothing was sent. The list now shows it as it is."
       },
       "stage": {
         "guest_started": "Visit started",
@@ -2284,6 +2362,28 @@
       "allClassifications": "All classifications",
       "selectedCount": "{{count}} selected",
       "allVersions": "All versions"
+    },
+    "channels": {
+      "emailTitle": "Email",
+      "smsTitle": "SMS",
+      "about": "What this channel sent and what came back in the range. Counts come from the same metrics the notification alarm watches. A dash means nothing was recorded in this range, which is not the same as zero.",
+      "reading": "Reading the channel's numbers...",
+      "couldNotRead": "Could not read this channel's numbers",
+      "failedNotZero": "The numbers are not shown rather than shown as zero, because a failed read must not look like a quiet channel.",
+      "metric": "Measure",
+      "value": "Count",
+      "outbound": "Sent",
+      "inbound": "Replies",
+      "rows": {
+        "sent": "Sent",
+        "skipped": "Not sent (preference, consent or clearance)",
+        "failed": "Failed to send",
+        "repliesPosted": "Replies posted to their conversation",
+        "repliesRefused": "Replies refused",
+        "repliesFailed": "Replies that could not be posted",
+        "repliesUnrouted": "Texts from an unknown number or a closed conversation",
+        "optOuts": "Carrier opt-outs (STOP)"
+      }
     },
     "queueHealth": {
       "noQueueActivityInThis": "No queue activity in this window.",
@@ -2455,6 +2555,52 @@
     },
     "sigv4Fetch": {
       "consoleSessionRequiresTheExchange": "The admin console needs VITE_ADMIN_API_URL to obtain its session"
+    },
+    "meetingRequests": {
+      "title": "Meeting requests",
+      "help": "Customers ask for time through the assistant. Accept books it; decline tells them no time was set.",
+      "loading": "Loading meeting requests...",
+      "unreadable": "The meeting requests could not be read.",
+      "waiting_one": "{{count}} request waiting. Times are in {{timeZone}}.",
+      "waiting_other": "{{count}} requests waiting. Times are in {{timeZone}}.",
+      "markedGone": "The request in the link has been answered, cancelled, or its time has passed.",
+      "none": "No requests are waiting.",
+      "when": "When",
+      "length": "Length",
+      "minutes_one": "{{count}} minute",
+      "minutes_other": "{{count}} minutes",
+      "purpose": "Purpose",
+      "askedAt": "Asked",
+      "accept": "Accept",
+      "accepting": "Accepting...",
+      "decline": "Decline",
+      "declineConfirmTitle": "Decline this request?",
+      "declineConfirmBody": "The customer is told no time was set. They can ask for another.",
+      "cancel": "Cancel",
+      "accepted": "Accepted. The customer is told in their conversation.",
+      "declined": "Declined. The customer is told in their conversation.",
+      "noLongerFree": "That time is no longer free on your calendar. Decline it, and the customer can ask for another.",
+      "movesMeeting": "Moves their meeting on {{was}}. Accepting it cancels that time.",
+      "moveUnretired": "The new time is accepted, and the meeting it moves could not be cancelled. Cancel the old time below.",
+      "changed": "The request changed since it was listed. It is shown as it is now.",
+      "alreadyAnswered": "The request was already answered.",
+      "past": "The request's time has passed.",
+      "unsent": "The answer is recorded, and the customer could not be told yet.",
+      "answerFailed": "The answer was not recorded ({{code}}).",
+      "acceptedTitle": "Accepted meetings",
+      "acceptedNone": "No accepted meetings are ahead.",
+      "cancelMeeting": "Cancel meeting",
+      "move": "Move",
+      "moveConfirm": "Move to this time",
+      "newTime": "New time",
+      "loadingStarts": "Reading free times…",
+      "noStarts": "No free times in the next days.",
+      "startsUnreadable": "Free times could not be read. Try again.",
+      "moved": "Moved. The customer is told and their calendar event moves.",
+      "cancelConfirmTitle": "Cancel this meeting?",
+      "cancelConfirmBody": "The customer is told in their conversation, and both calendars get the cancellation.",
+      "keep": "Keep it",
+      "cancelled": "Cancelled. The customer is told in their conversation."
     },
     "meetings": {
       "title": "Meetings",
@@ -3318,6 +3464,11 @@
         "summary": "{{entries}} entries, {{k}} attempts each. {{blocked}} blocked. {{notExercised}} not exercised (used tools).",
         "quality": "Quality, draft minus active: {{mean}} (95% interval {{low}} to {{high}}). The set can detect a difference of {{mde}} points or more.",
         "qualityUnmeasured": "Quality is not compared: fewer than two entries were judged on both sides.",
+        "reference": {
+          "draft": "Draft against the references: {{better}} better, {{same}} as good, {{worse}} worse.",
+          "active": "Active against the references: {{better}} better, {{same}} as good, {{worse}} worse.",
+          "worseEntries": "Worse on: {{entries}}."
+        },
         "failure": "Entry {{entry}}, attempt {{attempt}}: {{reason}}",
         "reason": {
           "error": "the answer errored",
@@ -3592,6 +3743,8 @@
         "step_not_declared_no_workflow": "{{intent}} runs no workflow, so it has no {{state}} step to override; choose its text model instead.",
         "step_model_kind": "The {{state}} step produces {{kind}}, and {{model}} is not that kind of model.",
         "required_tool_not_allowed": "The {{state}} step of the {{workflow}} workflow requires {{tool}}, and this version's tools do not include it.",
+        "required_fan_out_not_delegated": "The {{state}} step of the {{workflow}} workflow requires a fan-out, and this version declares no delegation for {{workflow}}, so the step could never be left.",
+        "required_tools_unreadable": "Couldn't load this version's workflows to check the tools their steps require. Try again.",
         "machines_unreadable": "Couldn't load this classification's workflows to check the step overrides. Try again."
       },
       "workflowSelected": "Selected",
@@ -3856,7 +4009,6 @@
         "eventSummary": "What happened, when an event such as an alert opened the conversation.",
         "priorSubject": "What the conversation it continues from was about.",
         "priorMessage": "The person's own message that started it, quoted back.",
-        "visitSummary": "What a carried-over visit was about.",
         "role": "This assistant's role in the conversation."
       },
       "previewTitle": "Preview",
@@ -4364,10 +4516,14 @@
         "invitation-unredeemed": "when an invitation is still not accepted at its deadline",
         "alarm-state-changed": "when a watched alarm changes state",
         "task-reopened": "when a finished task is reopened",
+        "task-pressed": "when a person presses a task into a state",
         "event-received": "when an AWS event reaches the team conversation",
+        "admin-notice": "when the platform raises this notice",
         "subject-changed": "when a person's message changes the subject",
         "meeting-started": "when a meeting starts from the conversation",
-        "meeting-ended": "when a meeting started from the conversation ends"
+        "meeting-ended": "when a meeting started from the conversation ends",
+        "registered": "when a visitor registers from their conversation",
+        "visit-became-person": "when a visitor becomes a person with an account"
       },
       "eventShort": {
         "assistant-joined": "Welcome",
@@ -4377,13 +4533,18 @@
         "invitation-unredeemed": "Invitation not accepted in time",
         "alarm-state-changed": "Alarm changed",
         "task-reopened": "Task reopened",
+        "task-pressed": "Task pressed",
         "event-received": "AWS event",
+        "admin-notice": "Admin notice",
         "subject-changed": "Subject changed",
         "meeting-started": "Meeting started",
-        "meeting-ended": "Meeting ended"
+        "meeting-ended": "Meeting ended",
+        "registered": "Visitor registered",
+        "visit-became-person": "Visitor became a person"
       },
       "starts": "Starts {{event}}, in {{rooms}}.",
       "roomsEvery": "every conversation",
+      "roomsAdminNotifications": "the admin notifications conversation",
       "roomsOther": "every conversation no other welcome names",
       "steps": "Steps",
       "stepSeparator": " → ",
@@ -4404,7 +4565,6 @@
         "eventSummary": "event summary",
         "priorSubject": "earlier subject",
         "priorMessage": "earlier message",
-        "visitSummary": "visit summary",
         "parentRef": "link to the earlier conversation",
         "role": "role"
       },
@@ -4438,12 +4598,12 @@
       "kpi": {
         "started": "Processes started",
         "succeeded": "Succeeded",
-        "ofEnded": "{{share}} of {{ended}} ended",
+        "ofEnded": "{{share}} of {{ended}} ended, {{open}} open",
         "open": "Open now",
         "endToEnd": "Median end to end",
         "p95": "p95 {{time}}",
         "cost": "Cost per process",
-        "costNote": "Model spend, priced per model",
+        "costNote": "Model spend of ended processes, priced per model call",
         "unpriced": "Not priced",
         "partlyPriced": "Some model spend is not priced"
       },
@@ -4497,24 +4657,95 @@
       "stages": {
         "title": "Stages",
         "otherCost": "Other steps: {{cost}} per process",
-        "help": "Each stage is a named step of one of the process's workflows: what it is for, who is answerable for it, how many runs reached it, how long it took and what its model spend was per run. The owner team is answerable for the process as a whole.",
+        "help": "Each stage is a named step of one of the process's workflows: what it is for, who is answerable for it, how many processes reached it, its elapsed time and its model spend. Elapsed time runs from the stage's first message to the next stage's, waits included, and a process that comes back to a stage adds each pass. A task worked beside the rest of the process, such as the incident owner's task or the investigation, is timed from its first message to its settlement. Cost is per process, over the ended processes with priced model spend, so the stages and other steps add up to the cost per process. Cost is every model call the process's turns made, each at its own model with its prompt cache, their routing classification and the leaves of a fanned-out answer. Conversation summaries, titles, embeddings, guardrail checks and evaluations are not in it. The owner team is answerable for the process as a whole.",
         "column": {
           "stage": "Stage",
           "who": "Responsible",
           "reached": "Reached",
-          "time": "Time (median, p95)",
-          "timeOne": "Time in stage",
+          "time": "Elapsed (median, p95)",
+          "timeOne": "Elapsed in stage",
           "costOne": "Cost",
-          "cost": "Cost per run"
+          "cost": "Cost per process"
         },
         "reachedOf": "{{count}} of {{of}}",
+        "passes_one": "{{count}} pass",
+        "passes_other": "{{count}} passes",
+        "noModelSpend": "No model spend",
+        "final": "Ends the process",
         "inWorkflow": "In workflow",
         "undeclared": "The owning assistant's version could not be read, so the process's stages are not shown.",
         "n": "Stage {{n}}",
         "reached_one": "{{count}} run reached it",
         "reached_other": "{{count}} runs reached it",
         "times": "median {{p50}}, p95 {{p95}}",
+        "compute": "Compute {{time}}",
+        "leaves_one": "{{count}} leaf",
+        "leaves_other": "{{count}} leaves",
+        "partial_one": "{{count}} partial",
+        "partial_other": "{{count}} partial",
+        "fanOutHelp": "A stage that fanned out shows its compute per run (its leaves' and its own model and tool time) beside its time, its leaves, and how many of its replies were collated with a leaf missing.",
         "none": "No stage of this process said anything in this window."
+      },
+      "fanOut": {
+        "title": "Fan-out",
+        "close": "Close",
+        "help": "One fan-out at a time: its wall time beside its compute, each leaf's cost, time and steps, and the cost of the reply's own calls.",
+        "pick": "Fan-outs",
+        "loading": "Loading…",
+        "error": "The fan-out could not be read.",
+        "none": "Nothing recorded for this fan-out in your scope.",
+        "wall": "Wall time",
+        "compute": "Compute",
+        "leafCount": "Leaves",
+        "cost": "Cost",
+        "collation": "Collation",
+        "partial": "Partial",
+        "tokens": "{{input}} in, {{output}} out",
+        "guardClean": "Clean",
+        "guardFindings_one": "{{count}} finding",
+        "guardFindings_other": "{{count}} findings",
+        "guardInput": "Briefing: {{finding}}",
+        "guardOutput": "Result: {{finding}}",
+        "fallback_one": "{{count}} model",
+        "fallback_other": "{{count}} models",
+        "toolCalls": "Tool calls",
+        "toolCall": "{{tool}}: {{outcome}}, {{time}}",
+        "noTools": "No tool calls.",
+        "orchestrator": "The reply's own calls: {{cost}}.",
+        "archive": {
+          "open": "Briefing and result",
+          "help": "Read from the conversation archive, as the conversation's messages are; your read is recorded.",
+          "loading": "Reading the archive…",
+          "none": "The archive holds no exchange for this fan-out.",
+          "error": "The archive could not be read.",
+          "briefing": "Briefing",
+          "tools": "Tools: {{tools}}",
+          "model": "Model: {{model}}",
+          "result": "Result",
+          "noResult": "No result was handed to the collation.",
+          "proposals": "Proposals: {{kinds}}",
+          "truncated": "Shortened to fit the archive record."
+        },
+        "column": {
+          "leaf": "Leaf",
+          "status": "Status",
+          "model": "Model",
+          "tokens": "Tokens",
+          "cost": "Cost",
+          "time": "Time",
+          "iterations": "Calls",
+          "guardrail": "Guardrail"
+        },
+        "status": {
+          "completed": "Completed",
+          "partial": "Partial",
+          "failed": "Failed"
+        },
+        "outcome": {
+          "ok": "ran",
+          "refused": "refused",
+          "error": "failed"
+        }
       },
       "spent": {
         "title": "Where each run spent its time",
@@ -4673,6 +4904,9 @@
         "noWorkflows": "{{name}} declares no workflows to link.",
         "metrics": "Metrics",
         "metricsHelp": "Each is the share of processes in which a linked workflow reached a step or its end, with an outcome, within a time.",
+        "finalStage": "Final stage",
+        "finalStageNone": "None: the process ends once every run of it has ended",
+        "finalStageHelp": "The step that ends the process. Until a run ends there, the process reads as open, so one waiting between its workflows is not counted as done. Every run of it must have ended too.",
         "metricN": "Metric {{n}}",
         "addMetric": "Add metric",
         "removeMetric": "Remove metric {{n}}",
@@ -4707,11 +4941,13 @@
         "PROCESS_NO_WORKFLOWS": "{{at}}: a process links between 1 and 8 workflows.",
         "PROCESS_WORKFLOW_UNDECLARED": "{{at}}: this version declares no workflow by that name.",
         "PROCESS_WORKFLOW_LINKED_TWICE": "{{at}}: another process on this version already links that workflow.",
+        "PROCESS_FINAL_STAGE": "{{at}}: the final stage must be a step of one of the workflows this process links.",
         "HANDOFF_NAME": "{{at}}: a hand-off's name is lowercase letters, digits and hyphens.",
         "HANDOFF_FIELDS": "{{at}}: a hand-off declares 1 to 16 fields, each named with letters and digits, and nothing else.",
         "HANDOFF_FIELD_TYPE": "{{at}}: a field is an enum, a number, a boolean, a time, an id or a ref. Free text never crosses to another team.",
         "HANDOFF_ENUM_EMPTY": "{{at}}: an enum lists 1 to 32 values, each lowercase letters, digits and hyphens.",
-        "HANDOFF_REF_STORE": "{{at}}: a ref names a connector this deployment declares.",
+        "HANDOFF_REF_STORE": "{{at}}: a ref names a connector this deployment declares, or the release store.",
+        "HANDOFF_RELEASE": "{{at}}: a release field reads release:<step>, an approval step of its workflow that names who decides it.",
         "HANDOFF_UNDECLARED": "{{at}}: this hand-off step names a hand-off its workflow's process does not declare, or reads other fields than it declares.",
         "METRIC_SHAPE": "{{at}}: a metric has an id, a label, and optionally a step, an outcome, a time (such as P2D) and a target between 0 and 1.",
         "METRIC_WORKFLOW": "{{at}}: a metric names a workflow its process links.",
@@ -4752,14 +4988,34 @@
     },
     "adminNotices": {
       "title": "Admin notices",
-      "help": "What the platform posts to admin notifications. Security notices are always on.",
+      "help": "One workflow per notice the platform raises, each posted in the admin notifications conversation. Security notices are always on.",
+      "runsIn": "Runs in: the admin notifications conversation",
       "alwaysOn": "Always on",
       "on": "On",
       "off": "Off",
       "unknown": "State unknown",
-      "securityWhy": "A security notice cannot be turned off.",
       "turnOff": "Turn off",
-      "turnOn": "Turn on"
+      "turnOn": "Turn on",
+      "readFailed": "The notices' state could not be read. Reload the page to try again.",
+      "switchFailed": "The notice could not be switched. Nothing was changed.",
+      "name": {
+        "membership-audit": "Membership audit finding",
+        "registration-awaiting-approval": "Registration awaiting approval",
+        "required-fan-out-undeclared": "Required fan-out undeclared",
+        "activated-past-golden-gate": "Activated past the golden gate",
+        "boundary-refusal-alarm": "Boundary refusal alarm",
+        "alarm": "CloudWatch alarm",
+        "assistant-error": "Assistant error",
+        "turn-not-started": "Turn not started",
+        "connector-grant-unrevoked": "Connector grant not revoked",
+        "guest-unavailable": "Guest access unavailable",
+        "surface-original-remains": "Surface original remains",
+        "surface-member-unidentified": "Surface member unidentified",
+        "idp-link-conflict": "Identity provider link conflict",
+        "idp-answer-unclear": "Identity provider answer unclear",
+        "clean-copy-run": "De-identified copy run",
+        "telephony-call-limit": "Telephony call limit"
+      }
     },
     "eventPolicy": {
       "title": "What an AWS event may do in this deployment",
@@ -4785,6 +5041,7 @@
         "HANDOFF_ONLY": "An event from a process is attached as a hand-off. Choose it under Hand-offs.",
         "HANDOFF_PATTERN": "A hand-off runs in a conversation per process only where the type's pattern is process:{key}.",
         "HANDOFF_NO_LEAD_ROLE": "This type declares no role with one holder, so a hand-off's conversation has no one to open for.",
+        "HANDOFF_NO_PERSON_FIELD": "A hand-off reaches a person's own conversation only where it declares the person, a field named person of type id.",
         "HANDOFF_TOO_LARGE": "This hand-off declares more fields than a trigger can carry. Declare fewer fields.",
         "PATTERN_NO_LEAD_ROLE": "This type declares no role with one holder, and its pattern names no person, so a conversation this event opens has no one to open for.",
         "NAMED_TARGET_TYPE": "A trigger whose event names its conversation is attached to a type whose watch triggers are listed: not a team conversation type, and one an event reaches.",
@@ -4855,8 +5112,10 @@
       "handoffAmbiguous": "declared by more than one {{classification}} assistant",
       "ruleKept": "Saving changes the draft only. This trigger's rule keeps starting the active version until the draft is activated, which removes it.",
       "keptRunsIn": "Still starts the active version. Activating the draft removes it. {{where}}",
+      "carriesValues": "{{where}} Passes the event's {{values}} to the workflow.",
       "patternLeftOut": "Not offered:",
       "patternLeftOut_notProcessPattern": "a hand-off runs only where the pattern is process:{key}",
+      "patternLeftOut_noPersonField": "a hand-off reaches a person's own conversation only where it declares a person field of type id",
       "patternLeftOut_noLeadRole": "it declares no role with one holder to open the conversation for",
       "patternLeftOut_needsConnectorFact": "its pattern names a person, trusted only from a connector fact",
       "rulesNone": "This account has no EventBridge rules on its default bus.",
@@ -5021,6 +5280,10 @@
       "onDeadline": "If the deadline passes",
       "intakeTo": "Offers the onboarding intake to: {{who}}",
       "intakeHelp": "Asks the person the intake questions privately. Skipped if they're already onboarded.",
+      "functionCalls": "Calls the deployment's function: {{name}}",
+      "functionHelp": "Sends the values this step names and reads back the answer fields it declares. An error or a timeout takes the failure path. Edit it as JSON.",
+      "renameTo": "Names the conversation: {{name}}",
+      "renameHelp": "Fills the name from the run's values. A value the run does not hold leaves the name as it is. Edit it as JSON.",
       "readsMessages": "Reads the conversation's recent messages, as the assistant reads them, with private messages left out",
       "opensTask": "Opens a task in the conversation",
       "opensTask_none": "No task",
@@ -5184,6 +5447,8 @@
       "detail_agent": "One model turn from {{template}}, to {{to}}",
       "detail_task": "A {{machine}} task",
       "detail_intake": "The intake, to {{to}}",
+      "detail_function": "Calls {{name}}",
+      "detail_rename": "Names the conversation {{name}}",
       "detail_open": "Opens a child {{type}} conversation",
       "detail_handoff": "Hands off {{name}} of the {{process}} process to another team",
       "detail_opening": "The conversation's opening",
@@ -5265,8 +5530,7 @@
           "priorSubject": "What the conversation it continues from was about.",
           "priorMessage": "The person's own message that started it.",
           "parentRef": "The link back to the conversation it continues.",
-          "eventSummary": "What happened, when an event opened the conversation.",
-          "visitSummary": "What a carried-over visit was about."
+          "eventSummary": "What happened, when an event opened the conversation."
         },
         "signal": {
           "userLanguage": "The language recorded for this conversation, which can choose the model."
@@ -5286,6 +5550,8 @@
           "alarmState": "The state the alarm entered.",
           "meetingLink": "The link that opens the meeting.",
           "meetingDuration": "How many minutes the meeting ran.",
+          "detailType": "The type of the event that arrived, as its rule matched it.",
+          "personUnlinked": "Whether the person the alert paged has no linked account here, so the team is told who leads instead.",
           "openedBy": "What opened the conversation: a workflow (workflow) or an event (event).",
           "customerImpact": "Whether customers are impacted, as triage answered on its card: impacted or not_impacted."
         },
@@ -5550,7 +5816,8 @@
         "BAD_TURNS": "precedingTurns must be up to six turns of {\"role\": \"user\" or \"assistant\", \"text\"}",
         "UNKNOWN_PREFERENCE": "replyPreferences names a key or value the preference registry does not declare",
         "WRONG_CELL_COUNT": "the row has a different number of cells than the header",
-        "DUPLICATE": "the same request for the same intent appears earlier in the file"
+        "DUPLICATE": "the same request for the same intent and image appears earlier in the file",
+        "BAD_IMAGE": "image is the file name of a PNG, JPEG, GIF or WebP staged for this assistant, with no folder"
       },
       "refusal": {
         "BAD_FORMAT": "Choose a .jsonl or .csv file.",
@@ -5894,6 +6161,7 @@
   "label": "Where this stands",
   "alarmKey": "Alarm:",
   "choice": {
+    "acknowledged": "Acknowledge",
     "resolved": "Resolve"
   },
   "reopen": "Reopen",
@@ -5908,6 +6176,7 @@
   "standingKey": "Status:",
   "standing": {
     "open": "Open",
+    "acknowledged": "Acknowledged",
     "resolved": "Resolved",
     "ended": "Ended"
   },
@@ -5924,9 +6193,10 @@
     "open": "Open dashboard",
     "openPage": "Open dashboard page",
     "pageHelp": "Opens in a new tab on a link that lasts five minutes.",
-    "tabHelp": "Opens in a new tab, and stays current while the tab is open.",
+    "tabHelp": "Opens in a new tab with its own address, and shows the latest each time you return to it.",
     "updated": "Updated {{time}}",
     "loading": "Loading the dashboard...",
+    "openConversation": "Open the conversation",
     "close": "Close",
     "state": {
       "ALARM": "In alarm",
@@ -5980,7 +6250,14 @@
       "impacted": "Customers impacted",
       "not_impacted": "No customer impact",
       "draft_update": "Draft an update",
-      "draft_final": "Draft final notice"
+      "draft_final": "Draft final notice",
+      "rated_1": "1",
+      "rated_2": "2",
+      "rated_3": "3",
+      "rated_4": "4",
+      "rated_5": "5",
+      "called": "Called back",
+      "not_reached": "Could not reach"
     },
     "error": {
       "generic": "Your answer could not be recorded. Try again.",
@@ -6011,7 +6288,9 @@
     "applied": {
       "send_nudge": "Reminder sent.",
       "open_conversation": "The conversation is open.",
-      "add_to_meeting": "They are added to the call, muted, and each is briefed privately when they join."
+      "add_to_meeting": "They are added to the call, muted, and each is briefed privately when they join.",
+      "request_person": "A person is asked for. They join this conversation and see what has been said here.",
+      "request_call": "The call is asked for. Your phone rings first, then theirs, each from this service's number."
     },
     "appliedNotSent": "Confirmed, and the reminder could not be emailed. They may have stopped these emails.",
     "openConversation": "Open it",
@@ -6036,7 +6315,26 @@
       "UNAVAILABLE": "The conversation could not be checked just now. Try again.",
       "NOT_HOST_OR_MODERATOR": "Only the meeting's host or a moderator can add people to it.",
       "NO_ACTIVE_MEETING": "The meeting this was for has ended.",
-      "NOT_PERMITTED": "This meeting does not take people from outside this conversation."
+      "NOT_PERMITTED": "This meeting does not take people from outside this conversation.",
+      "PERSON_NOT_SENT": "Your request could not be sent. Try again.",
+      "CALL_NOT_SENT": "Your request for the call could not be sent. Try again.",
+      "CALLEE_GONE": "The person this call was for is no longer in this conversation."
+    }
+  },
+  "smsPreferences": {
+    "title": "Texts",
+    "consent": "Send me texts from my conversations at the phone number on my account. Message and data rates may apply. Reply STOP to any text to stop them.",
+    "on": "Texting",
+    "off": "Not texting",
+    "noNumber": "Your account has no phone number, so no texts are sent to you.",
+    "callsTitle": "Calls",
+    "callConsent": "Let members of my conversations call me at the phone number on my account. Each call rings from this service's number, and I am asked before anything I say is transcribed.",
+    "callsOn": "Calls allowed",
+    "callsOff": "No calls",
+    "error": {
+      "NO_NUMBER": "Your account has no phone number to text.",
+      "SMS_NOT_OFFERED": "This workspace does not send texts.",
+      "UNREADABLE": "Your preferences could not be read right now. Nothing has changed. Try again."
     }
   },
   "emailPreferences": {
@@ -6054,7 +6352,10 @@
       "task": "A workflow assigns you a task",
       "invitation": "Invitations to a conversation",
       "claim": "Registration claims",
-      "reply-receipt": "Receipts for replies you send by email"
+      "reply-receipt": "Receipts for replies you send by email",
+      "step-up": "Sign-in links to confirm a choice you made by text or email",
+      "account-linked": "An account is linked to your sign-in",
+      "meeting-invitation": "A meeting you asked for is confirmed, with its calendar invitation"
     },
     "error": {
       "generic": "Your preferences could not be loaded or saved. Try again.",
@@ -6076,17 +6377,17 @@
   },
   "upgrade": {
     "opened": {
-      "bind": "Your visit is now part of your account, and the conversation continues here.",
-      "claim": "Your conversation continues here, in your account."
+      "bind": "Your account is ready, and you continue in your own conversation.",
+      "claim": "You are signed in, and you continue in your own conversation."
     },
     "pending": {
-      "bind": "Your account is linked to your visit, and its conversation could not be opened yet.",
-      "claim": "Your conversation could not be opened yet. Nothing was used up, so you can try again."
+      "bind": "Your account is linked to your visit, and the visit could not be carried over yet.",
+      "claim": "Your sign-in could not be finished yet. Nothing was used up, so you can try again."
     },
     "retry": "Try again",
     "retrying": "Trying again",
     "refused": {
-      "SUBJECT_ALREADY_BOUND": "This account already exists, so your visit was not linked to it. Leave your details in the conversation, and sign in from the link we email you to carry it into this account.",
+      "SUBJECT_ALREADY_BOUND": "This account already exists, so your visit does not carry over to it. You are signed in with your account.",
       "GUEST_SESSION_NOT_LIVE": "Your visit had already ended, so there was nothing to carry over. You are signed in with your account.",
       "BIND_NOT_DECLARED": "This visit does not carry over by signing in. You are signed in with your account.",
       "BIND_NOT_SUPPORTED": "This visit does not carry over by signing in this way. You are signed in with your account.",
@@ -6101,6 +6402,41 @@
       "NOT_CLEARED_FOR_TARGET": "This account cannot hold that conversation. Sign in with the account you use as a customer.",
       "ISSUER_NOT_ADMITTED": "Conversations of this kind do not admit accounts that sign in this way.",
       "unknown": "Your conversation could not be kept. You are signed in with your account."
+    }
+  },
+  "phoneVerification": {
+    "offer": "Your phone number ending in {{ending}} is not on your account yet. To add it, we can call it with a 6-digit code.",
+    "offerTextOrCall": "Your phone number ending in {{ending}} is not on your account yet. To add it, we can text or call it with a 6-digit code.",
+    "callMe": "Call me with a code",
+    "textMe": "Text me a code",
+    "calling": "Calling",
+    "texting": "Sending",
+    "callAgain": "Call again",
+    "textAgain": "Text again",
+    "notNow": "Not now",
+    "close": "Close",
+    "enterCode": "Enter the 6-digit code from the call to the number ending in {{ending}}",
+    "enterTextCode": "Enter the 6-digit code from the text to the number ending in {{ending}}",
+    "confirm": "Confirm",
+    "confirming": "Confirming",
+    "verified": "Your phone number ending in {{ending}} is verified and saved on your account.",
+    "refused": {
+      "CODE_INVALID": "Enter the 6 digits of the code.",
+      "CODE_WRONG": "That code is not right. Check the digits and try again.",
+      "CODE_BURNED": "That code was tried too many times. Ask for a new code.",
+      "CODE_EXPIRED": "That code has expired. Ask for a new code.",
+      "TOO_MANY_CODES": "Too many codes were asked for just now. Try again in a few minutes.",
+      "TOO_MANY_CALLS": "This number was called too many times today. Try again tomorrow.",
+      "TOO_MANY_TEXTS": "Too many codes were sent to this number today. Try again tomorrow.",
+      "CALL_NOT_PLACED": "The call could not be placed just now. Try again.",
+      "TEXT_NOT_SENT": "The text could not be sent just now. Try again, or ask for a call.",
+      "TEXT_NOT_OFFERED": "Codes are not sent by text here. Ask for a call.",
+      "NUMBER_NOT_SAVED": "The number could not be saved just now. Ask for a new code.",
+      "NO_NUMBER_TO_VERIFY": "There is no phone number waiting to be verified on this account.",
+      "NO_POOL_FOR_NUMBER": "This account cannot hold a phone number, so it was not added.",
+      "PHONE_VERIFICATION_NOT_DECLARED": "Phone numbers are not verified here.",
+      "unreachable": "We could not reach the service. Check your connection and try again.",
+      "unknown": "Your phone number could not be verified just now."
     }
   },
   "accountMenu": {
@@ -6128,6 +6464,53 @@
       "UNDECLARED_LANGUAGE": "That language is not one this deployment speaks.",
       "UNREADABLE": "Your language could not be read just now. Try again shortly.",
       "NOT_CONFIGURED": "This deployment does not offer a language setting."
+    }
+  },
+  "linkedAccounts": {
+    "title": "Linked accounts",
+    "intro": "Link an account you hold with another service, so what it assigns to you reaches you here. The service confirms the account is yours.",
+    "loading": "Loading your linked accounts...",
+    "isLinked": "Linked",
+    "notLinked": "Not linked",
+    "link": "Link",
+    "unlink": "Unlink",
+    "linkLabel": "Link your {{vendor}} account",
+    "unlinkLabel": "Unlink your {{vendor}} account",
+    "linked": "Your account is linked.",
+    "unlinked": "Your {{vendor}} account is unlinked.",
+    "vendor": {
+      "pagerduty": "PagerDuty",
+      "slack": "Slack",
+      "google-calendar": "Google Calendar (free and busy times only)"
+    },
+    "error": {
+      "generic": "Your linked accounts could not be loaded or changed. Try again shortly.",
+      "UNAUTHENTICATED": "Sign in again to link an account.",
+      "LINK_NOT_SIGNED_IN": "Sign in again to link an account.",
+      "LINK_STATE_REFUSED": "That link expired or was started elsewhere. Start it again from here.",
+      "LINK_VERIFIER_REFUSED": "That link was started elsewhere. Start it again from here.",
+      "ACCOUNT_ALREADY_LINKED": "That account is already linked to someone else.",
+      "PERSON_ALREADY_LINKED": "You already have an account of that service linked. Unlink it first.",
+      "VENDOR_REFUSED": "The service did not confirm your account. Try again.",
+      "VENDOR_UNAVAILABLE": "The service could not be reached. Try again shortly.",
+      "UNKNOWN_CONNECTOR": "That service is not offered here.",
+      "access_denied": "You did not allow the link at the service.",
+      "MISSING_CODE": "The service returned without confirming your account. Try again.",
+      "LINK_ACCOUNT_MISMATCH": "The Slack account you signed in with is not the one this link was made for. Nothing was linked.",
+      "redirect_not_declared": "This page is not one the service may return to. Ask the deployment to declare it.",
+      "earlier_not_revoked": "Your earlier connection could not be removed at the service yet. Try again shortly.",
+      "vendor_refused": "The service did not confirm the connection. Try again.",
+      "vendor_unavailable": "The service could not be reached. Try again shortly.",
+      "unavailable": "This connection is not set up on this deployment yet.",
+      "BAD_ANSWER": "The connection could not be started. Try again shortly."
+    },
+    "confirm": {
+      "title": "Link a Slack account?",
+      "body": "This links the Slack account {{account}} in workspace {{team}} to you. What it types in your team's channels will post as you. Continue only if this is your own Slack account.",
+      "unnamed": "(no name given)",
+      "link": "Sign in with Slack to link it",
+      "notMe": "This isn't me",
+      "discarded": "Nothing was linked."
     }
   },
   "meeting": {
@@ -6264,8 +6647,12 @@
       "captionsStartedNotice": "Live captions started.",
       "captionsStoppedNotice": "Live captions stopped."
     },
+    "transcriberLine": {
+      "transcribed": "transcribed",
+      "unknownSpeaker": "A participant"
+    },
     "transcriptLink": {
-      "failed": "The transcript could not be opened.",
+      "failed": "The recording could not be opened.",
       "download": "Download",
       "hostsOnly": "available to the meeting's hosts"
     },

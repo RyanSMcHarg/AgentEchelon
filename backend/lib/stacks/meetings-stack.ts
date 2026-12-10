@@ -40,9 +40,9 @@ import { MEETING_METRICS } from '../../lambda/src/lib/meeting-client-events';
 import { MEETING_EVENT_COLUMNS } from '../../lambda/src/lib/meeting-event-shape';
 import * as path from 'path';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
-import { TRANSCRIPTS_FAMILY } from '../../lambda/src/lib/meeting-transcript';
 import { RECORDINGS_FAMILY } from '../../lambda/src/lib/meeting-recording';
 import { Construct } from 'constructs';
+import { tagRouterTarget } from '../constructs/router-boundary';
 import { grantIssuerRegistry } from '../constructs/trusted-issuers';
 import { grantLiveClearance } from '../constructs/directory-access';
 import { serverEventStatements } from '../constructs/server-event-writer';
@@ -50,7 +50,10 @@ import type { RouteSource, RouteSpec } from '../constructs/http-api';
 import { MEETING_LIFECYCLE_SOURCE } from '../../lambda/src/lib/meeting-lifecycle';
 import { MEETING_RUN_TIMEOUT_SECONDS, MEETING_SUMMARY_TIMEOUT_SECONDS } from '../../lambda/src/lib/meeting-run';
 import { typedCreatorName } from '../constructs/conversation-creator';
-import { ANALYTICS_DB_NAME, ANALYTICS_PREFIX, ATHENA_WORKGROUP_NAME, CAPABILITY_RESOURCES, INSTANCE_NAME, ownInstanceMemberConversationFunctions, alertEmitterWiring, SHARED_SSM, resolveSharedSSM } from './agent-classification-common';
+import { transcriberArnFor } from '../../lambda/src/lib/meeting-transcriber';
+import { RelayIdentities } from '../constructs/relayed-transports';
+import { CONVERSATION_TYPE_TAG, MEETING_TRANSCRIPT_TYPE } from '../config/conversation-types';
+import { ANALYTICS_DB_NAME, ANALYTICS_PREFIX, ATHENA_WORKGROUP_NAME, CAPABILITY_RESOURCES, INSTANCE_NAME, ownInstanceMemberConversationFunctions, PEOPLES_OWN_AND_SHARED_AUDIENCES, alertEmitterWiring, alertRaiserRole, SHARED_SSM, resolveSharedSSM, serviceAdminArnOf, grantUnqualifiedInvoke, archivedChannelReadOnlyDeny } from './agent-classification-common';
 
 /** The archive family meeting events are filed under, and the stream that files them. */
 export const MEETING_EVENTS_PREFIX = 'meeting_events';
@@ -111,14 +114,14 @@ export class MeetingsStack extends cdk.Stack implements RouteSource {
     });
     /**
      * A MEETING'S OWN CONVERSATION, asked of the creator of the parent's classification (`typed-conversation-from-event.ts`):
-     * this instance's member-audience creators only, by their fixed name. The creator holds the create and membership
+     * this instance's member-audience and shared-audience creators only, by their fixed name. The creator holds the create and membership
      * grants at its one classification, so this function holds none.
      */
     const openMeetingConversations = new iam.PolicyStatement({
       sid: 'OpenMeetingConversations',
       actions: ['lambda:InvokeFunction'],
       resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${typedCreatorName('*')}`],
-      conditions: ownInstanceMemberConversationFunctions(),
+      conditions: ownInstanceMemberConversationFunctions(PEOPLES_OWN_AND_SHARED_AUDIENCES),
     });
     /**
      * A MEETING'S LIVE TRANSCRIPTION (SPEC-ASSISTANT-MEETINGS FR28): started and stopped on the meeting, which a policy can
@@ -132,23 +135,9 @@ export class MeetingsStack extends cdk.Stack implements RouteSource {
       actions: ['chime:StartMeetingTranscription', 'chime:StopMeetingTranscription'],
       resources: ['*'],
     });
-    /**
-     * THE TRANSCRIPT FAMILY OF THE CONVERSATION STORE (`transcripts/`, `meeting-transcript.ts`), and no other key in it: its
-     * segments written while a meeting runs, and the transcript written from them once it has ended.
-     */
+    /** The conversation store: a meeting's recording is written there (C.11); its transcript is its transcript conversation (C.9.1). */
     const attachmentsBucketArn = ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.attachmentsBucketArn);
     const attachmentsBucketName = cdk.Fn.select(5, cdk.Fn.split(':', attachmentsBucketArn));
-    const transcriptObjects = new iam.PolicyStatement({
-      sid: 'TranscriptObjects',
-      actions: ['s3:PutObject', 's3:GetObject'],
-      resources: [`${attachmentsBucketArn}/${TRANSCRIPTS_FAMILY}*`],
-    });
-    const transcriptListing = new iam.PolicyStatement({
-      sid: 'TranscriptListing',
-      actions: ['s3:ListBucket'],
-      resources: [attachmentsBucketArn],
-      conditions: { StringLike: { 's3:prefix': [`${TRANSCRIPTS_FAMILY}*`] } },
-    });
     // Whether this deployment transcribes its meetings (`meetingTranscription`): "true" turns it on at every start.
     const transcribes = String(this.node.tryGetContext('meetingTranscription') ?? '').trim() === 'true';
     // Whether a meeting transcribed from its start is recorded (`meetingRecording`): only "false" starts with captions alone.
@@ -211,28 +200,25 @@ export class MeetingsStack extends cdk.Stack implements RouteSource {
       actions: ['chime:ListAttendees', 'chime:UpdateAttendeeCapabilities', 'chime:BatchUpdateAttendeeCapabilitiesExcept', 'chime:DeleteAttendee'],
       resources: [`arn:${this.partition}:chime:${this.region}:${this.account}:meeting/*`],
     }));
-    // A person's app files segments only: it never reads a transcript back through this function.
-    api.addToRolePolicy(new iam.PolicyStatement({ sid: 'TranscriptSegmentWrites', actions: ['s3:PutObject'], resources: [`${attachmentsBucketArn}/${TRANSCRIPTS_FAMILY}*/segments/*`] }));
-    // Membership bearing the caller, and the classification tag the clearance is checked against.
+    // Membership, and whether the caller moderates the room or the meeting's conversation (who may end a meeting), each
+    // read bearing the service admin by its exact ARN, never the caller (tenet D1); and the classification tag the
+    // clearance is checked against.
     api.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['chime:DescribeChannelMembership'],
-      resources: [`${appInstanceArn}/channel/*`, `${appInstanceArn}/user/*`],
+      actions: ['chime:DescribeChannelMembership', 'chime:DescribeChannelModerator'],
+      resources: [`${appInstanceArn}/channel/*`, serviceAdminArnOf(appInstanceArn)],
     }));
-    // Whether the caller moderates the room or the meeting's conversation, bearing the caller: who may end a meeting.
-    api.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['chime:DescribeChannelModerator'],
-      resources: [`${appInstanceArn}/channel/*`, `${appInstanceArn}/user/*`],
-    }));
+    api.addEnvironment('SERVICE_ADMIN_ARN', serviceAdminArnOf(appInstanceArn));
     api.addToRolePolicy(new iam.PolicyStatement({ actions: ['chime:ListTagsForResource'], resources: [`${appInstanceArn}/channel/*`] }));
-    // THE CALLER'S OWN MEETINGS (`POST /meetings/mine`): their conversations, listed bearing the caller, so a person's own
-    // memberships are all that answers; and those conversations' rows, read in batches. Reads only.
+    // THE CALLER'S OWN MEETINGS (`POST /meetings/mine`): the conversations of the caller the edge verified, listed bearing
+    // the service admin, so that person's own memberships are all that answers; and those conversations' rows, read in
+    // batches. Reads only.
     api.addToRolePolicy(new iam.PolicyStatement({
       sid: 'ListTheCallersConversations',
       actions: ['chime:ListChannelMembershipsForAppInstanceUser'],
-      resources: [`${appInstanceArn}/user/*`],
+      resources: [serviceAdminArnOf(appInstanceArn)],
     }));
     api.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadTheirMeetingsRows', actions: ['dynamodb:BatchGetItem'], resources: [shared.channelContextArn] }));
-    grantIssuerRegistry(api, selfPoolId);
+    grantIssuerRegistry(api);
     grantLiveClearance(api, { appInstanceArn, userPoolId: selfPoolId });
     for (const p of ['/meetings', '/meetings/join', '/meetings/end']) {
       this.routes.push({ api: 'person', method: 'POST', path: p, handler: api, capability: 'meetings', throttle: { rate: 10, burst: 20 } });
@@ -267,20 +253,61 @@ export class MeetingsStack extends cdk.Stack implements RouteSource {
         environment: { ...environment, MEETING_RUN_CLASSIFICATION: classification },
         bundling: { minify: false, forceDockerBundling: false },
       });
+      // ITS CLASSIFICATION'S ROUTER'S TARGET: that router's boundary admits an invoke of it by this tag, and no other router's does.
+      tagRouterTarget(run, classification);
       run.addToRolePolicy(controlPlane);
       run.addToRolePolicy(meetingTags);
       run.addToRolePolicy(context);
       run.addToRolePolicy(openMeetingConversations);
       // An ended meeting's transcript: its segments read and listed, the transcript written, its speakers named as the room shows them.
       run.addToRolePolicy(transcription);
-      run.addToRolePolicy(transcriptObjects);
-      run.addToRolePolicy(transcriptListing);
       run.addToRolePolicy(new iam.PolicyStatement({ sid: 'SpeakerNames', actions: ['chime:DescribeAppInstanceUser'], resources: [`${appInstanceArn}/user/*`] }));
       // The classification it starts the meeting under, and the one it checks against its own, read from the conversation's
       // immutable tag. A read only.
       run.addToRolePolicy(new iam.PolicyStatement({ actions: ['chime:ListTagsForResource'], resources: [`${appInstanceArn}/channel/*`] }));
       return run;
     });
+
+    // ── THE TRANSCRIBERS, one per classification (DESIGN-ASSISTANT-MEETINGS C.9.1) ─────────────────────────────
+    // Each classification's transcriber is its relay (`ae-transcriber-<classification>`), an AppInstanceUser created once and kept
+    // (`RelayIdentities`); its creator may create those identities alone.
+    const relays = new RelayIdentities(this, 'RelayIdentities', { appInstanceArn, classifications: props.classifications });
+    /**
+     * A CLASSIFICATION'S TRANSCRIBER POSTS ITS TRANSCRIPT LINES AND DOES NOTHING ELSE. Its role holds `chime:SendChannelMessage`
+     * alone: on a channel tagged with its classification AND the `meeting-transcript` type, and with its own transcriber as the
+     * only bearer. It holds no read, no membership action and no person's bearer (`/user/*`), so it cannot post into another
+     * conversation or another classification and cannot act as anybody (tenet D1). The meetings function alone may invoke it.
+     */
+    const transcribers = props.classifications.map((classification) => {
+      const fn = new lambdaNodeJs.NodejsFunction(this, `MeetingTranscriberFunction-${classification}`, {
+        entry: path.join(__dirname, '../../lambda/src/meeting-transcriber-function.ts'),
+        handler: 'handler',
+        functionName: CAPABILITY_RESOURCES.meetingTranscriber(classification),
+        runtime: lambda.Runtime.NODEJS_20_X,
+        timeout: cdk.Duration.seconds(20),
+        memorySize: 256,
+        environment: { APP_INSTANCE_ARN: appInstanceArn, TRANSCRIBER_CLASSIFICATION: classification },
+        bundling: { minify: false, forceDockerBundling: false },
+      });
+      fn.node.addDependency(relays);
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'IntoItsClassificationsTranscripts',
+        actions: ['chime:SendChannelMessage'],
+        resources: [`${appInstanceArn}/channel/*`],
+        conditions: { StringEquals: { 'aws:ResourceTag/classification': classification, [`aws:ResourceTag/${CONVERSATION_TYPE_TAG}`]: MEETING_TRANSCRIPT_TYPE } },
+      }));
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'AsItsTranscriber',
+        actions: ['chime:SendChannelMessage'],
+        resources: [transcriberArnFor(appInstanceArn, classification)],
+      }));
+      // AN ARCHIVED TRANSCRIPT IS READ-ONLY for its transcriber as for every chat-plane writer (ADR-017).
+      fn.addToRolePolicy(archivedChannelReadOnlyDeny(appInstanceArn));
+      grantUnqualifiedInvoke(fn, api);
+      return fn;
+    });
+    // The meetings function finds a classification's transcriber by its fixed name with the classification filled in.
+    if (transcribers.length) api.addEnvironment('TRANSCRIBER_NAME_PATTERN', CAPABILITY_RESOURCES.meetingTranscriber('{classification}'));
 
     // ── THE ARCHIVE FAMILY: meeting events in the system of record ─────────────────────────────────
     /**
@@ -409,10 +436,12 @@ export class MeetingsStack extends cdk.Stack implements RouteSource {
         },
         bundling: { minify: false, forceDockerBundling: false },
       });
+      // ITS CLASSIFICATION'S ROUTER'S TARGET: that router's boundary admits an invoke of it by this tag, and no other router's does.
+      tagRouterTarget(summary, classification);
       summary.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadTheConversationsMeeting', actions: ['dynamodb:GetItem'], resources: [shared.channelContextArn] }));
       // The conversation's immutable classification tag, checked against its own. A read only.
       summary.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadTheConversationsClassification', actions: ['chime:ListTagsForResource'], resources: [`${appInstanceArn}/channel/*`] }));
-      for (const s of serverEventStatements(this, 'MeetingSummary').filter((st) => !st.actions.includes('firehose:PutRecordBatch'))) summary.addToRolePolicy(s);
+      for (const s of serverEventStatements(this, 'MeetingSummary', ['meeting-read']).filter((st) => !st.actions.includes('firehose:PutRecordBatch'))) summary.addToRolePolicy(s);
       summary.addToRolePolicy(new iam.PolicyStatement({
         sid: 'QueryTheMeetingEvents',
         // Stop: a query still running at the read's deadline is stopped rather than left scanning (`runArchiveQuery`).
@@ -497,7 +526,7 @@ export class MeetingsStack extends cdk.Stack implements RouteSource {
     for (const writer of meetingEventWriters) {
       if (writer === eventFn) continue;
       writer.addEnvironment('MEETING_EVENTS_FUNCTION', eventFn.functionName);
-      eventFn.grantInvoke(writer);
+      grantUnqualifiedInvoke(eventFn, writer);
     }
 
     new cdk.CfnOutput(this, 'MeetingEventsDlqUrl', {
@@ -514,7 +543,10 @@ export class MeetingsStack extends cdk.Stack implements RouteSource {
 
     const alarmTopic = new sns.Topic(this, 'MeetingAlarmTopic', { displayName: 'Meetings: client failures' });
     const alert = alertEmitterWiring(this);
+    // On the raiser path, so the admin notice bus admits its put (DESIGN-EVENT-TARGETS 13.2).
+    const notifierRole = alertRaiserRole(this, 'MeetingAlarmToAdminChannelFunctionServiceRole');
     const notifier = new lambdaNodeJs.NodejsFunction(this, 'MeetingAlarmToAdminChannelFunction', {
+      role: notifierRole,
       entry: path.join(__dirname, '../../lambda/src/alarm-to-admin-channel.ts'),
       handler: 'handler',
       runtime: lambda.Runtime.NODEJS_20_X,
@@ -522,7 +554,7 @@ export class MeetingsStack extends cdk.Stack implements RouteSource {
       environment: { ...alert.env },
       bundling: { externalModules: ['@aws-sdk/*'], minify: true, sourceMap: true },
     });
-    alert.grant(notifier.role!);
+    alert.grant(notifierRole, ['alarm']);
     alarmTopic.addSubscription(new snsSubs.LambdaSubscription(notifier));
     const failureAlarm = new cloudwatch.Alarm(this, 'MeetingClientFailuresAlarm', {
       alarmDescription:

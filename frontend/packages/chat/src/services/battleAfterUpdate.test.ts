@@ -9,7 +9,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { battleAfterUpdate } from './battleAfterUpdate';
-import { liftTurnStateFields } from './turnStateFields';
+import { liftTurnStateFields } from '@ae/shared/services/turnStateFields.ts';
 
 const PLACEHOLDER_BATTLE = { battleId: 'b1', round: 1 as const, total: 2, rivalArn: 'arn:rival' };
 

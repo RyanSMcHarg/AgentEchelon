@@ -42,7 +42,7 @@
  * does not declare is declined like any other undeclared assistant. Whether an alt bot may take a turn at
  * all is decided before this, by the battle sanction (`isSanctionedBattleBot`).
  */
-import type { AssistantProfile } from '../../../lib/config/profiles.js';
+import type { AssistantProfile } from '../../../lib/config/profiles';
 
 /** The registry reads this needs, so a test can pass a registry of its own. */
 export interface TurnAssistantRegistry {

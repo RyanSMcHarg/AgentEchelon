@@ -67,6 +67,15 @@
 import { capabilityDefinition } from '../../lib/config/capabilities';
 import { deployedAssistantClassifications, resolveDeploymentProfiles, DEFAULT_PROFILES_CONFIG, type ProfilesConfig } from '../../lib/config/profiles';
 import { defaultProfileRegistry } from '../../lib/profile-registry';
+import {
+  INTEGRATED_OKTA_ISSUER, INTEGRATED_CONVERSATION_TYPES, integratedPagerDutyConnector, integratedDeployFragment,
+} from '../../../demo/portable-assistants/integrated/deployment-config';
+import { DEPLOYMENT_POOL_ISSUER as FIELD_DEPLOYMENT_POOL, fieldServiceDeployFragment, TWILIO_CONNECTOR as FIELD_TWILIO, AMAZON_CONNECT_CONNECTOR as FIELD_CONNECT } from '../../../demo/field-service/deployment-config';
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { composeDeployConfig } = require('../../scripts/lib/deploy-config-compose.cjs');
+
+/** The integrated edition's membership groups, which its Okta entry translates Okta's groups to. */
+const INTEGRATED_MEMBERSHIP_GROUPS = integratedDeployFragment().membershipGroups;
 
 /**
  * The classifications a deployment gets an `Assistants-*` stack for when it declares none: every one the
@@ -80,7 +89,7 @@ export const OUTSIDE_CLASSIFICATIONS = ['guest', 'customer'] as const;
 export type AnalyticsMode = 'athena' | 'aurora';
 export const ANALYTICS_MODES: readonly AnalyticsMode[] = ['athena', 'aurora'];
 
-export type IssuerKind = 'guest' | 'cognito-pool' | 'cognito-federated' | 'oidc-entra' | 'host-assertion';
+export type IssuerKind = 'guest' | 'cognito-pool' | 'cognito-federated' | 'oidc' | 'oidc-entra' | 'host-assertion';
 
 export interface DeclaredIssuer {
   id: string;
@@ -103,17 +112,20 @@ export interface DeclaredIssuer {
  *  - `add-only`: every resource it had is still there with the same type; it may gain resources and
  *    outputs. `Identity` gains an issuer's resources when an issuer is added, and `AdminServices`
  *    gains the admin handlers of a capability declared after it (experiments), its nested stacks included:
- *    a nested stack's template changes as its parent may (`owningStackOf`, `matrix.ts`).
+ *    a nested stack's template changes as its parent may (`owningStackOf`, `matrix.ts`). `Notifications` gains a
+ *    connector's texts and calls (the SMS and call fan-out, SMS consent), a capability declared after it.
  *  - `env-and-add`: every resource it had is still there with the same properties, except a Lambda function's
  *    environment, and its outputs are unchanged; it may gain resources. A classification's own stack
  *    (`Assistants-<classification>`) builds its part in a capability that runs per classification (its grants
  *    on the capability's tables, in policies of their own, and each duel's alt; `classification-capabilities.ts`),
  *    so declaring the capability adds those and changes nothing the stack had.
  *  - `env-only`: the same resources with the same properties, except a Lambda function's environment
- *    (the synth-time capability values and declared tools). Never a resource, a grant or an export: a
+ *    (the synth-time capability values and declared tools, and the deployment-wide declarations every function is
+ *    told: the transports it relays, `RELAYED_TRANSPORTS`, which is why `Messaging` and `Archive` are here). Never a resource, a grant or an export: a
  *    capability attaches its grants to these stacks' roles from its own stack (`Battle`, `Experiments`). A bucket
  *    has one policy, so the one statement a capability adds to a core bucket's is named in `matrix.ts`
- *    (`CAPABILITY_BUCKET_STATEMENTS`) and holds only where that capability's stack is deployed.
+ *    (`CAPABILITY_BUCKET_STATEMENTS`) and holds only where that capability's stack is deployed. So is a core function's alias that
+ *    a capability's caller is granted alone, with the version it names (`CAPABILITY_RESOURCES`).
  *  - `none`: identical.
  */
 export type AttachKind = 'any' | 'add-only' | 'env-and-add' | 'env-only' | 'none';
@@ -122,9 +134,9 @@ export type AttachKind = 'any' | 'add-only' | 'env-and-add' | 'env-only' | 'none
 export function attachKindOf(stack: string): AttachKind {
   if (/^(PersonApi|AdminApi)$/.test(stack)) return 'any';
   if (/^(ChatApp|AdminApp|Widget)$/.test(stack)) return 'any';
-  if (/^(Identity|AdminServices)$/.test(stack)) return 'add-only';
+  if (/^(Identity|AdminServices|Notifications)$/.test(stack)) return 'add-only';
   if (/^Assistants-.+$/.test(stack)) return 'env-and-add';
-  if (/^(ChannelFlow|PostProcessing|Conversations)$/.test(stack)) return 'env-only';
+  if (/^(Messaging|Archive|ChannelFlow|PostProcessing|Conversations)$/.test(stack)) return 'env-only';
   return 'none';
 }
 
@@ -189,6 +201,11 @@ export interface Configuration {
   greenAt: string;
   /** The connector registry it declares (`connectors`, `lib/config/connectors.ts`), passed as context. */
   connectors?: readonly Record<string, unknown>[];
+  /**
+   * The conversation types, service-bus publishers and membership groups a deployment declares (`conversationTypes`,
+   * `eventBusPublishers`, `membershipGroups`), passed as context.
+   */
+  declared?: { conversationTypes?: Record<string, unknown>; eventBusPublishers?: Record<string, unknown>; membershipGroups?: Record<string, string> };
 }
 
 /** The platform's own guest issuer: an anonymous visitor, fixed at and bound to the guest classification. */
@@ -363,6 +380,68 @@ export const PAGERDUTY_CONNECTOR: Readonly<Record<string, unknown>> = {
 };
 
 /**
+ * C6b's vendors (DESIGN-TELEPHONY, DESIGN-AMAZON-CONNECT): a twilio connector carrying one classification's texts and calls, so
+ * `Connectors` builds the ingress and the relay, and an amazon-connect connector routing that classification's escalations, whose
+ * agent workspace may frame the chat app.
+ */
+export const TWILIO_CONNECTOR: Readonly<Record<string, unknown>> = {
+  id: 'twilio', vendor: 'twilio', telephony: { accountSid: `AC${'0'.repeat(32)}`, numbers: ['+15005550006'], classification: 'standard' },
+};
+/**
+ * C6b's webhook vendors beside Twilio (integrated edition PLAN, Phase 3): a slack connector, whose deliveries the ingress queues for
+ * the person vend, and a zoom connector, whose events the ingress verifies, each serving one classification, each adding its routes
+ * to the IngressApi the twilio connector already builds.
+ */
+export const SLACK_CONNECTOR: Readonly<Record<string, unknown>> = {
+  id: 'slack', vendor: 'slack', slack: { classification: 'standard', teamIds: ['T0EXAMPLE'], appIds: ['A0EXAMPLE'] },
+};
+export const ZOOM_CONNECTOR: Readonly<Record<string, unknown>> = {
+  id: 'zoom', vendor: 'zoom', zoom: { classification: 'standard', accountIds: ['ExampleAcct1'] },
+};
+export const AMAZON_CONNECT_CONNECTOR: Readonly<Record<string, unknown>> = {
+  id: 'support-desk', vendor: 'amazon-connect', subscribes: ['CONNECTED_TO_AGENT', 'DISCONNECTED'], eventSource: 'aws.connect', classification: 'standard', personIssuer: 'deployment',
+  contactCenter: {
+    instanceArn: 'arn:aws:connect:us-east-1:111122223333:instance/11111111-2222-3333-4444-555555555555',
+    contactFlowId: '66666666-7777-8888-9999-000000000000',
+    appOrigin: 'https://chat.example.com',
+    workspaceOrigin: 'https://example.my.connect.aws',
+  },
+};
+
+/**
+ * THE INTEGRATED INCIDENT EDITION'S OWN ENTRIES (demo/portable-assistants/integrated/deployment-config.ts): the Okta org with its
+ * groups at premium, its PagerDuty connector, with the deployer's event source filled in, and the service team's conversation types
+ * and the membership groups they take their people from.
+ */
+const INTEGRATED_OKTA: DeclaredIssuer = { id: 'okta', kind: 'oidc', entry: INTEGRATED_OKTA_ISSUER as unknown as Record<string, unknown> };
+const INTEGRATED_PAGERDUTY: Readonly<Record<string, unknown>> = {
+  ...integratedPagerDutyConnector(), eventSource: 'aws.partner/pagerduty.com/example-incidents', link: { redirectUri: 'https://chat.example.com/connectors/link' },
+  // THE SERVICE'S ALARMS ARE THE DEPLOYER'S OWN ACCOUNT'S, which the matrix's environment-agnostic stacks do not know: declared in the
+  // alarm link's own synth test (`a-pagerduty-incident-is-linked-to-the-alarm-its-service-declares.test.ts`).
+  services: undefined,
+};
+/**
+ * STEP C OF THE EDITIONS' DEPLOY (demo/portable-assistants/integrated/PLAN.md section 5.1): the integrated edition's entries and the
+ * field-service demo's, composed as the printer composes them, onto the field-service demo's own pool, with its connectors added.
+ */
+const COMPOSED_FIELD = (() => {
+  const composed = composeDeployConfig(
+    { issuers: [FIELD_DEPLOYMENT_POOL] },
+    { ...integratedDeployFragment(), connectors: [INTEGRATED_PAGERDUTY] },
+    fieldServiceDeployFragment(),
+    { connectors: [FIELD_TWILIO, FIELD_CONNECT] },
+  );
+  return {
+    issuers: (composed.issuers as Array<Record<string, unknown>>).map((entry) => ({ id: String(entry.id), kind: entry.kind as IssuerKind, ...(entry.admin === true ? { admin: true } : {}), entry })) as DeclaredIssuer[],
+    profiles: composed.profiles as ProfilesConfig,
+    connectors: composed.connectors as Record<string, unknown>[],
+    conversationTypes: composed.conversationTypes as Record<string, unknown>,
+    eventBusPublishers: composed.eventBusPublishers as Record<string, unknown>,
+    membershipGroups: composed.membershipGroups as Record<string, string>,
+  };
+})();
+
+/**
  * Cumulative from C0: each configuration adds capabilities to the one before. The two side rows,
  * headless C1 (no first-party client) and C0 + `admin`, are synthesized too.
  */
@@ -477,6 +556,54 @@ export const CONFIGURATIONS: readonly Configuration[] = [
     greenAt: 'W16',
   },
   {
+    id: 'C-example+okta',
+    file: 'c-example-okta.test.ts',
+    summary: 'the client edition: the example configuration with an Okta org signing people in at premium into the service team\'s groups, the base the integrated incident edition is diffed against',
+    capabilities: ['chat', 'admin', 'notifications', 'experiments', 'battle'],
+    issuers: [DEPLOYMENT_POOL, INTEGRATED_OKTA],
+    profiles: ['basic', 'standard', 'premium', 'ops-premium'],
+    classifications: DEFAULT_CLASSIFICATIONS,
+    addedStacks: ['ChatApp', 'AdminServices', 'AdminApi', 'AdminApp', 'Notifications', 'Experiments', 'Battle'],
+    // NOT DIFFED: it adds an issuer, which every stack reads, as C1 does. It heads the integrated edition's chain. The Okta entry maps
+    // people into the service team's membership groups, so the groups are declared with it.
+    previous: null,
+    greenAt: 'W15',
+    declared: { membershipGroups: INTEGRATED_MEMBERSHIP_GROUPS },
+  },
+  {
+    id: 'C-integrated',
+    file: 'c-integrated.test.ts',
+    summary: 'the integrated incident edition alone on the client edition: connectors, the PagerDuty connector at premium and the service team\'s conversation types, and nothing of the field-service demo',
+    capabilities: ['chat', 'admin', 'notifications', 'experiments', 'battle', 'connectors'],
+    issuers: [DEPLOYMENT_POOL, INTEGRATED_OKTA],
+    profiles: ['basic', 'standard', 'premium', 'ops-premium'],
+    classifications: DEFAULT_CLASSIFICATIONS,
+    addedStacks: ['ChatApp', 'AdminServices', 'AdminApi', 'AdminApp', 'Notifications', 'Experiments', 'Battle', 'Connectors'],
+    // DIFFED IN ITS OWN FILE: it declares the service team's conversation types, which the premium classification's own stack
+    // publishes in its registry row and builds its creator's and group reconcile's reach from. `c-integrated.test.ts` proves the
+    // client edition changes only there and at the capability's attach points.
+    previous: null,
+    greenAt: 'W15',
+    connectors: [INTEGRATED_PAGERDUTY],
+    declared: { conversationTypes: INTEGRATED_CONVERSATION_TYPES as unknown as Record<string, unknown>, membershipGroups: INTEGRATED_MEMBERSHIP_GROUPS },
+  },
+  {
+    id: 'C-integrated+field',
+    file: 'c-integrated-field.test.ts',
+    summary: 'the integrated incident edition with the field-service demo composed on top: its classifications, types, issuers and connectors added',
+    capabilities: ['chat', 'admin', 'notifications', 'experiments', 'battle', 'connectors'],
+    issuers: COMPOSED_FIELD.issuers,
+    profiles: COMPOSED_FIELD.profiles,
+    classifications: deployedAssistantClassifications(resolveDeploymentProfiles(COMPOSED_FIELD.profiles)),
+    addedStacks: ['ChatApp', 'AdminServices', 'AdminApi', 'AdminApp', 'Notifications', 'Experiments', 'Battle', 'Connectors'],
+    // NOT DIFFED BY THE CAPABILITY CHECK: it declares other issuers and classifications. Its own file proves the integrated
+    // edition's resources are unchanged by it.
+    previous: null,
+    greenAt: 'W15',
+    connectors: COMPOSED_FIELD.connectors,
+    declared: { conversationTypes: COMPOSED_FIELD.conversationTypes, eventBusPublishers: COMPOSED_FIELD.eventBusPublishers, membershipGroups: COMPOSED_FIELD.membershipGroups },
+  },
+  {
     id: 'C2',
     file: 'c2-admin.test.ts',
     summary: 'the admin backend and console, and the operations dashboards',
@@ -538,14 +665,27 @@ export const CONFIGURATIONS: readonly Configuration[] = [
     connectors: [PAGERDUTY_CONNECTOR],
   },
   {
-    id: 'C7',
-    file: 'c7-battle-and-experiments.test.ts',
-    summary: 'battle and experiments, and dashboard pages',
-    capabilities: ['widget', 'chat', 'admin', 'operations', 'notifications', 'connectors', 'battle', 'experiments', 'dashboard-pages'],
+    id: 'C6b',
+    file: 'c6b-telephony.test.ts',
+    summary: 'connectors, with a twilio connector carrying texts and calls, an amazon-connect connector routing escalations, and slack and zoom connectors on the same ingress',
+    capabilities: ['widget', 'chat', 'admin', 'operations', 'notifications', 'connectors'],
     issuers: [GUEST, DEPLOYMENT_POOL, STAFF_POOL, PARTNER_OIDC, HOST_ASSERTION],
     profiles: WITH_GUEST(DEFAULT_CLASSIFICATIONS),
     classifications: WITH_GUEST(DEFAULT_CLASSIFICATIONS),
-    addedStacks: ['Widget', 'ChatApp', 'AdminServices', 'AdminApi', 'AdminApp', 'Operations', 'Notifications', 'Connectors', 'Battle', 'Experiments', 'DashboardPages'],
+    addedStacks: ['Widget', 'ChatApp', 'AdminServices', 'AdminApi', 'AdminApp', 'Operations', 'Notifications', 'Connectors'],
+    previous: 'C5',
+    greenAt: 'W16',
+    connectors: [TWILIO_CONNECTOR, AMAZON_CONNECT_CONNECTOR, SLACK_CONNECTOR, ZOOM_CONNECTOR],
+  },
+  {
+    id: 'C7',
+    file: 'c7-battle-and-experiments.test.ts',
+    summary: 'battle and experiments, dashboard pages, and reading a linked page',
+    capabilities: ['widget', 'chat', 'admin', 'operations', 'notifications', 'connectors', 'battle', 'experiments', 'dashboard-pages', 'url-fetch'],
+    issuers: [GUEST, DEPLOYMENT_POOL, STAFF_POOL, PARTNER_OIDC, HOST_ASSERTION],
+    profiles: WITH_GUEST(DEFAULT_CLASSIFICATIONS),
+    classifications: WITH_GUEST(DEFAULT_CLASSIFICATIONS),
+    addedStacks: ['Widget', 'ChatApp', 'AdminServices', 'AdminApi', 'AdminApp', 'Operations', 'Notifications', 'Connectors', 'Battle', 'Experiments', 'DashboardPages', 'UrlFetch'],
     previous: 'C6',
     greenAt: 'W16',
     connectors: [PAGERDUTY_CONNECTOR],
@@ -649,6 +789,9 @@ export function contextFor(config: Configuration, mode: AnalyticsMode): Record<s
   const context: Record<string, unknown> = { analyticsMode: mode, capabilities: [...config.capabilities] };
   if (config.profiles !== undefined) context.profiles = Array.isArray(config.profiles) ? [...config.profiles] : config.profiles;
   if (config.connectors) context.connectors = config.connectors.map((c) => ({ ...c }));
+  if (config.declared?.conversationTypes) context.conversationTypes = config.declared.conversationTypes;
+  if (config.declared?.eventBusPublishers) context.eventBusPublishers = config.declared.eventBusPublishers;
+  if (config.declared?.membershipGroups) context.membershipGroups = config.declared.membershipGroups;
   // The registry is the entries the configuration records. An issuer recorded without one (a pool, a provider
   // or a host key the configuration does not hold) is left out of what the app synthesizes, and the rest stand.
   const entries = config.issuers.filter((i) => i.entry).map((i) => i.entry);

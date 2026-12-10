@@ -108,13 +108,6 @@ export interface WelcomeOrientation {
    * reach composed copy.
    */
   eventSummary?: string;
-  /**
-   * WHAT A CARRIED-OVER VISIT WAS, in the visitor's assistant's own words (FR26): one or two sentences the
-   * model wrote, in the visitor's language, when the visit carried over into this conversation. Rendered as
-   * the opening of the welcome; a conversation that carries it is a continuation, like a drift follow-up.
-   * Arrives through the channel-context store and is capped and marker-stripped like every other field.
-   */
-  visitSummary?: string;
 }
 
 /**
@@ -145,7 +138,7 @@ export const DEPLOYMENT_FIELDS = [
 ] as const;
 
 /** Per-conversation fields: carried on the channel, never settable from the deployment parameter. */
-export const CONVERSATION_FIELDS = ['topic', 'priorSubject', 'parentRef', 'priorMessage', 'eventSummary', 'visitSummary'] as const;
+export const CONVERSATION_FIELDS = ['topic', 'priorSubject', 'parentRef', 'priorMessage', 'eventSummary'] as const;
 
 /**
  * THE WELCOME'S TEMPLATE STEP (W1): the opening an assistant's welcome workflow says first, as one step of that workflow
@@ -291,7 +284,6 @@ const MAX_PRIOR_MESSAGE = 400;
 /** The event's own line. A sentence rather than a label, so sized like the quoted message. */
 const MAX_EVENT_SUMMARY = 400;
 /** The assistant's line about a carried-over visit. Its writer bounds it to the same length. */
-const MAX_VISIT_SUMMARY = 400;
 /**
  * The link back to the originating conversation. Sized for a full channel ARN (URI-encoded, ~150 chars) plus
  * a `#message=<id>` fragment, with headroom.
@@ -454,7 +446,6 @@ export const WELCOME_FIELDS = {
   eventSummary: { source: 'conversation:eventSummary', cap: MAX_EVENT_SUMMARY },
   priorSubject: { source: 'conversation:priorSubject', cap: MAX_PRIOR_SUBJECT },
   priorMessage: { source: 'conversation:priorMessage', cap: MAX_PRIOR_MESSAGE },
-  visitSummary: { source: 'conversation:visitSummary', cap: MAX_VISIT_SUMMARY },
   parentRef: { source: 'conversation:parentRef', cap: MAX_PARENT_REF },
   role: { source: 'assistant:role' },
   // The assistant's own display name, as its active version names it (`displayName`): what the room sees it called.
@@ -463,7 +454,7 @@ export const WELCOME_FIELDS = {
 export type WelcomeField = keyof typeof WELCOME_FIELDS;
 
 /** The fields the console offers to insert, in the order it lists them. */
-export const WELCOME_TOKENS = ['assistantName', 'topic', 'eventSummary', 'priorSubject', 'priorMessage', 'visitSummary', 'role'] as const;
+export const WELCOME_TOKENS = ['assistantName', 'topic', 'eventSummary', 'priorSubject', 'priorMessage', 'role'] as const;
 
 /** A legacy `{name}` token of letters, not already inside `{{...}}`. */
 const LEGACY_TOKEN = /(?<!\{)\{([a-zA-Z]+)\}(?!\})/g;
@@ -600,11 +591,7 @@ export function composeWelcome(orientation?: WelcomeOrientation | null): Welcome
   // channels are created: `priorSubject`/`priorMessage` are set only by the drift channel creation path.
   //
   // Computed HERE, before section 1, because the answer changes what section 1 should say - see below.
-  // A CARRIED-OVER VISIT (FR26) is a continuation too: the person was talking with the assistant a moment
-  // ago, as a visitor. Its opening is the assistant's own line about that visit, written in the visitor's
-  // language when the visit carried over (`lib/visit-assessment.ts`), and nothing is re-introduced.
-  const visitSummary = safeMemberText(o.visitSummary, MAX_VISIT_SUMMARY);
-  const isSpawned = !!(priorSubject || priorMessage || visitSummary);
+  const isSpawned = !!(priorSubject || priorMessage);
 
   // 1. Lead: who the assistant is, and where. Without a company name the "at <company>" clause is
   //    DROPPED rather than filled with a placeholder - never invent an organization the config did not
@@ -619,7 +606,7 @@ export function composeWelcome(orientation?: WelcomeOrientation | null): Welcome
   //
   //    Same principle that already suppresses sections 3-5 below, applied to the lead: a spawned
   //    conversation opens on its CONTINUITY, not on an introduction. Observed live 2026-08-06 on
-  //    `conv-drift-1786065899491-…`, where the drift child led with the full Stratum introduction
+  //    `conv-drift-1800000000111-…`, where the drift child led with the full Stratum introduction
   //    before reaching "This conversation picks up quarterly revenue forecasting".
   if (!isSpawned) {
     if (o.companyName) {
@@ -637,12 +624,8 @@ export function composeWelcome(orientation?: WelcomeOrientation | null): Welcome
     }
   }
 
-  // 2. Why this conversation exists. A carried-over visit says so in the assistant's own words; otherwise
-  //    `priorSubject` wins the sentence, and `topic` takes it after that.
-  if (visitSummary) {
-    contributed.push('visitSummary');
-    lines.push(visitSummary);
-  } else if (priorSubject) {
+  // 2. Why this conversation exists. `priorSubject` wins the sentence, and `topic` takes it after that.
+  if (priorSubject) {
     contributed.push('priorSubject');
     // "the conversation it came from", not "your previous conversation". The original is not previous in the
     // sense of finished - it stays in place for whatever else is live in it, which is the whole point of

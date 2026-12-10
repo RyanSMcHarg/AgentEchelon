@@ -33,6 +33,8 @@ import {
 import { exportManifest, importManifest, MANIFEST_SCHEMA_VERSION } from '../../lambda/src/lib/profile-manifest';
 import { ALL_TOOL_NAMES } from '../../lambda/src/lib/tool-registry';
 import { fakeSsmStore } from '../helpers/fake-ssm-store';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 /** In-memory S3, the profile body store. Named `mock*` so jest's hoisted factory may close over it. */
 const mockS3Objects = new Map<string, string>();
@@ -90,7 +92,7 @@ afterAll(() => { delete process.env.PROFILE_BODY_BUCKET; });
 describe('the platform machines are one declaration', () => {
   it('is the queue, the work items and asking a person, and the queue stays its own subset', () => {
     expect([...PLATFORM_MACHINE_KEYS].sort()).toEqual([
-      ...PLATFORM_TASK_MACHINE_KEYS, 'action_item', 'place_item', 'approval', 'acknowledgement', 'incident_ownership', 'drift_offer', 'dashboard_refresh', 'dashboard_runbook', 'form', 'meeting_offer', 'customer_impact', 'customer_updates', 'final_notice', 'meeting_action_item',
+      ...PLATFORM_TASK_MACHINE_KEYS, 'action_item', 'place_item', 'approval', 'acknowledgement', 'incident_ownership', 'drift_offer', 'dashboard_refresh', 'dashboard_runbook', 'form', 'meeting_offer', 'customer_impact', 'customer_updates', 'final_notice', 'meeting_action_item', 'rating', 'callback',
     ].sort());
     for (const k of PLATFORM_MACHINE_KEYS) expect(DEFAULT_TASK_STATE_MACHINES[k]).toBeDefined();
     // A workflow step may still open the work items and the asking machines; only the queue's own are closed to it.
@@ -234,6 +236,8 @@ describe('a version machine is held to the version', () => {
   });
 
   it('an edited machine is accepted on a draft and activates', async () => {
+    // A MACHINE IS A BODY THE STORE HOLDS, as every deployment keeps it: inline, a full machine beside the seed's every tool passes the parameter's 4 KB.
+    process.env.PROFILE_BODY_BUCKET = BUCKET;
     const { client } = fakeSsmStore();
     await createDraft(client, ROOT, NAME, ACTOR);
     await editDraft(client, ROOT, NAME, { intentPack: packWith({ report_generation: EDITED_REPORT }) }, ACTOR);
@@ -245,6 +249,8 @@ describe('a version machine is held to the version', () => {
 
 describe('machines travel with the version', () => {
   it('survive bodyFrom, export and import', async () => {
+    // A MACHINE IS A BODY THE STORE HOLDS, as every deployment keeps it: inline, a full machine beside the seed's every tool passes the parameter's 4 KB.
+    process.env.PROFILE_BODY_BUCKET = BUCKET;
     expect(bodyFrom({ modelKey: 'sonnet', intentPack: packWith({ report_generation: EDITED_REPORT }) } as never).intentPack?.machines)
       .toEqual({ report_generation: EDITED_REPORT });
     const a = fakeSsmStore();
@@ -299,7 +305,7 @@ describe('a new draft says what it runs', () => {
 });
 
 describe('every reader resolves a task\'s machine through its version', () => {
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
   const processor = read('lambda/src/assistant-async-processor.ts');
 
   it('the router records the origin on both doors that open a classified request\'s task', () => {
@@ -324,7 +330,7 @@ describe('every reader resolves a task\'s machine through its version', () => {
   it('the processor runs the task\'s own version\'s machines, and its ending is read against them', () => {
     expect(processor).toContain('await resolveTaskMachines(turnTaskRow, { profileName: turnProfileName, fallback: servedMachines })');
     expect(processor).not.toMatch(/taskStateMachines\(\)/);
-    expect(read('lambda/src/lib/async-processor-core.ts')).toContain('const turnTaskMachines = params.taskContext?.machines ?? taskStateMachines();');
+    expect(processorSource()).toContain('const turnTaskMachines = params.taskContext?.machines ?? taskStateMachines();');
   });
 
   it('the task service drops a platform key a caller sends', () => {

@@ -26,7 +26,7 @@ const RUN = process.env.EXPORT_E2E === '1';
 // offboarding.ts here would pull every AWS client it uses into the browser suite.
 const STORES = [
   'adminTwin', 'upgradeSources', 'memberships', 'userProfile', 'contactCopies', 'noticePreferences', 'userTasks', 'agentTasks',
-  'turnState', 'channelContext', 'battleConfig', 'budgetRows', 'attachments', 'auroraProjection', 'connectorGrants',
+  'turnState', 'channelContext', 'battleConfig', 'budgetRows', 'attachments', 'auroraProjection', 'connectorGrants', 'positionHistory', 'meetingRequests',
   'personTokens', 'identities', 'appInstanceUser', 'poolAccount',
   'battle_votes', 'feedback', 'archive',
 ];

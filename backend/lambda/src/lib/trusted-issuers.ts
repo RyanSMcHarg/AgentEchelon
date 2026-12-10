@@ -7,6 +7,13 @@
  * questions those functions ask: which entry a token comes from, which registry id a pool or a
  * host-supplied `iss` is, and which entry a registry id names.
  *
+ * ── WHERE IT IS READ FROM ─────────────────────────────────────────────────────────────────────────
+ *
+ * A deployed function's `TRUSTED_ISSUERS` names the registry's parameter (`parameter:<hash>`,
+ * `issuerRegistryMarker`), and `loadProfileRegistry` reads it with the classification rows before the handler
+ * runs. Until that read has succeeded this module trusts NOBODY: it never falls back to the registry a deployment
+ * that declares none would get. A test, or a function given the registry by value, holds it in the variable itself.
+ *
  * ── WHEN THE VARIABLE IS ABSENT ──────────────────────────────────────────────────────────────────
  *
  * A function with no `TRUSTED_ISSUERS` trusts its own pool (`USER_POOL_ID`) alone, at every
@@ -17,10 +24,10 @@
  * ── HOW LONG A REMOVED ISSUER KEEPS RESOLVING ────────────────────────────────────────────────────
  *
  * The parsed registry is cached for at most `REGISTRY_TTL_MS` (the edge authorizer's cache bound), and
- * read again at once when the configuration it was read from changes. Removing an issuer is a deploy,
- * which replaces every warm container's configuration, so in a deployed function a removed issuer's
- * tokens are refused from the first request after it, and no reading of the registry is trusted for
- * longer than the TTL.
+ * read again at once when the configuration it was read from changes. Removing an issuer is a deploy, which
+ * publishes the parameter and changes the hash in every reading function's `TRUSTED_ISSUERS`, so it replaces
+ * every warm container's configuration: in a deployed function a removed issuer's tokens are refused from the
+ * first request after it, and no reading of the registry is trusted for longer than the TTL.
  */
 import {
   DEPLOYMENT_ISSUER_ID,
@@ -28,11 +35,14 @@ import {
   expandIssuer,
   issuerForClaims,
   type TrustedIssuer,
-} from '../../../lib/config/issuers.js';
+  readsIssuerRegistryParameter,
+} from '../../../lib/config/issuers';
+import { ISSUER_REGISTRY_READ } from '../../../lib/profile-registry';
 
 export const REGISTRY_TTL_MS = 300_000;
 
 let cached: { until: number; key: string; list: TrustedIssuer[] } | null = null;
+let unreadReported = false;
 
 /** The registry a function with no `TRUSTED_ISSUERS` uses: its own pool alone. */
 function defaultRegistry(): TrustedIssuer[] {
@@ -70,7 +80,19 @@ function parse(raw: string): TrustedIssuer[] {
 
 /** Every issuer this function trusts. */
 export function trustedIssuers(now: number = Date.now()): TrustedIssuer[] {
-  const raw = process.env.TRUSTED_ISSUERS;
+  let raw = process.env.TRUSTED_ISSUERS;
+  if (readsIssuerRegistryParameter(raw)) {
+    const read = (globalThis as Record<symbol, unknown>)[ISSUER_REGISTRY_READ];
+    if (typeof read !== 'string') {
+      // FAIL CLOSED, and not cached, so the first request after the load trusts what it read.
+      if (!unreadReported) {
+        unreadReported = true;
+        console.error('[trusted-issuers][SecurityEvent] the issuer registry is read from its parameter and has not been; no issuer is trusted. The handler must await loadProfileRegistry first');
+      }
+      return [];
+    }
+    raw = read;
+  }
   // A configuration that changed is read again at once; an unchanged one at most every TTL.
   const key = `${raw ?? ''}\u0000${process.env.USER_POOL_ID ?? ''}\u0000${process.env.ADMIN_GROUP_NAMES ?? ''}`;
   if (cached && cached.key === key && cached.until > now) return cached.list;

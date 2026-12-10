@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * A QUEUE BEHIND A TURN IS NOT ITS HISTORY, AND A READING CHECKS THE WORK IT AMENDS IS STILL RUNNING.
  *
@@ -13,7 +14,7 @@
 
 const fs = require('fs') as typeof import('fs');
 const path = require('path') as typeof import('path');
-const core = fs.readFileSync(path.resolve(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
+const core = processorSource();
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { splitIntoChunks } = require('../../lambda/src/lib/async-processor-core');

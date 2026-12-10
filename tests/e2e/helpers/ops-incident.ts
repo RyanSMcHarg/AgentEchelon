@@ -107,14 +107,17 @@ export function removeTasksHeldBy(channelArn: string): void {
  */
 const nameKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
-/** The incident conversations the on-call is a member of: `ops` conversations named for one alarm. */
-export function opsRoomsOf(leadArn: string, alarm: string): string[] {
+/**
+ * The incident conversations the on-call is a member of: conversations of the incident type `typeKey` (the creator's channel id,
+ * `conv-<type>-...`) named for one alarm.
+ */
+export function opsRoomsOf(leadArn: string, alarm: string, typeKey: string): string[] {
   const out: string[] = [];
   let next = '';
   for (let page = 0; page < 20; page += 1) {
     const r = awsv(['chime-sdk-messaging', 'list-channel-memberships-for-app-instance-user', '--app-instance-user-arn', leadArn, '--chime-bearer', leadArn, '--max-results', '50', ...(next ? ['--next-token', next] : [])]);
     for (const m of (r?.ChannelMemberships ?? []) as Array<{ ChannelSummary?: { ChannelArn?: string; Name?: string } }>) {
-      if (m.ChannelSummary?.ChannelArn?.includes('/channel/') && m.ChannelSummary.ChannelArn.includes('-ops-') && nameKey(m.ChannelSummary.Name ?? '').includes(nameKey(alarm))) out.push(m.ChannelSummary.ChannelArn);
+      if (m.ChannelSummary?.ChannelArn?.includes(`/channel/conv-${typeKey}-`) && nameKey(m.ChannelSummary.Name ?? '').includes(nameKey(alarm))) out.push(m.ChannelSummary.ChannelArn);
     }
     next = String(r?.NextToken || '');
     if (!next) break;

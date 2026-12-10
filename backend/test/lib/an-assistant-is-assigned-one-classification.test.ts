@@ -48,6 +48,8 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (rel: string) => fs.readFileSync(path.join(SRC, rel), 'utf8');
@@ -69,7 +71,7 @@ const codeOf = (rel: string) =>
 
 describe('an assistant is assigned one classification and answers at it', () => {
   it('takes agentType from the serving processor, never from the request', () => {
-    const core = read('lib/async-processor-core.ts');
+    const core = processorSource();
 
     // The assignment exists and reads from what the SERVING PROCESSOR passed. It used to read
     // `params.servingClassification`; it reads `params.servingAssistant` now, because `agent_type` is
@@ -111,7 +113,7 @@ describe('an assistant is assigned one classification and answers at it', () => 
     expect(processor).toMatch(/servingAssistant:\s*turnProfileName,/);
     expect(processor).toContain('const turnProfileName = turnAssistantName || PROFILE_NAME;');
     expect(processor).toMatch(/servingRole:\s*turnAssistantRole\s*\|\|\s*ASSISTANT_ROLE/);
-    const core = read('lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).toMatch(/agentType:\s*params\.servingAssistant/);
     expect(core).not.toMatch(/agentType:\s*params\.servingClassification/);
   });
@@ -123,12 +125,13 @@ describe('an assistant is assigned one classification and answers at it', () => 
     // taxonomy while being answered with its own persona and tools: `ops-premium` recognizes none of its
     // own intents and every operational question lands on `general`. Two halves of one turn reading two
     // profiles is the shape this whole file is about, which is why the guard sits here.
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/assignedAssistant: assistantByBotArn\.get\(botArn\),/);
     // GUARDED BY THE REGISTRY inside `turnAssistantProfile`, for the same reason the processor guards with
     // `isKnownProfile`: an armed experiment names the alt `alt-{role}` and no profile is
     // published under it. `test/a-turn-runs-on-its-assistants-profile.test.ts` holds the guard's behavior.
-    expect(router).toMatch(/const turnAssignment = await assistantOfBot\(botArn, /);
+    // Read inside the turn's phase timer, which measures it and returns what it reads.
+    expect(router).toMatch(/const turnAssignment = await (turnTimer\.time\('assistant', \(\) => )?assistantOfBot\(botArn, /);
     // A turn serving a pinned version (a duel side, an enrolled arm) reads that version's pack; otherwise the
     // addressed assistant's own active version, never the primary's.
     expect(router).toMatch(/const activeForPack = servedVersion \?\? await resolveActiveProfile\(turnProfile\.name,/);
@@ -264,7 +267,7 @@ describe('an assistant is assigned one classification and answers at it', () => 
     // The registry answers first: a declared assistant's classification is config, never the stamp.
     expect(archival).toMatch(/profiles\.classificationOfAssistant\(r\.assistant\) \?\? stamped/);
     // And the stamp is written only for an assistant that came from a runtime record.
-    expect(codeOf('router-agent-handler.ts')).toMatch(/turnProfile === runtimeSeedByBotArn\.get\(botArn\) && \{ runtimeClassification: STATIC_CLASSIFICATION \}/);
+    expect(codeOf('lib/router/run-turn.ts')).toMatch(/turnProfile === runtimeSeedByBotArn\.get\(botArn\) && \{ runtimeClassification: STATIC_CLASSIFICATION \}/);
     expect(codeOf('assistant-async-processor.ts')).toMatch(/turnAssistantIsRuntime && \{ servingRuntimeClassification: CLASSIFICATION \}/);
   });
 });
@@ -464,7 +467,11 @@ describe('every credential vend asserts both identity and classification', () =>
     .filter((x) => x.src.includes('new AssumeRoleCommand'))
     // NOT A VEND: the provisioner's session (`assistant-provisioner-function.ts`) is assumed by the function for
     // itself, tagged with the classification it works at, and bears no person or assistant: nobody acts as it.
-    .filter((x) => x.file !== 'assistant-provisioner-function.ts');
+    .filter((x) => x.file !== 'assistant-provisioner-function.ts')
+    // NOT A VEND: the email reply function (`email-reply.ts`) assumes its conversation's classification's reply poster for itself.
+    // The role is that one classification's (`EmailReplyRelayPoster-<classification>`, Notifications), sends only into a conversation
+    // tagged with it and only as its relay, and the session policy names the one conversation; it bears no person or assistant.
+    .filter((x) => x.file !== 'email-reply.ts');
 
   it('finds every vending file (a scan that finds none passes vacuously)', () => {
     expect(vendFiles.length).toBeGreaterThanOrEqual(2);

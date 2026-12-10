@@ -16,6 +16,7 @@
  * So every failure here degrades into the OLD behavior, never into quiet.
  */
 import { ownWords } from '../helpers/own-templates';
+import { routerSource } from '../helpers/router-source';
 
 const mockSend = jest.fn();
 const mockRemember = jest.fn();
@@ -142,8 +143,7 @@ describe('it degrades into the old behaviour, never into silence', () => {
 });
 
 describe('the router uses it, and stays silent when it worked', () => {
-  const SRC = require('fs').readFileSync(
-    require('path').join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const SRC = routerSource();
 
   it('returns a SILENT Lex response after posting the notice itself', () => {
     // Otherwise the person gets the notice twice: once from the assistant and once from the flow

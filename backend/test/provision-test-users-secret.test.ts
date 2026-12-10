@@ -12,7 +12,7 @@
  */
 const { buildSecretPatch, mergeSecretValue, emailMoves, keptTestAdmin, identityPreconditionProblems } = require('../scripts/lib/test-user-secret.cjs');
 const { resolveTestInbox, needsSsmLookup } = require('../scripts/lib/test-inbox-config.cjs');
-const { opsDemoCast, presenterMailboxOf, OPS_DEMO_CAST } = require('../scripts/lib/demo-cast.cjs');
+const { opsDemoCast, fieldServiceDemoCast, CASTS, presenterMailboxOf, OPS_DEMO_CAST, castIssuerPool, peopleOfIssuer } = require('../scripts/lib/demo-cast.cjs');
 
 const USERS = [
   { key: 'basicUser', email: 'testuser-basic@example.test', tier: 'basic' },
@@ -224,14 +224,16 @@ describe('the demo cast: every login is a mailbox something can read', () => {
 
   it('keeps the tiers, groups and names the demo script relies on', () => {
     const rows = cast({ DEMO_LEAD_NAME: 'Alex Kim' }, '');
-    expect(rows.find((r) => r.key === 'onCallLead')).toMatchObject({ tier: 'premium', groups: ['premium', 'ops-on-call'], name: 'Alex Kim' });
+    expect(rows.find((r) => r.key === 'onCallLead')).toMatchObject({ tier: 'premium', groups: ['premium', 'checkout-on-call'], name: 'Alex Kim' });
     expect(rows.find((r) => r.key === 'demoAdmin')).toMatchObject({ groups: ['premium', 'admins'] });
     expect(rows.find((r) => r.key === 'basicDemo')).toMatchObject({ tier: 'basic', groups: ['basic'] });
     // James Okafor is sales: no cast member leads the account team (the seed's CSM Maria Santos does).
     expect(rows.find((r) => r.key === 'salesVp')).toMatchObject({ tier: 'premium', groups: ['premium'], name: 'James Okafor' });
     expect(rows.filter((r) => r.groups.includes('account-team-lead'))).toEqual([]);
-    // Nobody is in `ops`: the presenter ticks it on camera. The on-call lead is in `ops-on-call`, the stand-in for who is on call.
-    expect(rows.every((r) => !r.groups.includes('ops'))).toBe(true);
+    // Nobody is in the service team's group, `checkout`, nor the platform's `ops`: the presenter ticks the team's group on camera.
+    // The on-call lead is in `checkout-on-call`, the stand-in for who is on call.
+    expect(rows.every((r) => !r.groups.includes('checkout') && !r.groups.includes('ops'))).toBe(true);
+    expect(rows.filter((r) => r.groups.some((g) => g.startsWith('ops-'))).map((r) => r.key)).toEqual([]);
   });
 
   it('moves a cast already provisioned on the plus-addresses onto the inbox domain, in place', () => {
@@ -292,5 +294,32 @@ describe('the administrator is an identity of its own, never a seeded tier user'
   it('refuses a seeded identity missing its tier group', () => {
     const users = [{ email: SEEDED[0], tier: 'basic', groups: [] }];
     expect(identityPreconditionProblems(users, { email: ADMIN.email, groups: ['admins'] })).toEqual([expect.stringMatching(/missing tier group 'basic'/)]);
+  });
+});
+
+describe('the field-service demo cast', () => {
+  it('provisions the dispatcher and a support employee in the deployment pool, the customer in the customer pool, and no technician', () => {
+    const rows = fieldServiceDemoCast({ env: {}, inboxDomain: 'dev.example.com' });
+    expect(peopleOfIssuer(rows, null).map((r: { key: string }) => r.key)).toEqual(['dispatcher', 'supportLead']);
+    expect(peopleOfIssuer(rows, 'customers').map((r: { key: string }) => r.key)).toEqual(['customer']);
+    expect(peopleOfIssuer(rows, 'okta')).toEqual([]);
+    expect(rows.find((r: { key: string }) => r.key === 'customer').groups).toEqual([]);
+    expect(rows.find((r: { key: string }) => r.key === 'supportLead').groups).toEqual(['premium', 'support']);
+    expect(rows.every((r: { email: string }) => r.email.startsWith('demo-') && r.email.endsWith('@dev.example.com'))).toBe(true);
+    expect(Object.keys(CASTS)).toEqual(['ops-demo', 'field-service-demo']);
+  });
+
+  it('--issuer creates people only in another Cognito pool issuer, and says where any other issuer finds its people', () => {
+    const issuers = [
+      { id: 'deployment', kind: 'cognito-pool', pool: 'self' },
+      { id: 'customers', kind: 'cognito-pool', pool: 'us-east-1_AbC123', audience: ['client-1'] },
+      { id: 'okta', kind: 'oidc', issuer: 'https://example.okta.com/oauth2/default', audience: 'x' },
+      { id: 'broken', kind: 'cognito-pool', pool: 'not a pool', audience: 'x' },
+    ];
+    expect(castIssuerPool(issuers, 'customers')).toEqual({ userPoolId: 'us-east-1_AbC123', clientId: 'client-1' });
+    expect(() => castIssuerPool(issuers, 'okta')).toThrow(/created at the provider/);
+    expect(() => castIssuerPool(issuers, 'deployment')).toThrow(/deployment's own pool/);
+    expect(() => castIssuerPool(issuers, 'broken')).toThrow(/names no pool id/);
+    expect(() => castIssuerPool(issuers, 'nobody')).toThrow(/declares no issuer/);
   });
 });

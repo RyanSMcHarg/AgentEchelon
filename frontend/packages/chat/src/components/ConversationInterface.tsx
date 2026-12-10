@@ -1,3 +1,5 @@
+import { RelayedLineHeader, TranscriberLineHeader } from './TranscriberLine';
+import { shownRelayedLine, shownTranscriptLine } from '../utils/transcriptLine';
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { useTurnState } from '../hooks/useTurnState';
 import { useTranslation } from 'react-i18next';
@@ -7,6 +9,7 @@ import TaskStatusIndicator from './TaskStatusIndicator';
 import QueueStatusIndicator from './QueueStatusIndicator';
 import AttachmentDisplay from './AttachmentDisplay';
 import { ProposalCard } from './ProposalCard';
+import { ProposalError } from '../services/proposalService';
 import { TaskCard } from './TaskCard';
 import { uploadFile } from '../services/attachmentService';
 import { readTaskDocuments, attachTaskDocument, reviseTaskDocument, decideFromBand } from '../services/taskCardService';
@@ -22,7 +25,7 @@ import MeetingStartedCard, { startedCardOf } from './meeting/MeetingStartedCard'
 import { isAssistantArn } from '@ae/shared/utils/principalArn.ts';
 import { targetedAudienceOf } from '../utils/targetedAudience';
 import { useConversationMeeting } from '../hooks/useConversationMeeting';
-import { isMeetingEnabled } from '../services/meetingService';
+import { isMeetingEnabled, meetingFilesOf } from '@ae/shared/meeting/services/meetingService.ts';
 import { useAwsClient } from '../providers/AwsClientProvider';
 import { chimeService } from '../services/chimeService';
 import { getBattleConfig, type ChannelBattleConfig } from '../services/channelBattleService';
@@ -36,9 +39,9 @@ import { personApiServes } from '@ae/shared';
 import type { FeedbackReason } from '@ae/shared';
 import { emptyConversationGreeting } from '../utils/greeting';
 import type { Message } from '@ae/shared';
-import { orderContinuations } from '../utils/continuationOrder';
+import { orderContinuations } from '@ae/shared/utils/continuationOrder.ts';
 import { taskReferenceOf } from '../utils/taskReference';
-import { botMessageLabel } from '../utils/senderLabel';
+import { botMessageLabel } from '@ae/shared/utils/senderLabel.ts';
 import { duelSidesInOrder } from './duelSideOrder';
 import { useFollowBottom } from '@ae/shared/hooks/useFollowBottom.ts';
 import { BattleSideReply } from './BattleSideReply';
@@ -277,7 +280,7 @@ function awaitingReplySinceOf(messages: readonly Message[], currentUserArn: stri
 /** `inMeetingWindow`: the conversation is the chat column of its own meeting window (`MeetingWindow`). */
 const ConversationInterface: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow = false }) => {
   const { t } = useTranslation();
-  const { activeConversation, messages: loadedMessages, isLoadingMessages, isBotTyping, channelMembers, renameConversation, archiveConversation, selectConversation, battleWaitingBots = [], replyingToSides = [], replyToSides, answeringTaskId, refreshOpenWorkItems, openWorkItems = [], openWorkLoaded = false, openWorkAskedAt = 0, openWorkComplete = false } = useConversations();
+  const { activeConversation, messages: loadedMessages, isLoadingMessages, isBotTyping, channelMembers, renameConversation, archiveConversation, selectConversation, battleWaitingBots = [], replyingToSides = [], replyToSides, answeringTaskId, refreshOpenWorkItems, openWorkItems = [], openWorkLoaded = false, openWorkAskedAt = 0, openWorkComplete = false, sendMessage } = useConversations();
   // A continuation part is shown with the message it continues, not wherever its creation time put it:
   // a queue notice posted while the answer was generating otherwise lands between the two halves.
   // Ordered once here so every index-based read below sees the same order.
@@ -718,14 +721,7 @@ const ConversationInterface: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeet
       await submitMessageFeedback({
         messageId: message.id,
         channelArn: activeConversation.conversationArn,
-        modelId: message.modelId,
-        intent: message.intent,
         feedback: toSend,
-        // Experiment feedback join: attribute
-        // the thumbs to the variant that served this message, when it carries one.
-        experimentId: message.experimentId,
-        variantId: message.variantId,
-        assignmentMode: message.assignmentMode,
       });
       setFeedbackState((prev) => {
         const next = { ...prev };
@@ -768,13 +764,8 @@ const ConversationInterface: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeet
       await submitMessageFeedback({
         messageId: message.id,
         channelArn: activeConversation.conversationArn,
-        modelId: message.modelId,
-        intent: message.intent,
         feedback: 'down',
         reason,
-        experimentId: message.experimentId,
-        variantId: message.variantId,
-        assignmentMode: message.assignmentMode,
       });
     } catch (error) {
       console.error('Failed to submit feedback reason:', error);
@@ -1180,7 +1171,7 @@ const ConversationInterface: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeet
               // stops waiting - there is no per-message signal to wait for, and inventing one would
               // mean claiming an attribution the platform cannot verify.
               data-queued={queuedIds.has(message.id) ? 'true' : undefined}
-              className={`message ${message.isBot ? 'assistant-message' : 'user-message'}${isContinuation || isGroupedWithPrev ? ' continuation' : ''}${message.battle ? ' battle-message' : ''}${message.meetingCard || startedCardOf(message) ? ' meeting-card-message' : ''}${queuedIds.has(message.id) ? ' message-queued' : ''}`}
+              className={`message ${message.isBot ? 'assistant-message' : 'user-message'}${isContinuation || isGroupedWithPrev ? ' continuation' : ''}${message.battle ? ' battle-message' : ''}${message.meetingCard || startedCardOf(message) ? ' meeting-card-message' : ''}${shownTranscriptLine(message, activeConversation?.modelTier) ? ' transcript-line-message' : ''}${queuedIds.has(message.id) ? ' message-queued' : ''}`}
             >
               <div className="message-content">
                 {queuedIds.has(message.id) && (
@@ -1194,7 +1185,13 @@ const ConversationInterface: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeet
                     {t('conversation.answeringRef', { ref: taskReferenceOf(message.content) })}
                   </span>
                 )}
-                {showHeader && (
+                {showHeader && shownTranscriptLine(message, activeConversation?.modelTier) ? (
+                  // A MEETING'S TRANSCRIPT LINE is shown under its speaker, marked transcribed (`TranscriberLine.tsx`).
+                  <TranscriberLineHeader message={message} classification={activeConversation?.modelTier} members={channelMembers} time={formatTimestamp(message.timestamp)} />
+                ) : showHeader && shownRelayedLine(message, activeConversation?.modelTier) ? (
+                  // A RELAYED MESSAGE is shown under its member, marked with how it arrived (`TranscriberLine.tsx`).
+                  <RelayedLineHeader message={message} classification={activeConversation?.modelTier} members={channelMembers} time={formatTimestamp(message.timestamp)} />
+                ) : showHeader && (
                 <div className="message-header">
                   <span className="message-role">
                     {/* WHO SAID THIS, in the order of most specific to least.
@@ -1325,9 +1322,10 @@ const ConversationInterface: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeet
                       isBot={message.isBot}
                       resolveName={resolveMemberName}
                       members={channelMembers}
-                      // A MEETING'S TRANSCRIPT AND RECORDING ARE ITS HOSTS': its ended card names them, and the links are theirs.
-                      {...(message.meetingCard?.event === 'meeting-ended'
-                        ? { meetingFiles: { hosts: message.meetingCard.hosts ?? [], viewerId: personIdOfArn(currentUserArn) ?? '' } }
+                      // A MEETING'S TRANSCRIPT AND RECORDING ARE ITS HOSTS': its ended card names them, and the links are theirs. A
+                      // phone call's card offers neither (`meetingFilesOf`).
+                      {...(meetingFilesOf(message.meetingCard, personIdOfArn(currentUserArn) ?? '')
+                        ? { meetingFiles: meetingFilesOf(message.meetingCard, personIdOfArn(currentUserArn) ?? '') }
                         : {})}
                     />
                   );
@@ -1382,7 +1380,18 @@ const ConversationInterface: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeet
                 {/* A PROPOSAL ADDRESSED TO THIS PERSON (ADR-061 decision 8): its confirmation card, drawn from the targeted
                     message's Metadata, which only they receive. Nothing happens until they answer it. */}
                 {message.isBot && message.proposal && (
-                  <ProposalCard proposal={message.proposal} onOpenConversation={(id) => void selectConversation(id)} />
+                  <ProposalCard
+                    proposal={message.proposal}
+                    onOpenConversation={(id) => void selectConversation(id)}
+                    onRequestPerson={activeConversation ? async () => { await sendMessage('/person', undefined, undefined, { id: activeConversation.id, conversationArn: activeConversation.conversationArn }); } : undefined}
+                    onRequestCall={activeConversation ? async (callee) => {
+                      // THE PERSON'S OWN MESSAGE, mentioning the member, asks for the call; a member no longer here is asked for nothing.
+                      const member = channelMembers.find((m) => !m.isBot && m.userArn.endsWith(`/user/${callee}`));
+                      if (!member) throw new ProposalError('CALLEE_GONE', 'the member is no longer in this conversation');
+                      const name = (member.name || callee).replace(/[<>|\n]/g, ' ').trim() || callee;
+                      await sendMessage(t('membersPanel.call.message', { mention: `@<${name}|${callee}>`, interpolation: { escapeValue: false } }), undefined, { notifyCall: true }, { id: activeConversation.id, conversationArn: activeConversation.conversationArn });
+                    } : undefined}
+                  />
                 )}
                 {/* THE CONVERSATION'S DASHBOARD (DESIGN-CONVERSATION-DASHBOARDS): opened by each member with their own credentials. */}
                 {message.isBot && message.dashboard && activeConversation?.conversationArn

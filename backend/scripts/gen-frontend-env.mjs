@@ -18,7 +18,7 @@
  *   AE_INSTANCE_NAME / AE_STACK_PREFIX  the instance, as the CDK app reads it (default prefix
  *                                       "AgentEchelon"; scripts/lib/stack-lookup.cjs)
  *   STACK_PREFIX  script-only prefix override the CDK app does not read; deploy.mjs sets it
- *   AWS_REGION    region (default "us-east-1")
+ *   AWS_REGION    region (default: the region the CDK CLI would pick: AWS_DEFAULT_REGION, the profile's, then us-east-1)
  */
 import { writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -31,12 +31,15 @@ import { SSMClient, GetParametersByPathCommand } from '@aws-sdk/client-ssm';
 const require = createRequire(import.meta.url);
 const { resolveStackPrefix, resolveInstanceName, isInstanceStack } = require('./lib/stack-lookup.cjs');
 const { issuersFromConfig } = require('./lib/issuer-checks.cjs');
-const { signInIssuers, viteIssuersLine } = require('./lib/sign-in-issuers.cjs');
+const { signInIssuers, viteIssuersLine, widgetSignInHosts, withTokenOrigins } = require('./lib/sign-in-issuers.cjs');
 const { missingOutputs } = require('./lib/frontend-env-requirements.cjs');
+const { widgetDeclarations, widgetDeclarationLine } = require('./lib/widget-declarations.cjs');
 const { declaredCapabilities, contextFlagsFromConfig } = require('./lib/deploy-guards.cjs');
+const { pinDeployRegion } = await import('./lib/deploy-region.mjs');
 const { rowOf, clientClassificationsOfRows, readRowValues } = require('./lib/registry-client-classifications.cjs');
 
-const REGION = process.env.AWS_REGION || 'us-east-1';
+// The region the CDK CLI would pick, pinned to AWS_REGION for every child (scripts/lib/deploy-region.mjs).
+const REGION = await pinDeployRegion();
 let PREFIX;
 try {
   PREFIX = resolveStackPrefix(process.env);
@@ -56,11 +59,14 @@ const WIDGET_ENV_PATH = path.resolve(__dirname, '../../frontend/packages/widget/
 /**
  * The widget's env: the person API and the app instance; the guest issuer's captcha site key, notice
  * version, the upgrade paths the visitor's conversation type declares and the chat app a visitor signs in
- * at, when the registry declares a guest issuer; and the origins a host assertion may be posted from
- * (every `allowedOrigins` of the registry's `host-assertion` entries). Nothing admin, no pool. Written when
- * `widget` is a declared capability.
+ * at, when the registry declares a guest issuer; the origins a host assertion may be posted from (every
+ * `allowedOrigins` of the registry's `host-assertion` entries); and the origins a signed-in person's token
+ * may be posted from (`widgetSignInHosts`); the hosts that may frame it, which alone may send a first turn (the Widget
+ * stack's `WidgetHosts`, its `frame-ancestors`); and the conversation categories and contact kinds the deployment declares
+ * (`widgetDeclarations`, checked before anything is written). Nothing admin, no pool. Written when `widget` is a
+ * declared capability.
  */
-function widgetLines(outputs, registry) {
+function widgetLines(outputs, registry, declarations) {
   const hosts = [...new Set((registry || []).filter((e) => e && e.kind === 'host-assertion').flatMap((e) => e.allowedOrigins || []))];
   const line = (name, value) => (value ? `${name}=${value}` : `# ${name} - not declared`);
   return [
@@ -69,11 +75,19 @@ function widgetLines(outputs, registry) {
     `VITE_AWS_REGION=${REGION}`,
     line('VITE_APP_INSTANCE_ARN', outputs.AppInstanceArnOutput),
     line('VITE_PERSON_API_URL', outputs.PersonApiUrl),
+    // THE CAPABILITIES WHOSE ROUTES THE PERSON API SERVES: the widget offers a meeting only where `meetings` is one of them.
+    line('VITE_PERSON_API_CAPABILITIES', outputs.PersonApiCapabilities),
     line('VITE_GUEST_CAPTCHA_SITE_KEY', outputs.GuestCaptchaSiteKey),
     line('VITE_GUEST_NOTICE_VERSION', outputs.GuestNoticeVersion),
     line('VITE_GUEST_UPGRADE_PATHS', outputs.GuestUpgradePaths === 'none' ? '' : outputs.GuestUpgradePaths),
     line('VITE_GUEST_SIGN_IN_URL', outputs.GuestSignInUrl),
     line('VITE_WIDGET_ASSERTION_HOSTS', hosts.join(',')),
+    line('VITE_WIDGET_SIGN_IN_HOSTS', widgetSignInHosts(registry).join(',')),
+    line('VITE_WIDGET_EMBED_HOSTS', outputs.WidgetHosts === 'none' ? '' : outputs.WidgetHosts),
+    widgetDeclarationLine('VITE_WIDGET_CONVERSATION_CATEGORIES', declarations.categories),
+    widgetDeclarationLine('VITE_WIDGET_CONTACT_KINDS', declarations.contactKinds),
+    widgetDeclarationLine('VITE_WIDGET_PHONE_CONSENT', declarations.phoneConsent),
+    widgetDeclarationLine('VITE_WIDGET_GUEST_NOTICE', declarations.guestNotice),
   ];
 }
 
@@ -122,6 +136,9 @@ const OUTPUT_TO_VITE = {
   // is the deployment's own output and never a setting. Chat-only, and optional: without the widget there
   // is no hand-off to take.
   WidgetDistributionUrl: 'VITE_WIDGET_ORIGIN',
+  // The attachments bucket's one origin, which the chat build names in its Content-Security-Policy's img-src in place of
+  // any wildcard host (frontend/packages/chat/src/security/imageOrigins.ts). Chat-only.
+  AttachmentImageOrigins: 'VITE_ATTACHMENT_IMAGE_ORIGINS',
 };
 
 // Admin-ONLY Vite vars: the standalone admin console consumes these; the chat
@@ -151,6 +168,7 @@ const CHAT_ONLY = new Set([
   'VITE_ADMIN_APP_URL',
   'VITE_SLEEP_MODE_ENABLED',
   'VITE_WIDGET_ORIGIN',
+  'VITE_ATTACHMENT_IMAGE_ORIGINS',
 ]);
 
 // VITE vars that are optional: absent output ⇒ omit the line (the app degrades).
@@ -211,11 +229,15 @@ function deployConfig() {
   return JSON.parse(readFileSync(configPath, 'utf8'));
 }
 
-function issuersLine(outputs, config) {
+async function issuersLine(outputs, config) {
   const { entries, skipped } = signInIssuers(issuersFromConfig(config), { selfPoolId: outputs.UserPoolId, region: REGION });
   for (const s of skipped) console.warn(`! issuer "${s.id}" is not offered at sign-in: ${s.reason}`);
   console.log(`Sign-in issuers: ${entries.length ? entries.map((e) => e.id).join(', ') : 'none (password sign-in only)'}`);
-  return viteIssuersLine(entries);
+  return viteIssuersLine(await withTokenOrigins(entries, async (url) => {
+    const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }, (id, reason) => console.warn(`! issuer "${id}": its token endpoint's origin is not known (${reason}), so the chat app's sign-in through it is refused by the page's policy`)));
 }
 
 /** `VITE_CLASSIFICATIONS` for the chat package, from this instance's registry rows (`<SSM root>/registry/classification`). */
@@ -277,7 +299,7 @@ async function main() {
 
   // Shared: both apps render the sign-in screen. The admin console offers only the admin issuers.
   const config = deployConfig();
-  const issuers = issuersLine(outputs, config);
+  const issuers = await issuersLine(outputs, config);
   chatLines.push(issuers);
   adminLines.push(issuers);
 
@@ -294,6 +316,7 @@ async function main() {
   // would build and be unable to reach it (scripts/lib/frontend-env-requirements.cjs).
   const capabilities = declaredCapabilities(contextFlagsFromConfig({ capabilities: config.capabilities }));
   const registry = config.issuers === undefined || config.issuers === '' ? undefined : issuersFromConfig(config);
+  const declarations = capabilities.includes('widget') ? widgetDeclarations(config) : undefined;
   for (const { key, why } of missingOutputs({ capabilities, issuers: registry, outputs })) {
     if (missingRequired.some((m) => m.includes(`(output ${key})`))) continue;
     missingRequired.push(`output ${key} (${why})`);
@@ -310,7 +333,7 @@ async function main() {
   await writeFile(ADMIN_ENV_PATH, adminLines.join('\n') + '\n', 'utf8');
   console.log(`Wrote ${ADMIN_ENV_PATH} (${adminLines.filter((l) => l.startsWith('VITE_')).length} vars).`);
   if (capabilities.includes('widget')) {
-    const lines = widgetLines(outputs, registry);
+    const lines = widgetLines(outputs, registry, declarations);
     await writeFile(WIDGET_ENV_PATH, lines.join('\n') + '\n', 'utf8');
     console.log(`Wrote ${WIDGET_ENV_PATH} (${lines.filter((l) => l.startsWith('VITE_')).length} vars).`);
   }

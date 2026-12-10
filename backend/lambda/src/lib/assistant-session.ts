@@ -19,7 +19,7 @@ import type { AwsCredentialIdentity } from '@aws-sdk/types';
 import { DynamoDBClient, type DynamoDBClientConfig } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, type TranslateConfig } from '@aws-sdk/lib-dynamodb';
 import { SPEAK_ROUTE_PREFIX } from './assistant-grant.js';
-import type { AssistantProfile } from '../../../lib/config/profiles.js';
+import type { AssistantProfile } from '../../../lib/config/profiles';
 
 const REGION = process.env.AWS_REGION || 'us-east-1';
 
@@ -71,7 +71,7 @@ export class AssistantSessionRefused extends Error {
  */
 export async function vendAssistantSession(
   correlationId: string,
-  deps?: { lambda?: Pick<LambdaClient, 'send'>; vendArn?: string },
+  deps?: { lambda?: Pick<LambdaClient, 'send'>; vendArn?: string; leaf?: { modelKey: string; tools: string[] } },
 ): Promise<AssistantSession> {
   const vendArn = deps?.vendArn ?? process.env.ASSISTANT_VEND_ARN ?? '';
   if (!vendArn) throw new AssistantSessionRefused('no vend configured for this function');
@@ -79,7 +79,8 @@ export async function vendAssistantSession(
   const res = await (deps?.lambda ?? bootstrap()).send(new InvokeCommand({
     FunctionName: vendArn,
     InvocationType: InvocationType.RequestResponse,
-    Payload: Buffer.from(JSON.stringify({ correlationId })),
+    // A LEAF asks for the turn's session narrowed to the leaf (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 7).
+    Payload: Buffer.from(JSON.stringify({ correlationId, ...(deps?.leaf ? { leaf: deps.leaf } : {}) })),
   }));
   if (res.FunctionError) {
     throw new AssistantSessionRefused(`the vend failed (${res.FunctionError})`);
@@ -322,7 +323,8 @@ export async function messagingClientAsAssistant(
 ): Promise<import('@aws-sdk/client-chime-sdk-messaging').ChimeSDKMessagingClient> {
   const session = await sessionAsAssistant(input, deps);
   const { ChimeSDKMessagingClient } = await import('@aws-sdk/client-chime-sdk-messaging');
-  return new ChimeSDKMessagingClient({ region: REGION, credentials: session.credentials });
+  const { sendARefusedConversationCallOnceMore } = await import('./chime/refused-once.js');
+  return sendARefusedConversationCallOnceMore(new ChimeSDKMessagingClient({ region: REGION, credentials: session.credentials }));
 }
 
 /**

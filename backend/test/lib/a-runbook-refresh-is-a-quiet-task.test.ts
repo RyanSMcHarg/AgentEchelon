@@ -54,6 +54,7 @@ import { eventTaskId, runbookRefreshRunKey, runbookRefreshTaskId } from '../../l
 import { runbookConsent } from '../../lambda/src/lib/dashboard-tool';
 import { taskCardOf } from '../../lambda/src/lib/workflow-task';
 import type { RunbookProgress } from '../../lambda/src/lib/runbook-progress';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -130,7 +131,7 @@ describe('one task per state of the run', () => {
     expect(back).not.toBe(first);
     // THE SAME MOVES, in any order, are the same refresh: a run's claims are each won once, so only a redelivery could repeat them.
     expect(runbookRefreshTaskId(RUN_KEY, progress('2026-11-20T10:00:09.000Z'), ['b=1', 'a=2'])).toBe(runbookRefreshTaskId(RUN_KEY, progress('2026-11-20T10:00:00.000Z'), ['a=2', 'b=1']));
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toContain('if (won && (step === RUN_END_CLAIM || marks.has(baseOf(step)))) { moved = true; moves.push(`${step}=${outcome}`); }');
     expect(router).toContain('channelArn, taskId: runbookRefreshTaskId(runKey, runbook, moves), machine: DASHBOARD_RUNBOOK_MACHINE,');
   });
@@ -241,13 +242,13 @@ describe('who is given a runbook to draw', () => {
 });
 
 describe('the router opens the task on the established path', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('the run opens a refresh task for its consenting holder, and hands no processor a runbook payload', () => {
     expect(router).toContain('const holder = await dashboardHolder(ctx.channelArn, who, runKey);');
     expect(router).toContain('await openRunbookRefresh(ctx.channelArn, runKey, ctx.event, holder, runbook, drawnBy);');
     expect(router).toContain('const consent = runbookConsent({ role, versionTools: served.tools, advertised: (ad?.intents ?? []).map((i) => i.key) });');
-    for (const f of ['router-agent-handler.ts', 'assistant-async-processor.ts', 'lib/async-processor-core.ts']) expect(read(f)).not.toContain('dashboardRefresh');
+    for (const f of ['router-agent-handler.ts', 'lib/router/run-turn.ts', 'assistant-async-processor.ts', 'lib/async-processor-core.ts', 'lib/turn-contract.ts', 'lib/turn-identity.ts', 'lib/turn-history.ts', 'lib/turn-tools.ts', 'lib/turn-delivery.ts', 'lib/turn-task-transitions.ts', 'lib/turn-record.ts', 'lib/turn-documents.ts', 'lib/turn-guardrails.ts', 'lib/turn-prompt.ts', 'lib/turn-duel.ts']) expect(read(f)).not.toContain('dashboardRefresh');
   });
 
   it('DENY: a settlement under a platform run continues no run', () => {

@@ -1,6 +1,8 @@
 /**
  * A PERSON'S OWN CONNECTOR GRANTS (K3), on `PersonApi` behind the edge authorizer:
  *
+ *   GET    /connectors/grants                                                          the grants this person may start, and which they hold
+ *   POST   /connectors/{connectorId}/grant/start  { codeChallenge, state, redirectUri } start: 200 { authorizeUrl }
  *   POST   /connectors/{connectorId}/grant   { code, redirectUri, codeVerifier }   link: 204
  *   DELETE /connectors/{connectorId}/grant                                         revoke: 204
  *
@@ -12,24 +14,24 @@
  * grant; a revocation the vendor does not confirm is kept as `revoke-failed` for the sweep, and the answer
  * says so (202).
  *
- * No first-party client
- * calls these routes yet: the linking screen is **NOT BUILT**.
+ * The chat app's Linked Accounts section lists the grants a person may start (a connector whose vendor names an authorize URL,
+ * `startableGrants`), starts one, and completes it on its `/connectors/grant` page.
  */
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { KMSClient } from '@aws-sdk/client-kms';
-import { runtimeConnectors } from '../../lib/config/connectors.js';
+import { runtimeConnectors } from '../../lib/config/connectors';
 import { callerPersonId } from './lib/auth.js';
 import { originsFrom, requestOrigin, responder } from './lib/http-response.js';
-import { GrantRefused, grantConnector, linkGrant, readGrant, revokeGrant, type GrantDeps } from './lib/connector-grants.js';
+import { GrantRefused, grantAuthorizeUrl, grantConnector, linkGrant, readGrant, revokeGrant, startableGrants, type GrantDeps } from './lib/connector-grants.js';
 import { ConnectorSecretUnavailable, oauthClient } from './lib/connectors/secrets.js';
 // The deployment's set, read at runtime from the rows its stacks publish, before the handler runs.
 import { withProfileRegistry } from '../../lib/profile-registry';
 
 const http = responder({
   origin: { allow: originsFrom(process.env.ALLOWED_ORIGIN, '', { trim: true, dropEmpty: true }), fallback: '' },
-  methods: 'POST,DELETE,OPTIONS',
+  methods: 'GET,POST,DELETE,OPTIONS',
 });
 
 const MAX_FIELD = 4096;
@@ -39,6 +41,17 @@ export async function handleGrantRoute(event: APIGatewayProxyEvent, deps: GrantD
   const origin = requestOrigin(event);
   const personId = await callerPersonId(event);
   if (!personId) return http.error(401, 'not signed in', origin);
+  const route = String(event.resource || event.path || '');
+
+  // THE GRANTS THIS PERSON MAY START, and whether each is held: their own rows alone, by their own key.
+  if (event.httpMethod === 'GET' && route.endsWith('/connectors/grants')) {
+    const grants = await Promise.all(startableGrants(deps.connectors).map(async (c) => {
+      const item = await readGrant(personId, c.id, deps);
+      return { connectorId: c.id, vendor: c.vendor, granted: item?.status === 'active' };
+    }));
+    return http.respond(200, { grants }, origin);
+  }
+
   const connectorId = String(event.pathParameters?.connectorId || '');
   const connector = grantConnector(deps.connectors, connectorId);
   if (!connector) return http.error(404, 'no connector takes a grant by that id', origin, 'unknown_connector');
@@ -57,6 +70,21 @@ export async function handleGrantRoute(event: APIGatewayProxyEvent, deps: GrantD
   } catch {
     return http.error(400, 'the body is not JSON', origin, 'bad_request');
   }
+
+  if (route.endsWith('/grant/start')) {
+    const codeChallenge = field(body.codeChallenge);
+    const state = field(body.state);
+    const redirectUri = field(body.redirectUri);
+    if (!codeChallenge || !state || !redirectUri) return http.error(400, 'codeChallenge, state and redirectUri are required', origin, 'bad_request');
+    try {
+      const client = await deps.oauthClient(connector.id);
+      return http.respond(200, { authorizeUrl: grantAuthorizeUrl(connector, { codeChallenge, state, redirectUri }, client.clientId) }, origin);
+    } catch (err) {
+      if (err instanceof GrantRefused) return http.error(err.code === 'unknown-connector' ? 404 : 400, err.message, origin, err.code.replace(/-/g, '_'));
+      if (err instanceof ConnectorSecretUnavailable) return http.error(503, 'the connector is not configured', origin, 'unavailable');
+      throw err;
+    }
+  }
   const code = field(body.code);
   const redirectUri = field(body.redirectUri);
   const codeVerifier = field(body.codeVerifier);
@@ -66,7 +94,7 @@ export async function handleGrantRoute(event: APIGatewayProxyEvent, deps: GrantD
     return http.empty(204, origin);
   } catch (err) {
     if (err instanceof GrantRefused) {
-      const status = err.code === 'vendor-unavailable' ? 503 : err.code === 'unknown-connector' ? 404 : 400;
+      const status = err.code === 'vendor-unavailable' || err.code === 'earlier-not-revoked' ? 503 : err.code === 'unknown-connector' ? 404 : 400;
       return http.error(status, err.message, origin, err.code.replace(/-/g, '_'));
     }
     if (err instanceof ConnectorSecretUnavailable) return http.error(503, 'the connector is not configured', origin, 'unavailable');

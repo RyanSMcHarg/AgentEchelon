@@ -5,6 +5,7 @@ The map of everything under `docs/`. For what AgentEchelon is and why, start at 
 ## Start here, by what you are doing
 
 - **Evaluate / deploy it** -> [`overview/PLATFORM-OVERVIEW.md`](overview/PLATFORM-OVERVIEW.md), [`overview/ARCHITECTURE.md`](overview/ARCHITECTURE.md), [`overview/STACKS.md`](overview/STACKS.md), then `guides/user/` (frontend deploy, identity provider, demo-and-validation, troubleshooting).
+- **See what is known and not yet done** -> [`overview/OPEN-ITEMS.md`](overview/OPEN-ITEMS.md): each engineering limit the code has today, and each behavior a deployment still owes a check, with where it lives.
 - **Answer for the data a deployment holds** -> [`overview/DATA-INVENTORY.md`](overview/DATA-INVENTORY.md): where user input lands, its retention, access, export and erasure, and the AWS compliance scope and Regions of each service.
 - **Operate a deployment** -> `guides/admin/` (admin guide, integration, the guest issuer, Aurora mode, A/B and battles, image-gen, cost, tagging).
 - **Extend it / build assistants** -> `guides/developer/` (developer guide, add-or-manage a profile, model strategy, message flow, assistant context, RAG).

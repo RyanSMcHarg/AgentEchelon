@@ -8,9 +8,9 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ConversationMeeting } from '../../hooks/useConversationMeeting';
-import { meetingService, type MeetingApiError } from '../../services/meetingService';
+import { meetingService, type MeetingApiError } from '@ae/shared/meeting/services/meetingService.ts';
 import { openMeetingWindow } from '../../utils/meetingWindow';
-import './MeetingRoom.css';
+import '@ae/shared/meeting/components/meeting/MeetingRoom.css';
 
 export default function MeetingInProgress({ channelArn, meeting }: { channelArn: string; meeting: ConversationMeeting }) {
   const { t } = useTranslation();

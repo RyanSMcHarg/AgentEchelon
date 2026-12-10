@@ -5,16 +5,29 @@
  * act, once, for them alone.
  *
  * A reminder (`send_nudge`) asks for the invitee's email address, because the platform stores none (K2); it is sent
- * with the answer and used for that one email. Every state is a settled, localized line, never a raw error, and the
+ * with the answer and used for that one email. A request for a person (`request_person`) is decided first, by the apply
+ * endpoint, which claims the proposal once and invokes nothing; only an applied decision sends the person's own `/person`
+ * message (WT28), which the router acts on as on a typed one. A call (`request_call`) is confirmed the same way: decided first,
+ * then the person's own message mentioning the member with the call directive (SPEC-TELEPHONY FR9). Every state is a settled, localized line, never a raw error, and the
  * outcome is announced in a `status` region without taking focus.
  */
-import { useId, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { decideProposal, ProposalError, type ProposalAnswer, type ProposalDecision } from '../services/proposalService';
 
 export interface ProposalCardProps {
-  proposal: { id: string; op: string; expiresAt: number };
+  proposal: { id: string; op: string; expiresAt: number; callee?: string };
   /** Opens a conversation by its id, for a proposal that opened one. */
+  /**
+   * Sends `/person` as the signed-in person, in the conversation the card is in: the act a `request_person` confirm is.
+   * Absent, such a card cannot be confirmed here.
+   */
+  onRequestPerson?: () => Promise<void>;
+  /**
+   * Sends the person's own message asking for a call to the member, in the conversation the card is in: the act a
+   * `request_call` confirm is. Rejects with `CALLEE_GONE` when the member is no longer in the conversation.
+   */
+  onRequestCall?: (callee: string) => Promise<void>;
   onOpenConversation?: (conversationId: string) => void;
   /** Injected in tests. */
   decide?: typeof decideProposal;
@@ -33,11 +46,13 @@ type CardState =
 const FINAL_CODES = new Set(['PROPOSAL_DECIDED', 'PROPOSAL_EXPIRED', 'PROPOSAL_UNKNOWN', 'NOT_ADDRESSEE', 'NOT_A_PERSON', 'ROLE_NOT_HELD', 'NOT_A_MEMBER', 'ARCHIVED', 'ALREADY_NUDGED', 'INVITATION_NOT_PENDING',
   'NOT_CLEARED', 'CLASSIFICATION_UNREADABLE', 'NOT_A_PERSON_SESSION', 'NOT_HOST_OR_MODERATOR', 'NO_ACTIVE_MEETING', 'NOT_PERMITTED']);
 
-export function ProposalCard({ proposal, onOpenConversation, decide = decideProposal, now = Date.now }: ProposalCardProps) {
+export function ProposalCard({ proposal, onOpenConversation, onRequestPerson, onRequestCall, decide = decideProposal, now = Date.now }: ProposalCardProps) {
   const { t, i18n } = useTranslation();
   const addressId = useId();
   const helpId = useId();
   const [state, setState] = useState<CardState>({ kind: 'open' });
+  /** The applied answer of a request whose act is still to be sent, so a retry sends the act alone. */
+  const appliedRef = useRef<ProposalAnswer | null>(null);
   const [address, setAddress] = useState('');
   const asksAddress = proposal.op === 'send_nudge';
   const expired = proposal.expiresAt * 1000 <= now();
@@ -48,6 +63,43 @@ export function ProposalCard({ proposal, onOpenConversation, decide = decideProp
       return;
     }
     setState({ kind: 'deciding' });
+    if (decision === 'apply' && (proposal.op === 'request_person' || proposal.op === 'request_call')) {
+      // THE PROPOSAL IS DECIDED FIRST, AND THE ACT FOLLOWS ONLY AN APPLIED DECISION. The server claims a proposal once, so a card
+      // that is decided, expired or not the caller's acts never, and no card asks for a second call or a second person. A refusal
+      // is said as the refusal it is. Once applied, the act is the person's own message (`/person`, or the call's), and a send
+      // that failed is tried again from the card without deciding again.
+      let recorded = appliedRef.current;
+      if (!recorded) {
+        try {
+          recorded = await decide(proposal.id, 'apply');
+        } catch (err) {
+          const code = err instanceof ProposalError ? err.code : 'generic';
+          setState({ kind: 'error', code, final: FINAL_CODES.has(code) });
+          return;
+        }
+        if (!recorded.applied) {
+          setState({ kind: 'done', answer: recorded });
+          return;
+        }
+        appliedRef.current = recorded;
+      }
+      try {
+        if (proposal.op === 'request_person') {
+          if (!onRequestPerson) throw new ProposalError('generic', 'no conversation to send in');
+          await onRequestPerson();
+        } else {
+          if (!onRequestCall || !proposal.callee) throw new ProposalError('generic', 'no conversation to send in');
+          await onRequestCall(proposal.callee);
+        }
+      } catch (err) {
+        const gone = err instanceof ProposalError && err.code === 'CALLEE_GONE';
+        const code = proposal.op === 'request_person' ? 'PERSON_NOT_SENT' : gone ? 'CALLEE_GONE' : 'CALL_NOT_SENT';
+        setState({ kind: 'error', code, final: gone });
+        return;
+      }
+      setState({ kind: 'done', answer: recorded });
+      return;
+    }
     try {
       const result = await decide(proposal.id, decision, decision === 'apply' && asksAddress ? address.trim() : undefined);
       setState({ kind: 'done', answer: result });

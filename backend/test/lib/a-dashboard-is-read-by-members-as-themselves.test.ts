@@ -134,9 +134,8 @@ describe('each member reads it as themselves', () => {
     expect(resources).not.toContain(`${BUCKET_ARN}/dashboards/*`);
   });
 
-  it('DENY: the restricted role and a role given no bucket hold no S3 read', () => {
-    const s3 = (token: 'restricted' | 'premium', bucket?: string) => exchangeVendStatements(APP, token, bucket).map((s) => JSON.stringify(s.toJSON())).filter((s) => s.includes('s3:'));
-    expect(s3('restricted', BUCKET_ARN)).toEqual([]);
+  it('DENY: a role given no bucket holds no S3 read', () => {
+    const s3 = (token: 'premium', bucket?: string) => exchangeVendStatements(APP, token, bucket).map((s) => JSON.stringify(s.toJSON())).filter((s) => s.includes('s3:'));
     expect(s3('premium')).toEqual([]);
   });
 

@@ -695,7 +695,7 @@ export class ArchiveStack extends cdk.Stack implements IArchiveStackOutputs {
 
     // Who called is the edge authorizer's context, read through the registry (callerPersonId): the person
     // and the classification their issuer clears them for, for any issuer (A5).
-    grantIssuerRegistry(clientEventsFn, props.userPool?.userPoolId ?? '');
+    grantIssuerRegistry(clientEventsFn);
     clientEventsFn.addEnvironment('APP_INSTANCE_ARN', props.appInstanceArn);
     // A PERSON ROUTE, so it ingests only user-attributed events from a token the edge verified.
     this.routes.push({

@@ -1,13 +1,14 @@
 /**
- * PATH B (B6, PLAN §16.6 P-12): a visitor registers, the claim rides in the sign-in link emailed to the
- * address they gave, and the signed-in account redeems it, which opens a `customer-engagement`
- * conversation for the account tagged with the visitor's conversation.
+ * PATH B (B6, PLAN §16.6 P-12, DESIGN-PROCESSES section 14.2): a visitor registers, the claim rides in the sign-in link emailed
+ * to the address they gave, and the signed-in account redeems it. An account the link made is a new person, whose visit carries
+ * over into their own conversation (`the-visit-carries-over-with-nothing-to-click.test.ts`); an account that already existed
+ * carries nothing over. The answer names the person's own `customer-engagement` conversation either way.
  *
  * The B6 deny-tests for path B, as units against an in-memory `Tokens`: a claim is never found or bound
  * by email (it is found by its token's hash alone, and an email in the body is ignored); a claim redeems
  * once; a registration is the visitor's own and is made only with a guest token; an account whose
- * clearance does not reach the target consumes nothing; a creator that fails leaves the claim
- * redeemable. The live proof is `scripts/deny-test-upgrade.mjs`.
+ * clearance does not reach the target consumes nothing; the number a visitor gave never reaches their profile or the
+ * hand-off. The live proof is `scripts/deny-test-upgrade.mjs`.
  */
 const mockStillCleared = jest.fn(async (..._a: unknown[]): Promise<string> => 'cleared');
 jest.mock('../lambda/src/lib/conversation-access', () => ({
@@ -16,8 +17,9 @@ jest.mock('../lambda/src/lib/conversation-access', () => ({
 }));
 import { register, claim } from '../lambda/src/guest-upgrade';
 import { tokenKey } from '../lambda/src/lib/tokens';
-import { registrationKeyOf } from '../lambda/src/lib/upgrade';
+import { registrationKeyOf, registrationPhoneOf } from '../lambda/src/lib/upgrade';
 import { claimTargetOf, GUEST_VISITOR_TYPE } from '../lib/config/conversation-types';
+import { ownConversationArnOf } from '../lambda/src/lib/visit-landing';
 import { edgeContext } from './helpers/edge-context';
 import { defaultEmailVoice } from '../lambda/src/lib/email-copy';
 import { sendTransactionalMail, type TransactionalMail } from '../lambda/src/lib/transactional-mail';
@@ -34,19 +36,23 @@ beforeAll(() => {
   process.env.APP_INSTANCE_ARN = APP;
   process.env.TRUSTED_ISSUERS = JSON.stringify([
     { id: 'deployment', kind: 'cognito-pool', pool: 'us-east-1_Deployment', iss: STAFF_ISS, subject: ['sub'], clearance: { groups: true, classifications: ['basic', 'standard', 'premium', 'admin'] }, admin: true, groupsClaim: 'cognito:groups' },
-    { id: 'customers', kind: 'cognito-pool', pool: 'us-east-1_Customers', iss: CUSTOMER_ISS, subject: ['sub'], clearance: { fixed: ['customer'], classifications: ['customer'] }, admin: false, groupsClaim: 'cognito:groups' },
+    { id: 'customers', kind: 'cognito-pool', pool: 'us-east-1_Customers', iss: CUSTOMER_ISS, subject: ['sub'], clearance: { fixed: ['customer'], classifications: ['customer'] }, outsidePeople: true, admin: false, groupsClaim: 'cognito:groups' },
     { id: 'guest', kind: 'guest', iss: GUEST_ISS, subject: ['sub'], clearance: { fixed: ['guest'], classifications: ['guest'] }, admin: false, groupsClaim: 'cognito:groups' },
   ]);
 });
 
 function tokens() {
   const rows = new Map<string, Record<string, any>>();
+  const profiles: unknown[] = [];
   const ccf = () => Object.assign(new Error('condition'), { name: 'ConditionalCheckFailedException' });
   return {
     rows,
+    /** What was written to the user-profile table. */
+    profiles,
     async send(cmd: any) {
       const name = cmd.constructor.name;
       const i = cmd.input;
+      if (i.TableName === 'profiles') { profiles.push(i); return {}; }
       if (name === 'GetCommand') return { Item: rows.get(i.Key.pk) };
       if (name === 'PutCommand') {
         const prev = rows.get(i.Item.pk);
@@ -64,7 +70,9 @@ function tokens() {
         }
         if (i.UpdateExpression.includes(':claimed')) {
           if (!row || row.status !== 'open') throw ccf();
-          Object.assign(row, { status: 'claimed', claimedBy: v[':me'], conversationArn: v[':c'] });
+          Object.assign(row, { status: 'claimed', ...(v[':me'] !== undefined ? { claimedBy: v[':me'] } : {}), ...(v[':c'] !== undefined ? { conversationArn: v[':c'] } : {}) });
+          // A CLAIM BY AN ACCOUNT THAT ALREADY EXISTED removes what the visitor registered, by the names it gives.
+          if (/ REMOVE /.test(i.UpdateExpression)) for (const [k, n] of Object.entries(i.ExpressionAttributeNames ?? {})) if (k !== '#s' && i.UpdateExpression.includes(k)) delete row[n as string];
           return {};
         }
         // A redemption, or a revocation: both set consumedAt once.
@@ -78,15 +86,13 @@ function tokens() {
   };
 }
 
-/** The creators: the customer one opens the conversation; the guest one assesses (no assessment here) and retires the visit. */
+/** The visitor classification's creator: it names a visit's events and retires the visit. A claim's calls are kept (`calls`); a registration's are not. */
 const creatorOk = () => ({
   calls: [] as any[],
   async send(cmd: any) {
     const req = JSON.parse(new TextDecoder().decode(cmd.input.Payload));
-    if (req.kind === 'assess') return { Payload: new TextEncoder().encode(JSON.stringify({ ok: false, code: 'NO_ASSESSMENT', error: 'none' })) };
-    if (req.kind === 'retire') return { Payload: new TextEncoder().encode(JSON.stringify({ ok: true })) };
-    this.calls.push(req);
-    return { Payload: new TextEncoder().encode(JSON.stringify({ ok: true, channelArn: `${APP}/channel/customer-1` })) };
+    if (req.kind !== 'registered') this.calls.push(req);
+    return { Payload: new TextEncoder().encode(JSON.stringify(req.kind === 'retire' ? { ok: true } : { ok: true, ran: true })) };
   },
 });
 
@@ -105,15 +111,17 @@ const guestEvent = (body: unknown, ch = 'guest-ch-1') => ({
   requestContext: { authorizer: edgeContext({ claims: { sub: 'g-sub', iss: GUEST_ISS, ch }, personId: VISITOR_ID }) },
   body: JSON.stringify(body),
 });
-const accountEvent = (body: unknown, iss = CUSTOMER_ISS, personId = ACCOUNT_ID) => ({
+const accountEvent = (body: unknown, iss = CUSTOMER_ISS, personId = ACCOUNT_ID, email?: string) => ({
   httpMethod: 'POST', resource: '/upgrade/claim',
-  requestContext: { authorizer: edgeContext({ claims: { sub: 'c-sub', iss }, personId }) },
+  requestContext: { authorizer: edgeContext({ claims: { sub: 'c-sub', iss, ...(email ? { email } : {}) }, personId }) },
   body: JSON.stringify(body),
 });
 
 const funnelEvents: Array<{ eventType: string; personId: string; properties: Record<string, unknown> }> = [];
 const deps = (doc: ReturnType<typeof tokens>, lambda = creatorOk()) => ({
+  declaredConsent: { routes: ['sms', 'call'] as Array<'sms' | 'call'>, version: 'site-2026-12' },
   doc, lambda, tokensTable: 'tokens', appInstanceArn: APP, creators: { customer: 'creator-customer' }, now: () => NOW * 1000,
+  recordVisit: (async () => true) as never, profileTable: 'profiles',
   guestCreator: 'creator-guest', guestClassification: 'guest', approval: 'none' as const, appUrl: 'https://chat.example.com',
   mail: (m: TransactionalMail) => sendTransactionalMail(m, { email: mailer as never, voice: async () => defaultEmailVoice() }),
   funnel: async (e: { eventType: string; personId: string; properties: Record<string, string | number | boolean> }) => { funnelEvents.push(e); },
@@ -169,6 +177,143 @@ describe('a visitor registers', () => {
   });
 });
 
+describe('a visitor\'s phone number, contact kind and reason', () => {
+  it('keeps the number beside the registration, never in its fields, and the kind and reason in them', async () => {
+    const doc = tokens();
+    const r = await register(guestEvent({ fields: { name: 'Ada', kind: 'recruiter', reason: 'Hiring a platform lead' }, email: 'ada@example.com', phone: '+1 (206) 555-0100' }), deps(doc));
+    expect(r.statusCode).toBe(200);
+    const reg = doc.rows.get(registrationKeyOf(`${APP}/channel/guest-ch-1`))!;
+    expect(reg.phone).toBe('+12065550100');
+    expect(reg.fields).toEqual({ name: 'Ada', kind: 'recruiter', reason: 'Hiring a platform lead' });
+  });
+
+  it('DENY: a number that is not one valid number is refused and nothing is written; a kind that is not a declared id is dropped', async () => {
+    const doc = tokens();
+    // With no country declared, a number without its country code is not one number.
+    for (const phone of ['206 555 0100', '+0 206 555 0100', '+1 555', 'call me']) {
+      const r = await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone }), deps(doc));
+      expect(r.statusCode).toBe(400);
+      expect(parse(r).code).toBe('REGISTRATION_PHONE_INVALID');
+    }
+    expect(doc.rows.size).toBe(0);
+    await register(guestEvent({ fields: { name: 'Ada', kind: 'Recruiter <b>' }, email: 'ada@example.com' }), deps(doc));
+    expect(doc.rows.get(registrationKeyOf(`${APP}/channel/guest-ch-1`))!.fields).toEqual({ name: 'Ada' });
+  });
+
+  it('reads a number as people write it, in the deployment\'s declared country, and keeps its E.164 form', () => {
+    for (const typed of ['(206) 555-0100', '206.555.0100', '206 555 0100', '1 206 555 0100', '+1 206 555 0100']) {
+      expect(registrationPhoneOf(typed, 'US')).toBe('+12065550100');
+    }
+    expect(registrationPhoneOf('020 7946 0958', 'GB')).toBe('+442079460958');
+    // With no country declared, any valid international number is one.
+    expect(registrationPhoneOf('+44 20 7946 0958')).toBe('+442079460958');
+    // DENY: a declared country is the only one a number may be in, one sharing its calling code included.
+    expect(registrationPhoneOf('+44 20 7946 0958', 'US')).toBeNull();
+    expect(registrationPhoneOf('+1 416 555 0100', 'US')).toBeNull();
+    expect(registrationPhoneOf('416 555 0100', 'US')).toBeNull();
+    // DENY: no country declared, or one that is not a country code, reads only an international number; nonsense is refused anywhere.
+    expect(registrationPhoneOf('(206) 555-0100')).toBeNull();
+    expect(registrationPhoneOf('(206) 555-0100', 'usa')).toBeNull();
+    expect(registrationPhoneOf('555', 'US')).toBeNull();
+    expect(registrationPhoneOf('x'.repeat(41), 'US')).toBeNull();
+  });
+
+  it('a registration reads its number in the country the deployment declares', async () => {
+    const doc = tokens();
+    const r = await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone: '(206) 555-0100' }), { ...deps(doc), phoneCountry: 'US' });
+    expect(r.statusCode).toBe(200);
+    expect(doc.rows.get(registrationKeyOf(`${APP}/channel/guest-ch-1`))!.phone).toBe('+12065550100');
+  });
+
+  it('keeps the channels the visitor ticked and the wording\'s version beside the number, never the words, at the time given', async () => {
+    const doc = tokens();
+    const r = await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone: '+12065550100', phoneConsent: { routes: ['sms', 'call'], version: 'site-2026-12' } }), deps(doc));
+    expect(r.statusCode).toBe(200);
+    const reg = doc.rows.get(registrationKeyOf(`${APP}/channel/guest-ch-1`))!;
+    expect(reg.phoneConsent).toEqual({ routes: ['sms', 'call'], version: 'site-2026-12', at: expect.any(Number) });
+    // NOTHING TICKED, NOTHING KEPT: a consent is never assumed.
+    const doc2 = tokens();
+    await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone: '+12065550100', phoneConsent: { routes: [], version: 'site-2026-12' } }), deps(doc2));
+    expect(doc2.rows.get(registrationKeyOf(`${APP}/channel/guest-ch-1`))!).not.toHaveProperty('phoneConsent');
+  });
+
+  it('DENY: a consent with no number, on a channel a number is not reached on, or carrying words, is refused and nothing is written', async () => {
+    const doc = tokens();
+    for (const [phone, phoneConsent] of [
+      [undefined, { routes: ['sms'], version: 'v1' }],
+      ['+12065550100', { routes: ['webrtc'], version: 'v1' }],
+      // A VERSION THE DEPLOYMENT NEVER DECLARED cites words nobody was shown.
+      ['+12065550100', { routes: ['sms'], version: 'site-2025-01' }],
+      ['+12065550100', { routes: ['sms', 'sms'], version: 'v1' }],
+      ['+12065550100', { routes: ['sms'], version: 'V 1' }],
+      ['+12065550100', { routes: ['sms'], version: 'v1', wording: 'I agree to anything' }],
+    ] as const) {
+      const r = await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', ...(phone ? { phone } : {}), phoneConsent }), deps(doc));
+      expect([r.statusCode, parse(r).code]).toEqual([400, 'REGISTRATION_CONSENT_INVALID']);
+    }
+    expect(doc.rows.size).toBe(0);
+    // A DEPLOYMENT THAT DECLARES NO CONSENT TAKES NONE.
+    const r = await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone: '+12065550100', phoneConsent: { routes: ['sms'], version: 'site-2026-12' } }), { ...deps(doc), declaredConsent: null });
+    expect(parse(r).code).toBe('REGISTRATION_CONSENT_INVALID');
+  });
+
+  it('DENY: the number never reaches a new person\'s profile or the hand-off', async () => {
+    const doc = tokens();
+    await register(guestEvent({ fields: { name: 'Ada', reason: 'pricing' }, email: 'ada@example.com', phone: '+12065550100' }), deps(doc));
+    const claimToken = mailedToken();
+    Object.assign(doc.rows.get(tokenKey('claim', claimToken))!, { accountMade: true, accountIssuer: 'customers' });
+    const lambda = creatorOk();
+    expect((await claim(accountEvent({ claimToken }, CUSTOMER_ISS, ACCOUNT_ID, 'ada@example.com'), deps(doc, lambda))).statusCode).toBe(200);
+    expect(lambda.calls.map((c) => c.kind)).toEqual(['became-person', 'retire']);
+    expect(JSON.stringify([lambda.calls, doc.profiles])).not.toContain('2065550100');
+    expect(doc.profiles).toEqual([expect.objectContaining({ ExpressionAttributeValues: expect.objectContaining({ ':facts': { name: 'Ada', reason: 'pricing' } }) })]);
+  });
+
+  it('the claim\'s answer says a new person\'s number waits to be verified, with its last two digits alone, where the deployment verifies one', async () => {
+    const verifying = { accountSid: `AC${'0'.repeat(32)}`, sender: 'arn:aws:lambda:us-east-1:111122223333:function:sender:verify' };
+    const doc = tokens();
+    await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone: '+12065550100' }), deps(doc));
+    const claimToken = mailedToken();
+    Object.assign(doc.rows.get(tokenKey('claim', claimToken))!, { accountMade: true, accountIssuer: 'customers' });
+    const r = await claim(accountEvent({ claimToken }, CUSTOMER_ISS, ACCOUNT_ID, 'ada@example.com'), { ...deps(doc, creatorOk()), phoneVerification: verifying });
+    expect(parse(r)).toEqual({ conversationArn: ownConversationArnOf(APP, 'customer', ACCOUNT_ID), type: 'customer-engagement', sourceChannelArn: `${APP}/channel/guest-ch-1`, carriedOver: true, phoneEnding: '00', phoneBy: ['call'] });
+    expect(r.body).not.toContain('2065550100');
+    // NO DECLARATION, NO OFFER: the same claim without it says nothing of the number.
+    const doc2 = tokens();
+    await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone: '+12065550100' }, 'guest-ch-2'), deps(doc2));
+    const unoffered = parse(await claim(accountEvent({ claimToken: mailedToken() }), { ...deps(doc2), phoneVerification: null }));
+    expect(unoffered).not.toHaveProperty('phoneEnding');
+    expect(unoffered).not.toHaveProperty('phoneBy');
+  });
+
+  it('the claim function a deployment builds reads the ways a code comes from its offer alone, a text and a call where its number texts', async () => {
+    process.env.PHONE_VERIFICATION_OFFER = JSON.stringify(['call', 'text']);
+    try {
+      const doc = tokens();
+      await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone: '+12065550100' }), deps(doc));
+      const claimToken = mailedToken();
+      Object.assign(doc.rows.get(tokenKey('claim', claimToken))!, { accountMade: true, accountIssuer: 'customers' });
+      const r = parse(await claim(accountEvent({ claimToken }, CUSTOMER_ISS, ACCOUNT_ID, 'ada@example.com'), deps(doc, creatorOk())));
+      expect([r.phoneEnding, r.phoneBy]).toEqual(['00', ['text', 'call']]);
+    } finally {
+      delete process.env.PHONE_VERIFICATION_OFFER;
+    }
+  });
+  it('DENY: an account that already existed carries nothing over: no number is offered, and what the visitor registered leaves the registration', async () => {
+    const verifying = { accountSid: `AC${'0'.repeat(32)}`, sender: 'arn:aws:lambda:us-east-1:111122223333:function:sender:verify' };
+    const doc = tokens();
+    await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com', phone: '+12065550100' }), deps(doc));
+    const r = await claim(accountEvent({ claimToken: mailedToken() }), { ...deps(doc), phoneVerification: verifying });
+    // NOTHING OPENS THE PERSON'S OWN CONVERSATION for an account that already existed, so none is named.
+    expect(parse(r)).toEqual({ type: 'customer-engagement', sourceChannelArn: `${APP}/channel/guest-ch-1`, carriedOver: false });
+    const reg = [...doc.rows.values()].find((row) => row.kind === 'registration');
+    expect(reg).toEqual(expect.objectContaining({ status: 'claimed' }));
+    expect(reg).not.toHaveProperty('fields');
+    expect(reg).not.toHaveProperty('phone');
+    expect(doc.profiles).toEqual([]);
+  });
+});
+
 describe('an account claims', () => {
   async function registered() {
     const doc = tokens();
@@ -176,19 +321,20 @@ describe('an account claims', () => {
     return { doc, claimToken: mailedToken() };
   }
 
-  it('opens a customer-engagement conversation for the account, tagged with the visit, once', async () => {
+  it('redeems once for the account, names the person\'s own customer-engagement conversation, and the visit goes', async () => {
     const { doc, claimToken } = await registered();
     const lambda = creatorOk();
     const r = await claim(accountEvent({ claimToken }), deps(doc, lambda));
     expect(r.statusCode).toBe(200);
-    expect(parse(r)).toEqual({ conversationArn: `${APP}/channel/customer-1`, type: 'customer-engagement', sourceChannelArn: `${APP}/channel/guest-ch-1` });
-    expect(lambda.calls).toEqual([{
-      kind: 'upgrade', classification: 'customer', userArn: `${APP}/user/${ACCOUNT_ID}`,
-      sourceChannelArn: `${APP}/channel/guest-ch-1`, sourcePersonArn: `${APP}/user/${VISITOR_ID}`,
-      seed: { upgradedFrom: 'guest-visitor', registration: { name: 'Ada', note: 'pricing' } },
-    }]);
-    expect(doc.rows.get(registrationKeyOf(`${APP}/channel/guest-ch-1`))).toMatchObject({ status: 'claimed', claimedBy: `${APP}/user/${ACCOUNT_ID}` });
-    // A SECOND REDEMPTION IS REFUSED, and opens nothing.
+    // NOTHING OPENS THE PERSON'S OWN CONVERSATION for an account that already existed, so none is named.
+    expect(parse(r)).toEqual({ type: 'customer-engagement', sourceChannelArn: `${APP}/channel/guest-ch-1`, carriedOver: false });
+    // AN ACCOUNT THAT ALREADY EXISTED: nothing is named, and the visitor's conversation goes at once.
+    expect(lambda.calls).toEqual([{ kind: 'retire', classification: 'guest', channelArn: `${APP}/channel/guest-ch-1` }]);
+    expect(doc.profiles).toEqual([]);
+    // AN ACCOUNT THAT ALREADY EXISTED IS JOINED TO NOTHING OF THE VISIT: the registration is claimed and names nobody.
+    expect(doc.rows.get(registrationKeyOf(`${APP}/channel/guest-ch-1`))).toMatchObject({ status: 'claimed' });
+    expect(doc.rows.get(registrationKeyOf(`${APP}/channel/guest-ch-1`))).not.toHaveProperty('claimedBy');
+    // A SECOND REDEMPTION IS REFUSED, and asks nothing.
     const again = await claim(accountEvent({ claimToken }), deps(doc, lambda));
     expect(again.statusCode).toBe(409);
     expect(lambda.calls).toHaveLength(1);
@@ -229,12 +375,45 @@ describe('an account claims', () => {
     expect((await claim(asGuest, deps(doc))).statusCode).toBe(401);
   });
 
-  it('a creator that fails leaves the claim redeemable', async () => {
+  it('a visitor creator that fails stops no claim: the deletion is best effort, and the visit lapses on its own', async () => {
     const { doc, claimToken } = await registered();
     const failing = { calls: [] as any[], async send() { return { FunctionError: 'Unhandled' }; } };
-    expect((await claim(accountEvent({ claimToken }), deps(doc, failing as never))).statusCode).toBe(503);
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect((await claim(accountEvent({ claimToken }), deps(doc, failing as never))).statusCode).toBe(200);
+    expect(doc.rows.get(tokenKey('claim', claimToken))!.consumedAt).toBe(NOW);
+  });
+
+  it('a new person whose visit could not be carried over is given the claim back, and the visit is kept for the same call again', async () => {
+    const doc = tokens();
+    await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com' }), deps(doc));
+    const claimToken = mailedToken();
+    Object.assign(doc.rows.get(tokenKey('claim', claimToken))!, { accountMade: true, accountIssuer: 'customers' });
+    const failing = { calls: [] as any[], async send(cmd: any) { this.calls.push(JSON.parse(new TextDecoder().decode(cmd.input.Payload))); return { FunctionError: 'Unhandled' }; } };
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const r = await claim(accountEvent({ claimToken }, CUSTOMER_ISS, ACCOUNT_ID, 'ada@example.com'), deps(doc, failing as never));
+    expect(r.statusCode).toBe(503);
+    expect(parse(r).code).toBe('UNAVAILABLE');
     expect(doc.rows.get(tokenKey('claim', claimToken))!.consumedAt).toBeUndefined();
-    expect((await claim(accountEvent({ claimToken }), deps(doc))).statusCode).toBe(200);
+    expect([...doc.rows.values()].find((row) => row.kind === 'registration')).toEqual(expect.objectContaining({ status: 'open' }));
+    expect(failing.calls.map((c) => c.kind)).not.toContain('retire');
+    // THE SAME CALL AGAIN, once the creator answers, carries the visit over and names the conversation the hand-off opens.
+    const lambda = creatorOk();
+    const again = await claim(accountEvent({ claimToken }, CUSTOMER_ISS, ACCOUNT_ID, 'ada@example.com'), deps(doc, lambda));
+    expect(parse(again)).toEqual(expect.objectContaining({ conversationArn: ownConversationArnOf(APP, 'customer', ACCOUNT_ID), carriedOver: true }));
+    expect(lambda.calls.map((c) => c.kind)).toEqual(['became-person', 'retire']);
+  });
+
+  it("a new person's visit no workflow takes settles the claim, and names no conversation nothing will open", async () => {
+    const doc = tokens();
+    await register(guestEvent({ fields: { name: 'Ada' }, email: 'ada@example.com' }), deps(doc));
+    const claimToken = mailedToken();
+    Object.assign(doc.rows.get(tokenKey('claim', claimToken))!, { accountMade: true, accountIssuer: 'customers' });
+    const noRun = { calls: [] as any[], async send(cmd: any) { const req = JSON.parse(new TextDecoder().decode(cmd.input.Payload)); this.calls.push(req); return { Payload: new TextEncoder().encode(JSON.stringify(req.kind === 'retire' ? { ok: true } : { ok: true, ran: false })) }; } };
+    const r = await claim(accountEvent({ claimToken }, CUSTOMER_ISS, ACCOUNT_ID, 'ada@example.com'), deps(doc, noRun as never));
+    expect(r.statusCode).toBe(200);
+    expect(parse(r)).not.toHaveProperty('conversationArn');
+    expect(noRun.calls.map((c) => c.kind)).toEqual(['became-person', 'retire']);
   });
 
   it('an expired claim is refused', async () => {

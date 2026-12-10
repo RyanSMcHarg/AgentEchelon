@@ -38,6 +38,8 @@ import {
 } from '../../lambda/src/lib/onboarding-intake';
 import { __clearPreferencesCache, getReplyPreferences, markOnboarded, setReplyPreference } from '../../lambda/src/lib/user-profile-client';
 import { UNIVERSAL_INTENT_KEYS } from '../../lambda/src/lib/intent-pack';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 beforeEach(() => {
   mockSend.mockReset();
@@ -173,12 +175,14 @@ describe('wiring', () => {
   });
 
   it('the router stores and attaches; the processor renders both directives every turn', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/preferenceTurn = await preferenceTurnFor\(/);
     expect(router).toMatch(/replyPreferences: preferences/);
     expect(router).toMatch(/if \(step\.release && step\.pending\)/);
-    // The per-invocation outcome is reset on every event, so one event's choice never reaches another's dispatch.
-    expect(router).toMatch(/=> \{\n {2}turnPreferenceOutcome = undefined;/);
+    // The per-invocation outcome is reset on every event, so one event's choice never reaches another's dispatch: first, in the
+    // inputs every router function reads before it runs anything (\`readRouterInputs\`, lib/router/router-entry.ts).
+    expect(router).toMatch(/export async function readRouterInputs\(raw: unknown, fn: RouterFunctionKind\): Promise<void> \{\n\s+turnMemo\.preferenceOutcome = undefined;/);
+    expect(router.match(/await readRouterInputs\(rawEvent, '(?:turns|workflows|notices)'\);/g)).toHaveLength(3);
     const processor = fs.readFileSync(path.join(__dirname, '../../lambda/src/assistant-async-processor.ts'), 'utf8');
     expect(processor).toMatch(/replyPreferences: event\.replyPreferences,/);
     expect(processor).toMatch(/preferenceTurn: event\.preferenceTurn,/);
@@ -188,7 +192,7 @@ describe('wiring', () => {
   });
 
   it('no assistant session writes the profile store: there is no update tool and no write grant', () => {
-    const core = fs.readFileSync(path.join(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     expect(core).not.toMatch(/set_reply_preference/);
     const stack = fs.readFileSync(path.join(__dirname, '../../lib/stacks/assistant-profile-stack.ts'), 'utf8');
     expect(stack).not.toMatch(/ReplyPreferencesOnly/);

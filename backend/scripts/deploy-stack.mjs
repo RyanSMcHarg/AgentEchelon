@@ -33,16 +33,19 @@ import { assertNoRollback, recordDeployedCommits } from './lib/deployed-commit.m
 import { ensureAdminNoticeStates } from './lib/admin-notice-states.mjs';
 import { assertImportedVpcEgress } from './check-imported-vpc.mjs';
 import { printDeclaredButRetired, orphanedConsoleAssistantsRefusal } from './lib/declared-assistants-report.mjs';
+import { pinDeployRegion } from './lib/deploy-region.mjs';
+import { retargetDeadlineSchedulesInAccount } from './lib/retarget-deadline-schedules.mjs';
 
 const require = createRequire(import.meta.url);
 const {
   contextFlagsFromConfig, contextValue, declaredCapabilities,
   ANALYTICS_MODE_RECORD_KEY, archiveStackName, checkAnalyticsModeLock, classifyDescribeStacksError, deployedAnalyticsMode,
-  isFailedCreate, resolveInstancePrefix,
+  isFailedCreate, resolveInstancePrefix, spawnPlan,
 } = require('./lib/deploy-guards.cjs');
 
 const BACKEND_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const REGION = process.env.AWS_REGION || 'us-east-1';
+// The region the CDK CLI would pick, pinned to AWS_REGION for every child (scripts/lib/deploy-region.mjs).
+const REGION = await pinDeployRegion();
 const OUR_FLAGS = ['--diff-only', '--allow-rollback', '--allow-dirty'];
 
 const argv = process.argv.slice(2);
@@ -57,7 +60,9 @@ function fail(msg, code = 2) {
 
 function run(cmd, args, label) {
   console.log(`\n▶ ${label}\n  ${cmd} ${args.join(' ')}`);
-  const res = spawnSync(cmd, args, { cwd: BACKEND_DIR, shell: process.platform === 'win32', stdio: 'inherit' });
+  // No configured value passes through a shell (deploy-guards.cjs `spawnPlan`).
+  const plan = spawnPlan(cmd, args, { backendDir: BACKEND_DIR });
+  const res = spawnSync(plan.file, plan.args, { cwd: BACKEND_DIR, shell: plan.shell, stdio: 'inherit' });
   if (res.status !== 0) fail(`${label} failed (exit ${res.status}).`, res.status || 1);
 }
 
@@ -91,7 +96,8 @@ async function main() {
   }
 
   // `cdk deploy` exits 0 when no stack matches, so the name is checked against this context's list.
-  const list = spawnSync('npx', ['cdk', 'list', ...forwarded], { cwd: BACKEND_DIR, encoding: 'utf8', shell: process.platform === 'win32' });
+  const listPlan = spawnPlan('npx', ['cdk', 'list', ...forwarded], { backendDir: BACKEND_DIR });
+  const list = spawnSync(listPlan.file, listPlan.args, { cwd: BACKEND_DIR, encoding: 'utf8', shell: listPlan.shell });
   if (list.status !== 0) fail(`cdk list failed (exit ${list.status}): ${list.stderr || ''}`);
   const stacks = String(list.stdout || '').split('\n').map((s) => s.trim()).filter(Boolean);
   if (!stacks.includes(stackName)) {
@@ -120,7 +126,8 @@ async function main() {
 
   // A diff is informational: `cdk diff` exits 1 when there ARE differences, which is not a failure.
   console.log(`\n▶ What this deploy changes\n  npx cdk diff ${stackName} --exclusively`);
-  spawnSync('npx', ['cdk', 'diff', stackName, '--exclusively', ...forwarded], { cwd: BACKEND_DIR, stdio: 'inherit', shell: process.platform === 'win32' });
+  const diffPlan = spawnPlan('npx', ['cdk', 'diff', stackName, '--exclusively', ...forwarded], { backendDir: BACKEND_DIR });
+  spawnSync(diffPlan.file, diffPlan.args, { cwd: BACKEND_DIR, stdio: 'inherit', shell: diffPlan.shell });
   if (has('--diff-only')) {
     console.log('\n• --diff-only: nothing deployed.');
     return;
@@ -163,6 +170,9 @@ async function main() {
       region: REGION,
       classifications: [classification],
     });
+    // ITS PENDING DEADLINES fire its router's workflows function (DESIGN-ROUTER-DECOMPOSITION section 5); every group is read,
+    // and a group whose classification publishes no workflows function is left as it is.
+    await retargetDeadlineSchedulesInAccount({ region: REGION, instance: resolveInstanceName(process.env) });
   }
 }
 

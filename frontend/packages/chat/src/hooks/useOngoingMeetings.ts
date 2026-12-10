@@ -1,7 +1,7 @@
 /**
  * THE MEETINGS RUNNING NOW WHOSE OWN CONVERSATION THE PERSON IS IN (SPEC-ASSISTANT-MEETINGS FR35 to FR37), everyone in the
  * conversation a meeting started from and a person added to the meeting alone among them, for the top of the app's navigation,
- * and the ring that tells them on opening the app. The sibling project's model:
+ * and the ring that tells them on opening the app. The list is read and then pushed:
  *  - READ from the service (`POST /meetings/mine`), which confirms each meeting still runs, when the app loads and on
  *    every new messaging session (`sessionVersion`, a reconnect included), because news pushed while no session ran is
  *    never pushed again. Never on an interval, and never per event.
@@ -18,9 +18,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { APP_INSTANCE_ARN } from '@ae/shared';
 import { useMessaging, type MeetingNews } from '../providers/MessagingProvider';
-import { isMeetingEnabled, meetingService, type MyMeeting, type MyMeetingRoom } from '../services/meetingService';
-import { unlessInMeeting } from '../services/meetingPresence';
-import { configuredRingSeconds, MAX_RING_SECONDS, MIN_RING_SECONDS } from '../services/meetingRing';
+import { isMeetingEnabled, meetingService, type MyMeeting, type MyMeetingRoom } from '@ae/shared/meeting/services/meetingService.ts';
+import { unlessInMeeting } from '@ae/shared/meeting/services/meetingPresence.ts';
+import { configuredRingSeconds, MAX_RING_SECONDS, MIN_RING_SECONDS } from '@ae/shared/meeting/services/meetingRing.ts';
 import { conversationIdOf } from '../utils/meetingWindow';
 
 /** A conversation id as the channel ARN the app's ring and meeting window name it by. */

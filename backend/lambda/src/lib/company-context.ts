@@ -282,6 +282,14 @@ const digestCache = new Map<string, DigestEntry[]>();
 /** The role-scoped digests, keyed on the prefix set (see `loadContextDigest`). */
 const roleDigestCache = new Map<string, DigestEntry[]>();
 
+/**
+ * THE DIGEST FILES UNDER A PREFIX: its own `_digest.json`, and the context feeds' part (`_digest.feeds.json`), written by the
+ * feeds alone, so neither writer overwrites the other's lines. Where no feed is declared the part is absent and reads as none.
+ */
+export function digestKeysUnder(prefix: string): string[] {
+  return [`${prefix}_digest.json`, `${prefix}_digest.feeds.json`];
+}
+
 /** Load the caller classification's context digest (`context/{classification}/_digest.json`).
  *  Returns [] if none is present (older seed, or no company docs). Cached warm. */
 export async function loadContextDigest(
@@ -299,9 +307,9 @@ export async function loadContextDigest(
     const client = opts.credentials ? roleContextS3Client(opts.credentials) : s3;
     const seen = new Set<string>();
     const union: DigestEntry[] = [];
-    for (const prefix of opts.prefixes) {
+    for (const digestKey of opts.prefixes.flatMap(digestKeysUnder)) {
       try {
-        const resp = await client.send(new GetObjectCommand({ Bucket: bucket, Key: `${prefix}_digest.json` }));
+        const resp = await client.send(new GetObjectCommand({ Bucket: bucket, Key: digestKey }));
         const body = await resp.Body?.transformToString('utf-8');
         const entries = body ? (JSON.parse(body) as DigestEntry[]) : [];
         for (const e of Array.isArray(entries) ? entries : []) {
@@ -309,8 +317,9 @@ export async function loadContextDigest(
           if (!seen.has(id)) { seen.add(id); union.push(e); }
         }
       } catch (err: unknown) {
+        // A FEED THAT HAS NOT WRITTEN ITS PART YET reads as absent: without a list grant, S3 answers a missing key as denied.
         if (!isAccessDenied(err) && (err as { name?: string }).name !== 'NoSuchKey') {
-          console.warn(`[company-context] digest load failed for ${prefix}_digest.json:`, err);
+          console.warn(`[company-context] digest load failed for ${digestKey}:`, err);
         }
       }
     }
@@ -319,21 +328,21 @@ export async function loadContextDigest(
   }
   const cached = digestCache.get(classification);
   if (cached) return cached;
-  const key = `context/${classification}/_digest.json`;
-  try {
-    const resp = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-    const body = await resp.Body?.transformToString('utf-8');
-    const entries = body ? (JSON.parse(body) as DigestEntry[]) : [];
-    const valid = Array.isArray(entries) ? entries : [];
-    digestCache.set(classification, valid);
-    return valid;
-  } catch (err: unknown) {
-    if (!isAccessDenied(err)) {
-      console.warn(`[company-context] digest load failed for ${key}:`, err);
+  const valid: DigestEntry[] = [];
+  for (const key of digestKeysUnder(`context/${classification}/`)) {
+    try {
+      const resp = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      const body = await resp.Body?.transformToString('utf-8');
+      const entries = body ? (JSON.parse(body) as DigestEntry[]) : [];
+      if (Array.isArray(entries)) valid.push(...entries);
+    } catch (err: unknown) {
+      if (!isAccessDenied(err) && (err as { name?: string }).name !== 'NoSuchKey') {
+        console.warn(`[company-context] digest load failed for ${key}:`, err);
+      }
     }
-    digestCache.set(classification, []);
-    return [];
   }
+  digestCache.set(classification, valid);
+  return valid;
 }
 
 /** Render the digest as an always-present system-prompt section. Empty string

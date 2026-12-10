@@ -40,6 +40,7 @@
  * ---------------------------------------------------------------------------------------------
  */
 
+import { principalFromArn } from './person-arn.js';
 import type { BypassMember } from './flow-bypass.js';
 import { isAccessDenial } from './access-denial.js';
 import {
@@ -172,7 +173,8 @@ export async function resolveChannelSize(
         memberCount++;
         const arn = m.Member?.Arn;
         const name = m.Member?.Name;
-        if (arn && name) members.push({ arn, name, isBot: arn.includes('/bot/') });
+        // A CLASSIFICATION'S TRANSCRIBER is no member a turn speaks to or counts (`principalFromArn`).
+        if (arn && name && principalFromArn(arn)?.kind !== 'transcriber') members.push({ arn, name, isBot: arn.includes('/bot/') });
       }
       nextToken = resp.NextToken;
       if (!nextToken) break;

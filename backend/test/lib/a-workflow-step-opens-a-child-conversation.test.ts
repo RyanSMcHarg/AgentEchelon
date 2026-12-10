@@ -13,6 +13,7 @@ import {
   type EventRunContext, type EventRunDeps, type EventWorkflow,
 } from '../../lambda/src/lib/event-workflow';
 import { shippedMessageTemplates } from '../../lambda/src/lib/shipped-message-templates';
+import { routerSource } from '../helpers/router-source';
 
 const channelArn = 'arn:aws:chime:us-east-1:1:app-instance/ai/channel/main-1';
 const oncall = 'arn:aws:chime:us-east-1:1:app-instance/ai/user/oncall-1';
@@ -123,7 +124,7 @@ describe('a run opens one child and waits for it', () => {
 });
 
 describe('the router', () => {
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const stack = readFileSync(resolve(__dirname, '../../lib/stacks/assistant-profile-stack.ts'), 'utf8');
 
   it('leaves the on-call holder to the creator, which refuses anything but exactly one', () => {
@@ -137,12 +138,13 @@ describe('the router', () => {
   });
 
   it('never names a classification to the creator, which pins its own', () => {
-    const opener = router.slice(router.indexOf('async function openChildConversation'), router.indexOf('async function openWorkflowTaskStep'));
+    const opener = router.slice(router.indexOf('async function openChildConversation'), router.indexOf('\n}\n', router.indexOf('async function openChildConversation')));
     expect(opener).not.toMatch(/classification/i);
   });
 
   it('may invoke its own classification\'s creator by name, and no other', () => {
-    expect(stack).toMatch(/agentHandler\.addEnvironment\('TYPED_CREATOR_NAME', typedCreatorName\(classification\)\)/);
+    // A workflow step opens the child, so the name is the workflows function's (DESIGN-ROUTER-DECOMPOSITION section 4).
+    expect(stack).toMatch(/routerWorkflows\.addEnvironment\('TYPED_CREATOR_NAME', typedCreatorName\(classification\)\)/);
     expect(stack).toMatch(/resourceName: typedCreatorName\(classification\)/);
   });
 });

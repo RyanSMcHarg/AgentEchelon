@@ -33,6 +33,8 @@ import * as path from 'path';
 import { askRoomPrimaryToName, namingDecisionFor, roomNamedByItsPrimary, roomNamingDispatch, type RoomNamingMemory } from '../../lambda/src/lib/room-naming';
 import type { RoomNamingClaim } from '../../lambda/src/lib/channel-context-client';
 import { PLACEHOLDER_TITLE } from '../../lambda/src/lib/conversation-name';
+import { routerSource, routerSourceFiles } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { maybeDeriveAndRenameChannel } = require('../../lambda/src/lib/channel-title');
@@ -230,21 +232,26 @@ describe('the answering assistant spends nothing on a rename it would be refused
   const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
 
   it('a turn the router marks as not naming the room asks for no title', () => {
-    expect(read('lib/async-processor-core.ts')).toMatch(/event\.namesConversation === false/);
+    expect(processorSource()).toMatch(/event\.namesConversation === false/);
   });
 
   it('the router marks both dispatches and asks the primary beside each, never after it', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router.match(/\.\.\.roomNamingFields,/g)).toHaveLength(2);
     expect(router.match(/const \[dispatched\] = await Promise\.all\(\[invokeAsync\(asyncProcessorArn, \{/g)).toHaveLength(2);
     // Beside each dispatch; the ordinary turn's also waits on a single-turn intent's workflow, run alongside it.
     expect(router.match(/\}, turnRoster\), askRoomToBeNamed\(asyncProcessorArn\)(, sideRun)?\]\);/g)).toHaveLength(2);
     expect(router).not.toMatch(/await askRoomToBeNamed/);
-    expect(router).not.toMatch(/UpdateChannelCommand\(\{[^}]*Name:/);
+    // NO ROUTER MODULE RENAMES A ROOM AFTER A TURN. A workflow's declared `rename` step (`workflow-rename.ts`) names its own
+    // conversation as the run's assistant, which is the run's step and not the dispatch's naming, so it alone is read apart.
+    const lambdaSrc = path.join(__dirname, '..', '..', 'lambda', 'src');
+    for (const rel of routerSourceFiles().filter((f) => f !== 'lib/router/workflow-rename.ts')) {
+      expect([rel, fs.readFileSync(path.join(lambdaSrc, rel), 'utf8').match(/UpdateChannelCommand\(\{[^}]*Name:/)?.[0]]).toEqual([rel, undefined]);
+    }
   });
 
   it('the ask never fails the turn: its failure is logged and the promise settles', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const at = router.indexOf('const askRoomToBeNamed = ');
     const body = router.slice(at, router.indexOf('/** Fields every dispatch owes the worker', at));
     expect(body).toMatch(/\.then\(\(asked\) => \{[\s\S]*\}, \(err\) => \{/);

@@ -1,6 +1,6 @@
 import i18n from '@ae/shared/i18n';
 import { teamCanQuery, teamAssistant, TEAM_REASONED_QUERIES } from './teamScope';
-import { adminApiConfigured, adminUrl } from './adminApi';
+import { adminApiConfigured, adminApiServes, adminUrl } from './adminApi';
 import { reasonFor } from './adminReason';
 import type {
   AnalyticsDateRange,
@@ -353,5 +353,28 @@ export async function fetchQueueHealth(range: AnalyticsDateRange): Promise<Queue
 
   const creds = await consoleCredentials();
   const body = await sigv4GetJson(url, params, creds) as { data?: QueueHealthRow[] };
+  return Array.isArray(body?.data) ? body.data : [];
+}
+
+/**
+ * AN OPTIONAL CHANNEL'S VIEW (SPEC-ADMIN-CONSOLE FR61): what email or SMS delivered and what came back, over the range. Each
+ * row is a key the console words, and a value that is null where nothing was emitted, which is not zero.
+ */
+export type OptionalChannel = 'email' | 'sms';
+export interface ChannelHealthRow {
+  key: string;
+  value: number | null;
+}
+
+/** Whether this deployment carries the channel: its route is declared only where it does, under the channel's capability. */
+export function channelCarried(channel: OptionalChannel): boolean {
+  return adminApiServes(channel === 'email' ? 'notifications' : 'sms');
+}
+
+export async function fetchChannelHealth(channel: OptionalChannel, range: AnalyticsDateRange): Promise<ChannelHealthRow[]> {
+  requireAnalyticsApi();
+  // Each path written out, so the route-table test holds the console to the routes AdminApi declares.
+  const url = channel === 'email' ? adminUrl('analytics', '/analytics/channels/email') : adminUrl('analytics', '/analytics/channels/sms');
+  const body = await sigv4GetJson(url, { startDate: range.start, endDate: range.end }, await consoleCredentials()) as { data?: ChannelHealthRow[] };
   return Array.isArray(body?.data) ? body.data : [];
 }

@@ -20,7 +20,7 @@
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
 import { sessionClient } from './assistant-session.js';
 import { defaultEmailVoice, emailLine, type EmailVoice } from './email-copy.js';
-import { mailbox, sendEmailInput } from './email-message.js';
+import { mailbox, sendEmailInput, type EmailAttachment } from './email-message.js';
 
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 const SENDER_EMAIL = process.env.SENDER_EMAIL || 'noreply@example.com';
@@ -36,7 +36,24 @@ export interface EmailRecipient {
   replyTo?: string;
   /** This recipient's one-click unsubscribe and preference link, on a mail they can stop. */
   unsubscribeUrl?: string;
+  /** Where this recipient's mail opens, in place of the mail's own (`EmailContent.open`): a conversation's channel on a surface they work on. */
+  open?: EmailOpenLink;
 }
+
+/**
+ * WHERE A MAIL OPENS: its URL, its button's label, and the line the text part says it in (the URL in it, in the template's words).
+ * The text part adds the line after the body, and the HTML part the button.
+ */
+export interface EmailOpenLink {
+  url: string;
+  label: string;
+  line: string;
+}
+
+/** A mail's one button, worded and styled the same everywhere a mail opens something: its link and its label, each escaped. */
+export const emailButton = (url: string, label: string): string =>
+  `<p style="margin: 24px 0;"><a href="${escapeHtml(url)}" style="background: #2d2d2d; color: #fff; `
+  + `padding: 12px 24px; border-radius: 6px; text-decoration: none; display: inline-block;">${escapeHtml(label)}</a></p>`;
 
 export interface EmailContent {
   subject: string;
@@ -49,6 +66,10 @@ export interface EmailContent {
   bodyHtml?: string;
   /** Whose words wrap the body. Default: the stand-in copy, signed by an unnamed assistant. */
   voice?: EmailVoice;
+  /** Where the mail opens (a conversation, its meeting window), unless a recipient's own `open` names another place. */
+  open?: EmailOpenLink;
+  /** Files every recipient's mail carries. */
+  attachments?: EmailAttachment[];
 }
 
 export interface NotificationResult {
@@ -79,9 +100,11 @@ export function composeEmail(r: EmailRecipient, content: EmailContent): { text: 
   const signature = voice.assistantName || copy.unnamedAssistant;
   const replyLine = r.replyTo ? copy.replyHint : '';
   const manage = r.unsubscribeUrl ? emailLine(voice, 'manageEmail', { link: r.unsubscribeUrl }) : '';
-  const text = [greeting, '', content.bodyText, ...(replyLine ? ['', replyLine] : []), '', copy.signOff, signature,
+  const open = r.open ?? content.open;
+  const body = open ? `${content.bodyText}\n\n${open.line}` : content.bodyText;
+  const text = [greeting, '', body, ...(replyLine ? ['', replyLine] : []), '', copy.signOff, signature,
     ...(manage ? ['', '--', manage] : [])].join('\n');
-  const htmlInner = content.bodyHtml ?? `<p>${escapeHtml(content.bodyText)}</p>`;
+  const htmlInner = (content.bodyHtml ?? `<p>${escapeHtml(content.bodyText)}</p>`) + (open ? emailButton(open.url, open.label) : '');
   // The HTML line is the same rendered line with the link made an anchor: rendered around a stand-in link, escaped,
   // and the stand-in replaced, so the template's words are escaped and the link is the only markup.
   const manageHtml = r.unsubscribeUrl
@@ -129,14 +152,17 @@ export async function sendEmailNotifications(
         language: parts.language,
         ...(r.replyTo ? { replyTo: r.replyTo } : {}),
         ...(r.unsubscribeUrl ? { unsubscribeUrl: r.unsubscribeUrl } : {}),
+        ...(content.attachments?.length ? { attachments: content.attachments } : {}),
       });
       await sesClient.send(new SendEmailCommand(input));
       sent.push(r.email);
       console.log('[notification] Email sent');
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
+      // THE LOG NAMES THE FAILURE, NEVER THE RECIPIENT: an SES message can quote the address, so only its error name is logged,
+      // and the message the caller gets back has every address in it replaced.
+      const error = (err instanceof Error ? err.message : String(err)).replace(/[^\s<>"'@]+@[^\s<>"'@]+/g, '<address>');
       failed.push({ email: r.email, error });
-      console.error('[notification] Error sending an email:', error);
+      console.error('[notification] Error sending an email', { err: err instanceof Error ? err.name : 'error' });
     }
   }
 

@@ -44,7 +44,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { requireAuth, parseJsonBody, respond, callerPersonId, isAdminConsoleSession, type AuthorizedClaims } from './lib/auth.js';
-import { callerReachesConversation, refusalAnswer } from './lib/conversation-access.js';
+import { callerReachesConversation, conversationChannelArn, refusalAnswer } from './lib/conversation-access.js';
 import { cancelDeadlinesThroughRouter, personJoinedThroughRouter, sayThroughRouter } from './lib/say-through-router.js';
 import { defaultProfileRegistry } from '../../lib/profile-registry';
 import { primaryAssignmentOf, primaryAssistantOf } from './lib/conversation-primary.js';
@@ -53,12 +53,19 @@ import { conversationNameText } from './lib/conversation-name.js';
 import { resolvePerson } from './lib/person-identity.js';
 import { accountStateOfPerson, defaultDirectory } from './lib/membership-source.js';
 import { issuerIdOf } from './lib/trusted-issuers.js';
-import { DEFAULT_CONVERSATION_TYPE, meetingSettingsOf, typeAdmitsIssuers } from '../../lib/config/conversation-types.js';
+import { DEFAULT_CONVERSATION_TYPE, meetingSettingsOf, typeAdmitsIssuers } from '../../lib/config/conversation-types';
 import { putChannelContext, readChannelContext, recordMemberIdentity, type ChannelContextPatch } from './lib/channel-context-client.js';
 import { boundedDomainContext, boundedOtherContexts } from './lib/host-grounding.js';
 import { resolveServiceAdminBearer } from './lib/service-admin-bearer.js';
 import { readChannelClassificationTag, readChannelTags } from './lib/channel-classification.js';
-import type { Classification } from '../../lib/config/model-strategy.js';
+import { conversationManagementCaller } from './lib/meeting-archive-callers.js';
+import { releaseTelephonyKeys } from './lib/telephony/sms-routes.js';
+import { legHangUpFromEnv, legMuteFromEnv, legMutesFromEnv } from './lib/telephony/call-leg-deps.js';
+import { liveLegsFor, muteLeg, type CallHostDeps, type HostRefusal } from './lib/telephony/call-host-controls.js';
+import { ownPersonAt } from './lib/event-named-people.js';
+import { refWatchOf } from './lib/channel-context-client.js';
+import { refWatchKey } from './lib/event-workflow.js';
+import type { Classification } from '../../lib/config/model-strategy';
 import { turnAssistantProfile, logAssistantDecline } from './lib/turn-assistant.js';
 import { ChimeSDKIdentityClient, DescribeAppInstanceUserCommand } from '@aws-sdk/client-chime-sdk-identity';
 import { adminTwinIdFor, userArnFor } from './lib/person-arn.js';
@@ -252,6 +259,17 @@ async function archiveConversation(a: {
     console.warn('[conversation-management] archive notice failed (non-fatal):', err);
   }
 
+  // A MEETING CONVERSATION'S TRANSCRIPT CONVERSATION IS ARCHIVED WITH IT (DESIGN-ASSISTANT-MEETINGS C.9.1), through this same
+  // sequence and with no notice, before the meeting conversation's own tag: a failure there throws with the meeting
+  // conversation still open, so the archive is asked again and both end archived. A conversation that is not a meeting's
+  // names none, and a transcript conversation names none of its own, so this goes one level and no further.
+  const transcriptArn = (await readChannelContext(channelArn, { consistent: true }))?.transcriptConversation;
+  if (transcriptArn && transcriptArn !== channelArn) {
+    await archiveConversation({
+      actorSub, channelArn: transcriptArn, adminArn, moderators: await listModeratorArns(transcriptArn, adminArn), origin, reason,
+    });
+  }
+
   // Immutable, tag-authoritative state (like `classification`), so it cannot be
   // spoofed via mutable metadata. This is what the Phase 2 IAM Deny keys on.
   await messagingClient.send(
@@ -262,6 +280,8 @@ async function archiveConversation(a: {
       Tags: [{ Key: 'archived', Value: 'true' }],
     }),
   );
+  // AN ARCHIVED CONVERSATION HOLDS NO ROUTE OR LEG: a later text to its pool number resolves to nothing (DESIGN-TELEPHONY section 7).
+  await releaseKeysOf(channelArn);
 
   // Display-mirror the archived state into channel Metadata (NON-authoritative -
   // the tag above is the IAM authority). The client's conversation list already
@@ -316,6 +336,72 @@ async function archiveConversation(a: {
   return respond(200, { ok: true, channelArn, archived: true }, origin);
 }
 
+/**
+ * A PERSON WHO LEAVES OR IS REMOVED FROM A MEETING'S CONVERSATION LEAVES ITS TRANSCRIPT CONVERSATION TOO (DESIGN-ASSISTANT-MEETINGS
+ * C.9.1): the transcript conversation the meeting conversation's server-side row names, after the meeting conversation's own
+ * removal, as the service admin. One already gone is not an error; any other failure throws, so the caller answers an error
+ * and the removal may be asked again. A conversation that is not a meeting's has none, and nothing is done.
+ */
+async function followOutOfTranscript(channelArn: string, personArn: string, adminArn: string): Promise<void> {
+  const transcriptArn = (await readChannelContext(channelArn, { consistent: true }))?.transcriptConversation;
+  if (!transcriptArn) return;
+  try {
+    await messagingClient.send(new DeleteChannelMembershipCommand({ ChannelArn: transcriptArn, MemberArn: personArn, ChimeBearer: adminArn }));
+  } catch (err) {
+    if (!isAlreadyGone(err)) throw err;
+  }
+}
+
+/**
+ * RELEASE A CONVERSATION'S SMS ROUTES AND CALL LEGS (DESIGN-TELEPHONY section 7): a member's own when they leave or are removed,
+ * every one when it archives, each key released only while its item still names this conversation, and each live leg hung up
+ * before its key is released. Best-effort and logged: a
+ * key left behind still resolves to a conversation the receiver re-checks (closed, or the member gone) before it posts anything.
+ */
+async function releaseKeysOf(channelArn: string, memberArn?: string): Promise<void> {
+  try {
+    const classification = await readChannelClassificationTag(messagingClient, channelArn, '[conversation-management]');
+    if (!classification) return;
+    // A LIVE LEG IS HUNG UP FIRST (`legHangUpFromEnv`, the classification's twilio connector's `endCall`), then its key released.
+    const hangUp = legHangUpFromEnv(classification);
+    const ok = await releaseTelephonyKeys({ room: channelArn, classification, ...(memberArn ? { member: memberArn } : {}), ...(hangUp ? { hangUp } : {}) });
+    if (!ok) console.warn('[conversation-management] a telephony key was not released; the receiver refuses it at use');
+  } catch (err) {
+    console.warn('[conversation-management] telephony keys not released:', (err as Error)?.name);
+  }
+}
+
+/** The status each refusal of a host's control answers with. */
+const HOST_REFUSAL_STATUS: Record<HostRefusal, number> = {
+  NOT_A_HOST: 403, A_CUSTOMER_HOSTS_NOTHING: 403, NOT_THIS_CONVERSATIONS_LEG: 404, MALFORMED: 400, UNAVAILABLE: 503,
+};
+
+/** A HOST LISTS THE CONVERSATION'S LIVE LEGS, OR MUTES OR UNMUTES ONE, through the connector of the conversation's classification. */
+async function callHostControl(
+  op: 'list' | 'mute', a: { room: string; personArn: string; adminArn: string; body: Record<string, unknown> }, origin: string,
+): Promise<APIGatewayProxyResult> {
+  const classification = await readChannelClassificationTag(messagingClient, a.room, '[conversation-management]');
+  const mute = classification ? legMuteFromEnv(classification) : undefined;
+  if (!classification || !mute) return respond(404, { error: 'This conversation carries no calls' }, origin);
+  const deps: CallHostDeps = {
+    classification,
+    moderates: async (room, personArn) => (await listModeratorArns(room, a.adminArn)).includes(personArn),
+    ownPerson: (personArn) => ownPersonAt(classification, personArn, { registry: defaultProfileRegistry, clearanceOf: (arn) => defaultDirectory().clearanceOf(arn) }),
+    listOf: async (room) => (await readChannelContext(room, { consistent: true }))?.watchedRefs ?? [],
+    leg: (callSid) => refWatchOf(refWatchKey(classification, 'call-leg', callSid), { strict: true }),
+    mute,
+    ...(legMutesFromEnv(classification) ? { mutes: legMutesFromEnv(classification) } : {}),
+  };
+  const out = op === 'list'
+    ? await liveLegsFor(a.room, a.personArn, deps)
+    : await muteLeg({ room: a.room, personArn: a.personArn, callSid: String(a.body.callSid ?? ''), muted: a.body.muted as boolean }, deps);
+  if (!out.ok) {
+    console.warn('[conversation-management] a host\'s call control was refused', { op, code: out.code });
+    return respond(HOST_REFUSAL_STATUS[out.code], { error: out.code }, origin);
+  }
+  return respond(200, out, origin);
+}
+
 async function removeMember(
   claims: AuthorizedClaims,
   channelArn: string,
@@ -345,6 +431,8 @@ async function removeMember(
     if (!isAlreadyGone(err)) throw err;
   }
 
+  await followOutOfTranscript(channelArn, memberArn, adminArn);
+  await releaseKeysOf(channelArn, memberArn);
   await writeAudit({ operation: 'REMOVE_MEMBER', actorSub: claims.actor, channelArn, targetArn: memberArn });
   return respond(200, { ok: true, channelArn, removed: memberArn }, origin);
 }
@@ -358,21 +446,29 @@ async function leave(
   // Self-leave only: the target is always the caller's own membership. No
   // moderator check - a member may always leave. (A member can leave even an
   // archived channel: the read-only Deny covers Send/Update, not membership.)
+  // The conversation is named as every route names it, by its full channel ARN of this app instance, or refused.
+  const conversation = conversationChannelArn(channelArn, APP_INSTANCE_ARN);
+  if (!conversation) return respond(400, { error: 'channelArn is not a conversation of this deployment' }, origin);
   const callerArn = userArnFor(APP_INSTANCE_ARN, claims.actor);
+  let removed = true;
   try {
     await messagingClient.send(
       new DeleteChannelMembershipCommand({
-        ChannelArn: channelArn,
+        ChannelArn: conversation,
         MemberArn: callerArn,
         ChimeBearer: adminArn,
       }),
     );
   } catch (err) {
     if (!isAlreadyGone(err)) throw err;
+    removed = false;
   }
 
-  await writeAudit({ operation: 'LEAVE', actorSub: claims.actor, channelArn, targetArn: callerArn });
-  return respond(200, { ok: true, channelArn, left: true }, origin);
+  await followOutOfTranscript(conversation, callerArn, adminArn);
+  await releaseKeysOf(conversation, callerArn);
+  // THE AUDIT RECORDS A LEAVE THAT HAPPENED: a membership this request removed, never a conversation the caller was not in.
+  if (removed) await writeAudit({ operation: 'LEAVE', actorSub: claims.actor, channelArn: conversation, targetArn: callerArn });
+  return respond(200, { ok: true, channelArn: conversation, left: true }, origin);
 }
 
 // ── Handler ───────────────────────────────────────────────────────────────
@@ -415,24 +511,30 @@ async function adminArchive(event: APIGatewayProxyEvent, origin: string): Promis
 
 /**
  * AN ENDED MEETING'S CONVERSATION IS ARCHIVED (SPEC-ASSISTANT-MEETINGS FR27), invoked by the router of its classification
- * once the meeting has ended (`archiveEndedMeeting`, `router-agent-handler.ts`), through the one archive sequence
- * (`archiveConversation`). The invoke grant is the router's alone, and the request decides nothing: the conversation must
- * be a meeting's own conversation (its type, from its server-only row), its last meeting the one named, and none running
- * in it, by that row. No person archived it, so no notice names one; the ended card in its room already says it ended.
+ * once the meeting has ended (`archiveEndedMeeting`, `lib/router/meetings.ts`), through the one archive sequence
+ * (`archiveConversation`). It is served only through that classification's `meeting-archive-<classification>` alias, whose
+ * invoke grant is that router's alone (`meeting-archive-callers.ts`), and the request decides nothing: the conversation must
+ * carry the alias's classification in its own `classification` tag, be a meeting's own conversation (its type, from its
+ * server-only row), its last meeting the one named, and none running in it, by that row. No person archived it, so no
+ * notice names one; the ended card in its room already says it ended.
  */
 export interface MeetingArchiveRequest {
   aeMeetingArchive: { channelArn: string; meetingId: string };
 }
 
-export async function archiveEndedMeetingConversation(req: MeetingArchiveRequest): Promise<{ archived: boolean; reason?: string }> {
+export async function archiveEndedMeetingConversation(req: MeetingArchiveRequest, classification: string): Promise<{ archived: boolean; reason?: string }> {
   const channelArn = typeof req?.aeMeetingArchive?.channelArn === 'string' ? req.aeMeetingArchive.channelArn : '';
   const meetingId = typeof req?.aeMeetingArchive?.meetingId === 'string' ? req.aeMeetingArchive.meetingId : '';
-  if (!APP_INSTANCE_ARN || !channelArn.startsWith(`${APP_INSTANCE_ARN}/channel/`) || !meetingId) return { archived: false, reason: 'invalid' };
+  if (!APP_INSTANCE_ARN || !channelArn.startsWith(`${APP_INSTANCE_ARN}/channel/`) || !meetingId || !classification) return { archived: false, reason: 'invalid' };
+  // The conversation is the asking router's own classification, by its immutable tag, or nothing is read further. An
+  // unreadable or absent tag is refused with it.
+  const tags = await readChannelTags(messagingClient, channelArn).catch(() => null);
+  if (!tags || tags.classification !== classification) return { archived: false, reason: 'not this classification\'s conversation' };
   const row = await readChannelContext(channelArn, { consistent: true });
   if (!meetingSettingsOf(row?.conversationType)) return { archived: false, reason: 'not a meeting conversation' };
   if (row?.lastMeeting?.meetingId !== meetingId) return { archived: false, reason: 'not its last meeting' };
   if (row.activeMeeting) return { archived: false, reason: 'a meeting runs in it' };
-  if ((await readChannelTags(messagingClient, channelArn).catch(() => null))?.archived === 'true') return { archived: false, reason: 'already archived' };
+  if (tags.archived === 'true') return { archived: false, reason: 'already archived' };
   const adminArn = await getAdminArn();
   if (!adminArn) return { archived: false, reason: 'not configured' };
   const moderators = await listModeratorArns(channelArn, adminArn);
@@ -440,14 +542,31 @@ export async function archiveEndedMeetingConversation(req: MeetingArchiveRequest
   return { archived: true };
 }
 
-export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
+export const handler = async (event: APIGatewayProxyEvent, context?: { invokedFunctionArn?: string }): Promise<APIGatewayProxyResult> => {
   // The deployment's set, read at runtime from the rows its stacks publish (lib/profile-registry.ts), before any path reads a
   // classification: a meeting's archive deletes its classification's deadline schedules too.
   await loadProfileRegistry();
-  if ((event as unknown as Partial<MeetingArchiveRequest>)?.aeMeetingArchive) {
-    const out = await archiveEndedMeetingConversation(event as unknown as MeetingArchiveRequest);
-    console.log(JSON.stringify({ event: 'meeting_conversation_archive', ...out }));
+  // WHO ASKED IS THE ALIAS LAMBDA NAMES, never the payload (`meeting-archive-callers.ts`). Through a classification's
+  // meeting-archive alias, the meeting archive alone is served, for that classification, and `requestContext` is never read.
+  // Through the unqualified function, an API Gateway request alone. Through any other qualifier, nothing.
+  const caller = conversationManagementCaller(context?.invokedFunctionArn);
+  const asksMeetingArchive = Boolean((event as unknown as Partial<MeetingArchiveRequest>)?.aeMeetingArchive);
+  if (caller === 'refused') {
+    console.error('[conversation-management] invoked through a qualifier that serves nothing; refusing');
+    return respond(403, { error: 'not served through this qualifier' }, '');
+  }
+  if (typeof caller === 'object') {
+    if (!asksMeetingArchive) {
+      console.error('[conversation-management] a meeting-archive alias asked for something else; refusing');
+      return respond(403, { archived: false, reason: 'the meeting archive alone is served here' }, '');
+    }
+    const out = await archiveEndedMeetingConversation(event as unknown as MeetingArchiveRequest, caller.archiveFor);
+    console.log(JSON.stringify({ event: 'meeting_conversation_archive', classification: caller.archiveFor, ...out }));
     return respond(out.archived ? 200 : 409, out, '');
+  }
+  if (asksMeetingArchive || !event?.requestContext || typeof event.requestContext !== 'object') {
+    console.error('[conversation-management] a direct invoke of the unqualified function; refusing');
+    return respond(403, { error: 'served through API Gateway alone' }, '');
   }
   const origin = pickOrigin(ALLOWED_ORIGINS, requestOrigin(event));
 
@@ -504,6 +623,18 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     }
     if (path.endsWith('/leave')) {
       return await leave(claims, channelArn, adminArn, origin);
+    }
+    // A HOST'S CONTROL OF A PHONE PARTICIPANT (`call-host-controls.ts`): the caller a member cleared for the conversation first,
+    // then its host (a moderator, and one of the deployment's own people) by its own rule.
+    if (path.endsWith('/call-legs') || path.endsWith('/call-leg-mute')) {
+      const access = await callerReachesConversation(event, channelArn, { appInstanceArn: APP_INSTANCE_ARN, client: messagingClient });
+      if (!access.ok) {
+        const { statusCode, body } = refusalAnswer(access);
+        return respond(statusCode, body, origin);
+      }
+      return await callHostControl(path.endsWith('/call-legs') ? 'list' : 'mute', {
+        room: access.channelArn ?? channelArn, personArn: userArnFor(APP_INSTANCE_ARN, claims.actor), adminArn, body: parsed.body as Record<string, unknown>,
+      }, origin);
     }
     return respond(404, { error: 'Unknown conversation-management action' }, origin);
   } catch (err) {
@@ -616,6 +747,24 @@ async function refuseInactiveAdmission(userArn: string): Promise<string | null> 
 }
 
 /**
+ * WHETHER THE PERSON'S CLEARANCE REACHES THE CONTEXT CLASSIFICATION NOW: null when it does, else why not. Membership alone is
+ * access (the messaging session delivers every message of a channel to its members), so a host never makes a member of someone
+ * the classification's own grants would refuse. A clearance not held, or one that cannot be read, refuses (fail closed).
+ */
+async function refuseUnclearedAdmission(userArn: string, classification: string): Promise<string | null> {
+  try {
+    const clearance = await defaultDirectory().clearanceOf(userArn);
+    if (clearance.state === 'held'
+      && defaultProfileRegistry.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true }, classification)) return null;
+    console.warn('[conversation-membership][SecurityEvent] the person is not cleared for this classification; not admitted', { state: clearance.state, classification });
+    return 'The person is not cleared for this conversation';
+  } catch (err) {
+    console.error("[conversation-membership] the person's clearance could not be read; not admitted", { err: (err as Error)?.name });
+    return "The person's clearance could not be checked; retry";
+  }
+}
+
+/**
  * A HOST ADDS OR REMOVES A PERSON in one of its context conversations (`op`: `add` or `remove`).
  *
  * ADD enrols the person as a DEFAULT member, never a moderator, creating the conversation through the
@@ -644,7 +793,7 @@ export async function membershipHandler(event: MembershipEvent): Promise<Members
   // §4b): a disabled or gone account is not admitted, and a read that fails admits nobody. REMOVE asks
   // nothing, so a disabled person can always be taken out.
   if (event.op === 'add') {
-    const refused = await refuseInactiveAdmission(userArn);
+    const refused = await refuseInactiveAdmission(userArn) ?? await refuseUnclearedAdmission(userArn, CONTEXT_CLASSIFICATION);
     if (refused) return { ok: false, error: refused };
   }
   // A context conversation is the ordinary type; a type that narrows by issuer (T1, FR23) refuses a person

@@ -177,6 +177,16 @@ describe('the per-classification driver', () => {
     expect(groupsToReconcile(add('marketing'), 'premium')).toEqual([]);
   });
 
+  it('reconciles the groups an identity provider\'s SCIM push moved, and only those this classification sources from (ADR-070)', () => {
+    const pushed = (groups: unknown) => ({ source: 'ae.directory', 'detail-type': 'Directory groups changed', detail: { groups } });
+    expect(groupsToReconcile(pushed(['ops-on-call', 'premium']), 'premium')).toEqual(['ops-on-call']);
+    expect(groupsToReconcile(pushed(['marketing']), 'premium')).toEqual([]);
+    // A change with no readable groups reconciles nothing, rather than everything.
+    expect(groupsToReconcile(pushed('ops'), 'premium')).toEqual([]);
+    // Another source claiming the shape is not the receiver's: it reconciles every group, as the schedule does.
+    expect(groupsToReconcile({ source: 'custom.forged', 'detail-type': 'Directory groups changed', detail: { groups: ['ops'] } }, 'premium')).toEqual(['account-management', 'account-team-lead', 'ops', 'ops-on-call', 'ops-secondary']);
+  });
+
   it('reconciles every sourced group on the backstop schedule and on a deleted or disabled user', () => {
     expect(groupsToReconcile(undefined, 'premium')).toEqual(['account-management', 'account-team-lead', 'ops', 'ops-on-call', 'ops-secondary']);
     expect(groupsToReconcile({ detail: { eventName: 'AdminDisableUser' } }, 'premium')).toEqual(['account-management', 'account-team-lead', 'ops', 'ops-on-call', 'ops-secondary']);

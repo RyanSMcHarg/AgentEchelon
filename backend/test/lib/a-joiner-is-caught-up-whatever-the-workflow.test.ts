@@ -31,6 +31,8 @@ import {
 } from '../../lambda/src/lib/event-workflow';
 import { runAgentStep } from '../../lambda/src/lib/event-agent-step';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -185,15 +187,15 @@ describe('a recap with nothing to read', () => {
     expect(proc).toMatch(/const readsRoom = def\.reads === 'messages' && !narrowed;/);
     expect(proc).toMatch(/const roomHistory = readsRoom \? consolidatedHistory : \[\];/);
     expect(proc).toMatch(/readsRoom && nothingToRecap\(wf\.states\[req\.step\], pipeline\.personSpoke\) \? \{ nothingToRead: true \}/);
-    expect(proc).toMatch(/consolidateConsecutiveMessages\(\[\.\.\.roomHistory, \{ role: 'user', content: withStep\(prompt\) \}\]\)/);
+    expect(proc).toMatch(/consolidateConsecutiveMessages\(\[\.\.\.roomHistory, \{ role: 'user', content: withStep\(prompt\)( \+ relayBlock)? \}\]\)/);
     // A narrowed turn still reads its prompt alone.
     expect(proc).toMatch(/\[\{ role: 'user', content: prompt \}\],\n\s*\{ \.\.\.invokeConfig, tools: \[\], userTurnText: '' \}/);
-    expect(read('lib/async-processor-core.ts')).toMatch(/const personSpoke = \(conversationHistory as ConversationMessage\[\]\)\.some\(\(m\) => m\.speaker\?\.kind === 'person'\)/);
+    expect(processorSource()).toMatch(/const personSpoke = \(conversationHistory as ConversationMessage\[\]\)\.some\(\(m\) => m\.speaker\?\.kind === 'person'\)/);
   });
 });
 
 describe('the router recaps every verified joiner, and the share asks only where it could not', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
   const fn = router.slice(router.indexOf('export async function handlePersonJoined('), router.indexOf('export async function handleConversationOpened('));
 
   it('runs the version\'s workflow for a type it declares, else the platform\'s recap, and owns welcomes only when declared', () => {

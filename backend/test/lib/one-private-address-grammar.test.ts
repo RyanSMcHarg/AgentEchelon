@@ -27,7 +27,7 @@ const backend = fs.readFileSync(
   path.join(ROOT, 'backend/lambda/src/lib/private-prefix.ts'), 'utf8',
 );
 const client = fs.readFileSync(
-  path.join(ROOT, 'frontend/packages/chat/src/utils/mentionParser.ts'), 'utf8',
+  path.join(ROOT, 'frontend/packages/shared/src/utils/mentionParser.ts'), 'utf8',
 );
 
 /** The literal a file defines for `name`, so the two can be compared without running either. */
@@ -100,7 +100,7 @@ describe('one @mention grammar, two copies', () => {
     path.join(__dirname, '../../lambda/src/lib/flow-bypass.ts'), 'utf8',
   );
   const frontend = fs.readFileSync(
-    path.join(__dirname, '../../../frontend/packages/chat/src/utils/mentionParser.ts'), 'utf8',
+    path.join(__dirname, '../../../frontend/packages/shared/src/utils/mentionParser.ts'), 'utf8',
   );
 
   it('uses the same delimited pattern on both sides', () => {

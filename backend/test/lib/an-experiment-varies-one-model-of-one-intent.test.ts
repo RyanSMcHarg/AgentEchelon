@@ -14,6 +14,7 @@ import {
   type Experiment,
 } from '../../lambda/src/lib/experiment-manager';
 import { variantDeltaOf, controlMismatch } from '../../lambda/src/manage-profiles';
+import { routerSource } from '../helpers/router-source';
 
 const exp = (target?: Record<string, unknown>, modelKeys: [string, string] = ['haiku', 'sonnet']) => ({
   experimentId: 'e', status: 'draft', experimentType: 'intent', intent: 'image_generation', tiers: ['premium'],
@@ -67,7 +68,7 @@ describe('a task\'s turns count by its intent, and a task records its arm', () =
     expect(experimentArmOf(null)).toBeNull();
   });
   it('the router records the arm on the task it opens, and passes the task intent to attribution', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/experimentArm: \{\s*experimentId: enrolledResolution\.experimentId, variantId: enrolledResolution\.variantId/);
     expect(router).toContain('countsTowardExperiment(enrolledResolution, classification.intent, !!classification.classifierModelId, activeTaskIntent)');
   });
@@ -110,7 +111,7 @@ describe('a task stays on its arm while the experiment runs, and takes the live 
   });
 
   it('the router serves a resumed task its recorded arm where the conversation\'s enrollment differs', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toContain('experimentArmOf(activeTask)');
     expect(router).toMatch(/const taskArm = await resolveTaskArm\(openTaskArm, activeTask\?\.createdAt, effectiveClassification, channelArn,/);
     expect(router).toContain('if (taskArm) {\n          enrolledResolution = taskArm;');

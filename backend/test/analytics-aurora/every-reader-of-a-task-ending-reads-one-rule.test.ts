@@ -42,6 +42,7 @@ import { transformToMessageRecord } from '../../lambda/src/analytics-aurora/kine
 import { buildAnalyticsMetadata } from '../../lambda/src/lib/analytics-metadata';
 import { analyticsPathFor } from '../helpers/analytics-path';
 import { edgeContext } from '../helpers/edge-context';
+import { processorSource } from '../helpers/processor-source';
 
 const read = (rel: string) => fs.readFileSync(path.join(__dirname, '..', '..', rel), 'utf8');
 const flat = (s: string) => s.replace(/\s+/g, ' ');
@@ -105,7 +106,7 @@ describe('the turn-events ledger records a machine ending', () => {
 
 describe('the declaration travels from the runtime to the ledger', () => {
   it('is read against the machines the processor ran the task under', () => {
-    const core = flat(read('lambda/src/lib/async-processor-core.ts'));
+    const core = flat(processorSource());
     // The task's own version's machines (ADR-066 decision 5), else the pack-merged set.
     expect(core).toContain('const turnTaskMachines = params.taskContext?.machines ?? taskStateMachines();');
     expect(core).toContain('taskTerminal: machineTerminalKind( activeTaskInfo?.type ?? event.taskType, params.taskContext?.task.taskState, turnTaskMachines, ) ?? undefined,');

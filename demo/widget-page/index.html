@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <title>Widget demo</title>
+    <style>
+      :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+      body { margin: 0; padding: 2rem 1rem; }
+      main { max-width: 26rem; margin: 0 auto; }
+      h1 { font-size: 1.5rem; margin: 0 0 0.25rem; }
+      p { margin: 0 0 1rem; }
+      form { display: grid; gap: 0.75rem; margin-bottom: 1rem; }
+      label { display: grid; gap: 0.25rem; font-size: 0.875rem; font-weight: 600; }
+      input { font: inherit; padding: 0.5rem 0.625rem; border: 1px solid #8a8a8a; border-radius: 6px; }
+      button { font: inherit; font-weight: 600; padding: 0.5rem 0.875rem; border: 0; border-radius: 6px; background: #2457d6; color: #fff; cursor: pointer; }
+      button:disabled { opacity: 0.6; cursor: default; }
+      [hidden] { display: none !important; }
+      #status { padding: 0.625rem 0.875rem; border-left: 4px solid currentColor; margin-bottom: 1rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Widget demo</h1>
+      <p id="intro">Sign in to use the widget as yourself, or open it as a guest.</p>
+      <div id="status" role="status" aria-live="polite" hidden></div>
+
+      <form id="sign-in" hidden>
+        <label>Email <input id="email" name="username" autocomplete="username" required /></label>
+        <label>Password <input id="password" name="password" type="password" autocomplete="current-password" required /></label>
+        <button type="submit">Sign in</button>
+      </form>
+
+      <form id="code" hidden>
+        <label>Authenticator code <input id="mfa" inputmode="numeric" autocomplete="one-time-code" required /></label>
+        <button type="submit">Continue</button>
+      </form>
+
+      <p id="signed-in" hidden>
+        You are signed in. Open the assistant button in the bottom-right corner.
+        <br /><button id="sign-out" type="button">Sign out</button>
+      </p>
+
+      <p id="guest-note" hidden>You are a guest here. Open the assistant button in the bottom-right corner.</p>
+
+      <p><a id="switch" href="?as=guest">Open as a guest</a></p>
+    </main>
+
+    <script src="host-config.js"></script>
+    <script>
+      // A host page that signs its own people in: it holds their tokens in memory and posts the ID token into
+      // the widget's frame. Reloading the page signs out. `host-config.js` is written at publish from this
+      // deployment's stack outputs, so this file names no deployment.
+      (function () {
+        var config = window.AE_WIDGET_HOST || {};
+        var origin = typeof config.widgetOrigin === 'string' ? config.widgetOrigin.replace(/\/$/, '') : '';
+        var region = typeof config.region === 'string' ? config.region : '';
+        var clientId = typeof config.userPoolClientId === 'string' ? config.userPoolClientId : '';
+        var el = function (id) { return document.getElementById(id); };
+        var asGuest = new URLSearchParams(location.search).get('as') === 'guest';
+        var widget = null;
+        var refreshToken = null;
+        var challenge = null;
+
+        function say(text) {
+          el('status').textContent = text || '';
+          el('status').hidden = !text;
+        }
+
+        function loadWidget() {
+          return new Promise(function (resolve, reject) {
+            if (!/^https:\/\/[^/\s]+$/.test(origin) && !/^http:\/\/localhost(:\d+)?$/.test(origin)) {
+              reject(new Error('This page has no widget origin. Publish it with demo/widget-page/publish.mjs.'));
+              return;
+            }
+            if (window.AEWidget) { resolve(); return; }
+            var script = document.createElement('script');
+            script.src = origin + '/embed.js';
+            script.onload = function () { resolve(); };
+            script.onerror = function () { reject(new Error('The widget could not be loaded from ' + origin + '.')); };
+            document.head.appendChild(script);
+          });
+        }
+
+        function mount(options) {
+          return window.AEWidget.mount(Object.assign({
+            src: origin + '/index.html',
+            lang: navigator.language || document.documentElement.lang,
+          }, options));
+        }
+
+        function cognito(action, body) {
+          return fetch('https://cognito-idp.' + region + '.amazonaws.com/', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-amz-json-1.1',
+              'X-Amz-Target': 'AWSCognitoIdentityProviderService.' + action,
+            },
+            body: JSON.stringify(Object.assign({ ClientId: clientId }, body)),
+          }).then(function (response) {
+            return response.json().then(function (data) {
+              if (response.ok) return data;
+              var kind = String(data.__type || '').split('#').pop();
+              if (kind === 'NotAuthorizedException') throw new Error('That email or password is incorrect.');
+              if (kind === 'CodeMismatchException') throw new Error('That code is incorrect.');
+              throw new Error(data.message || 'Sign-in failed.');
+            });
+          });
+        }
+
+        function refresh() {
+          cognito('InitiateAuth', { AuthFlow: 'REFRESH_TOKEN_AUTH', AuthParameters: { REFRESH_TOKEN: refreshToken } }).then(
+            function (data) { widget.postSignInToken(data.AuthenticationResult.IdToken); },
+            function () { say('Your session ended. Sign in again.'); endSession(); },
+          );
+        }
+
+        function showSignIn() {
+          el('sign-in').hidden = false;
+          el('code').hidden = true;
+          el('signed-in').hidden = true;
+          el('intro').hidden = false;
+        }
+
+        function endSession() {
+          if (widget) { widget.signOut(); widget.unmount(); }
+          widget = null;
+          refreshToken = null;
+          showSignIn();
+        }
+
+        function signedIn(result) {
+          refreshToken = result.RefreshToken;
+          challenge = null;
+          return loadWidget().then(function () {
+            widget = mount({ mode: 'signed-in', onSignInTokenRequest: refresh });
+            widget.postSignInToken(result.IdToken);
+            say('');
+            el('sign-in').hidden = true;
+            el('code').hidden = true;
+            el('intro').hidden = true;
+            el('signed-in').hidden = false;
+            el('password').value = '';
+          });
+        }
+
+        function afterAuth(data, username) {
+          if (data.AuthenticationResult) return signedIn(data.AuthenticationResult);
+          if (data.ChallengeName === 'SOFTWARE_TOKEN_MFA') {
+            challenge = { session: data.Session, username: username };
+            say('');
+            el('sign-in').hidden = true;
+            el('code').hidden = false;
+            el('mfa').focus();
+            return undefined;
+          }
+          if (data.ChallengeName === 'NEW_PASSWORD_REQUIRED') throw new Error('This account needs a permanent password. Sign in once at the chat app, then come back.');
+          throw new Error('This page does not support the sign-in step "' + data.ChallengeName + '". Use the chat app.');
+        }
+
+        function submitting(form, work) {
+          var button = form.querySelector('button');
+          button.disabled = true;
+          say('');
+          work().catch(function (err) { say(err.message); }).then(function () { button.disabled = false; });
+        }
+
+        el('sign-in').addEventListener('submit', function (event) {
+          event.preventDefault();
+          var username = el('email').value.trim();
+          submitting(event.target, function () {
+            return cognito('InitiateAuth', {
+              AuthFlow: 'USER_PASSWORD_AUTH',
+              AuthParameters: { USERNAME: username, PASSWORD: el('password').value },
+            }).then(function (data) { return afterAuth(data, username); });
+          });
+        });
+
+        el('code').addEventListener('submit', function (event) {
+          event.preventDefault();
+          submitting(event.target, function () {
+            return cognito('RespondToAuthChallenge', {
+              ChallengeName: 'SOFTWARE_TOKEN_MFA',
+              Session: challenge.session,
+              ChallengeResponses: { USERNAME: challenge.username, SOFTWARE_TOKEN_MFA_CODE: el('mfa').value.trim() },
+            }).then(function (data) { return afterAuth(data, challenge.username); });
+          });
+        });
+
+        el('sign-out').addEventListener('click', endSession);
+
+        if (asGuest) {
+          el('intro').hidden = true;
+          el('guest-note').hidden = false;
+          el('switch').textContent = 'Sign in instead';
+          el('switch').href = location.pathname;
+          loadWidget().then(function () { widget = mount({ mode: 'guest' }); }, function (err) { say(err.message); });
+          return;
+        }
+        if (!region || !clientId) say('This page has no sign-in configuration. Publish it with demo/widget-page/publish.mjs.');
+        else showSignIn();
+      })();
+    </script>
+  </body>
+</html>

@@ -200,11 +200,19 @@ export function cognitoPoolDirectory(poolId: string, client?: Sender): CognitoPo
     poolId,
     get issuer() { return issuerIdForPool(poolId) ?? poolIssuer(poolId); },
     get issuers() { return issuerIdsForPool(poolId); },
+    // A POOL WITHOUT THE GROUP HAS NOBODY IN IT, as a SCIM store without it has nobody: a deployment that trusts several pools
+    // asks each of them, and only some of them hold a given group.
     async usersInGroup(group) {
       const out: PoolRecord[] = [];
       let NextToken: string | undefined;
       do {
-        const res = await cognito().send(new ListUsersInGroupCommand({ UserPoolId: poolId, GroupName: group, NextToken }));
+        let res;
+        try {
+          res = await cognito().send(new ListUsersInGroupCommand({ UserPoolId: poolId, GroupName: group, NextToken }));
+        } catch (err) {
+          if ((err as { name?: string }).name === 'ResourceNotFoundException' && !NextToken) return [];
+          throw err;
+        }
         for (const u of res.Users || []) out.push(fromUser(u));
         NextToken = res.NextToken;
       } while (NextToken);

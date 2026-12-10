@@ -49,6 +49,8 @@ import { transformToMessageRecord, updateSaysWhatItBecame } from '../../lambda/s
 import { battlePlaceholderContent } from '../../lambda/src/lib/battle-turn';
 import { closeOutAttribution } from '../../lambda/src/lib/turn-attribution';
 import { RECEIPT_TURN_KIND } from '../../lambda/src/lib/turn-declaration';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const read = (rel: string) => fs.readFileSync(path.join(__dirname, '..', '..', rel), 'utf8');
 const flat = (s: string) => s.replace(/\s+/g, ' ');
@@ -130,7 +132,7 @@ describe('the placeholder a resumed side closes out as a receipt records the sam
   });
 
   it('is closed out with the turn entry by the processor, from the one value the answer records', () => {
-    const core = flat(read('lambda/src/lib/async-processor-core.ts'));
+    const core = flat(processorSource());
     expect(core).toContain('const turnEntry = turnEntryOf(event.entry, event.trigger);');
     const at = core.indexOf('const closeOutAcknowledgement = async');
     const body = core.slice(at, core.indexOf('const isReadingTurn', at));
@@ -138,7 +140,7 @@ describe('the placeholder a resumed side closes out as a receipt records the sam
   });
 
   it("is declared on both Amazon Lex placeholders the router writes for a duel side", () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     const sites = router.split('content: battlePlaceholderContent({').slice(1).map((s) => s.slice(0, s.indexOf('}),')));
     expect(sites).toHaveLength(2);
     for (const site of sites) expect(site).toContain('entry: turnEntry,');

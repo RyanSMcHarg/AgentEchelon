@@ -150,6 +150,11 @@ export interface ParsedTemplate {
   messageSections?: Record<string, string>;
   /** Read to the person when the workflow offers a choice of formats. */
   description: string;
+  /**
+   * A document's structure. For a prompt, the outline its output carries (`outline` in the front matter): each section a
+   * required heading at its level, which the prompt is rendered with and the output is checked against by position and
+   * level (`checkAgainstTemplate`), never by its text. Empty for a message and for a prompt that declares no outline.
+   */
   sections: TemplateSection[];
   /**
    * `platform`: rendered from declared values with no model call (FR9 for a document, FR8 for a message). `voice`, a
@@ -284,6 +289,7 @@ interface FrontMatter {
   fields?: unknown;
   when?: unknown;
   voice?: unknown;
+  outline?: unknown;
 }
 
 function splitFrontMatter(source: string): { front: FrontMatter; body: string } {
@@ -581,7 +587,7 @@ function parseMessageTemplate(
     kind,
     description,
     ...(language ? { language } : {}),
-    sections: [],
+    sections: promptOutline(name, kind, front.outline),
     ...(kind === 'message' ? { fill: front.fill === 'voice' ? 'voice' as const : 'platform' as const } : {}),
     ...(voice ? { voice } : {}),
     fields,
@@ -868,6 +874,44 @@ function voiceBounds(name: string, fill: unknown, raw: unknown): VoiceBounds | u
     out[key] = value;
   }
   return out;
+}
+
+/** The most headings a prompt's outline declares, and the longest heading. */
+export const MAX_PROMPT_OUTLINE = 12;
+const MAX_OUTLINE_HEADING = 80;
+const OUTLINE_ENTRY = /^(#{1,6})[ \t]+(\S[^\n]*?)[ \t]*$/;
+
+/**
+ * A PROMPT'S OUTLINE (`outline` in its front matter): the headings its output carries, in order, each written as a Markdown
+ * heading (`"## Impact"`), so its level is part of what it declares. Every one is required. A message carries none, because
+ * no model writes it.
+ */
+function promptOutline(name: string, kind: 'message' | 'prompt', raw: unknown): TemplateSection[] {
+  if (raw === undefined) return [];
+  if (kind !== 'prompt') throw new TemplateParseError(`template "${name}" is a message, which no model writes; it declares no \`outline\``);
+  if (!Array.isArray(raw) || !raw.length || raw.length > MAX_PROMPT_OUTLINE) {
+    throw new TemplateParseError(`template "${name}": \`outline\` is a list of 1 to ${MAX_PROMPT_OUTLINE} Markdown headings ("## Impact")`);
+  }
+  return raw.map((entry) => {
+    const h = typeof entry === 'string' ? OUTLINE_ENTRY.exec(entry.trim()) : null;
+    if (!h || h[2].length > MAX_OUTLINE_HEADING) {
+      throw new TemplateParseError(`template "${name}": the outline entry "${String(entry)}" is not one Markdown heading of at most ${MAX_OUTLINE_HEADING} characters ("## Impact")`);
+    }
+    return { level: h[1].length, heading: h[2], optional: false, tables: [], tableHeaders: [] };
+  });
+}
+
+/**
+ * WHAT A PROMPT WITH AN OUTLINE TELLS THE MODEL ABOUT ITS OUTPUT'S STRUCTURE: the headings in order at their levels, written in
+ * the conversation's language, which is the structure `checkAgainstTemplate` reads the output against. Empty for a prompt that
+ * declares no outline.
+ */
+export function renderPromptOutline(template: Pick<ParsedTemplate, 'sections'>): string {
+  if (!template.sections?.length) return '';
+  const lines = template.sections.map((s, i) => `${i + 1}. \`${'#'.repeat(s.level)} ${s.heading}\``);
+  return 'Write your output under these Markdown headings, in this order and at these heading levels, with the headings '
+    + 'and content in the conversation\'s language; add a heading of your own where it helps, and keep every one of these:\n'
+    + lines.join('\n');
 }
 
 /**

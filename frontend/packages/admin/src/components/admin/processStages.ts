@@ -8,10 +8,17 @@
  *  - A STAGE IS A STEP WITH A DECLARED LABEL, under that label, tied to its workflow. A step with no label is an internal move
  *    (`open`, `hold`, a send that only tells the room) and is never shown, and a step the workflow does not declare (a
  *    reminder, a repeated event) never ends a stage.
- *  - A STAGE'S TIME IS READ FROM THE RUN'S OWN MESSAGES: it starts at its step's first message and ends where the run's next
- *    labeled step first said something, or at the run's end, and a stage of a run still open has no end yet. A step with no
- *    label belongs to the stage before it, whether it says something (a send that only tells the room) or nothing (a wait,
- *    an `open`), so an internal move never cuts a stage short.
+ *  - A STAGE'S TIME IS ELAPSED TIME READ FROM THE RUN'S OWN MESSAGES, waits included: a pass starts at its step's first message
+ *    and ends where the run's next labeled step began, or at the run's end, and a pass of a run still open has no end yet. A
+ *    step with no label belongs to the stage before it, whether it says something (a send that only tells the room) or nothing
+ *    (a wait, an `open`), so an internal move never cuts a stage short.
+ *  - A STEP THE RUN GOES ON BESIDE IS ITS OWN LANE: a task step the workflow continues past (`continue: alongside`, the owner's task,
+ *    an investigation; `continue: opened`, an assistant's first look) is timed from its first message to its task's settlement,
+ *    and never cuts the stages the run went on to. A lane whose task has not settled is open while its run is, whatever was
+ *    said under it; once the run has ended, it ends at the last thing said under it.
+ *  - A LOOP IS EVERY PASS: a run that comes back to a stage begins another pass of it, and a process's time in a stage is the sum
+ *    of its passes, so no pass is folded into the first or charged to the stage between.
+ *  - "REACHED" COUNTS PROCESSES, as the list counts them, so a process whose stage ran in two runs counts once.
  *  - THE ORDER IS THE RUN'S: workflows in the process's declared order, and within each, stages by the median time from the
  *    run's start to the stage's start, then the order the workflow declares them in.
  * Without the version (a reader who may not read it), every step the runs took is a stage under its own name.
@@ -27,6 +34,10 @@ export interface StepTime { step: string; at: number }
 export interface StageRun {
   process_id?: unknown; workflow?: unknown; started_at?: unknown; ended_at?: unknown; disposition?: unknown;
   steps?: unknown; step_times?: unknown;
+  /** Each step's last message and its task's settlement, epoch milliseconds, for a step timed on its own lane. */
+  step_ends?: unknown;
+  /** Whether and when the run's process ended, as the server decides it (its final stage, where one is declared). */
+  process_ended?: unknown; process_ended_at?: unknown;
 }
 
 /** One step of a linked workflow as the owner's version declares it: its name, and, for a stage, its label and description. */
@@ -41,6 +52,8 @@ export interface ProcessShape {
   description?: string;
   workflows: string[];
   steps: Record<string, ShapeStep[]>;
+  /** The stage that ends the process, where the version declares one. */
+  finalStage?: { workflow: string; step: string };
 }
 
 /** One stage as the process declares it: a labeled step, tied to its workflow, in the order the process links them. */
@@ -79,10 +92,12 @@ export interface StageSpan {
   outcome?: string;
 }
 
-/** One stage across the runs read: how many reached it, and its median and 95th percentile time. */
+/** One stage across the processes read: how many processes reached it, its passes, and its median and 95th percentile time. */
 export interface StageSummary {
   workflow: string; step: string; label: string;
-  reached: number; timed: number; p50_ms: number | null; p95_ms: number | null;
+  /** Processes that reached the stage, and every pass they made of it (more than `reached` where a process looped back). */
+  reached: number; passes: number;
+  timed: number; p50_ms: number | null; p95_ms: number | null;
 }
 
 const num = (v: unknown): number | null => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -109,7 +124,10 @@ export function processShapeOf(body: unknown, process: string): ProcessShape | n
       return { step, ...(label ? { label } : {}), ...(label && about ? { description: about } : {}), ...(isObject(def) ? { def } : {}) };
     });
   }
-  return { ...(description ? { description } : {}), workflows, steps };
+  const named = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+  const fin = isObject(entry) && isObject(entry.finalStage) && named(entry.finalStage.workflow) && named(entry.finalStage.step)
+    ? { workflow: entry.finalStage.workflow, step: entry.finalStage.step } : undefined;
+  return { ...(description ? { description } : {}), workflows, steps, ...(fin ? { finalStage: fin } : {}) };
 }
 
 /**
@@ -147,15 +165,48 @@ export function runStages(run: StageRun, shape?: ProcessShape | null): StageSpan
   const ended = num(run.ended_at);
   const outcomes = new Map<string, string>();
   if (Array.isArray(run.steps)) for (const s of run.steps as Array<{ step?: unknown; outcome?: unknown }>) if (s?.step) outcomes.set(String(s.step), String(s.outcome ?? ''));
+  const lanes = new Set((declared ?? []).filter((s) => isLane(s.def)).map((s) => s.step));
   const staged = times.flatMap((s) => {
     const label = known ? labels.get(s.step) : s.step;
     return label ? [{ ...s, label }] : [];
   });
-  return staged.map((s, i) => {
-    const end = i + 1 < staged.length ? staged[i + 1].at : ended;
+  // EACH PASS OF THE MAIN LINE: consecutive entries of one stage (an unlabeled step, or a lane's message, between them is the
+  // stage's own) are one pass.
+  const main = staged.filter((s) => !lanes.has(s.step));
+  const passes = main.filter((s, i) => i === 0 || main[i - 1].step !== s.step);
+  const spans: StageSpan[] = passes.map((s, i) => {
+    const end = i + 1 < passes.length ? passes[i + 1].at : ended;
     const outcome = outcomes.get(s.step);
     return { workflow, step: s.step, label: s.label, start: s.at, end, ms: end === null ? null : Math.max(0, end - s.at), ...(outcome ? { outcome } : {}) };
   });
+  // EACH LANE: from the step's first message to its task's settlement. A lane whose task has not settled is open while its
+  // run is; once the run has ended, it ends at the last thing said under it, or with its run where it said nothing after it
+  // began.
+  const endsOf = stepEndsOf(run);
+  for (const step of lanes) {
+    const first = staged.find((s) => s.step === step);
+    if (!first) continue;
+    const e = endsOf.get(step);
+    const end = e?.settled_at ?? (ended === null ? null : (e?.last_at != null && e.last_at > first.at ? e.last_at : ended));
+    const outcome = outcomes.get(step);
+    spans.push({ workflow, step, label: first.label, start: first.at, end, ms: end === null ? null : Math.max(0, end - first.at), ...(outcome ? { outcome } : {}) });
+  }
+  return spans.sort((a, b) => a.start - b.start);
+}
+
+/** Whether a step is one the run goes on beside: a task step it continues past once opened, or alongside until it settles. */
+export function isLane(def: Record<string, unknown> | undefined): boolean {
+  const task = def && isObject(def.task) ? def.task : undefined;
+  return !!task && (task.continue === 'alongside' || task.continue === 'opened');
+}
+
+/** Each step's last message and its task's settlement, as the run carries them. */
+function stepEndsOf(run: StageRun): Map<string, { last_at: number | null; settled_at: number | null }> {
+  const out = new Map<string, { last_at: number | null; settled_at: number | null }>();
+  for (const e of Array.isArray(run.step_ends) ? run.step_ends as Array<{ step?: unknown; last_at?: unknown; settled_at?: unknown }> : []) {
+    if (e?.step) out.set(String(e.step), { last_at: num(e.last_at), settled_at: num(e.settled_at) });
+  }
+  return out;
 }
 
 /** One part of a join, as the version declares its step: an opened conversation (by its type) or a task beside the work (by its stage). */
@@ -206,28 +257,41 @@ export function percentile(sorted: number[], p: number): number | null {
 const median = (xs: number[]): number => percentile([...xs].sort((a, b) => a - b), 0.5) ?? 0;
 
 /**
- * EVERY STAGE OF A PROCESS ACROSS THE RUNS READ, in run order: how many runs reached it, and the median and 95th percentile of
- * the times of the runs in which it ended.
+ * ONE STAGE OF ONE PROCESS, its passes taken together: from its first pass's start, its elapsed time the sum of its passes, and
+ * open while its latest pass is. Undefined where the process never reached it.
+ */
+export function stageOfSpans(spans: StageSpan[], stage: { workflow: string; step: string }): (StageSpan & { passes: number }) | undefined {
+  const xs = spans.filter((x) => x.workflow === stage.workflow && x.step === stage.step).sort((p, q) => p.start - q.start);
+  if (!xs.length) return undefined;
+  const last = xs[xs.length - 1];
+  const open = last.end === null;
+  return { ...xs[0], end: last.end, ms: open ? null : xs.reduce((t, x) => t + (x.ms ?? 0), 0), ...(last.outcome ? { outcome: last.outcome } : {}), passes: xs.length };
+}
+
+/**
+ * EVERY STAGE OF A PROCESS ACROSS THE PROCESSES READ, in run order: how many processes reached it and how many passes they made,
+ * and the median and 95th percentile of each process's elapsed time in it (its passes summed), over the processes in which it
+ * ended.
  */
 export function stageSummary(runs: StageRun[], shape?: ProcessShape | null | ((run: StageRun) => ProcessShape | null | undefined)): StageSummary[] {
   // EACH RUN IS READ AGAINST THE SHAPE OF THE VERSION IT RAN ON where one is given per run; the order is the first run's.
   const shapeOf = typeof shape === 'function' ? shape : () => shape;
   const order = typeof shape === 'function' ? (runs.map(shape).find(Boolean) ?? null) : shape;
-  const byKey = new Map<string, { workflow: string; step: string; label: string; offsets: number[]; ms: number[]; reached: number }>();
+  const byKey = new Map<string, { workflow: string; step: string; label: string; offsets: number[]; perProcess: Map<string | number, StageSpan[]> }>();
   const firstStart = new Map<string, number>();
-  for (const run of runs) {
+  runs.forEach((run, i) => {
     const start = num(run.started_at) ?? stepTimesOf(run)[0]?.at ?? 0;
     const wf = String(run.workflow ?? '');
+    const pid = run.process_id === undefined || run.process_id === null || run.process_id === '' ? -1 - i : String(run.process_id);
     firstStart.set(wf, Math.min(firstStart.get(wf) ?? Infinity, start));
     for (const s of runStages(run, shapeOf(run))) {
       const key = `${s.workflow}\u0000${s.step}`;
-      const row = byKey.get(key) ?? { workflow: s.workflow, step: s.step, label: s.label, offsets: [], ms: [], reached: 0 };
-      row.reached += 1;
+      const row = byKey.get(key) ?? { workflow: s.workflow, step: s.step, label: s.label, offsets: [] as number[], perProcess: new Map<string | number, StageSpan[]>() };
       row.offsets.push(s.start - start);
-      if (s.ms !== null) row.ms.push(s.ms);
+      row.perProcess.set(pid, [...(row.perProcess.get(pid) ?? []), s]);
       byKey.set(key, row);
     }
-  }
+  });
   // A WORKFLOW THE PROCESS DOES NOT DECLARE (or no version read) follows the declared ones, by when it first started.
   const undeclared = [...firstStart.entries()].filter(([wf]) => !order?.workflows.includes(wf)).sort((a, b) => a[1] - b[1]).map(([wf]) => wf);
   const wfOrder = (wf: string) => {
@@ -240,17 +304,28 @@ export function stageSummary(runs: StageRun[], shape?: ProcessShape | null | ((r
       || median(a.offsets) - median(b.offsets)
       || declaredAt(a.workflow, a.step) - declaredAt(b.workflow, b.step))
     .map((r) => {
-      const sorted = [...r.ms].sort((x, y) => x - y);
-      return { workflow: r.workflow, step: r.step, label: r.label, reached: r.reached, timed: sorted.length, p50_ms: percentile(sorted, 0.5), p95_ms: percentile(sorted, 0.95) };
+      const each = [...r.perProcess.values()].map((spans) => stageOfSpans(spans, r)!);
+      const sorted = each.map((x) => x.ms).filter((v): v is number => v !== null).sort((x, y) => x - y);
+      return {
+        workflow: r.workflow, step: r.step, label: r.label, reached: each.length, passes: each.reduce((t, x) => t + x.passes, 0),
+        timed: sorted.length, p50_ms: percentile(sorted, 0.5), p95_ms: percentile(sorted, 0.95),
+      };
     });
 }
 
-/** A process's end to end, from its first run's start to its last run's end; null while any run is open. */
+/**
+ * A process's end to end, from its first run's start to its end; null while it is open. Its end is the server's where the runs
+ * carry it (the process's final stage, where declared, so a process between its workflows is open), else its last run's end once
+ * every run has ended.
+ */
 export function endToEnd(runs: StageRun[]): { start: number | null; end: number | null; ms: number | null } {
   const starts = runs.map((r) => num(r.started_at)).filter((v): v is number => v !== null);
   const ends = runs.map((r) => num(r.ended_at));
   const start = starts.length ? Math.min(...starts) : null;
-  const end = runs.length && ends.every((v) => v !== null) ? Math.max(...(ends as number[])) : null;
+  const decided = runs.find((r) => typeof r.process_ended === 'boolean');
+  const end = decided
+    ? (decided.process_ended === true ? num(decided.process_ended_at) : null)
+    : runs.length && ends.every((v) => v !== null) ? Math.max(...(ends as number[])) : null;
   return { start, end, ms: start !== null && end !== null ? end - start : null };
 }
 

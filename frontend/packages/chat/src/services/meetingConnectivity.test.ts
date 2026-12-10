@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import { createConnectivitySampler, deviceClassOf, isPermissionDenied, readingOf } from './meetingConnectivity';
-import { createMeetingEventReporter } from './meetingEventReporter';
-import type { ReportedEvent } from './meetingEventNames';
+import { createConnectivitySampler, deviceClassOf, isPermissionDenied, readingOf } from '@ae/shared/meeting/services/meetingConnectivity.ts';
+import { createMeetingEventReporter } from '@ae/shared/meeting/services/meetingEventReporter.ts';
+import type { ReportedEvent } from '@ae/shared/meeting/services/meetingEventNames.ts';
 
 const report = (m: Record<string, number>, video: Record<string, Record<string, Record<string, number>>> = {}) => ({
   getObservableMetrics: () => m,

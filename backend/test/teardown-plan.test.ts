@@ -140,6 +140,15 @@ describe('the stacks', () => {
     expect(rounds).toEqual([['AAssistants-basic'], ['AConversations'], ['AIdentity'], ['AMessaging'], ['AImageGuardrail-us-west-2']]);
   });
 
+  it('a policy the Connectors stack attaches to a router role by name orders like an import: Connectors goes before that router\'s stack', () => {
+    const stacks = [{ name: 'AConnectors', region: 'us-east-1' }, { name: 'AAssistants-premium', region: 'us-east-1' }, { name: 'AConversations', region: 'us-east-1' }];
+    const imports = plan.withNamedAttachments(stacks, { AConversations: ['AAssistants-premium'] }, 'A');
+    const rounds = plan.deletionRounds(stacks, imports, 'us-east-1').map((r: Array<{ name: string }>) => r.map((s) => s.name));
+    expect(rounds).toEqual([['AConnectors'], ['AAssistants-premium'], ['AConversations']]);
+    // NO CONNECTORS STACK: nothing is added.
+    expect(plan.withNamedAttachments([{ name: 'AAssistants-premium' }], {}, 'A')).toEqual({});
+  });
+
   it('refuses an export another app imports, and a cycle', () => {
     const stacks = [{ name: 'AMessaging', region: 'us-east-1' }, { name: 'AIdentity', region: 'us-east-1' }];
     expect(() => plan.deletionRounds(stacks, { AMessaging: ['SomeoneElse'] }, 'us-east-1')).toThrow(/SomeoneElse imports from AMessaging/);

@@ -171,7 +171,7 @@ describe('the refresh leader', () => {
     expect(a.current()?.refreshToken).toBe('refresh-1');
   });
 
-  it('keeps the visit across a reload, in this tab only, and never past its end', () => {
+  it('keeps the visit across a reload and a later return, and never past its end', () => {
     const storage = memoryStorage();
     const first = new GuestVisit('v', { refresh: vi.fn(), channel: null, locks: null, storage, now });
     first.open(tokens(1));

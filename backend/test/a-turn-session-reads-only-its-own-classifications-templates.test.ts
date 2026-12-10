@@ -9,8 +9,8 @@
  *
  * So this evaluates the synthesized layers together, the way IAM does for a session: a request is allowed when every
  * layer allows it and no layer denies it. The requests are the ones the template store makes (`template-store.ts`):
- * a listing of a family's prefix, a body read by its content-addressed key, and a pointer read. Conditions other than
- * `s3:prefix` are taken to hold, which can only make a layer allow more, so a refusal here is a refusal in AWS.
+ * a listing of a family's prefix, a body read by its content-addressed key, and a pointer read. A condition on the
+ * session's own tags is evaluated against a turn's tags; any other condition but `s3:prefix` is taken to hold.
  */
 import * as cdk from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
@@ -32,6 +32,8 @@ interface Request { action: string; resource: string; prefix?: string }
 
 const OWN = 'premium';
 const OTHER = 'standard';
+/** The principal tags of an ordinary turn's session, as the vend sets them: its own classification, and no `leaf` tag. */
+const TURN_SESSION_TAGS: Record<string, string> = { classification: OWN };
 const BUCKET = CLASSIFICATION_TEST_PROPS.profileBucketArn;
 const HASH = 'a'.repeat(64);
 
@@ -59,6 +61,15 @@ function matches(s: Statement, r: Request): boolean {
   if (s.NotResource !== undefined && list(s.NotResource).some((p) => glob(p, r.resource))) return false;
   for (const [op, kv] of Object.entries(s.Condition ?? {})) {
     for (const [key, want] of Object.entries(kv)) {
+      // THE SESSION'S OWN TAGS ARE KNOWN, so a condition on them is evaluated rather than assumed: assuming it held would
+      // apply a leaf session's deny to every turn. A turn session carries no `leaf` tag, and a key the session lacks fails
+      // StringEquals and StringLike, as in IAM.
+      if (key.startsWith('aws:PrincipalTag/')) {
+        if (op !== 'StringLike' && op !== 'StringEquals') continue;
+        const have = TURN_SESSION_TAGS[key.slice('aws:PrincipalTag/'.length)];
+        if (have === undefined || !list(want).some((w) => glob(w, have))) return false;
+        continue;
+      }
       if (key !== 's3:prefix') continue;
       if (op !== 'StringLike' && op !== 'StringEquals') continue;
       if (r.prefix === undefined || !list(want).some((w) => glob(w, r.prefix!))) return false;

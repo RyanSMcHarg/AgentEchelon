@@ -26,7 +26,7 @@
  * PURE: the caller reads the templates (`loadMessageTemplateSet`) and hands them in; with none, the shipped template
  * answers in its own language.
  */
-import { CONVERSATION_NAME_FIELDS, getConversationTypeConfig, type ConversationNameField } from '../../../lib/config/conversation-types.js';
+import { CONVERSATION_NAME_FIELDS, getConversationTypeConfig, type ConversationNameField } from '../../../lib/config/conversation-types';
 import { templateLine, type VersionWords } from './message-lines.js';
 import { renderPrompt } from './render-prompt.js';
 

@@ -22,8 +22,8 @@
  */
 import { createHash } from 'node:crypto';
 import type { SSMClient } from '@aws-sdk/client-ssm';
-import { CONVERSATION_TYPES, classificationAllowedForType } from '../../../lib/config/conversation-types.js';
-import { participantRolesOf } from '../../../lib/config/participant-roles.js';
+import { CONVERSATION_TYPES, classificationAllowedForType } from '../../../lib/config/conversation-types';
+import { participantRolesOf } from '../../../lib/config/participant-roles';
 import { defaultProfileRegistry } from '../../../lib/profile-registry';
 import {
   audienceRole, linkableWorkflows, mentionedRole, templatesNamedBy, versionProcessesErrors,
@@ -122,13 +122,13 @@ export function processContentHashOf(m: Pick<ProcessManifest, 'processName' | 'p
 }
 
 /**
- * WHAT A PROCESS NEEDS OF ITS DEPLOYMENT, read from the workflows it links. A linked workflow the version does not declare
+ * WHAT A PROCESS NEEDS OF ITS DEPLOYMENT, read from the workflows it links and those it joins. A linked or joined workflow the version does not declare
  * is listed and contributes nothing more, so the check names it rather than guessing what it would have needed. A linked
  * request-started workflow is read as it runs (`asRun`), and needs its intent too: the owner's version declares the intent and
  * its workflow, and its own task step opens the intent's machine, which the version must run.
  */
 export function processRequirementsOf(
-  process: Pick<VersionProcess, 'workflows'>,
+  process: Pick<VersionProcess, 'workflows' | 'joins'>,
   eventWorkflows: Readonly<Record<string, EventWorkflow>> | undefined,
   intentWorkflows?: Readonly<Record<string, IntentWorkflow>> | undefined,
 ): ProcessRequirements {
@@ -140,7 +140,7 @@ export function processRequirementsOf(
   const machines = new Set<string>();
   const intents = new Set<string>();
   const addRole = (type: string, role: string | undefined) => { if (type && role) roles.set(`${type}\u0000${role}`, { type, role }); };
-  for (const name of process.workflows ?? []) {
+  for (const name of [...(process.workflows ?? []), ...(process.joins ?? [])]) {
     workflows.add(name);
     const byRequest = !eventWorkflows?.[name] && isObject(intentWorkflows?.[name]) ? intentWorkflows![name] : undefined;
     if (byRequest) intents.add(name);
@@ -155,7 +155,7 @@ export function processRequirementsOf(
       for (const send of [def.send, def.agent?.fallback?.send]) {
         if (!send) continue;
         inRunTypes(audienceRole(send.to));
-        for (const source of Object.values(send.mention ?? {})) inRunTypes(mentionedRole(source));
+        for (const source of [...Object.values(send.mention ?? {}), ...Object.values(send.restatus?.mention ?? {})]) inRunTypes(mentionedRole(source));
       }
       if (def.agent) {
         inRunTypes(audienceRole(def.agent.to));
@@ -286,12 +286,15 @@ export function readProcessManifest(raw: unknown): { manifest: ProcessManifest }
     return { refusals: [{ code: 'PROCESS_MANIFEST_SHAPE' }] };
   }
   const entry = m.process as unknown as VersionProcess;
-  // THE ENTRY'S OWN SHAPE, by the validator a version's `processes` is held to. Its workflows and its metrics' steps are read
-  // against the target's version once that is known, so here each linked name stands for a workflow with the steps its
-  // metrics name.
-  const linked = (Array.isArray(entry.workflows) ? entry.workflows : []).filter((w): w is string => typeof w === 'string');
-  const stepsNamed = (w: string) => (Array.isArray(entry.metrics) ? entry.metrics : [])
-    .filter((x) => isObject(x) && x.workflow === w && typeof x.step === 'string').map((x) => [x.step as string, {}]);
+  // THE ENTRY'S OWN SHAPE, by the validator a version's `processes` is held to. Its workflows, its metrics' steps and its final
+  // stage are read against the target's version once that is known, so here each linked name stands for a workflow with the
+  // steps its metrics and its final stage name.
+  const linked = [...(Array.isArray(entry.workflows) ? entry.workflows : []), ...(Array.isArray(entry.joins) ? entry.joins : [])].filter((w): w is string => typeof w === 'string');
+  const fin = isObject(entry.finalStage) ? entry.finalStage as { workflow?: unknown; step?: unknown } : undefined;
+  const stepsNamed = (w: string) => [
+    ...(Array.isArray(entry.metrics) ? entry.metrics : []).filter((x) => isObject(x) && x.workflow === w && typeof x.step === 'string').map((x) => [x.step as string, {}]),
+    ...(fin && fin.workflow === w && typeof fin.step === 'string' ? [[fin.step, {}]] : []),
+  ];
   const shapeOnly = versionProcessesErrors({ [m.processName]: entry }, Object.fromEntries(linked.map((w) => [w, { states: Object.fromEntries(stepsNamed(w)) }])));
   if (shapeOnly.length) return { refusals: [{ code: 'PROCESS_MANIFEST_SHAPE', process: m.processName }] };
   const manifest = m as unknown as ProcessManifest;

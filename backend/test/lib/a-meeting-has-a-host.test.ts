@@ -116,12 +116,12 @@ describe('one rule decides who acts on a running meeting for everyone (ending it
     send: async (cmd: unknown) => {
       const { ChannelArn, ChannelModeratorArn, ChimeBearer } = (cmd as { input: Record<string, string> }).input;
       if (fail) throw Object.assign(new Error('x'), { name: fail });
-      if (ChimeBearer !== ChannelModeratorArn || !(moderators[ChannelArn] ?? []).includes(ChannelModeratorArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
+      if (ChimeBearer !== process.env.SERVICE_ADMIN_ARN || !(moderators[ChannelArn] ?? []).includes(ChannelModeratorArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
       return {};
     },
   });
 
-  it('a host, or a moderator of the room or of the meeting conversation, read live as themselves', async () => {
+  it('a host, or a moderator of the room or of the meeting conversation, read live bearing the service admin', async () => {
     expect(await isHostOrModerator(MEETING, { personId: 'host', personArn: 'arn:host' }, CONVERSATIONS, reader({}))).toBe(true);
     expect(await isHostOrModerator(MEETING, { personId: 'm', personArn: 'arn:m' }, CONVERSATIONS, reader({ 'arn:room': ['arn:m'] }))).toBe(true);
     expect(await isHostOrModerator(MEETING, { personId: 'm', personArn: 'arn:m' }, CONVERSATIONS, reader({ 'arn:meeting': ['arn:m'] }))).toBe(true);

@@ -3,7 +3,7 @@
  * against about -72 dBFS, so the tone, at the element's volume, peaks above that, and stays far below what a person hears.
  */
 import { describe, expect, it } from 'vitest';
-import { KEEPALIVE_VOLUME, keepaliveWav } from './meetingKeepalive';
+import { KEEPALIVE_VOLUME, keepaliveWav } from '@ae/shared/meeting/providers/meetingKeepalive.ts';
 
 /** The browser's audibility threshold, in dBFS (Chromium `AudioStreamMonitor`). */
 const AUDIBLE_DBFS = -72.24;

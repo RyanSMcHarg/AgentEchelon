@@ -29,6 +29,10 @@
  *     caller, recording them as its creator (`confirmedBy`), who holds each `{ creator: true }` participant role.
  *     `add_to_meeting` asks the same creator to add the people it names to the meeting's own conversation alone, once the
  *     caller is still the meeting's host or a moderator of its room or its conversation, read live (`meetingAdderRefusal`).
+ *     `request_person` asks nothing: its act is the caller's own `/person` message, which their chat app sends once this answer is applied.
+ *     `request_call` asks nothing either: its act is the caller's own message with a `notify.call` directive mentioning the
+ *     member, which their chat app sends once this answer is applied and the notification bridge acts on as on a typed one (FR9).
+ *     The claim in step 5 is what makes one card one act: a second apply is refused `PROPOSAL_DECIDED` and the card sends nothing.
  *  7. The outcome, as the act answered: `applied` once it was done; a refusal releases the claim, so the proposal is
  *     undecided and its addressee may apply it again; an act that did not answer is released where asking again cannot
  *     do it twice (a reminder) and recorded `failed` otherwise (an opening).
@@ -47,7 +51,8 @@ import { chimeMessagingClient } from './lib/chime/clients.js';
 import { holdersByRole } from './lib/participant-roles.js';
 import { userArnFor } from './lib/person-arn.js';
 import { redeemToken } from './lib/tokens.js';
-import { MEETING_ADDER, proposalRefusal, readProposal, releaseProposal, settleProposal, type ProposalRecord } from './lib/proposals.js';
+import { spendStepUp, STEP_UP_SPEND_ROUTE } from './step-up-spend.js';
+import { MEETING_ADDER, proposalIdOf, proposalRefusal, readProposal, releaseProposal, settleProposal, type ProposalRecord } from './lib/proposals.js';
 import { meetingAdmitsAddedPeople, storedInvites } from './lib/meeting-invites.js';
 import { isHostOrModerator } from './lib/meeting-host.js';
 import { personIdFromArn } from './lib/person-arn.js';
@@ -159,7 +164,7 @@ async function invoke(d: ProposalsDeps, functionName: string, payload: unknown):
  * is sent at most once per invitation by the invitations function's own condition (`nudgedAt`), so asking again cannot
  * send a second; a conversation the creator was asked to open may already be open, so it is not asked for again.
  */
-const ACT_REPEATABLE: Record<ProposalRecord['op'], boolean> = { send_nudge: true, open_conversation: false, add_to_meeting: true };
+const ACT_REPEATABLE: Record<ProposalRecord['op'], boolean> = { send_nudge: true, open_conversation: false, add_to_meeting: true, request_person: true, request_call: true };
 
 /**
  * Perform the act a proposal names, for the person who applied it. `done` is true only when the act was done; a refusal
@@ -178,6 +183,12 @@ async function performAct(record: ProposalRecord, callerArn: string, address: st
       return notDone(refuse(typeof out.status === 'number' ? out.status : 502, body.code || 'NUDGE_REFUSED', body.error || 'the reminder was not sent'));
     }
     return { result: http.respond(200, { applied: true, op: record.op, sent: (out.body as { sent?: boolean })?.sent === true }), done: true };
+  }
+  if (record.op === 'request_person' || record.op === 'request_call') {
+    // THE ACT IS THE PERSON'S OWN MESSAGE (`/person`, or a call's directive), sent from their chat app on confirm, which the router
+    // or the notification bridge acts on as on any
+    // member's (WT28). This endpoint records the answer and invokes nothing.
+    return { result: http.respond(200, { applied: true, op: record.op }), done: true };
   }
   if (record.op === 'add_to_meeting') {
     // THE PEOPLE, TO THE MEETING'S OWN CONVERSATION ALONE, by the creator of the proposal's classification, which admits
@@ -212,6 +223,24 @@ async function performAct(record: ProposalRecord, callerArn: string, address: st
   return { result: http.respond(200, { applied: true, op: record.op, channelArn: out.channelArn }), done: true };
 }
 
+/**
+ * WHAT A DONE ACT ANSWERED, as ids and counts only: the op, the conversation it opened or added to, how many were added, and
+ * whether a reminder was sent. Never a draft, a name or an address.
+ */
+function actResultOf(result: HttpResult): Record<string, unknown> | undefined {
+  try {
+    const body = JSON.parse(String((result as { body?: unknown }).body ?? '{}')) as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const k of ['op', 'channelArn', 'added', 'sent'] as const) {
+      const v = body[k];
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') out[k] = v;
+    }
+    return Object.keys(out).length ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function applyProposal(event: any, d: ProposalsDeps = {}): Promise<HttpResult> {
   const caller = await callerPerson(event);
   if (!caller || caller.source !== 'edge') return refuse(401, 'UNAUTHENTICATED', 'a proposal is decided by the signed-in person it is addressed to');
@@ -228,6 +257,13 @@ export async function applyProposal(event: any, d: ProposalsDeps = {}): Promise<
   const record = await readProposal(docOf(d), e.tokensTable, handle);
   const refusal = proposalRefusal(record, callerArn, now);
   if (refusal) {
+    // A REFUSED DECISION IS RECORDED TOO, and nothing is sent: the proposal's audit id and, for a fan-out's, the leaf it came from.
+    if (record) {
+      console.log(JSON.stringify({
+        _auditEvent: 'proposal_refused', refusal, proposalId: proposalIdOf(handle), op: record.op, channelArn: record.channelArn,
+        decidedBy: callerArn, ...(record.origin ? { fanOutId: record.origin.fanOutId, leafKey: record.origin.leafKey } : {}),
+      }));
+    }
     if (refusal === 'not-addressee' || refusal === 'assistant') {
       console.warn('[Proposals][SecurityEvent] a proposal was decided by someone it is not addressed to; refused', { refusal, op: record?.op });
     }
@@ -270,7 +306,14 @@ export async function applyProposal(event: any, d: ProposalsDeps = {}): Promise<
     const code = consumed.reason === 'consumed' ? 'PROPOSAL_DECIDED' : consumed.reason === 'expired' ? 'PROPOSAL_EXPIRED' : 'NOT_ADDRESSEE';
     return refuse(consumed.reason === 'expired' ? 410 : consumed.reason === 'consumed' ? 409 : 403, code, `the proposal cannot be decided: ${consumed.reason}`);
   }
-  const audit = (outcome: string) => console.log(JSON.stringify({ _auditEvent: 'proposal_decided', decision: outcome, op: proposal.op, channelArn: proposal.channelArn, decidedBy: callerArn, workflow: proposal.workflow, step: proposal.step }));
+  // THE AUDIT LINE NAMES THE PROPOSAL BY ITS AUDIT ID and, for a fan-out's, the leaf that drafted it, so one query walks a leaf to
+  // its proposal, who decided it and what the act came to.
+  const audit = (outcome: string, actResult?: Record<string, unknown>) => console.log(JSON.stringify({
+    _auditEvent: 'proposal_decided', decision: outcome, proposalId: proposalIdOf(handle), op: proposal.op, channelArn: proposal.channelArn,
+    decidedBy: callerArn, workflow: proposal.workflow, step: proposal.step,
+    ...(proposal.origin ? { fanOutId: proposal.origin.fanOutId, leafKey: proposal.origin.leafKey } : {}),
+    ...(actResult ? { actResult } : {}),
+  }));
   if (decision === 'declined') {
     audit('declined');
     return http.respond(200, { declined: true, op: proposal.op });
@@ -285,14 +328,15 @@ export async function applyProposal(event: any, d: ProposalsDeps = {}): Promise<
     console.error('[Proposals] an applied proposal\'s act did not answer', { op: proposal.op, err: nameOf(err) });
   }
   const outcome = act?.done ? 'applied' : act || ACT_REPEATABLE[proposal.op] ? 'released' : 'failed';
+  const actResult = act?.done ? actResultOf(act.result) : undefined;
   try {
     if (outcome === 'released') await releaseProposal(docOf(d), e.tokensTable, handle, callerArn);
-    else await settleProposal(docOf(d), e.tokensTable, handle, callerArn, outcome);
+    else await settleProposal(docOf(d), e.tokensTable, handle, callerArn, outcome, actResult);
   } catch (err) {
     // The claim stands: nothing is applied twice, and the audit line records what the act came to.
     console.error('[Proposals] the proposal\'s outcome could not be recorded; its claim stands', { op: proposal.op, outcome, err: nameOf(err) });
   }
-  audit(outcome);
+  audit(outcome, actResult);
   if (act) return act.result;
   return outcome === 'released'
     ? refuse(502, 'APPLY_FAILED', 'the proposal could not be applied just now; it is still yours to apply')
@@ -305,5 +349,6 @@ export const handler = async (event: any): Promise<HttpResult> => {
   const route = String(event?.resource || event?.path || event?.rawPath || '');
   const method = String(event?.httpMethod || event?.requestContext?.http?.method || '');
   if (route.endsWith(PROPOSAL_APPLY_ROUTE) && method === 'POST') return applyProposal(event);
+  if (route.endsWith(STEP_UP_SPEND_ROUTE) && method === 'POST') return spendStepUp(event);
   return refuse(404, 'NOT_FOUND', 'no such route');
 };

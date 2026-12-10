@@ -1,3 +1,4 @@
+import { routerSource } from '../helpers/router-source';
 /**
  * A TARGETED REQUEST MAKES A PRIVATE TASK, AND A PRIVATE TASK IS VISIBLE IN THAT IT EXISTS
  * (ADR-033).
@@ -220,7 +221,7 @@ describe('writers record the visibility they mean', () => {
     require('path').join(__dirname, '../../lambda/src', rel), 'utf8') as string;
 
   it('the router records `conversation` for an untargeted message and `private` for a targeted one', () => {
-    const block = src('router-agent-handler.ts');
+    const block = routerSource();
     const fields = block.slice(block.indexOf('const inboundTaskFields = async'));
     // SCOPED TO THE FUNCTION, NOT TO A CHARACTER COUNT. This read `slice(0, 600)`, which made the
     // guard fail when a correct change added lines above the mapping rather than when the mapping
@@ -237,7 +238,7 @@ describe('writers record the visibility they mean', () => {
     // never succeed - not rarely, structurally - and `targeted` came back `undefined`. An absent
     // visibility reads as private, so every task opened by an openly-asked `@all` was written private
     // and the room was told the assistant had replied privately.
-    const block = src('router-agent-handler.ts');
+    const block = routerSource();
     const fields = block.slice(block.indexOf('const inboundTaskFields = async'));
     const fn = fields.slice(0, fields.indexOf('\n    };'));
     expect(fn).toContain('const declared = declaredTargeted();');
@@ -257,7 +258,7 @@ describe('writers record the visibility they mean', () => {
     // And the flow actually declares it, or the read side above is dead code.
     //
     // IT USED TO DECLARE `!broadcast`, AND THAT WAS TOO WIDE. Measured in
-    // `conv-1790010890868-807ae3b58087`: a plainly public "List all the tasks in this conversation
+    // `conv-1800000000105-0000000000a5`: a plainly public "List all the tasks in this conversation
     // and their status" opened a PRIVATE task, and every answer to it was targeted - so a
     // two-person room got four "I have replied to you privately" receipts and the person asked why.
     // A mention is not a broadcast, so `!broadcast` made every mention private. The rule is now that

@@ -24,6 +24,9 @@ import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-mac
 import { workflowInCurrentForm } from '../../lambda/src/lib/retired-fields';
 import { runFieldsOf } from '../../lambda/src/analytics-aurora/kinesis-archival';
 import { workflowEditionRows } from '../../lambda/src/analytics-aurora/analytics-query';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
+import { taskRunAttribution } from '../../lambda/src/lib/async-processor-core';
 
 const read = (f: string) => readFileSync(resolve(__dirname, '../../lambda/src', f), 'utf8');
 const opts = { machines: DEFAULT_TASK_STATE_MACHINES };
@@ -48,7 +51,7 @@ describe('no step runs as another assistant', () => {
   it('DENY: a stored step naming a role is never dispatched, and no assistant takes it', () => {
     expect(stepTakenBy({ as: { role: 'ops' } })).toBe(false);
     expect(stepTakenBy({})).toBe(true);
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/if \(_def\.as\) \{\s*console\.warn\('\[Router\]\[event-workflow\]\[SecurityEvent\][^\n]*\n\s*return false;/);
     // No dispatch carries a second assistant to act for: a run's runner is the one assistant that owns its event (`eventWorkflowOwner`).
     expect(router).not.toMatch(/ownerBotArn|workflowOwner:/);
@@ -102,7 +105,7 @@ describe('a request says what it needs, and the owner decides the rest', () => {
 });
 
 describe('the router asks, and the owner runs it', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
   const ask = router.slice(router.indexOf('async function askAnother('), router.indexOf('async function openWorkflowTaskStep('));
 
   it('DENY: two assistants in the room holding the role leave the request naming nobody, and the step fails', () => {
@@ -156,9 +159,11 @@ describe('each run records what started it', () => {
   });
 
   it('a run\'s sends and its task\'s turns carry it', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/const trigger: RunTrigger = ctx\.event === INTENT_TRIGGER \? \(ctx\.trigger \?\? 'person'\) : 'event';/);
-    expect(read('lib/async-processor-core.ts')).toMatch(/trigger: params\.taskContext\.task\.workflowRun\.trigger/);
+    const run = { workflow: 'w', step: 's', runKey: 'k', trigger: 'assistant' };
+    expect(taskRunAttribution({ task: { workflowRun: run } }).workflowRun).toMatchObject({ trigger: 'assistant' });
+    expect(processorSource()).toMatch(/\.\.\.taskRunAttribution\(params\.taskContext\)/);
   });
 
   it('Effectiveness reads each edition as one population, broken down by what started its runs, with the same measures', () => {
@@ -170,13 +175,13 @@ describe('each run records what started it', () => {
 });
 
 describe('the seventh review\'s findings hold fixed', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('a request has one task: its id is the request\'s, a run waits only on a row that was written, and a row that may have landed is read back', () => {
     expect(router).toMatch(/const requestTaskId = correlationId && !taskOpts\?\.taskId \? `req-\$\{contentHash12\(\{ correlationId, intent: classification\.intent, assistant: principalIdFromArn\(botArn\) \}\)\}` : undefined;/);
     expect(router).toMatch(/\.\.\.\(run \? \{ throwOnTaskWriteFailure: true \} : \{\}\),/);
     // The open without a run writes the same id once, or reads back the row that exists (createOnly).
-    expect(router).toMatch(/: undefined\)\s*\/\/ THE REQUEST'S TASK WITHOUT A RUN[^\n]*\n\s*\?\? await openRequestTask\(\);/);
+    expect(router).toMatch(/handedOff\?\.task\s*\/\/ THE REQUEST'S TASK WITHOUT A RUN[^\n]*\n\s*\?\? await openRequestTask\(\);/);
   });
 
   it('recording a run on an existing request is tried again, a conditional write that never records a second run', () => {
@@ -199,7 +204,7 @@ describe('the seventh review\'s findings hold fixed', () => {
 });
 
 describe('the sixth review\'s findings hold fixed', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('a request\'s own task that cannot be written abandons its run, taking no edge', async () => {
     const taken: string[] = [];
@@ -226,7 +231,9 @@ describe('the sixth review\'s findings hold fixed', () => {
   });
 
   it('DENY: a requester\'s turn never takes the holder\'s automatic move', () => {
-    expect(read('assistant-async-processor.ts')).toMatch(/if \(t && autoTo && response\.trim\(\) && !event\.battleContext && !event\.requesterMoves\?\.length\) \{/);
+    // The turn says whose turn it is; the one function that takes the move (`declared-move.ts`) refuses it for a requester.
+    expect(read('assistant-async-processor.ts')).toMatch(/answered: !!response\.trim\(\), battle: !!event\.battleContext, requesterTurn: !!event\.requesterMoves\?\.length,/);
+    expect(read('lib/declared-move.ts')).toMatch(/if \(!task \|\| !autoTo \|\| !args\.answered \|\| args\.battle \|\| args\.requesterTurn\) return \{ ok: false \};/);
   });
 
   it('DENY: only a queued request its sender accepted awaits its run', () => {
@@ -245,7 +252,7 @@ describe('the sixth review\'s findings hold fixed', () => {
 });
 
 describe('the eighth review\'s findings hold fixed', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
   const tracking = read('lib/task-tracking.ts');
 
   it('a request\'s task is written once under its id, and a second open reads back the row that exists', () => {
@@ -294,7 +301,7 @@ describe('the eighth review\'s findings hold fixed', () => {
 });
 
 describe('the ninth review\'s findings hold fixed', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('a settlement continues a run that goes on once the work starts, where the task ended before it left its first step', () => {
     expect(router).toMatch(/return r\.kind === 'settled' \? settlementOutcome\(task, machines\) : undefined;/);
@@ -354,7 +361,7 @@ describe('the ninth review\'s findings hold fixed', () => {
 });
 
 describe('the tenth review\'s findings hold fixed', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
   const svc = read('task-service.ts');
 
   it('a request\'s task id names the assistant answering it, so two assistants never share one', () => {
@@ -362,7 +369,7 @@ describe('the tenth review\'s findings hold fixed', () => {
   });
 
   it('a deadline at a recorded time falls no later than the longest a step may set', async () => {
-    const { taskStepDeadline } = await import('../../lambda/src/router-agent-handler');
+    const { taskStepDeadline } = await import('../../lambda/src/lib/router/workflow-runs');
     const now = 1_800_000_000;
     const far = new Date((now + 60 * 24 * 3600) * 1000).toISOString();
     const d = taskStepDeadline({ deadline: { at: 'task:value:t' } } as never, { 'task:value:t': far }, now);
@@ -383,7 +390,7 @@ describe('the tenth review\'s findings hold fixed', () => {
   it('an intent continuation keeps the machine its task ran, the requester\'s candidates are read together, and a requester\'s turn opens no request', () => {
     expect(router).toMatch(/if \(req\?\.event === INTENT_TRIGGER\) return handleIntentContinuation\(req, opts\);/);
     expect(svc).toMatch(/const read = await Promise\.all\(rows\.map\(\(row\) => getTask\(row\.taskId, channelArn\)/);
-    const core = read('lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).toMatch(/config\.newRequest\?\.intents\.length && !taskContext\.requesterMoves\?\.length \? \[openNewRequestToolSpec/);
     expect(core).toMatch(/toolUse\.name === OPEN_NEW_REQUEST_TOOL_NAME && config\.newRequest && !taskContext\.requesterMoves\?\.length\)/);
   });
@@ -391,7 +398,7 @@ describe('the tenth review\'s findings hold fixed', () => {
 
 describe('nothing loops: no request chain and no chain of automatic moves runs without end', () => {
   it('DENY: an assistant a chain already asked for the same intent is not asked again, and a chain stops at its bound', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/const chain = \[\.\.\.\(ctx\.askChain \?\? \[\]\), `\$\{who\.assistant\}:\$\{args\.name\}`\];/);
     expect(router).toMatch(/if \(chain\.includes\(target\) \|\| chain\.length >= MAX_ASK_CHAIN\) \{[\s\S]{0,300}return 'failed';/);
     // The chain rides the owner's run, its own task, and every continuation of it.
@@ -417,7 +424,7 @@ describe('nothing loops: no request chain and no chain of automatic moves runs w
 
 describe('what the room reads', () => {
   it('a state with a declared automatic move does not offer the model the move, which would lose its answer', () => {
-    expect(read('lib/async-processor-core.ts')).toMatch(/toolSpecName\(spec as never\) === ADVANCE_TASK_STATE_TOOL_NAME && taskContext\.machines\[[^\]]*\]\?\.states\?\.\[toolState \?\? ''\]\?\.auto/);
+    expect(processorSource()).toMatch(/toolSpecName\(spec as never\) === ADVANCE_TASK_STATE_TOOL_NAME && taskContext\.machines\[[^\]]*\]\?\.states\?\.\[toolState \?\? ''\]\?\.auto/);
   });
 
   it('the re-read is told the alarm\'s confirmed state, which its own read may not list', () => {
@@ -433,7 +440,7 @@ describe('what the room reads', () => {
 });
 
 describe('a request may name any intent its owner advertises', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
   const req = (intent: string) => ({ workflow: 'incident-watch', step: 'recheck', event: 'alarm-state-changed' as never, asked: { intent, ask: 'what changed', askerBotArn: 'arn:b', to: [], run: { runKey: 'k', trigger: 'assistant' as const } } });
   const pack = { intents: [
     { key: 'deployment_health', delivery: 'PLACEHOLDER_UPDATE', tools: ['read_deployment_health'] },
@@ -500,7 +507,7 @@ describe('a request may name any intent its owner advertises', () => {
 });
 
 describe('a role the run\'s own assistant holds is asked the same way', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('the ops assistant\'s own room workflow asking the ops role runs its advertised intent, not a task nobody takes up', () => {
     expect(router).toMatch(/const takerAssistant = taker\.assistant \|\| \(taker\.botArn === who\.botArn \? who\.assistant : undefined\);/);

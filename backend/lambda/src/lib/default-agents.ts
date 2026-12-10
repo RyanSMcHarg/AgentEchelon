@@ -44,7 +44,7 @@ import { SSMClient, GetParametersByPathCommand } from '@aws-sdk/client-ssm';
 import { BOUNDED_REQUEST_HANDLER } from './bounded-request-handler.js';
 import { sessionClient } from './assistant-session.js';
 import { isServingRecord, runtimeSeedFor, type AssignmentRecord } from './runtime-assistant.js';
-import type { AssistantProfile } from '../../../lib/config/profiles.js';
+import type { AssistantProfile } from '../../../lib/config/profiles';
 import { defaultProfileRegistry } from '../../../lib/profile-registry';
 
 let ssmClient: Pick<SSMClient, 'send'> = sessionClient(SSMClient, { requestHandler: BOUNDED_REQUEST_HANDLER });

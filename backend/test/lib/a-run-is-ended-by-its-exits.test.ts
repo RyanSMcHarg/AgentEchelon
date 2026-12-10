@@ -8,11 +8,12 @@
  */
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const read = (rel: string) => readFileSync(resolve(__dirname, '../../lambda/src', rel), 'utf8');
 
 describe('/stop ends the person\'s own run (WT28)', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('takes the run\'s continuation before the cancel, so the cancel\'s settlement continues nothing', () => {
     const ends = router.indexOf('if (held.length) await endStoppedRuns(channelArn,');

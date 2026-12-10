@@ -15,11 +15,11 @@ import type {
   IntentRouteDefinition,
   Classification,
   RouteKey,
-} from '../../../lib/config/model-strategy.js';
+} from '../../../lib/config/model-strategy';
 import { textRoutesOf } from './image-route.js';
 import type { IntentRoute } from './step-models.js';
-import { INTENT_ROUTE_STRATEGY, bedrockInvokeId, getModelCatalog } from '../../../lib/config/model-strategy.js';
-import type { ClassificationModels } from '../../../lib/config/profiles.js';
+import { INTENT_ROUTE_STRATEGY, bedrockInvokeId, getModelCatalog } from '../../../lib/config/model-strategy';
+import type { ClassificationModels } from '../../../lib/config/profiles';
 
 // Re-export for convenience
 export type { BackendModelKey, Classification };

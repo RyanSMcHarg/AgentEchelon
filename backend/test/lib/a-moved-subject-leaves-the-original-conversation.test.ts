@@ -43,6 +43,7 @@ import * as path from 'path';
 import { movedMessageIds, type TranscriptMessage } from '../../lambda/src/lib/moved-subject';
 import { withTurnDeclaration, turnDeclarationOf } from '../../lambda/src/lib/turn-declaration';
 import { loadChannelHistory } from '../../lambda/src/lib/async-processor-core';
+import { routerSource } from '../helpers/router-source';
 
 const BOT = 'arn:aws:chime:us-east-1:111:app-instance/i/bot/advisor';
 const USER = 'arn:aws:chime:us-east-1:111:app-instance/i/user/person-1';
@@ -101,7 +102,7 @@ describe('the move is declared where it is acted on', () => {
   });
 
   it('a truncated roster fails only the room\'s move: a private move needs its sender on the roster and nobody else', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toContain("if (size.truncated && !privately) return 'failed';");
     expect(router).toContain("if (!(size.members ?? []).some((m) => m.arn === sender)) return 'failed';");
   });

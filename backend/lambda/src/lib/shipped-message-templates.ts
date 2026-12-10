@@ -38,6 +38,11 @@ export interface ShippedMessageEntry {
    * template is refused when saved.
    */
   voiceable?: boolean;
+  /**
+   * A PROMPT'S OUTLINE: the Markdown headings its output carries, in order (`"## Impact"`). The prompt is rendered with them, and
+   * an agent step's output that does not carry them is never delivered (`carriesDeclaredOutline`).
+   */
+  outline?: string[];
 }
 
 // ── The notification templates (decision 6) ────────────────────────────────────────────────────
@@ -49,7 +54,7 @@ const NOTIFICATION_EMAIL: ShippedMessageEntry = {
   name: 'notification-email',
   kind: 'message',
   description: 'The words every notice email is wrapped in: its greeting, sign-off, conversation button, reply hint and preference line',
-  fields: { name: 'person:displayName', link: LINK },
+  fields: { name: 'person:displayName', link: LINK, surface: 'value:text' },
   sections: {
     'email.greeting': { text: 'Hi {{name}},', legacy: 'email.greeting' },
     'email.unnamedRecipient': { text: 'there', legacy: 'email.unnamedRecipient' },
@@ -58,6 +63,8 @@ const NOTIFICATION_EMAIL: ShippedMessageEntry = {
     'email.openConversation': { text: 'Open conversation', legacy: 'email.openConversation' },
     'email.joinMeeting': { text: 'Join the meeting', legacy: 'email.joinMeeting' },
     'email.viewItHere': { text: 'View it here: {{link}}', legacy: 'email.viewItHere' },
+    'email.openOnSurface': { text: 'Open in {{surface}}', legacy: 'email.openOnSurface' },
+    'email.viewItOnSurface': { text: 'Open it in {{surface}}: {{link}}', legacy: 'email.viewItOnSurface' },
     'email.replyHint': { text: 'You can reply to this email to answer in the conversation.', legacy: 'email.replyHint' },
     'email.manageEmail': { text: 'Manage which emails you receive: {{link}}', legacy: 'email.manageEmail' },
     'email.defaultSubject': { text: 'An update from your assistant', legacy: 'email.defaultSubject' },
@@ -121,11 +128,11 @@ const CLAIM: ShippedMessageEntry = {
   sections: {
     'email.subject': { text: 'Continue your conversation', legacy: 'email.claimSubject' },
     'email.body': {
-      text: 'Thank you for registering. Sign in from the link below and your conversation continues in your account, with everything we discussed.',
+      text: 'Thank you for registering. Open the link below to continue your conversation in your account, with everything we discussed. No account yet? The page sets one up for you.',
       legacy: 'email.claimBody',
     },
-    'email.openClaim': { text: 'Sign in and continue', legacy: 'email.openClaim' },
-    'email.linkLine': { text: 'Sign in and continue here: {{link}}', legacy: 'email.claimLinkLine' },
+    'email.openClaim': { text: 'Continue your conversation', legacy: 'email.openClaim' },
+    'email.linkLine': { text: 'Continue your conversation here: {{link}}', legacy: 'email.claimLinkLine' },
     'email.once': { text: 'The link can be used once. If you did not register, you can ignore this email.', legacy: 'email.claimOnce' },
   },
 };
@@ -153,16 +160,22 @@ const BRIEFING = (): ShippedMessageEntry => ({
  *
  * ONE STYLE FOR EVERY KIND: a short noun phrase in Title Case, the style a room named from its first message takes, that
  * says what the room is for, with the most specific context first (the alarm, then its service; the date; the type) and
- * the kind of room last. `label.openedSubject` is what such a room is about, the noun phrase a welcome says, so it carries the
+ * the kind of room last. `label.record.<vendor>` names a connector's record by the vendor's own number, and
+ * `label.record.<vendor>.unnumbered` and `label.unnamed` say what a run is about where nothing names it. `label.openedSubject` is what such a room is about, the noun phrase a welcome says, so it carries the
  * type alone.
  */
 const CONVERSATION_NAME: ShippedMessageEntry = {
   name: 'conversation-name',
   kind: 'message',
   description: 'The name a conversation the platform opens for a purpose is created with: a conversation an event opened, by its label, its alarm or its type, a visitor\'s, a continued visit\'s, a briefing\'s, the admin notification channel and a meeting\'s own conversation, named for the conversation it was started from',
-  fields: { label: 'value:text', alarm: 'value:text', service: 'value:text', date: 'value:id', type: 'value:text' },
+  fields: { label: 'value:text', alarm: 'value:text', service: 'value:text', date: 'value:id', type: 'value:text', number: 'value:id' },
   sections: {
     'label.event': { text: '{{label}}' },
+    // A CONNECTOR'S RECORD, by the vendor's own number for it (ADR-069 decision 13): what an assistant says and a model reads.
+    'label.record.pagerduty': { text: 'PagerDuty #{{number}}' },
+    // WHAT A RUN IS ABOUT WHERE NOTHING NAMES IT: the vendor's record with no number, else the event that started it. Never its type.
+    'label.record.pagerduty.unnumbered': { text: 'the PagerDuty incident' },
+    'label.unnamed': { text: 'the triggering event' },
     'label.alarm': { text: '{{alarm}} Alarm' },
     'label.alarm.service': { text: '{{alarm}} Alarm on {{service}}' },
     'label.opened': { text: '{{type}} Conversation' },
@@ -306,6 +319,10 @@ const SLICE_2 = (): ShippedMessageEntry[] => [
   counted('stop-cancelled-but-not-asked', 'Says the work was cancelled when no question could be arranged', { one: "Stopped, and I've cancelled that. Ask me again whenever you want it.", other: "Stopped, and I've cancelled those {{count}}. Ask me again whenever you want it." }, 'stopCancelledButNotAsked'),
   line('stop-left-cancelled', 'Confirms cancelled work stays cancelled', 'All right, it stays cancelled.', 'stopLeftCancelled'),
   line('turn-stopped', 'Replaces the answer in progress when a stop arrived while it was being written', 'Stopped - I did not finish that.'),
+  // The contact-center task an escalation starts (`startEscalationTask`): its name, the only text the task carries.
+  line('contact-center-task-name', 'Names the contact-center task a request for a person starts', 'A customer asked for a person'),
+  // The contact-center task a held caller's timed-out hold starts (`startCallbackTask`): its name, the only text the task carries.
+  line('contact-center-callback-task-name', 'Names the contact-center task a caller whose hold timed out starts, asking for a callback', 'A caller asked for a callback'),
   // Handover between assistants (`router-agent-handler.ts`).
   line('handover-owner-unavailable', 'Says the assistant that owns the work could not be reached', "That answers work {{name}} is handling, and I couldn't reach them just now, so I haven't answered in their place. Send it again in a moment and I will pass it along.", 'handoverOwnerUnavailable', { name: 'assistant:displayName' }),
   line('handover-receipt', 'Says a message answering another assistant\'s work was passed to it', 'Thanks - that answers work {{name}} is handling, so I have passed it along. Their reply will follow in the conversation.', undefined, { name: 'assistant:displayName' }),
@@ -537,7 +554,7 @@ const CHILD_CONVERSATION_OPENED: ShippedMessageEntry = {
   description: 'What a conversation is told when its workflow opens another conversation from it: where that conversation is',
   fields: { conversation_link: 'value:text' },
   sections: {
-    chat: { text: 'A new conversation is open for this: [open it]({conversation_link}).' },
+    chat: { text: 'A new conversation is open for this: [open the conversation]({conversation_link}).' },
   },
 };
 
@@ -818,8 +835,9 @@ const MEETING_FILES_GUIDANCE: ShippedMessageEntry = {
     prompt: {
       text: 'You may answer from what was said in a meeting held in or opened from this conversation, its transcript and its summary, '
         + 'for anyone here. You never hand over a meeting\'s files: do not give, attach or link its transcript or recording, and do not '
-        + 'offer to send one. When someone asks for a meeting\'s recording or transcript, tell them the meeting\'s hosts download it '
-        + 'from the meeting\'s ended card in the conversation, and that anyone who is not a host can ask a host for it.',
+        + 'offer to send one. When someone asks for a meeting\'s transcript, tell them every member of the meeting reads it from the '
+        + 'Transcript link on the meeting\'s ended card in the conversation. When someone asks for a meeting\'s recording, tell them the '
+        + 'meeting\'s hosts download it from the meeting\'s ended card, and that anyone who is not a host can ask a host for it.',
     },
   },
 };
@@ -861,7 +879,7 @@ const INCIDENT_DECLARED: ShippedMessageEntry = {
   },
   sections: {
     chat: {
-      text: '**Incident conversation opened for {label}:** [open it]({conversation_link})\n\n'
+      text: '**Incident conversation opened for {label}:** [Open the incident conversation]({conversation_link})\n\n'
         + '[[- **Why:** {{alarmMetric}} crossed its alarm threshold of {{alarmThreshold}}]]\n'
         + '[[- **Latest value:** {{alarmLatest}}]]\n'
         + '[[- **The service:** {{serviceAbout}}]]\n'
@@ -930,7 +948,7 @@ const POST_INCIDENT_REVIEW: ShippedMessageEntry = {
   description: "The post-incident review the on-call completes in the incident conversation",
   fields: { label: 'value:text' },
   sections: {
-    chat: { text: "The post-incident review for {label}: check the draft above (impact, timeline, root cause, contributing factors, action items), complete it, and mark it done with the button on this card." },
+    chat: { text: "The post-incident review for {label}: complete it here (impact, timeline, root cause, contributing factors, action items), building on the assistant's draft where one was posted, and mark it done with the button on this card." },
   },
 };
 
@@ -952,10 +970,11 @@ const POST_INCIDENT_REVIEW_DRAFT: ShippedMessageEntry = {
   sections: {
     prompt: {
       text: 'This incident is resolved and its root-cause investigation is complete. Draft its post-incident review from this '
-        + 'conversation\'s timeline and the investigation\'s findings, under five headings: impact, timeline, root cause, contributing factors, and '
-        + 'action items with an owner each. Say where something is not known rather than guessing.',
+        + "conversation's timeline and the investigation's findings, with an owner for each action item. Say where something is "
+        + 'not known rather than guessing.',
     },
   },
+  outline: ['## Impact', '## Timeline', '## Root cause', '## Contributing factors', '## Action items'],
 };
 
 const INCIDENT_RESOLVED_TEAM: ShippedMessageEntry = {
@@ -994,6 +1013,17 @@ const INCIDENT_KEPT_OPEN: ShippedMessageEntry = {
   fields: { label: 'value:text' },
   sections: {
     chat: { text: 'I kept the incident for {label} open, and the runbook goes on. Resolve it here when the work is done.' },
+  },
+};
+
+/** Told privately to the incident's owner once it is acknowledged (their press, or a vendor's own acknowledgement), with its card again. */
+const INCIDENT_ACKNOWLEDGED_OWNER: ShippedMessageEntry = {
+  name: 'incident-acknowledged-owner',
+  kind: 'message',
+  description: "Told privately to the incident's owner once it is acknowledged: the card resolves it when the work is done",
+  fields: { label: 'value:text' },
+  sections: {
+    chat: { text: 'The incident for {label} is acknowledged. Resolve it here when the work is done.' },
   },
 };
 
@@ -1262,7 +1292,7 @@ const CUSTOMER_MESSAGING_OPENED: ShippedMessageEntry = {
   description: 'What the incident conversation is told when customer messaging opens beside it for the account team',
   fields: { label: 'value:text', conversation_link: 'value:text' },
   sections: {
-    chat: { text: 'Customers are impacted, so the account team has started customer messaging for {label}: [open it]({conversation_link}). The incident goes on without waiting for it.' },
+    chat: { text: 'Customers are impacted, so the account team has started customer messaging for {label}: [open the customer messaging conversation]({conversation_link}). The incident goes on without waiting for it.' },
   },
 };
 
@@ -1389,6 +1419,433 @@ const RUNBOOK_VERIFY: ShippedMessageEntry = {
   fields: { label: 'value:text' },
   sections: {
     chat: { text: 'Runbook for {label}: say from the numbers whether the service is recovering, holding or getting worse since your last reading, and what to check next if it is not recovering.' },
+  },
+};
+
+// ── Telephony (DESIGN-TELEPHONY sections 3 and 4) ─────────────────────────────────────────────
+
+/**
+ * THE ONE REPLY A TEXT FROM AN UNROUTED NUMBER GETS (SPEC-TELEPHONY FR5): the text opens nothing and reaches no conversation, so
+ * the sender learns it was not delivered. Said at most once per number in the rate window (`twilio-receivers.ts`).
+ */
+const SMS_NOT_RECOGNIZED: ShippedMessageEntry = {
+  name: 'sms-not-recognized',
+  kind: 'message',
+  description: 'The one reply a text from a number no conversation texts gets: the message was not delivered',
+  fields: {},
+  sections: {
+    chat: { text: 'This number does not recognize your phone, so your message was not delivered. Use the link or number your team gave you.' },
+  },
+};
+
+/**
+ * WHAT A CLIENT SURFACE'S MEMBER IS TOLD, PRIVATELY, WHEN WHAT THEY TYPED THERE POSTS NOTHING (integrated edition PLAN, Phase 4a):
+ * their account is not linked, or they are not a member of the conversation the channel is bound to. A link offer is the
+ * sign-in link that links their account, which works once, for them.
+ */
+const SURFACE_REFUSAL: ShippedMessageEntry = {
+  name: 'surface-refusal',
+  kind: 'message',
+  description: 'The private reply a client surface member gets when their message posts nothing, and the sign-in link that links their account',
+  fields: {},
+  sections: {
+    'chat.unlinked': { text: 'Your account here is not linked yet, so your message was not posted to the conversation. Sign in from the app to link it.' },
+    'chat.notMember': { text: 'Your message was not posted.' },
+    'chat.removed': { text: 'You were removed from that channel.' },
+    'chat.modalTitle': { text: 'Your task' },
+    'chat.modalClose': { text: 'Close' },
+    'chat.modalSubmit': { text: 'Submit' },
+    'chat.modalLoading': { text: 'Loading this task.' },
+    'chat.modalChoice': { text: 'Your decision' },
+    'chat.modalYes': { text: 'Yes' },
+    'chat.modalNo': { text: 'No' },
+    'chat.documentRead': { text: 'Download the document and read it before you decide. The link lasts 15 minutes; open this again for a new one.' },
+    'chat.documentOpen': { text: 'Download the document' },
+    'chat.documentUnrecorded': { text: 'This version cannot be shown here, so it cannot be approved here. Choose another decision to ask for a new version.' },
+    'chat.pressRefused': { text: 'That choice could not be taken. The task may be finished, or it may not be yours to decide.' },
+    'chat.pressMoved': { text: 'That choice was not taken: the task changed since you opened it. Open the card again to see it as it is now.' },
+    'chat.pressAgain': { text: 'The task did not open in time. Press its button again.' },
+    'chat.pressEnded': { text: 'That choice was not taken: this has ended. Its time to answer ran out, or it was already decided.' },
+    'chat.linkOffer': { text: 'Open the link below to sign in and link your account. It works once, within 10 minutes. Do not share it.' },
+    'chat.signIn': { text: 'Sign in' },
+    'chat.home': { text: "Sign in to link your account. Until you do, what you type here is not posted to your team's conversations." },
+    'chat.homeLinked': { text: "Your account is linked. What you type in your team's channels is posted to their conversations as you." },
+    'chat.openAccount': { text: 'Open your account' },
+    'chat.directEnded': { text: 'This direct conversation no longer mirrors your conversation with the assistant, because you are no longer a member of it.' },
+  },
+};
+
+/**
+ * WHAT THE SURFACE MIRROR SAYS IN ITS OWN WORDS (integrated edition PLAN, Phase 4b step 6): the head of a member's private thread
+ * about one conversation, which names the conversation's channel, and the short pointer in that channel to a private card.
+ */
+const SURFACE_MIRROR: ShippedMessageEntry = {
+  name: 'surface-mirror',
+  kind: 'message',
+  description: "The head of a member's private thread about one conversation, the pointer in its channel to a private card, a card's button labels, a call's join button and ring, and the titles of the channel bookmarks beside its status message",
+  // `number`: a record's own number at its vendor (PagerDuty's incident number), which a record's bookmark is titled by.
+  fields: { number: 'value:id' },
+  sections: {
+    'chat.dmHeader': { text: 'Your private messages about this conversation arrive in this thread. Reply here to answer privately. Its channel:' },
+    'chat.pointer': { text: 'You have a private card to answer in your direct messages:' },
+    'chat.open': { text: 'Open' },
+    'chat.openUntil': { text: 'Open until' },
+    // A CALL'S START: its card's join button, and the ring each linked member is sent privately with the same button.
+    'chat.join': { text: 'Join the call' },
+    'chat.ring': { text: 'A call has started in one of your conversations. Join it now:' },
+    // THE LINK A CONVERSATION'S DASHBOARD MESSAGE CARRIES ON A SURFACE, to the dashboard in the chat app.
+    'label.openDashboard': { text: 'Open the dashboard' },
+    // THE LINK AN ASSISTANT'S FILE MESSAGE CARRIES ON A SURFACE, which never holds the file: to the message in the chat app, which does.
+    'label.openFile': { text: 'Open the file' },
+    // THE CHANNEL BOOKMARKS BESIDE A CONVERSATION'S STATUS MESSAGE: its dashboard, its record by the vendor's number (or, with no number
+    // held, its unnumbered form), and its call, each by the vendor.
+    'label.bookmark.dashboard': { text: 'Dashboard' },
+    'label.bookmark.record.pagerduty': { text: 'PagerDuty #{{number}}' },
+    'label.bookmark.record.pagerduty.unnumbered': { text: 'PagerDuty incident' },
+    'label.bookmark.call.zoom': { text: 'Zoom call' },
+    // A CARD'S BUTTONS, labelled as the chat app labels each choice (`taskCard.choice` in its locale).
+    'label.choice.approved': { text: 'Approve' },
+    'label.choice.declined': { text: 'Decline' },
+    'label.choice.start': { text: 'Start meeting' },
+    'label.choice.acknowledged': { text: 'Acknowledge' },
+    'label.choice.resolved': { text: 'Resolve' },
+    'label.choice.open': { text: 'Keep open' },
+    'label.choice.done': { text: 'Mark done' },
+    'label.choice.impacted': { text: 'Customers impacted' },
+    'label.choice.not_impacted': { text: 'No customer impact' },
+    'label.choice.draft_update': { text: 'Draft an update' },
+    'label.choice.draft_final': { text: 'Draft final notice' },
+    'label.choice.called': { text: 'Called back' },
+    'label.choice.not_reached': { text: 'Could not reach' },
+  },
+};
+
+/**
+ * A VENDOR ACCOUNT LINKED FROM A CLIENT SURFACE'S APP HOME (integrated edition PLAN, Phase 4b step 1): the app home's button for each
+ * vendor a person may link there, the private offer that opens the vendor's sign-in, the private card that asks the person to confirm
+ * the account the vendor named, what they are told after, and the page the vendor's sign-in returns to. `vendor` is the vendor's
+ * product name (`VENDORS`, `link.name`); `account` is how the vendor names the account (its display name and its user id).
+ */
+const SURFACE_VENDOR_LINK: ShippedMessageEntry = {
+  name: 'surface-vendor-link',
+  kind: 'message',
+  description: 'Linking a vendor account from a client surface: the app home button, the private sign-in offer, the confirmation card and the return page',
+  // THE CARD NAMES THE ACCOUNT BY ITS ID FIRST, a value of the id shape the vendor's display name never reaches, and the display name
+  // after it, as data in a field of its own: no name can stand in for the id, or cut it away.
+  fields: { vendor: 'value:text', account: 'value:id', accountName: 'value:text' },
+  sections: {
+    'chat.connect': { text: 'Connect {vendor}' },
+    'chat.offer': { text: 'Sign in to {vendor} to connect your account. The link works once, within 10 minutes, and only for you. Do not share it.' },
+    'chat.open': { text: 'Sign in to {vendor}' },
+    'chat.confirm': { text: 'Link the {vendor} account {account}[[ (named {accountName} there)]] to you? Press Link it only if this is your own {vendor} account. Nothing is linked until you do.' },
+    'chat.linkIt': { text: 'Link it' },
+    'chat.notMe': { text: "This isn't me" },
+    'chat.linked': { text: 'Your {vendor} account is linked.' },
+    'chat.discarded': { text: 'Nothing was linked.' },
+    'chat.refused': { text: 'Nothing was linked: that confirmation is no longer valid. Press Connect on the app home to start again.' },
+    'page.title': { text: 'Return to Slack' },
+    'page.body': { text: 'Return to Slack and confirm the account there. Nothing is linked until you do.' },
+    'page.refused': { text: 'This link cannot be used. Return to Slack and press Connect again.' },
+  },
+};
+
+/** WHAT A PERSON IS TOLD, BY EMAIL, WHEN AN ACCOUNT OF A VENDOR IS LINKED TO THEM (integrated edition PLAN, Phase 4a item 3). */
+const ACCOUNT_LINKED: ShippedMessageEntry = {
+  name: 'account-linked',
+  kind: 'message',
+  description: 'The email a person gets when an account of a vendor is linked to them, so a link they did not make is noticed',
+  fields: { vendor: 'value:text' },
+  sections: {
+    'email.subject': { text: 'An account was linked to you' },
+    'email.body': { text: 'Your {{vendor}} account was just linked to your sign-in. What it types in your team\'s channels now posts as you. If you did not do this, unlink it from your account settings and tell your administrator.' },
+  },
+};
+
+/**
+ * AN ACCEPTED MEETING'S CONFIRMATION EMAIL (DESIGN-MEETING-REQUESTS decision 1), to the person who asked and the owner, with its
+ * calendar invitation attached. Its subject is the calendar event's title too.
+ */
+const MEETING_INVITATION: ShippedMessageEntry = {
+  name: 'meeting-invitation',
+  kind: 'message',
+  description: "The email both sides of an accepted meeting request get, with the meeting's calendar invitation attached",
+  fields: { when: 'value:text', length: 'value:text' },
+  sections: {
+    'email.subject': { text: 'Meeting confirmed: {{when}}' },
+    'email.body': { text: 'Your {{length}}-minute meeting on {{when}} is confirmed. The calendar invitation is attached. The meeting opens in the conversation a few minutes before it starts.' },
+  },
+};
+
+/** A CANCELLED MEETING'S EMAIL (DESIGN-MEETING-REQUESTS 4), to both sides, with the calendar event's cancellation attached. */
+const MEETING_CANCELLED: ShippedMessageEntry = {
+  name: 'meeting-cancellation',
+  kind: 'message',
+  description: "The email both sides of a cancelled meeting get, with the calendar event's cancellation attached",
+  fields: { when: 'value:text', length: 'value:text' },
+  sections: {
+    'email.subject': { text: 'Meeting cancelled: {{when}}' },
+    'email.body': { text: 'The {{length}}-minute meeting on {{when}} is cancelled. The attached update removes it from your calendar.' },
+  },
+};
+
+/**
+ * AN ACCEPTED MEETING STARTS SOON (DESIGN-MEETING-REQUESTS 4): said to the person who asked, in their conversation, and emailed to
+ * them from its `email.*` sections (`noticeMetadata`). The owner's reminder is the `meeting-reminder` admin notice.
+ */
+const MEETING_REMINDER = (): ShippedMessageEntry => ({
+  name: 'meeting-reminder',
+  kind: 'message',
+  description: 'Reminds the person who asked that their accepted meeting starts soon, in their conversation and by email',
+  fields: { when: 'value:text', length: 'value:text', minutes: 'value:text' },
+  sections: {
+    chat: { text: DEFAULT_NOTICE_COPY_REF('meetingReminder'), legacy: 'meetingReminder' },
+    'email.subject': { text: 'Your meeting starts in {{minutes}} minutes' },
+    'email.body': { text: 'Your {{length}}-minute meeting on {{when}} starts in {{minutes}} minutes. It opens in your conversation.' },
+  },
+});
+
+/** THE CONSENT PROMPT EACH PARTY OF A CALL HEARS BEFORE ANYTHING OF THE CALL IS POSTED (SPEC-TELEPHONY FR7). */
+const CALL_CONSENT: ShippedMessageEntry = {
+  name: 'call-consent',
+  kind: 'message',
+  description: 'Spoken to each party of a call before it is connected: the call is transcribed into the conversation, press 1 to agree',
+  fields: {},
+  sections: {
+    chat: { text: 'This call is transcribed into your conversation. Press 1 to agree and connect, or hang up.' },
+    'chat.declined': { text: 'No consent was given, so this call ends now.' },
+  },
+};
+
+/**
+ * A VOICEMAIL (SPEC-TELEPHONY FR6): what the caller hears when the member they called does not answer, and the line the recording
+ * is posted with into the conversation, attributed to the caller.
+ */
+const CALL_VOICEMAIL: ShippedMessageEntry = {
+  name: 'call-voicemail',
+  kind: 'message',
+  description: 'Posted with a voicemail\'s recording when the member called did not answer, and spoken to the caller before they leave it',
+  fields: {},
+  sections: {
+    chat: { text: 'Left a voicemail.' },
+    'chat.prompt': { text: 'They did not answer. Leave a message after the tone, and it is posted in your conversation.' },
+  },
+};
+
+/** THE LINES A CALL'S START AND END POST INTO ITS CONVERSATION. */
+const CALL_STARTED: ShippedMessageEntry = {
+  name: 'call-started',
+  kind: 'message',
+  description: 'Posted into the conversation when a party of a call agrees to the transcript and is connected',
+  fields: {},
+  sections: { chat: { text: 'Joined the call and agreed to the transcript.' } },
+};
+const CALL_ENDED: ShippedMessageEntry = {
+  name: 'call-ended',
+  kind: 'message',
+  description: 'Posted into the conversation when a party of a call leaves it',
+  fields: {},
+  sections: { chat: { text: 'Left the call.' } },
+};
+
+/**
+ * A CALL'S ENDED CARD (DESIGN-TELEPHONY section 4), posted in the conversation the call was placed from by its primary, as a
+ * meeting's ended card is: how long the call ran, who was on it, and its transcript conversation. Rewritten as `call-summary`
+ * once the call's summary turn has written it.
+ */
+const CALL_ENDED_CARD: ShippedMessageEntry = {
+  name: 'call-ended-card',
+  kind: 'message',
+  description: 'What a conversation is told when a call placed from it ends: how long it ran, who was on it, and the link to its transcript',
+  fields: { duration_minutes: 'value:text', people_names: 'value:text', transcript_link: 'value:text' },
+  sections: {
+    chat: {
+      text: '**Call ended** · {{duration_minutes}} min\n\n'
+        + '- People: {{people_names}}\n'
+        + '- [Transcript]({{transcript_link}})',
+    },
+  },
+};
+const CALL_SUMMARY_CARD: ShippedMessageEntry = {
+  name: 'call-summary',
+  kind: 'message',
+  description: 'A call\'s ended card once the call is summarized: its length, its people, its transcript, and the summary, key points and action items',
+  fields: {
+    duration_minutes: 'value:text', people_names: 'value:text', transcript_link: 'value:text',
+    summary: 'value:longText', key_points: 'value:longText', action_items: 'value:longText',
+  },
+  sections: {
+    chat: {
+      text: '**Call ended** · {{duration_minutes}} min\n\n'
+        + '- People: {{people_names}}\n'
+        + '- [Transcript]({{transcript_link}})\n'
+        + '\n{{summary}}\n'
+        + '\n{{key_points}}\n'
+        + '\n{{action_items}}',
+    },
+  },
+};
+
+/**
+ * WHAT A CALL FROM A NUMBER NO CONVERSATION KNOWS HEARS (SPEC-TELEPHONY FR5): the call opens nothing and reaches no conversation,
+ * so the caller learns it was not connected. Said at most once per number in the rate window (`call-legs.ts`).
+ */
+const CALL_NOT_RECOGNIZED: ShippedMessageEntry = {
+  name: 'call-not-recognized',
+  kind: 'message',
+  description: 'Spoken once to a call from a number no conversation knows: the call was not connected',
+  fields: {},
+  sections: {
+    chat: { text: 'This number does not recognize your phone, so your call was not connected. Use the link or number your team gave you.' },
+  },
+};
+
+/** WHAT A CALLER HEARS WHILE A CONTACT CENTER FINDS AN AGENT, and when none answers in time (DESIGN-AMAZON-CONNECT). */
+const CALL_HOLD: ShippedMessageEntry = {
+  name: 'call-hold',
+  kind: 'message',
+  description: 'Spoken to a caller held for an agent, and when no agent answers in time',
+  fields: {},
+  sections: {
+    chat: { text: 'Please hold while we connect you to an agent.' },
+    'chat.callback': { text: 'No agent is free right now. An agent will call you back.' },
+  },
+};
+
+
+/** WHAT THE ROOM IS TOLD WHEN THE AGENT A CONTACT CENTER CONNECTED HAS NO LEG OF THE HELD CALL (DESIGN-AMAZON-CONNECT CC11). */
+const CALL_AGENT_NO_LEG: ShippedMessageEntry = {
+  name: 'call-agent-no-leg',
+  kind: 'message',
+  description: 'Posted in the conversation when the support agent who joined cannot be connected to the held call by phone',
+  fields: {},
+  sections: {
+    chat: { text: 'The support agent could not be connected to the call by phone. They can still reply here.' },
+  },
+};
+
+/**
+ * WHAT THE SENDER OF A MANUAL STAGE IS TOLD ONCE ITS EVENT WAS PUT (`manualStages` on a declared conversation type). The router
+ * says it with the stage as its form (`chat.<stage>`), so an assistant whose deployment declares stages words each one in its own
+ * template of this name; the shipped line names no stage.
+ */
+const MANUAL_STAGE_SENT: ShippedMessageEntry = {
+  name: 'manual-stage-sent',
+  kind: 'message',
+  description: 'Told to the person who sent a manual stage, once it was sent',
+  fields: {},
+  sections: {
+    chat: { text: 'Sent. This conversation is updated.' },
+  },
+};
+
+/** WHAT THE SENDER OF A MANUAL STAGE IS TOLD WHEN NOTHING WAS PUT: not the declared role's holder, or the conversation is closed. */
+const MANUAL_STAGE_REFUSED: ShippedMessageEntry = {
+  name: 'manual-stage-refused',
+  kind: 'message',
+  description: 'Told to someone whose manual stage was not sent: only the holder of the role it is declared for sends it, in an open conversation',
+  fields: {},
+  sections: {
+    chat: { text: 'This was not sent. Only the person this step is for can send it, while the conversation is open.' },
+    'chat.failed': { text: 'This could not be sent just now. Please try again in a moment.' },
+  },
+};
+
+/**
+ * WHAT A PERSON IS TOLD WHEN THEIR RELAYED TEXT, CALL LINE OR EMAIL REPLY TRIED A DECISION (DESIGN-CONNECTOR-PERSON-MESSAGES section 7):
+ * nothing was applied, and the decision is made in the app after their own sign-in, through a single-use link.
+ */
+const RELAYED_DECISION_STEP_UP: ShippedMessageEntry = {
+  name: 'relayed-decision-step-up',
+  kind: 'message',
+  description: 'Told to a person whose text, call or email reply tried a decision: nothing was applied, and it is made in the app after they sign in',
+  fields: { link: LINK },
+  sections: {
+    chat: { text: 'Nothing was changed yet. To confirm it is you, sign in to the app and make this choice there.' },
+    'email.subject': { text: 'Confirm your choice in the app' },
+    'email.signIn': { text: 'Sign in to make this choice in the app. This link works once, for you only: {{link}}' },
+  },
+};
+
+/** THE ONE-TIME CODE TEXTED TO A MEMBER'S NUMBER ON RECORD (DESIGN-CONNECTOR-PERSON-MESSAGES section 7): no conversation content. */
+const STEP_UP_CODE: ShippedMessageEntry = {
+  name: 'step-up-code',
+  kind: 'message',
+  description: 'The one-time code texted to the number on record when a text or a call into support asks for a step-up, its optional sign-in link, and what a caller hears entering it by keypad, and the call or text that gives a code to confirm a registered number; it carries nothing of the conversation',
+  fields: { code: 'value:text', decision: 'value:text' },
+  sections: {
+    chat: { text: 'Your confirmation code is {{code}}. It approves only this choice, once: "{{decision}}". Reply with it within 10 minutes only if you sent that choice. If you did not, ignore this text. Do not share the code.' },
+    'chat.link': { text: 'Your confirmation code is {{code}}. It approves only this choice, once: "{{decision}}". Reply with it within 10 minutes only if you sent that choice, or open the link below to sign in and make it in the app. If you did not send it, ignore this text. Do not share either.' },
+    'chat.call': { text: 'Your confirmation code is {{code}}. Enter it on the keypad of your call within 10 minutes. Do not share it.' },
+    'chat.ask': { text: 'A confirmation code was texted to your number on record. Enter the six digits now.' },
+    'chat.wrong': { text: 'That code was not right. Enter the six digits again.' },
+    'chat.refused': { text: 'The code could not be confirmed, so this call cannot continue. Goodbye.' },
+    'chat.verify': { text: 'This call confirms your phone number. Your code is {{code}}. Again, your code is {{code}}. Enter it where you asked for this call, within 10 minutes. Do not share it. Goodbye.' },
+    'chat.verifyText': { text: 'Your code to confirm this phone number is {{code}}. Enter it where you asked for it, within 10 minutes. Do not share it.' },
+  },
+};
+
+/**
+ * A ZOOM MEETING'S LINES IN ITS CONVERSATION (integrated edition PLAN, Phase 5), each posted by the classification's relay
+ * (`zoom-events.ts`): the meeting started or ended, a participant joined or left (attributed to its person through the relay's marker
+ * where the participant's Zoom account is linked to a member, and naming nobody otherwise), and its transcript, attached. No line
+ * carries a name, an address or anything else Zoom sent.
+ */
+const ZOOM_MEETING: ShippedMessageEntry = {
+  name: 'zoom-meeting',
+  kind: 'message',
+  description: "A Zoom meeting's lines in its conversation: it started or ended, someone joined or left, and its transcript; never a name or an address Zoom sent",
+  fields: {},
+  sections: {
+    'chat.started': { text: 'The Zoom call has started.' },
+    'chat.ended': { text: 'The Zoom call has ended.' },
+    'chat.joined': { text: 'Joined the Zoom call.' },
+    'chat.left': { text: 'Left the Zoom call.' },
+    'chat.joinedUnattributed': { text: 'Someone whose Zoom account is not linked to a member here joined the Zoom call. If nobody here knows who it is, ask your Zoom account administrator to end the call now.' },
+    'chat.leftUnattributed': { text: 'Someone whose Zoom account is not linked to a member here left the Zoom call.' },
+    'chat.transcript': { text: "Zoom's transcript of the call was received and kept with this conversation's record, for its post-incident review. It is the vendor's text, not anyone's message here." },
+  },
+};
+
+/** WHAT THE ROOM IS TOLD WHEN A HELD CALLER'S HOLD TIMED OUT (DESIGN-AMAZON-CONNECT CC11): the callback task, started or not. */
+const CALL_CALLBACK: ShippedMessageEntry = {
+  name: 'call-callback',
+  kind: 'message',
+  description: 'Posted in the conversation when no agent answered a held caller in time and a callback was asked of the contact center',
+  fields: {},
+  sections: {
+    chat: { text: 'No agent answered the call in time, so a callback has been requested. The agent who takes it calls back from here.' },
+    'chat.failed': { text: 'No agent answered the call in time, and a callback could not be requested. Reply here and the team will see it.' },
+  },
+};
+
+/**
+ * THE INCIDENT'S STATUS MESSAGE (integrated edition PLAN, Phase 4b step 7): one message per incident conversation, posted by a
+ * workflow's status send and rewritten in place by every later one (`status`, `SendStep`), so a surface the conversation is mirrored to
+ * edits its one copy and pins it. Its stage is the line the step names, never a word read from anyone; who leads it is the lead role's
+ * holder, and its links are the incident's record and its call, each said only where a run recorded one.
+ */
+/**
+ * Its links are bare, each on a line of its own, so every surface links them as they are: the chat app and Slack each find a bare https
+ * link, and neither reads a markdown link the same way (Slack's own is `<url|text>`). Each is a `longText` value, whose cap is above the
+ * longest link a status keeps (`statusLinks`), so no link is ever said cut.
+ */
+const INCIDENT_STATUS_LEAD = '[[ Led by {{lead}}.]]';
+const INCIDENT_STATUS_RECORD = '\n[[The incident record: {{record_link}}]]';
+const INCIDENT_STATUS_CALL = '\n[[The call: {{meeting_link}}]]';
+/**
+ * THE CONVERSATION'S OWN DASHBOARD, a link relative to the chat app (`?conversation=<id>&view=dashboard`, `statusDashboardLink`), so it
+ * is a markdown link: the chat app opens it in place, and a surface says it under the deployment's app origin.
+ */
+const INCIDENT_STATUS_DASHBOARD = '\n[[The dashboard: [open it]({{dashboard_link}})]]';
+const INCIDENT_STATUS: ShippedMessageEntry = {
+  name: 'incident-status',
+  kind: 'message',
+  description: "The incident conversation's one status message, rewritten in place as the incident moves: its stage, who leads it, and where its record, its call and its dashboard are",
+  fields: { lead: 'person:displayName', record_link: 'value:longText', meeting_link: 'value:longText', dashboard_link: 'value:text' },
+  sections: {
+    'chat.open': { text: `Incident status: open, not acknowledged yet.${INCIDENT_STATUS_LEAD}${INCIDENT_STATUS_RECORD}${INCIDENT_STATUS_CALL}${INCIDENT_STATUS_DASHBOARD}` },
+    'chat.acknowledged': { text: `Incident status: acknowledged.${INCIDENT_STATUS_LEAD}${INCIDENT_STATUS_RECORD}${INCIDENT_STATUS_CALL}${INCIDENT_STATUS_DASHBOARD}` },
+    'chat.resolved': { text: `Incident status: resolved.${INCIDENT_STATUS_LEAD}${INCIDENT_STATUS_RECORD}${INCIDENT_STATUS_DASHBOARD}` },
   },
 };
 
@@ -1584,6 +2041,34 @@ const ADD_TO_MEETING_PROPOSAL: ShippedMessageEntry = {
   },
 };
 
+/**
+ * Told privately to the person who asked, when an assistant proposes bringing a person into the conversation
+ * (`request_person`, `lib/person-request-offer.ts`). Confirming it sends their own `/person` message.
+ */
+const REQUEST_PERSON_PROPOSAL: ShippedMessageEntry = {
+  name: 'request-person-proposal',
+  kind: 'message',
+  description: 'Told privately to the person who asked, when an assistant proposes bringing a person into the conversation, which they confirm or decline',
+  fields: {},
+  sections: {
+    chat: { text: 'Would you like me to bring a person into this conversation? They see what has been said here. Confirm to ask for one, or decline.' },
+  },
+};
+
+/**
+ * Told privately to the person who asked, when an assistant proposes a call between them and one other member of the conversation
+ * (`request_call`, `lib/call-request-offer.ts`). Confirming it sends their own message asking for the call.
+ */
+const REQUEST_CALL_PROPOSAL: ShippedMessageEntry = {
+  name: 'request-call-proposal',
+  kind: 'message',
+  description: 'Told privately to the person who asked, when an assistant proposes a call with another member, which they confirm or decline',
+  fields: {},
+  sections: {
+    chat: { text: 'Would you like to call them from this conversation? Both phones ring from this service\'s number, and each of you is asked before anything is transcribed. Confirm to place the call, or decline.' },
+  },
+};
+
 const WORKFLOW_OPENING: ShippedMessageEntry = {
   name: 'workflow-opening',
   kind: 'message',
@@ -1613,7 +2098,7 @@ function DEFAULT_NOTICE_COPY_REF(key: NoticeCopyKey): string {
 }
 
 /** Notice keys whose line is a section of a wider template rather than a template of its own. */
-const NOTICE_HOMES: Partial<Record<NoticeCopyKey, string>> = { memberWelcome: 'member-welcome', briefingReady: 'briefing' };
+const NOTICE_HOMES: Partial<Record<NoticeCopyKey, string>> = { memberWelcome: 'member-welcome', briefingReady: 'briefing', meetingReminder: 'meeting-reminder' };
 
 /** `battleNeedsPrompt` -> `battle-needs-prompt`. */
 export function noticeTemplateName(key: NoticeCopyKey): string {
@@ -1663,7 +2148,7 @@ const SINGLE_BRACE = /(?<!\{)\{([A-Za-z][A-Za-z0-9_]*)\}(?!\})/g;
 
 /** The Markdown-with-front-matter source of a shipped entry, the format `npm run template` puts. */
 export function shippedMessageSource(entry: ShippedMessageEntry): string {
-  const front = { kind: entry.kind, name: entry.name, description: entry.description, language: 'en', fields: entry.fields };
+  const front = { kind: entry.kind, name: entry.name, description: entry.description, language: 'en', fields: entry.fields, ...(entry.outline ? { outline: entry.outline } : {}) };
   const body = Object.entries(entry.sections)
     .map(([section, s]) => `# ${section}\n${s.text.replace(SINGLE_BRACE, (m, f: string) => (f in entry.fields ? `{{${f}}}` : m))}\n`)
     .join('\n');
@@ -1682,9 +2167,9 @@ export function shippedMessageTemplates(): Map<string, ShippedMessageTemplate> {
   const notices = (Object.keys(DEFAULT_NOTICE_COPY) as NoticeCopyKey[]).filter((k) => !NOTICE_HOMES[k]).map(noticeEntry);
   const entries = [
     NOTIFICATION_EMAIL, EMAIL_PREFERENCES, MEMBER_WELCOME(), INVITATION, CLAIM, BRIEFING(), CONVERSATION_NAME,
-    CHILD_CONVERSATION_OPENED, MEETING_STARTED, MEETING_STARTED_FROM, MEETING_STARTED_INCIDENT, MEETING_ENDED, ...MEETING_ENDED_HOW, ...MEETING_TIMEOUTS, MEETING_SUMMARY, ...MEETING_SUMMARY_PARTS, ...MEETING_TRANSCRIPTION_NOTICES, MEETING_FILES_GUIDANCE, ...MEETING_RECORDING_STATUS, INCIDENT_DECLARED, INCIDENT_RESOLVED_TEAM, INCIDENT_TRIAGE, INCIDENT_INVESTIGATION, INCIDENT_RESOLVED, INCIDENT_REOPENED, POST_INCIDENT_REVIEW, POST_INCIDENT_REVIEW_UNAVAILABLE, POST_INCIDENT_REVIEW_DRAFT, INCIDENT_RESOLVE_CONFIRM, INCIDENT_KEPT_OPEN, INCIDENT_TIMED_OUT, INCIDENT_ENDED_UNRESOLVED, INCIDENT_NOT_OPENED, WATCHED_EVENT, INCIDENT_EVENT_REPEATED, DASHBOARD, TASK_ASSIGNED, WORKFLOW_TASK_ASSIGNED, WORKFLOW_TASK_REMINDER, WORKFLOW_STEP_WITHHELD, TASK_PICKUP, JOIN_RECAP, WELCOME_GREETING, OPS_ROOM_OPENING, INCIDENT_OWNER_TASK, INCIDENT_OWNER_TASK_NO_CALL, INCIDENT_CALL_OFFER, RUNBOOK_CAUSE, CUSTOMER_IMPACT, CUSTOMER_IMPACT_CONFIRM, CUSTOMER_MESSAGING_OPENED, CUSTOMER_MESSAGING_NOT_OPENED, CUSTOMER_MESSAGING_MITIGATING, CUSTOMER_MESSAGING_OPENING, CUSTOMER_MESSAGING_ACCOUNTS, CUSTOMER_NOTICE_INITIAL, CUSTOMER_NOTICE_UPDATE, CUSTOMER_NOTICE_FINAL, CUSTOMER_NOTICE_APPROVAL, CUSTOMER_NOTICE_LATE, CUSTOMER_NOTICE_APPROVED, CUSTOMER_MESSAGING_UPDATES, CUSTOMER_MESSAGING_FINAL_READY, CUSTOMER_MESSAGING_RESOLVED, RUNBOOK_DECISION, RUNBOOK_ACT, RUNBOOK_VERIFY, OPS_LEAD_WELCOME, OPS_FIRST_LOOK, OPS_FIRST_LOOK_UNAVAILABLE, OPS_ASSISTANT_ABSENT, WORKFLOW_OPENING, WORKFLOW_SUBJECT_WELCOME,
+    CHILD_CONVERSATION_OPENED, MEETING_STARTED, MEETING_STARTED_FROM, MEETING_STARTED_INCIDENT, MEETING_ENDED, ...MEETING_ENDED_HOW, ...MEETING_TIMEOUTS, MEETING_SUMMARY, ...MEETING_SUMMARY_PARTS, ...MEETING_TRANSCRIPTION_NOTICES, MEETING_FILES_GUIDANCE, ...MEETING_RECORDING_STATUS, INCIDENT_DECLARED, INCIDENT_RESOLVED_TEAM, INCIDENT_TRIAGE, INCIDENT_INVESTIGATION, INCIDENT_RESOLVED, INCIDENT_REOPENED, POST_INCIDENT_REVIEW, POST_INCIDENT_REVIEW_UNAVAILABLE, POST_INCIDENT_REVIEW_DRAFT, INCIDENT_RESOLVE_CONFIRM, INCIDENT_KEPT_OPEN, INCIDENT_ACKNOWLEDGED_OWNER, INCIDENT_TIMED_OUT, INCIDENT_ENDED_UNRESOLVED, INCIDENT_NOT_OPENED, WATCHED_EVENT, INCIDENT_EVENT_REPEATED, DASHBOARD, TASK_ASSIGNED, WORKFLOW_TASK_ASSIGNED, WORKFLOW_TASK_REMINDER, WORKFLOW_STEP_WITHHELD, TASK_PICKUP, JOIN_RECAP, WELCOME_GREETING, OPS_ROOM_OPENING, INCIDENT_OWNER_TASK, INCIDENT_OWNER_TASK_NO_CALL, INCIDENT_CALL_OFFER, INCIDENT_STATUS, RUNBOOK_CAUSE, CUSTOMER_IMPACT, CUSTOMER_IMPACT_CONFIRM, CUSTOMER_MESSAGING_OPENED, CUSTOMER_MESSAGING_NOT_OPENED, CUSTOMER_MESSAGING_MITIGATING, CUSTOMER_MESSAGING_OPENING, CUSTOMER_MESSAGING_ACCOUNTS, CUSTOMER_NOTICE_INITIAL, CUSTOMER_NOTICE_UPDATE, CUSTOMER_NOTICE_FINAL, CUSTOMER_NOTICE_APPROVAL, CUSTOMER_NOTICE_LATE, CUSTOMER_NOTICE_APPROVED, CUSTOMER_MESSAGING_UPDATES, CUSTOMER_MESSAGING_FINAL_READY, CUSTOMER_MESSAGING_RESOLVED, RUNBOOK_DECISION, RUNBOOK_ACT, RUNBOOK_VERIFY, OPS_LEAD_WELCOME, OPS_FIRST_LOOK, OPS_FIRST_LOOK_UNAVAILABLE, OPS_ASSISTANT_ABSENT, WORKFLOW_OPENING, WORKFLOW_SUBJECT_WELCOME,
     JOIN_RECAP_UNAVAILABLE, INCIDENT_ALARM_CHANGED, INCIDENT_RECHECK_ASK, ASKED_INTENT_TURN,
-    INVITATION_NUDGE_DRAFT, INVITATION_NUDGE_PROPOSAL, INVITATION_UNREDEEMED_REMINDER, OPEN_CONVERSATION_PROPOSAL, ADD_TO_MEETING_PROPOSAL, ...SLICE_2(), ...notices,
+    INVITATION_NUDGE_DRAFT, INVITATION_NUDGE_PROPOSAL, INVITATION_UNREDEEMED_REMINDER, OPEN_CONVERSATION_PROPOSAL, ADD_TO_MEETING_PROPOSAL, REQUEST_PERSON_PROPOSAL, REQUEST_CALL_PROPOSAL, SMS_NOT_RECOGNIZED, SURFACE_REFUSAL, SURFACE_MIRROR, SURFACE_VENDOR_LINK, ACCOUNT_LINKED, MEETING_INVITATION, MEETING_CANCELLED, MEETING_REMINDER(), CALL_CONSENT, CALL_STARTED, CALL_ENDED, CALL_ENDED_CARD, CALL_SUMMARY_CARD, CALL_HOLD, CALL_AGENT_NO_LEG, CALL_CALLBACK, ZOOM_MEETING, CALL_NOT_RECOGNIZED, CALL_VOICEMAIL, MANUAL_STAGE_SENT, MANUAL_STAGE_REFUSED, RELAYED_DECISION_STEP_UP, STEP_UP_CODE, ...SLICE_2(), ...notices,
   ];
   const out = new Map<string, ShippedMessageTemplate>();
   for (const entry of entries) {

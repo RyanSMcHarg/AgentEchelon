@@ -79,7 +79,7 @@ const ev = (method: string, path: string, body?: Record<string, unknown>, query?
 /** Each handler that runs the check, and a request of it naming its own conversation. */
 const ROUTES: Array<[string, string, (h: (e: APIGatewayProxyEvent) => Promise<any>) => Promise<any>]> = [
   ['the presigner', '../../lambda/presigned-url/index.js',
-    (h) => h(ev('POST', '/presigned-url', { action: 'download', conversationId: 'c-presign', fileKey: 'generated-docs/c-presign/report.docx' }))],
+    (h) => h(ev('POST', '/presigned-url', { action: 'download', conversationId: 'c-presign', fileKey: 'generated-docs/standard/c-presign/report.docx' }))],
   ['GET /channels/battle', '../../lambda/src/channel-battle',
     (h) => h(ev('GET', '/channels/battle', undefined, { channelArn: `${APP}/channel/c-battle` }))],
   ['POST /channels/battle/outcome', '../../lambda/src/battle-outcome-api',

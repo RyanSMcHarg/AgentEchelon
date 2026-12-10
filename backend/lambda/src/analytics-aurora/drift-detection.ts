@@ -29,7 +29,7 @@ import {
   newCorrelationId,
 } from '../lib/emf-metrics.js';
 import { detectExplicitRoutingRequest } from '../lib/explicit-routing.js';
-import type { Classification } from '../../../lib/config/model-strategy.js';
+import type { Classification } from '../../../lib/config/model-strategy';
 
 // ---------------------------------------------------------------------------
 // Public types

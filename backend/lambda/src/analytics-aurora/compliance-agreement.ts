@@ -11,7 +11,7 @@
  * Lambdas already dispatch on an `op`, and this is another question for that dispatcher.
  */
 import { query } from './db-client.js';
-import { ruleById, type ComplianceSeverity } from '../../../lib/config/compliance-rules.js';
+import { ruleById, type ComplianceSeverity } from '../../../lib/config/compliance-rules';
 
 export interface ComplianceAgreement {
   /** Exchanges where BOTH a judge verdict and a human compliance label exist. */

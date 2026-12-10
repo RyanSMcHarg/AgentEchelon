@@ -113,6 +113,8 @@ export type QueryType =
   // Runs per workflow edition (WT109) and rework per task (WT105).
   | 'workflow_editions'
   | 'process_runs'
+  // One fan-out and every leaf its reply recorded, for the process view's drill (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 8.1).
+  | 'fan_out_leaves'
   | 'task_rework'
   // A delivered document's own scores (SPEC-EVALUATION FR22): by intent and task type, or with a
   // `channelArn` the documents of one conversation. Both modes; Athena mode carries relevance only.

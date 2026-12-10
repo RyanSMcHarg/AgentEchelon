@@ -30,7 +30,7 @@ import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { stripMessageMarkers } from '../lib/message-markers.js';
 import { declaresFinalAnswer } from '../lib/turn-declaration.js';
 import { renderPrompt } from '../lib/render-prompt.js';
-import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy.js';
+import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy';
 import { decodeContent } from '../lib/chime/history.js';
 import { loadProfileRegistry } from '../../../lib/profile-registry';
 import { fetchAttachmentBytes } from '../lib/attachment-bytes.js';
@@ -580,7 +580,7 @@ const stripMarkers = stripMessageMarkers;
  * archives the message; the Firehose that archives messages in Athena mode delivers records to S3 and
  * runs no code that could read a second object. This runner is the first code in this mode that sees the
  * reference, so it makes the same copy with the same module (`archiveDeliveredDocument`: only a file
- * under the conversation's own `generated-docs/<conversationId>/`, verified against the recorded
+ * under the conversation's own `generated-docs/<classification>/<conversationId>/`, verified against the recorded
  * SHA-256, written to `delivered-documents/<classification>/<conversationId>/<sha256>`), then reads the
  * archive's copy back and grades that. The copy is keyed by content, so re-running a day writes the
  * same object again.

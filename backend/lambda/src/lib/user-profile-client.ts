@@ -35,10 +35,44 @@ export interface UserProfile {
    * (`lib/config/reply-preferences.ts`), never as their own words. Applied to every reply.
    */
   preferences?: Record<string, string>;
+  /**
+   * THE VISIT THIS PERSON CAME FROM (DESIGN-PROCESSES section 14.3): written by the claim or the bind when a visit becomes this
+   * new account, before either asks for the `new-person` hand-off, and claimed for one onboarding process by the receiving
+   * router. It is the reference to the original conversation, never a copy of it: erasure and export follow it.
+   */
+  visit?: PersonVisit;
   updatedAt?: string;
 }
 
+/** The reference a visit leaves on the person it became: the visitor's conversation and AppInstanceUser, by ARN. */
+export interface PersonVisit {
+  /** The visitor's conversation (its ARN). */
+  conversation: string;
+  /** The visitor's AppInstanceUser (its ARN); on a bind, the person's own. */
+  visitor: string;
+  /** When the visit became this account (ISO). */
+  at: string;
+  /** The classification the account was made at: the one whose router alone may claim the visit. */
+  classification: string;
+  /** The onboarding process the hand-off of this visit belongs to, set once by the receiving router's claim. */
+  process?: string;
+}
+
+/** How long after the visit becomes an account its hand-off may claim it: the hand-off is asked for within the same call. */
+export const VISIT_CLAIM_WINDOW_MS = 60 * 60_000;
+
+/** A store the visit writes reach: the document client's send and the table, for a test to stand in for. */
+export interface VisitStore { send?: (command: unknown) => Promise<unknown>; table?: string }
+
 const USER_PROFILE_TABLE = process.env.USER_PROFILE_TABLE || '';
+/**
+ * THE FIELDS OF A PERSON'S RECORD THIS FUNCTION MAY READ AND WRITE, where its stack names them (`USER_PROFILE_FIELDS`): a visitor
+ * classification's router names the onboarding mark and the reply preferences alone, and IAM allows it those fields and no other
+ * (`assistant-profile-stack.ts`), so a member's registered facts or visit never reach it. Unset, the whole record is read.
+ */
+const USER_PROFILE_FIELDS = (process.env.USER_PROFILE_FIELDS || '').split(',').map((f) => f.trim()).filter((f) => /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(f));
+/** Whether this function may read and write a field of the record: every field where its stack names none. */
+const holdsField = (field: string): boolean => !USER_PROFILE_FIELDS.length || USER_PROFILE_FIELDS.includes(field);
 const USER_PROFILE_SERVICE_ARN = process.env.USER_PROFILE_SERVICE_ARN || '';
 
 let _ddb: DynamoDBDocumentClient | null = null;
@@ -117,7 +151,12 @@ export async function getUserProfile(personId: string): Promise<UserProfile | nu
     if (ext.handled) return ext.data ?? null;
 
     if (!USER_PROFILE_TABLE) return null;
-    const res = await ddb().send(new GetCommand({ TableName: USER_PROFILE_TABLE, Key: { personId } }));
+    // THE NAMED FIELDS ALONE, where the stack names them: the projection IAM allows this function, and nothing more.
+    const projection = USER_PROFILE_FIELDS.length ? {
+      ProjectionExpression: ['personId', ...USER_PROFILE_FIELDS].map((_, i) => `#f${i}`).join(', '),
+      ExpressionAttributeNames: Object.fromEntries(['personId', ...USER_PROFILE_FIELDS].map((f, i) => [`#f${i}`, f])),
+    } : {};
+    const res = await ddb().send(new GetCommand({ TableName: USER_PROFILE_TABLE, Key: { personId }, ...projection }));
     return (res.Item as UserProfile | undefined) ?? null;
   } catch (err) {
     console.warn('[user-profile] getUserProfile failed (fail-open → null):', (err as Error).name);
@@ -179,7 +218,7 @@ export async function markOnboarded(
       }
       // FACTS ONLY WHEN THERE ARE SOME. An onboarding that collected only a preference must not replace
       // the facts an earlier intake stored with an empty map.
-      const hasFacts = Object.keys(facts).length > 0;
+      const hasFacts = Object.keys(facts).length > 0 && holdsField('facts');
       await ddb().send(new UpdateCommand({
         TableName: USER_PROFILE_TABLE,
         Key: { personId },
@@ -246,6 +285,72 @@ async function writePreference(personId: string, key: string, value: string, now
     ExpressionAttributeNames: { '#k': key },
     ExpressionAttributeValues: { ':v': value, ':now': now },
   }));
+}
+
+/**
+ * RECORD THE VISIT A NEW ACCOUNT CAME FROM (DESIGN-PROCESSES section 14.3), on that person's record and nothing else of it: the
+ * write names `visit` and `updatedAt` on the record keyed by `personId`, which is all the writer's grant allows. A later visit
+ * replaces an earlier one, each one's process unclaimed. It names the account's classification, so only that classification's
+ * router claims it. Not best-effort: the hand-off that follows is refused without it, so a
+ * failure is the caller's to see. False where no store is configured.
+ */
+export async function recordVisit(personId: string, visit: { conversation: string; visitor: string; classification: string }, now: Date = new Date(), deps: VisitStore = {}): Promise<boolean> {
+  if (!personId || typeof visit?.conversation !== 'string' || typeof visit?.visitor !== 'string' || typeof visit?.classification !== 'string' || !visit.classification) return false;
+  const record: PersonVisit = { conversation: visit.conversation, visitor: visit.visitor, at: now.toISOString(), classification: visit.classification };
+  if (!deps.send) {
+    const ext = await delegate('recordVisit', { personId, visit: record });
+    if (ext.handled) return true;
+  }
+  const table = deps.table ?? USER_PROFILE_TABLE;
+  if (!table) return false;
+  // A VISIT ALREADY CLAIMED IS NEVER REWRITTEN: a retried claim or bind records again only a visit no router has taken, so a
+  // second hand-off can never be claimed into a second onboarding.
+  try {
+    await (deps.send ?? ((c: unknown) => ddb().send(c as UpdateCommand)))(new UpdateCommand({
+      TableName: table,
+      Key: { personId },
+      UpdateExpression: 'SET #visit = :visit, #updatedAt = :now',
+      ConditionExpression: 'attribute_not_exists(#visit.#process)',
+      ExpressionAttributeNames: { '#visit': 'visit', '#updatedAt': 'updatedAt', '#process': 'process' },
+      ExpressionAttributeValues: { ':visit': record, ':now': now.toISOString() },
+    }));
+  } catch (err) {
+    if ((err as { name?: string })?.name !== 'ConditionalCheckFailedException') throw err;
+  }
+  return true;
+}
+
+/**
+ * CLAIM A PERSON'S VISIT FOR ONE ONBOARDING PROCESS (DESIGN-PROCESSES section 14.3), the receiving router's check before any
+ * lookup or creation: one conditional write sets the visit's process where the person holds a visit written within
+ * `VISIT_CLAIM_WINDOW_MS`, made at the claiming router's own classification, of the very conversation the hand-off was put from
+ * (`from`, which the sending router writes, never a workflow), whose process is unset or is this one, so a redelivered hand-off is the same claim. Anything else is
+ * refused: no record, an older one, another classification's, another conversation's, or one another process claimed. A store that cannot be reached is refused too, and the
+ * caller says so; nothing is ever claimed on a failure.
+ */
+export async function claimVisit(
+  personId: string, processId: string, bound: { classification: string; from: string }, now: Date = new Date(), deps: VisitStore = {},
+): Promise<'claimed' | 'refused'> {
+  if (!personId || !/^[a-f0-9]{12}$/.test(processId) || !bound?.classification || !bound?.from) return 'refused';
+  const table = deps.table ?? USER_PROFILE_TABLE;
+  if (!table) return 'refused';
+  try {
+    await (deps.send ?? ((c: unknown) => ddb().send(c as UpdateCommand)))(new UpdateCommand({
+      TableName: table,
+      Key: { personId },
+      UpdateExpression: 'SET #visit.#process = :process',
+      ConditionExpression: 'attribute_exists(#visit.#at) AND #visit.#at >= :since AND #visit.#cls = :mine AND #visit.#conv = :from'
+        + ' AND (attribute_not_exists(#visit.#process) OR #visit.#process = :process)',
+      ExpressionAttributeNames: { '#visit': 'visit', '#process': 'process', '#at': 'at', '#cls': 'classification', '#conv': 'conversation' },
+      ExpressionAttributeValues: {
+        ':process': processId, ':since': new Date(now.getTime() - VISIT_CLAIM_WINDOW_MS).toISOString(), ':mine': bound.classification, ':from': bound.from,
+      },
+    }));
+    return 'claimed';
+  } catch (err) {
+    if ((err as { name?: string })?.name !== 'ConditionalCheckFailedException') console.warn('[user-profile] a visit could not be claimed', { err: (err as Error)?.name });
+    return 'refused';
+  }
 }
 
 /**

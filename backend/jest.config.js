@@ -7,7 +7,7 @@ module.exports = {
   // The assistant session, the person resolver, email consent and account state in memory, and the test
   // instance's admin session roles, for every suite;
   // see each file for why and which suites test it for real.
-  setupFiles: ['<rootDir>/test/setup/assistant-session.ts', '<rootDir>/test/setup/person-resolver.ts', '<rootDir>/test/setup/email-consent.ts', '<rootDir>/test/setup/account-state.ts', '<rootDir>/test/setup/admin-session-roles.ts'],
+  setupFiles: ['<rootDir>/test/setup/assistant-session.ts', '<rootDir>/test/setup/person-resolver.ts', '<rootDir>/test/setup/email-consent.ts', '<rootDir>/test/setup/account-state.ts', '<rootDir>/test/setup/admin-session-roles.ts', '<rootDir>/test/setup/service-admin.ts'],
   // Keep the default `npm test` skip-free. The live image-gen suite hits PAID
   // external providers (OpenAI, FAL) and is opt-in via RUN_LIVE_IMAGE_GEN=1 — so
   // rather than collect-then-skip it (which reports a skip on every run), don't

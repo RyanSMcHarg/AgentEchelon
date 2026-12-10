@@ -12,7 +12,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 import { PROPOSAL_OPS, agentStepIsNarrowed, eventWorkflowErrors, proposalOf, SHIPPED_EVENT_WORKFLOWS, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
-import { PROPOSAL_TTL_SECONDS, proposalDraft, proposalDraftRefusal, proposalRecordOf, proposalRefusal } from '../../lambda/src/lib/proposals';
+import { offerPersonRequest, personRequestOffered, PERSON_COMMAND, PERSON_REQUEST_TOOL } from '../../lambda/src/lib/person-request-offer';
+import { PERSON_ASKER, PROPOSAL_TTL_SECONDS, proposalDraft, proposalDraftRefusal, proposalRecordOf, proposalRefusal } from '../../lambda/src/lib/proposals';
 import { TOKEN_KINDS, tokenKey } from '../../lambda/src/lib/tokens';
 import { NOTICE_KINDS, MUTABLE_KINDS } from '../../lambda/src/lib/notice-preferences';
 import { applyProposal } from '../../lambda/src/proposals-api';
@@ -26,6 +27,11 @@ import { runAgentStep } from '../../lambda/src/lib/event-agent-step';
 import { edgeContext } from '../helpers/edge-context';
 // The ops room with its first look as an agent step, the step a proposal is declared on.
 import { AGENT_STEP_OPS_ROOM } from '../helpers/agent-step-ops-room';
+import { useDefaultDeployment, useFieldServiceTypes } from '../helpers/field-service-deployment';
+
+// THE DEMO'S DECLARED TYPES, beside the core types, for every test in this file.
+useFieldServiceTypes();
+afterAll(() => { useDefaultDeployment(); });
 
 // The deciders are cleared for the standard conversations here (`lib/conversation-access.ts`); an uncleared caller's
 // refusal is proven in `lib/a-person-route-reaches-only-a-conversation-its-caller-reaches.test.ts`.
@@ -49,7 +55,7 @@ const CHASE = SHIPPED_EVENT_WORKFLOWS['chase-unredeemed'];
 
 describe('an agent step that proposes (decision 8, rules 5 to 8)', () => {
   it('proposes one registered op, at an event that op is proposed at, to the one person who confirms it', () => {
-    expect(Object.keys(PROPOSAL_OPS)).toEqual(['send_nudge', 'open_conversation', 'add_to_meeting']);
+    expect(Object.keys(PROPOSAL_OPS)).toEqual(['send_nudge', 'open_conversation', 'add_to_meeting', 'request_person', 'request_call']);
     expect(proposalOf(CHASE.states['draft-nudge'].agent)).toBe('send_nudge');
     const wf = clone(CHASE) as any;
     wf.states['draft-nudge'].agent.propose = ['send_nudge', 'open_conversation'];
@@ -172,7 +178,7 @@ function world(opts: { record: Record<string, unknown>; members?: string[]; hold
     send: async (cmd: any) => {
       // A person's own membership, looked up as them.
       if (cmd.constructor.name === 'DescribeChannelMembershipCommand') {
-        if (cmd.input.MemberArn !== cmd.input.ChimeBearer || !(opts.members ?? []).includes(cmd.input.MemberArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
+        if (cmd.input.ChimeBearer !== process.env.SERVICE_ADMIN_ARN || !(opts.members ?? []).includes(cmd.input.MemberArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
         return { ChannelMembership: {} };
       }
       return { Tags: [{ Key: 'classification', Value: 'standard' }] };
@@ -279,7 +285,8 @@ describe('the apply endpoint (rule 8)', () => {
   it('the claim is applying while the act runs, and the audit records applied only after the act was done', () => {
     const api = read('proposals-api.ts');
     expect(api).toMatch(/const decision = body\.decision === 'apply' \? 'applying' : 'declined';/);
-    expect(api.indexOf('act = await performAct(')).toBeLessThan(api.indexOf('audit(outcome);'));
+    expect(api.indexOf('audit(outcome, actResult);')).toBeGreaterThan(-1);
+    expect(api.indexOf('act = await performAct(')).toBeLessThan(api.indexOf('audit(outcome, actResult);'));
   });
 
   it('a proposal to a role\'s holder is applied only while the caller still holds the role, read from the context row now', async () => {
@@ -358,6 +365,7 @@ describe('the reminder, once per invitation (ADR-061 decision 8; "at most one nu
   it('is a kind the invitee may stop: it honors their preference and carries the one-click unsubscribe', async () => {
     expect(NOTICE_KINDS.nudge).toEqual({ transactional: false });
     expect(MUTABLE_KINDS).toContain('nudge');
+    process.env.APP_URL = 'https://x';
     expect(transactionalMailOf({ mail: 'nudge', personArn: `${APP}/user/jordan`, address: 'a@b.co', name: 'J', channelArn: CHANNEL, link: 'https://x/invite.html#t=1', note: 'n' })).toMatchObject({ mail: 'nudge', note: 'n' });
     const email = jest.fn().mockResolvedValue({ emailed: ['jordan'] });
     expect(await sendTransactionalMail({ mail: 'nudge', personArn: `${APP}/user/jordan`, address: 'a@b.co', name: 'J', channelArn: CHANNEL, link: 'https://x/l', sender: 'Riley', title: 'Plan', note: 'See you.' }, { email, voice: async () => defaultEmailVoice() })).toBe(true);
@@ -410,5 +418,65 @@ describe('the processor drafts and offers it, and executes nothing (rules 5 and 
     expect(offer.indexOf('writeProposal(')).toBeLessThan(offer.indexOf('await post('));
     expect(offer).toMatch(/await post\(content \|\| draft, \[addressee\], 'posted', made\.card\)/);
     expect(processor).toMatch(/\.\.\.\(proposal \? \{ proposal \} : \{\}\)/);
+  });
+});
+
+describe('a request for a person, proposed by the assistant (WT28, request_person)', () => {
+  const asked = () => proposalRecordOf({
+    channelArn: CHANNEL, addresseeArn: RILEY_ARN, now: NOW, token: 'handle-p',
+    fields: { op: 'request_person', classification: 'standard', addressedAs: PERSON_ASKER, workflow: 'request', step: PERSON_REQUEST_TOOL, runKey: 'k', draft: '' },
+  }).record;
+
+  it('is proposed by a request turn alone, never an event step, and its confirm is the person\'s own /person message', () => {
+    expect(PROPOSAL_OPS.request_person).toEqual({ events: [], addressee: undefined, reachesOutside: false });
+    expect(PERSON_COMMAND).toBe('/person');
+    const card = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'frontend', 'packages', 'chat', 'src', 'components', 'ConversationInterface.tsx'), 'utf8');
+    expect(card).toMatch(/onRequestPerson=\{activeConversation \? async \(\) => \{ await sendMessage\('\/person'/);
+  });
+
+  it('is offered only where the conversation\'s type declares an escalation role', () => {
+    expect(personRequestOffered('service-visit')).toBe(true);
+    expect(personRequestOffered('ops')).toBe(false);
+    expect(personRequestOffered(undefined)).toBe(false);
+  });
+
+  it('records a proposal addressed to the person who asked and posts the card to them alone; nobody is brought in', async () => {
+    const written: any[] = [];
+    const posted: any[] = [];
+    const out = await offerPersonRequest(
+      { channelArn: CHANNEL, requesterArn: RILEY_ARN, classification: 'shared', correlationId: 'msg-1' },
+      { writeProposal: async (r: any) => { written.push(r); }, cardText: async () => 'Bring in a person?', postCard: async (c: any) => { posted.push(c); }, now: () => NOW * 1000 },
+    );
+    expect(out).toMatchObject({ offered: true });
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({ kind: 'proposal', op: 'request_person', personArn: RILEY_ARN, channelArn: CHANNEL, addressedAs: PERSON_ASKER, classification: 'shared' });
+    expect(posted).toEqual([{ content: 'Bring in a person?', to: RILEY_ARN, card: { id: expect.any(String), op: 'request_person', expiresAt: NOW + PROPOSAL_TTL_SECONDS } }]);
+  });
+
+  it('offers nothing when the card has no words, and records nothing', async () => {
+    const written: any[] = [];
+    const out = await offerPersonRequest(
+      { channelArn: CHANNEL, requesterArn: RILEY_ARN, classification: 'shared', correlationId: 'msg-1' },
+      { writeProposal: async (r: any) => { written.push(r); }, cardText: async () => '  ', postCard: async () => { throw new Error('nothing is posted'); } },
+    );
+    expect(out).toHaveProperty('error');
+    expect(written).toEqual([]);
+  });
+
+  it('the apply endpoint records the addressee\'s answer once and invokes nothing', async () => {
+    const w = world({ record: asked(), members: [RILEY_ARN] });
+    const out = await applyProposal(event(RILEY, { proposal: 'handle-p', decision: 'apply' }), w.deps);
+    expect(JSON.parse(out.body)).toEqual({ applied: true, op: 'request_person' });
+    expect(w.items.get(tokenKey('proposal', 'handle-p'))).toMatchObject({ decision: 'applied' });
+    expect(w.invoked).toEqual([]);
+    expect((await applyProposal(event(RILEY, { proposal: 'handle-p', decision: 'apply' }), w.deps)).statusCode).toBe(409);
+  });
+
+  it('DENY: another member and an assistant\'s session are refused, and nothing is consumed or invoked', async () => {
+    const w = world({ record: asked(), members: [RILEY_ARN, `${APP}/user/${SAM}`] });
+    expect(JSON.parse((await applyProposal(event(SAM, { proposal: 'handle-p', decision: 'apply' }), w.deps)).body).code).toBe('NOT_ADDRESSEE');
+    expect((await applyProposal(event('../bot/standard', { proposal: 'handle-p', decision: 'apply' }), w.deps)).statusCode).toBe(403);
+    expect(w.items.get(tokenKey('proposal', 'handle-p'))!.consumedAt).toBeUndefined();
+    expect(w.invoked).toEqual([]);
   });
 });

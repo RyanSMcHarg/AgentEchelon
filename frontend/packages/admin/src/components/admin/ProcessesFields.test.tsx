@@ -60,6 +60,32 @@ describe("a version's processes on the assistant's page (SPEC-PROCESSES P1)", ()
     expect(screen.getByTestId('process-entry-incident-response')).toBeTruthy();
   });
 
+  it('names the stage that ends the process, from the steps of the workflows it links, and clears it again', () => {
+    const onPatch = vi.fn();
+    render(<ProcessesFields draft={draft()} onPatch={onPatch} canEdit profileName="ops-premium" />);
+    fireEvent.click(screen.getByTestId('process-edit-incident-response'));
+    fireEvent.click(screen.getByTestId('process-step-review'));
+    const pick = screen.getByTestId('process-final-stage') as HTMLSelectElement;
+    expect([...pick.options].map((o) => o.value)).toEqual(['', 'incident-triage|triage', 'ops-room|lead-task', 'ops-room|review']);
+    fireEvent.change(pick, { target: { value: 'ops-room|review' } });
+    fireEvent.click(screen.getByTestId('process-done'));
+    expect(onPatch).toHaveBeenLastCalledWith({ processes: { 'incident-response': expect.objectContaining({ finalStage: { workflow: 'ops-room', step: 'review' } }) } });
+  });
+
+  it('a final stage already declared shows chosen, and clearing it leaves none', () => {
+    const onPatch = vi.fn();
+    const d = draft();
+    d.processes!['incident-response'] = { ...d.processes!['incident-response'], finalStage: { workflow: 'ops-room', step: 'review' } };
+    render(<ProcessesFields draft={d} onPatch={onPatch} canEdit profileName="ops-premium" />);
+    fireEvent.click(screen.getByTestId('process-edit-incident-response'));
+    fireEvent.click(screen.getByTestId('process-step-review'));
+    expect((screen.getByTestId('process-final-stage') as HTMLSelectElement).value).toBe('ops-room|review');
+    fireEvent.change(screen.getByTestId('process-final-stage'), { target: { value: '' } });
+    fireEvent.click(screen.getByTestId('process-done'));
+    expect(onPatch).toHaveBeenCalled();
+    expect(onPatch.mock.calls.at(-1)![0].processes['incident-response']).not.toHaveProperty('finalStage');
+  });
+
   it('edits a process under its fixed name, opening on its phases, and removes one, the last removal clearing the field', () => {
     const onPatch = vi.fn();
     render(<ProcessesFields draft={draft()} onPatch={onPatch} canEdit profileName="ops-premium" />);

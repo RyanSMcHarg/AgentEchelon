@@ -20,6 +20,7 @@ import {
   type ParticipantRoleDeclaration,
   type ParticipantRoleSource,
 } from './conversation-types';
+import { OPENER_PERSON_FIELD } from './event-openers';
 
 /** A participant role's name: `lead`, `organizer`, `on-call:network`. Never a colon at the start, never spaces. */
 export const PARTICIPANT_ROLE_NAME = /^[a-z][a-z0-9-]{0,31}(:[a-z0-9-]{1,32})?$/;
@@ -29,11 +30,11 @@ export const MAX_PARTICIPANT_ROLES = 16;
 export const PARTICIPANT_ROLE_AUDIENCE_CAP = 10;
 
 /** The kind of a source, as the holdings record it as each holding's origin. */
-export type ParticipantRoleSourceKind = 'event' | 'group' | 'resolveVia' | 'invitation' | 'creator' | 'host';
+export type ParticipantRoleSourceKind = 'event' | 'group' | 'resolveVia' | 'invitation' | 'creator' | 'host' | 'fact';
 
 export function sourceKindOf(source: ParticipantRoleSource): ParticipantRoleSourceKind | undefined {
   const keys = Object.keys(source ?? {});
-  for (const k of ['event', 'group', 'resolveVia', 'invitation', 'creator', 'host'] as const) if (keys.includes(k)) return k;
+  for (const k of ['event', 'group', 'resolveVia', 'invitation', 'creator', 'host', 'fact'] as const) if (keys.includes(k)) return k;
   return undefined;
 }
 
@@ -122,6 +123,14 @@ export function invitableRoleOf(typeKey: string | null | undefined, name: string
 export interface MixedTrustContext {
   /** The classifications whose audience is outside the deployment's own people (`outsideClassificationValues()`). */
   outside?: readonly string[];
+  /** The classifications whose conversations hold outside people beside the deployment's own (`sharedClassificationValues()`). */
+  shared?: readonly string[];
+  /**
+   * THE AUDIENCE OF THE CONVERSATION ITSELF, from its classification, where the caller has it (the router, at run time). A
+   * conversation whose audience is not the deployment's own people is mixed trust whatever its type declares, so a type with
+   * no `classifications` list held there (a meeting's, an ordinary one) names no role to the outside people in it.
+   */
+  conversationAudience?: 'members' | 'outside' | 'shared';
   /** An issuer's kind by its registry id, where the caller has the registry. */
   issuerKind?: (id: string) => string | undefined;
 }
@@ -130,16 +139,27 @@ export interface MixedTrustContext {
 const OUTSIDE_ISSUER_KINDS: readonly string[] = ['guest', 'invitation-link', 'host-assertion'];
 
 /**
- * A ROOM A GUEST OR A LINK SESSION MAY READ (SPEC-CONVERSATION-SECURITY Layer 7, FR16): the type may carry an outside
- * classification, its invitations admit `link` redemption, or it names an issuer whose people are not the deployment's
- * own. A holding is said in such a room only when its role declares `visibleToGuests`.
+ * WHY A TYPE IS MIXED TRUST, or undefined when it is not: `outside` when it may carry an outside classification, admits
+ * `link` redemption or names an issuer whose people are not the deployment's own; `shared` when the only reason is that
+ * it may carry a shared classification, whose outside people signed in and were admitted against it.
+ */
+export function mixedTrustOf(typeKey: string | undefined | null, ctx: MixedTrustContext = {}, config: ConversationTypeConfig | undefined = typeKey ? CONVERSATION_TYPES[typeKey] : undefined): 'outside' | 'shared' | undefined {
+  if (ctx.conversationAudience === 'outside') return 'outside';
+  if (!config) return ctx.conversationAudience === 'shared' ? 'shared' : undefined;
+  if ((config.classifications ?? []).some((c) => (ctx.outside ?? ['guest', 'customer']).includes(c))) return 'outside';
+  if (typeKey && invitationPolicyOf(typeKey)?.modes.includes('link')) return 'outside';
+  if ((config.admitsIssuers ?? []).some((id) => OUTSIDE_ISSUER_KINDS.includes(ctx.issuerKind?.(id) ?? ''))) return 'outside';
+  if ((config.classifications ?? []).some((c) => (ctx.shared ?? []).includes(c))) return 'shared';
+  return ctx.conversationAudience === 'shared' ? 'shared' : undefined;
+}
+
+/**
+ * A ROOM A GUEST, A LINK SESSION OR AN OUTSIDE PERSON MAY READ (SPEC-CONVERSATION-SECURITY Layer 7, FR16): the type may
+ * carry an outside or a shared classification, its invitations admit `link` redemption, or it names an issuer whose
+ * people are not the deployment's own. A holding is said in such a room only when its role declares `visibleToGuests`.
  */
 export function typeIsMixedTrust(typeKey: string | undefined | null, ctx: MixedTrustContext = {}): boolean {
-  const config: ConversationTypeConfig | undefined = typeKey ? CONVERSATION_TYPES[typeKey] : undefined;
-  if (!config) return false;
-  if ((config.classifications ?? []).some((c) => (ctx.outside ?? ['guest', 'customer']).includes(c))) return true;
-  if (invitationPolicyOf(typeKey!)?.modes.includes('link')) return true;
-  return (config.admitsIssuers ?? []).some((id) => OUTSIDE_ISSUER_KINDS.includes(ctx.issuerKind?.(id) ?? ''));
+  return mixedTrustOf(typeKey, ctx) !== undefined;
 }
 
 /** Whether a holding of this role may be said in a room message of this type. */
@@ -191,8 +211,16 @@ export function participantRoleDeclarationErrors(
     for (const speaker of p?.meetingSpeakers ?? []) {
       if (!names.includes(speaker)) errs.push(`type '${typeKey}': meetingSpeakers '${speaker}' is not one of its participant roles`);
     }
+    // THE PLATFORM EXIT'S ROLE (WT28) is one of the type's, filled from a membership group, so `/person` adds people the group names.
+    if (config.escalation !== undefined) {
+      const decl = roles[config.escalation.role] as ParticipantRoleDeclaration | undefined;
+      if (!decl) errs.push(`type '${typeKey}': escalation.role '${config.escalation.role}' is not one of its participant roles`);
+      else if (!decl.from.some((f) => sourceKindOf(f) === 'group')) errs.push(`type '${typeKey}': escalation.role '${config.escalation.role}' is filled from a membership group`);
+    }
     const openerFields = (config.openedBy ?? []).map((o) => ({ ...(o.fields ?? {}), ...(o.values ?? {}) }));
-    const mixed = typeIsMixedTrust(typeKey, ctx);
+    const openerPeople = (config.openedBy ?? []).map((o) => o.people ?? {});
+    const trust = mixedTrustOf(typeKey, ctx, config);
+    const mixed = trust !== undefined;
     const invitations = invitationPolicyOf(typeKey);
     const typeConnectors = new Set((p?.resolveVia ?? []).map((r) => r.connectorId));
     for (const name of names) {
@@ -206,12 +234,20 @@ export function participantRoleDeclarationErrors(
       for (const [i, source] of decl.from.entries()) {
         const sat = `${at} from[${i}]`;
         const kind = isObj(source) ? sourceKindOf(source as ParticipantRoleSource) : undefined;
-        if (!kind) { errs.push(`${sat}: is one of event, group, resolveVia, invitation, creator or host`); continue; }
+        if (!kind) { errs.push(`${sat}: is one of event, group, resolveVia, invitation, creator, host or fact`); continue; }
         kinds.add(kind);
         if (kind === 'event') {
-          const field = (source as { event: unknown }).event;
-          if (field !== 'forPerson') errs.push(`${sat}: event names forPerson, the one person field an opening event carries`);
-          else if (!openerFields.length) errs.push(`${sat}: an event source needs a type an event opens (openedBy)`);
+          const s = source as { event: unknown; field?: unknown };
+          if (s.event === 'person') {
+            // A NAMED PERSON FIELD OF THE OPENING EVENT, which every opener of the type declares in `people`, so a field the
+            // type does not declare names nobody.
+            const named = typeof s.field === 'string' ? s.field : '';
+            if (!OPENER_PERSON_FIELD.test(named)) errs.push(`${sat}: an event person source names its field (${OPENER_PERSON_FIELD.source})`);
+            else if (!openerPeople.length) errs.push(`${sat}: an event source needs a type an event opens (openedBy)`);
+            else if (openerPeople.some((people) => !people[named])) errs.push(`${sat}: an opener of this type does not declare the person field "${named}" (people)`);
+          } else if (s.event !== 'forPerson') errs.push(`${sat}: event names forPerson, or { event: 'person', field } for a person field the opener declares`);
+          // A TYPE ANOTHER TYPE'S WORKFLOW OPENS (`openedByWorkflow`) is opened for the one person its `open` step names.
+          else if (!openerFields.length && !config.openedByWorkflow) errs.push(`${sat}: an event source needs a type an event opens (openedBy) or another type's workflow opens (openedByWorkflow)`);
           else if (openerFields.some((f) => !f.forPerson)) errs.push(`${sat}: an opener of this type does not map forPerson`);
         } else if (kind === 'group') {
           const group = (source as { group: unknown }).group;
@@ -230,6 +266,9 @@ export function participantRoleDeclarationErrors(
           // creator records; a type the platform opens on its own is opened on nobody's confirmation.
           if ((source as { creator: unknown }).creator !== true) errs.push(`${sat}: a creator source is { creator: true }`);
           if (config.initiation === 'system') errs.push(`${sat}: a creator source needs a type a person's confirmed proposal opens, and the platform opens this one on its own`);
+        } else if (kind === 'fact') {
+          // THE PERSON A CONNECTOR FACT NAMES, added by a workflow's add step once the router confirmed the receiver's record.
+          if ((source as { fact: unknown }).fact !== true) errs.push(`${sat}: a fact source is { fact: true }`);
         } else if (kind === 'host') {
           // THE ROLE A CREATING APPLICATION ASSERTED for each member it named (`memberIdentities[].role`), read when the
           // holdings are read and never stored.
@@ -257,7 +296,11 @@ export function participantRoleDeclarationErrors(
       // MODERATION IS A POWER OVER THE ROOM, so a source a vendor or an outsider can fill never confers it.
       if (confers?.moderator === true) {
         if (kinds.has('resolveVia')) errs.push(`${at}: confers moderator, which a resolveVia source never fills`);
-        if ((kinds.has('invitation') || kinds.has('event')) && mixed) {
+        if (kinds.has('fact')) errs.push(`${at}: confers moderator, which a fact source never fills`);
+        // ON A SHARED TYPE, an event source may confer it on one holder: the creator makes them a moderator only when their
+        // own clearance is a member classification's, so an outside person an event names is never one (`eventModeratorAdmits`).
+        const sharedEventLead = trust === 'shared' && kinds.has('event') && !kinds.has('invitation') && decl.holders === 'one';
+        if ((kinds.has('invitation') || kinds.has('event')) && mixed && !sharedEventLead) {
           errs.push(`${at}: confers moderator, and an invitation or event source on a type a guest or a link session reads never fills it`);
         }
       }

@@ -44,11 +44,13 @@ import * as path from 'path';
 import { INTERACTION_KINDS, isHumanWaiting, type InteractionKind } from '../lambda/src/lib/interaction-kinds';
 import { TURN_ENTRIES, turnEntryOf } from '../lambda/src/lib/turn-declaration';
 import { transformToMessageRecord } from '../lambda/src/analytics-aurora/kinesis-archival';
+import { routerSource } from './helpers/router-source';
+import { processorSource } from './helpers/processor-source';
 
 const read = (rel: string) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
 const flat = (s: string) => s.replace(/\s+/g, ' ');
 
-const router = read('lambda/src/router-agent-handler.ts');
+const router = routerSource();
 const routerFlat = flat(router);
 
 /**
@@ -155,7 +157,7 @@ describe('the router declares the door on every turn it dispatches from a messag
 });
 
 describe('the processor records the entry on every message of the turn', () => {
-  const core = flat(read('lambda/src/lib/async-processor-core.ts'));
+  const core = flat(processorSource());
   const processor = flat(read('lambda/src/assistant-async-processor.ts'));
 
   it('stamps it from one value on the analytics record and the update that carries it', () => {

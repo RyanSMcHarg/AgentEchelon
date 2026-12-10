@@ -64,7 +64,7 @@ import { readAltAssignment, challengerOf, DUEL_ROLE, type LegacyBattleBinding } 
 import { challengerBotArnOf, type ChannelBattleConfig } from './lib/battle-state.js';
 import { userArnFor } from './lib/person-arn.js';
 import { responder, originsFrom, DEV_ORIGIN } from './lib/http-response.js';
-import { chimeMessagingClient } from './lib/chime/clients.js';
+import { chimeMessagingClient, serviceAdminArn } from './lib/chime/clients.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 
 const messagingClient = chimeMessagingClient({});
@@ -202,20 +202,20 @@ async function loadExperiment(experimentId: string): Promise<Experiment | null> 
  * code path that later mutates Metadata could re-open the gap.
  * ListChannelModerators is the live, authoritative source.
  *
- * Returns true iff the caller appears in the moderator list. Uses the
- * caller's own ARN as ChimeBearer (allowed: a user can list moderators
- * of channels they're a member of). On any AWS error we fail CLOSED —
- * deny the action rather than allow it on a transient failure.
+ * Returns true iff the caller appears in the moderator list, read bearing the
+ * service admin by its exact ARN, never the caller (tenet D1). On any AWS error
+ * we fail CLOSED: deny the action rather than allow it on a transient failure.
  */
 // Read with ListChannelModerators, the action this function's role holds (`personModeratesChannel` asks DescribeChannelModerator).
 async function callerIsModerator(channelArn: string, callerArn: string): Promise<boolean> {
-  if (!callerArn) return false;
+  const bearer = serviceAdminArn();
+  if (!callerArn || !bearer) return false;
   try {
     let nextToken: string | undefined;
     do {
       const res = await messagingClient.send(new ListChannelModeratorsCommand({
         ChannelArn: channelArn,
-        ChimeBearer: callerArn,
+        ChimeBearer: bearer,
         MaxResults: 50,
         NextToken: nextToken,
       }));
@@ -723,7 +723,7 @@ async function handleGet(event: APIGatewayProxyEvent, origin?: string): Promise<
    * is a breaking change to a live route, so the name stays and this comment carries the intent.
    *
    * It is an AFFORDANCE, never the enforcement. The grant is: a profile without
-   * `attachmentsReadable` has no `s3:GetObject` on `attachments/*`, so a client that ignores this
+   * `attachmentsReadable` has no `s3:GetObject` on its classification's uploads, so a client that ignores this
    * field still cannot make the turn read the file - it only makes a person wonder why not.
    */
   const attachmentsReadable = statusClassification

@@ -5,8 +5,8 @@
  * The unit suites prove the shape (`an-incident-resolve-moves-its-run-to-the-review.test.ts`) and the process id's carriage
  * (`a-process-id-follows-the-open-step.test.ts`). What only a deployment proves is the whole incident as one process, which this
  * spec drives itself, from an alarm it owns:
- *  - with the ops version declaring `incident-response` over `incident-triage` and `ops-room`, an alarm opens the incident
- *    conversation at once, led by the on-call, under the process the alarm started, and the whole team conversation is told
+ *  - with the ops version declaring `incident-response` over the client edition's own `incident-triage` and `ops-room`
+ *    (`opsEventWorkflows`, on the service team's two conversation types, `SERVICE_TEAM`), an alarm opens the incident conversation at once, led by the on-call, under the process the alarm started, and the whole team conversation is told
  *    where it is, with the on-call mentioned;
  *  - the on-call resolves the incident, completes the investigation and then the post-incident review, which starts only after
  *    both, and the team conversation is told "resolved" once;
@@ -44,22 +44,29 @@ import { pollFor } from './helpers/task-backend';
 import { noteProgress } from './helpers/watchdog/current';
 import { SSM_ROOT, STACK_PREFIX } from './helpers/stack-prefix';
 import { awsv } from './helpers/aws';
-import { SHIPPED_EVENT_WORKFLOWS } from '../../backend/lambda/src/lib/event-workflow';
 import { withWorkflowFor } from './helpers/version-under-test';
 import { replacingDraft, draftIdOf } from './helpers/profile-draft';
 import { pressCard } from './helpers/workflow-task';
 import { joinMembershipGroup } from './helpers/team-group';
 import { acknowledge, cancelOpenRuns, childrenOfType, forgetChild, isLive, liveTaskAt, opsRoomsOf, postedBy, posts, postsUntil, press, type Post, removeTasksHeldBy, runTasksIn, saysTemplate, ssmValue } from './helpers/ops-incident';
-import { opsIncidentProcess } from '../../demo/portable-assistants/ops-assistant-manifest';
+import { opsEventWorkflows, opsIncidentProcess } from '../../demo/portable-assistants/ops-assistant-manifest';
+import { SERVICE_TEAM, SERVICE_TEAM_CONVERSATION_TYPES } from '../../demo/portable-assistants/service-team';
+import { installDeploymentConversationTypes } from '../../backend/lib/config/conversation-types';
 import { processShapeOf, runStages, stageSummary } from '../../frontend/packages/admin/src/components/admin/processStages';
+
+// THE DEPLOYMENT DECLARES THE SERVICE TEAM'S TYPES (`npm run demo:team-room -- config`), as every handler installs them from its
+// registry rows, so this run reads them the same way: the team's membership group, its on-call and the incident type.
+installDeploymentConversationTypes(SERVICE_TEAM_CONVERSATION_TYPES);
 
 const RUN = process.env.PROCESS_E2E === '1';
 const haveCreds = () => Boolean(process.env.AWS_PROFILE || process.env.AWS_ACCESS_KEY_ID || process.env.AWS_SESSION_TOKEN);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const STAMP = Date.now().toString(36);
 const ALARM = `${STACK_PREFIX}-e2e-process-${STAMP}`;
-const ON_CALL_GROUP = 'ops-on-call';
-const TEAM = 'ops-team';
+const ON_CALL_GROUP = SERVICE_TEAM.onCallGroup;
+const TEAM = SERVICE_TEAM.teamType;
+/** The client edition's incident workflows, as the Ops version imports them. */
+const CLIENT = opsEventWorkflows();
 const AT = 'premium';
 const PROCESS = 'incident-response';
 const MESSAGING = 'customer-messaging';
@@ -146,7 +153,7 @@ test.describe.serial('an incident is one process from triage to review (P11, WT1
     // and waits only on the incident conversation (`hold`). A run that failed before it read the incident conversation still
     // finds the one this alarm opened. An alarm whose incident conversation never opened leaves the team's run at its `open`
     // step, which its backstop ends.
-    if (!child && leadArn) await tryTo('find the incident conversation', () => { child = opsRoomsOf(leadArn, ALARM)[0] ?? ''; });
+    if (!child && leadArn) await tryTo('find the incident conversation', () => { child = opsRoomsOf(leadArn, ALARM, SERVICE_TEAM.incidentType)[0] ?? ''; });
     if (!messaging && child) await tryTo('find the customer messaging conversation', () => { messaging = childrenOfType(child, MESSAGING)[0] ?? ''; });
     if (admin && messaging) await tryTo("cancel the customer messaging's open runs", () => cancelOpenRuns(adminIdToken, messaging));
     if (admin && child) await tryTo("cancel the incident's open runs", () => cancelOpenRuns(adminIdToken, child));
@@ -187,9 +194,9 @@ test.describe.serial('an incident is one process from triage to review (P11, WT1
     const patch: Record<string, unknown> = {
       eventWorkflows: withWorkflowFor({ eventWorkflows: {
         ...(body.eventWorkflows ?? {}),
-        'incident-triage': JSON.parse(JSON.stringify(SHIPPED_EVENT_WORKFLOWS['incident-triage'])),
-        [MESSAGING]: JSON.parse(JSON.stringify(SHIPPED_EVENT_WORKFLOWS[MESSAGING])),
-      } }, 'ops-room', JSON.parse(JSON.stringify(SHIPPED_EVENT_WORKFLOWS['ops-room']))),
+        'incident-triage': JSON.parse(JSON.stringify(CLIENT['incident-triage'])),
+        [MESSAGING]: JSON.parse(JSON.stringify(CLIENT[MESSAGING])),
+      } }, 'ops-room', JSON.parse(JSON.stringify(CLIENT['ops-room']))),
       processes: opsIncidentProcess(),
       ...(Array.isArray(body.workflows) && body.workflows.length && !body.workflows.includes('incident_first_look') ? { workflows: [...body.workflows, 'incident_first_look'] } : {}),
     };
@@ -207,7 +214,7 @@ test.describe.serial('an incident is one process from triage to review (P11, WT1
     expect(attached.status, JSON.stringify(attached.body).slice(0, 400)).toBe(200);
     ruleId = attached.body.id;
     teamRoom = attached.body.channelArn;
-    expect(teamRoom).toMatch(/\/channel\/team-ops-team-premium$/);
+    expect(teamRoom.endsWith(`/channel/team-${TEAM}-${AT}`), teamRoom).toBe(true);
   });
 
   test('the alarm opens the incident conversation at once, and the whole team is told why, with the on-call mentioned', async () => {
@@ -221,7 +228,7 @@ test.describe.serial('an incident is one process from triage to review (P11, WT1
     for (let attempt = 1; attempt <= 4 && rooms.length === 0; attempt += 1) {
       if (attempt > 1) raise('OK');
       raise('ALARM');
-      rooms = await pollFor(() => Promise.resolve(opsRoomsOf(leadArn, ALARM)), (r) => r.length > 0, { timeoutMs: 60_000, intervalMs: 5_000 });
+      rooms = await pollFor(() => Promise.resolve(opsRoomsOf(leadArn, ALARM, SERVICE_TEAM.incidentType)), (r) => r.length > 0, { timeoutMs: 60_000, intervalMs: 5_000 });
     }
     // NOBODY IS ASKED FIRST: the alarm opens one incident conversation, led by the on-call.
     expect(rooms, 'the alarm opened one incident conversation').toHaveLength(1);
@@ -389,7 +396,7 @@ test.describe.serial('an incident is one process from triage to review (P11, WT1
     expect(((team.steps as Array<{ step: string }>) ?? []).some((s) => s.step === 'review-draft' || s.step === 'review')).toBe(false);
     // THE STAGES AS THE CONSOLE SHOWS THEM (P9, UX section 5): named by the steps' labels on the version this spec activated, in
     // run order, the incident's (the team's run holds none), each with a time, read by the console's own functions.
-    const shape = processShapeOf({ eventWorkflows: SHIPPED_EVENT_WORKFLOWS, processes: opsIncidentProcess() }, PROCESS);
+    const shape = processShapeOf({ eventWorkflows: CLIENT, processes: opsIncidentProcess() }, PROCESS);
     const summary = stageSummary(ended, shape);
     const labels = summary.map((s) => s.label);
     // THE TEAM'S RUN HOLDS NO STAGE OF ITS OWN: the incident's stages come first, customer impact among them.

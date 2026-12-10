@@ -29,6 +29,7 @@ import { chimeIdentityClient } from './lib/chime/clients.js';
 import { membershipPeriods, withinPeriods } from './lib/membership-period.js';
 import { archiveReader, type ArchiveReader } from './lib/archive-reader.js';
 import { recordAccess, type AccessAuditLine } from './lib/access-log.js';
+import { fanOutExchangeOf } from './lib/fan-out-archive.js';
 import { responder, originsFrom, DEV_ORIGIN } from './lib/http-response.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 
@@ -67,9 +68,8 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
   if (!isAllowedOrigin(origin)) return respond(403, { error: 'Origin not allowed' }, origin);
   const authError = requireAdmin(event);
   if (authError) return respond(403, { error: authError }, origin);
-  // Every endpoint here reads conversation ARCHIVE content, a SEPARABLE authorization from base
-  // admin so a future role can be denied archive access. Interim group gate (callerCanReadArchive,
-  // default = the admin groups); the IAM-enforceable capability is the tracked follow-up.
+  // Every endpoint here reads conversation ARCHIVE content, its own authorization: the gateway's grant on the route, and a
+  // trusted administrator's signed call here (`callerCanReadArchive`), never a group alone.
   if (!callerCanReadArchive(event)) {
     return respond(403, { error: 'Archive-view permission required' }, origin);
   }
@@ -99,6 +99,11 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     const path = event.path;
     const method = event.httpMethod;
 
+    // A FAN-OUT'S ARCHIVED EXCHANGE is read on the message route itself (`?fanOutId=`): the same vended, one-conversation
+    // credential for an admin and the same stated, recorded reason for a team, because it is the conversation's content.
+    if (method === 'GET' && path.endsWith('/messages') && event.queryStringParameters?.fanOutId !== undefined) {
+      return readFanOutExchange(archive, event, origin, callerScope, scope ? { assistant: scope.assistant, memberArns: memberArns ?? [] } : null);
+    }
     if (scope && method === 'GET' && path.endsWith('/messages')) {
       return teamListMessages(archive, event, origin, callerScope, scope.assistant, memberArns ?? []);
     }
@@ -345,6 +350,57 @@ async function listMessages(archive: ArchiveReader, event: APIGatewayProxyEvent,
     console.error(`[AdminConversations] ${archive.kind} messages failed:`, err);
     return respond(200, { messages: [], archiveError: (err as Error).message }, origin);
   }
+}
+
+/** A fan-out id as the coordinator keys it: the turn's correlation id. */
+const FAN_OUT_ID_PATTERN = /^[A-Za-z0-9_.:#-]{1,64}$/;
+
+/**
+ * ONE FAN-OUT'S ARCHIVED EXCHANGE (DESIGN-MULTI-AGENT-STRANDS-RUNTIME, "What the archive keeps of a fan-out"): its subtasks,
+ * each leaf's briefing and result, and the collation's input, as the archive holds them (`fan-out-archive.ts`).
+ *
+ * Read exactly as the conversation's messages are. An admin reads on the credential the exchange vended for this one
+ * conversation, which recorded the read and its reason; the conversation must be inside the caller's classification scope.
+ * A team reads on its assistant's route with a stated reason, recorded before anything is returned, and only a fan-out its
+ * own assistant ran, in a conversation its assistant was a member of; any other answers as not found. The fact is read by
+ * the conversation in the path and the id together, so an id from another conversation finds nothing.
+ */
+async function readFanOutExchange(
+  archive: ArchiveReader,
+  event: APIGatewayProxyEvent,
+  origin: string | undefined,
+  callerScope: ClassificationScope,
+  team: { assistant: string; memberArns: string[] } | null,
+): Promise<APIGatewayProxyResult> {
+  const notFound = () => respond(404, { error: 'No fan-out with that id in your scope', code: 'FAN_OUT_NOT_FOUND' }, origin);
+  const channelId = event.pathParameters?.channelId || '';
+  const channelArn = channelId ? `${APP_INSTANCE_ARN}/channel/${channelId}` : '';
+  const fanOutId = (event.queryStringParameters?.fanOutId || '').trim();
+  if (!channelArn || !isValidChannelArn(channelArn) || !FAN_OUT_ID_PATTERN.test(fanOutId)) {
+    return respond(400, { error: 'A conversation id path segment and a fan-out id are required' }, origin);
+  }
+  const reason = (event.queryStringParameters?.reason || '').trim().slice(0, MAX_REASON_LENGTH);
+  if (team && !reason) return respond(400, { error: 'a reason is required to read a conversation', code: 'REASON_REQUIRED' }, origin);
+  if (!(await channelClassificationAllowed(archive, channelArn, callerScope))) {
+    return team ? notFound() : respond(403, { error: 'Conversation is outside your classification scope' }, origin);
+  }
+  if (team) {
+    if (!archive.projection) return respond(501, { error: 'A team-scoped conversation read needs Aurora analytics mode', code: 'TEAM_SCOPE_NEEDS_AURORA' }, origin);
+    if (membershipPeriods(await archive.membership(channelArn), team.memberArns).length === 0) return notFound();
+  }
+  const exchange = fanOutExchangeOf(await archive.fanOutExchange(channelArn, fanOutId));
+  if (!exchange || exchange.channelArn !== channelArn || exchange.fanOutId !== fanOutId) return notFound();
+  // A TEAM SEES ITS OWN ASSISTANTS' FAN-OUTS ALONE, whatever conversation they share with another team's assistant.
+  if (team && exchange.assistant !== team.assistant) return notFound();
+  if (team) {
+    const unrecorded = await readRecorded(origin, {
+      _auditEvent: 'team_fan_out_read', timestamp: new Date().toISOString(),
+      personId: (await callerPersonId(event)) || undefined, assistant: team.assistant, channelArn, fanOutId,
+      capabilities: ['view-messages'], reason,
+    });
+    if (unrecorded) return unrecorded;
+  }
+  return respond(200, { fanOut: exchange }, origin);
 }
 
 /** The longest reason a read records. A reason is a sentence, not a document. */

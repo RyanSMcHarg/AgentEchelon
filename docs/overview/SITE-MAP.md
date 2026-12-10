@@ -55,9 +55,9 @@ Transport, not messaging logic: how each client reaches the engine. A client hol
 | Channel | Status | How it reaches the engine |
 |---|---|---|
 | WebSocket + REST (messaging) | Built | The chat client receives over a WebSocket directly against Amazon Chime SDK Messaging and sends with `SendChannelMessage`; every other action is a REST call to an interaction-layer Lambda, gated in IAM per actor. |
-| WebRTC (real-time audio/video) | Roadmap | Seamed; the connectivity pattern is proven on the predecessor site's communication widget. |
-| Email (outbound) | Partial | Outbound hand-off built; inbound next. |
-| Voice / phone (PSTN) and SMS | Design | Draft design (**NOT BUILT**). A call or a text is part of a conversation through a telephony connector (Twilio first), with no Amazon Chime SDK in the path, and a phone number is never an identity, worked through a delivery; see `communication/SPEC-TELEPHONY` and `communication/DESIGN-TELEPHONY`. Joining an Amazon Chime SDK WebRTC meeting by phone is a separate draft. |
+| WebRTC (real-time audio/video) | Built | Amazon Chime SDK meetings started from a conversation: join, recording, transcript and summary, and meeting requests a person makes and an owner answers; see `interaction/assistants/SPEC-ASSISTANT-MEETINGS` and `DESIGN-MEETING-REQUESTS`. |
+| Email | Built | Outbound hand-off and transactional mail (invitations, notices); a reply by email is posted into its conversation, attributed to its sender, after DMARC and a reply token pass (`email-reply.ts`). |
+| Voice / phone (PSTN) and SMS | Partial | Built, not deployed (the per-call audit record is **NOT BUILT**). A call or a text is part of a conversation through a telephony connector (Twilio first), with no Amazon Chime SDK in the path, and a phone number is never an identity, worked through a delivery; see `communication/SPEC-TELEPHONY` and `communication/DESIGN-TELEPHONY`. Joining an Amazon Chime SDK WebRTC meeting by phone is a separate draft. |
 
 ## Interaction layer - who may act, as whom, at what capability - `interaction` (5 pillars)
 

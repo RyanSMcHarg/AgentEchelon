@@ -14,7 +14,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConversations } from '../../providers/ConversationProvider.chime';
 import { APP_INSTANCE_ARN } from '@ae/shared';
-import { useMeeting } from '../../providers/MeetingProvider';
+import { useMeeting } from '@ae/shared/meeting/providers/MeetingProvider.tsx';
 import { useConversationMeeting } from '../../hooks/useConversationMeeting';
 import ConversationInterface from '../ConversationInterface';
 import MessageInput from '../MessageInput';
@@ -22,7 +22,7 @@ import MeetingRoom from './MeetingRoom';
 import MeetingRoster from './MeetingRoster';
 import { MeetingChatProvider } from './MeetingChatPanel';
 import { aliasMeetingWindow, closeMeetingWindow, nameMeetingWindow, unaliasMeetingWindow } from '../../utils/meetingWindow';
-import './MeetingRoom.css';
+import '@ae/shared/meeting/components/meeting/MeetingRoom.css';
 
 export default function MeetingWindow({ conversationId }: { conversationId: string }) {
   const { t } = useTranslation();

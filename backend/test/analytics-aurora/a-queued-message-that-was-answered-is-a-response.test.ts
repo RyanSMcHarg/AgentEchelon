@@ -1,3 +1,5 @@
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 /**
  * A QUEUED MESSAGE THAT WAS ANSWERED IS A RESPONSE, AND ITS ROW SAYS IT WAITED.
  *
@@ -22,10 +24,10 @@ const path = require('path') as typeof import('path');
 const read = (rel: string) => fs.readFileSync(path.resolve(__dirname, '../..', rel), 'utf8');
 
 const archival = read('lambda/src/analytics-aurora/kinesis-archival.ts');
-const core = read('lambda/src/lib/async-processor-core.ts');
+const core = processorSource();
 const triage = read('lambda/src/lib/turn-triage.ts');
 const proposal = read('lambda/src/lib/turn-triage-proposal.ts');
-const router = read('lambda/src/router-agent-handler.ts');
+const router = routerSource();
 
 const SCHEMA_DIR = path.resolve(__dirname, '../../lambda/src/analytics-aurora/schema');
 const migration = (name: string) => fs.readFileSync(path.join(SCHEMA_DIR, name), 'utf8');

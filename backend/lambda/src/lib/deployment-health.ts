@@ -30,6 +30,7 @@ import type { AwsCredentialIdentity } from '@aws-sdk/types';
 import { GetParametersByPathCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { stripMessageMarkers } from './message-markers.js';
 import { alarmSeries, type DashboardSeries } from './dashboard-data.js';
+import { alarmEnteredStateAt, alarmRefOf, answersAlarmRef } from './alarm-ref.js';
 
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 
@@ -200,12 +201,12 @@ export function toReading(alarm: {
   StateUpdatedTimestamp?: Date;
 }): AlarmReading {
   const reason = stripMessageMarkers(alarm.StateReason || '').replace(/\s+/g, ' ').trim();
-  const at = alarm.StateTransitionedTimestamp ?? alarm.StateUpdatedTimestamp;
+  const at = alarmEnteredStateAt(alarm);
   return {
     name: alarm.AlarmName || '',
     state: alarm.StateValue === 'ALARM' ? 'ALARM' : 'INSUFFICIENT_DATA',
     reason: reason.length > MAX_REASON_CHARS ? `${reason.slice(0, MAX_REASON_CHARS)}...` : reason,
-    since: at ? new Date(at).toISOString() : null,
+    since: Number.isFinite(at) ? new Date(at).toISOString() : null,
   };
 }
 
@@ -396,13 +397,16 @@ function sumForThisDeployment(
  * unavailable and why, which it can say, rather than being handed an empty object it will fill in.
  */
 /**
- * THE WATCHED ALARM, BY ITS NAME ALONE, which never throws. The acting role may describe any alarm in the account; this
- * names exactly one, the one the conversation's own context row records, so no call here lists.
+ * THE WATCHED ALARM, which never throws. The acting role may describe any alarm in the account; this names exactly one, the one the
+ * conversation's own context row records, so no call here lists. The row names it by its ARN or, written before the ARN, by its bare
+ * name (ADR-069 decision 13): CloudWatch is asked by the name, and an ARN is answered only by the alarm of exactly that ARN.
  */
-async function readWatchedAlarm(client: CloudWatchClient, name: string, now: number): Promise<WatchedAlarmReading> {
+async function readWatchedAlarm(client: CloudWatchClient, watched: string, now: number): Promise<WatchedAlarmReading> {
+  const ref = alarmRefOf(watched);
+  const name = ref?.name ?? watched;
   try {
-    const res = await client.send(new DescribeAlarmsCommand({ AlarmNames: [name], AlarmTypes: ['MetricAlarm'], MaxRecords: 1 }));
-    const a = res.MetricAlarms?.[0];
+    const res = ref ? await client.send(new DescribeAlarmsCommand({ AlarmNames: [ref.name], AlarmTypes: ['MetricAlarm'], MaxRecords: 1 })) : undefined;
+    const a = ref && answersAlarmRef(ref, res?.MetricAlarms?.[0]?.AlarmArn) ? res?.MetricAlarms?.[0] : undefined;
     if (!a) return { notice: ALARM_DATA_NOTICE, name, unavailable: 'No alarm of this name exists now; it may have been deleted. Say so rather than reporting it as clear.' };
     const reading = toReading(a);
     const state = a.StateValue === 'ALARM' || a.StateValue === 'OK' ? a.StateValue : 'INSUFFICIENT_DATA';

@@ -8,7 +8,7 @@ related:
   - "./023-battle-round-coordination.md"
   - "./030-a-message-is-answered-by-the-assistant-whose-work-it-answers.md"
   - "./032-where-a-rule-runs.md"
-  - "../../../frontend/packages/chat/src/utils/mentionParser.ts"
+  - "../../../frontend/packages/shared/src/utils/mentionParser.ts"
   - "../../../frontend/packages/chat/src/components/MessageInput.tsx"
   - "../../../frontend/packages/chat/src/services/chimeService.ts"
   - "../../../backend/lambda/src/lib/async-processor-core.ts"
@@ -52,6 +52,8 @@ Somebody needs a word with one person, or with one assistant, about the thing th
 So a private message has to stay **in context**: same conversation, same history, same work, visible to fewer people. That is what a `Target` already does, and it is the half of today's behavior worth protecting rather than replacing.
 
 ### 2. Agent assist: an assistant hands one person something the room must not see
+
+Who sends it is decided in [ADR-071](./071-agent-assist-is-a-second-assistant-that-speaks-only-to-the-person-it-assists.md) (Proposed): a second assistant that never posts where the customer is. Because a hidden member can neither post nor be addressed, it speaks (option A, accepted) in a companion conversation with the support person alone rather than by a targeted message in this one.
 
 An assistant watching a conversation drafts a recommended reply and sends it to the ONE person who will answer. Their client does not post it - it **prepopulates their composer**, so they edit it, or ignore it, and what reaches the room is a message that person wrote and chose to send.
 
@@ -307,7 +309,7 @@ It is asked here rather than assumed because the same question is open in two ot
 - A **character class** (`[A-Za-z0-9._-]`) excluded every human on a deployment that names members by email address: `.someone@example.com hello` matched nothing, so the message was not private and went to the room.
 - A **bare run of non-space characters** fixed that and still could not express a name containing a space: `.Ryan McHarg hello` yields the token `Ryan`, which names nobody.
 
-So there are three forms. The picker always writes the member's id beside the name (`privatePrefixFor`, `frontend/packages/chat/src/utils/mentionParser.ts`), because a display name is not unique; the bare and name-only delimited forms remain for a hand-typed address:
+So there are three forms. The picker always writes the member's id beside the name (`privatePrefixFor`, `frontend/packages/shared/src/utils/mentionParser.ts`), because a display name is not unique; the bare and name-only delimited forms remain for a hand-typed address:
 
 | Form | When | Example |
 |---|---|---|

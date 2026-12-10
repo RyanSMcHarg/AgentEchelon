@@ -22,6 +22,7 @@
  * declared) resolves via SSM dynamic refs (not Fn::importValue), so the assistant stacks deploy decoupled.
  */
 
+import { deliverablesPrefix, generatedImagesPrefix, uploadsPrefix } from '../../lambda/src/lib/conversation-files';
 import { CONNECTOR_REPLAY_TABLE_PARAM } from './connectors-stack';
 import * as cdk from 'aws-cdk-lib';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
@@ -31,15 +32,16 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaNodeJs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as lambdaDestinations from 'aws-cdk-lib/aws-lambda-destinations';
 import * as sns from 'aws-cdk-lib/aws-sns';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as snsSubscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
-import { transcriptPrefix } from '../../lambda/src/lib/meeting-transcript';
 import * as scheduler from 'aws-cdk-lib/aws-scheduler';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as cr from 'aws-cdk-lib/custom-resources';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import { Construct } from 'constructs';
 import { dataRemovalPolicy } from '../config/environment';
+import { meetingRequestsTableName } from '../config/meeting-requests';
 import { createHash } from 'node:crypto';
 import * as path from 'path';
 import { AgentGuardrails } from '../constructs/bedrock-guardrails';
@@ -66,25 +68,36 @@ import { MAX_INTENT_PACK_BYTES, packPointerValue, parseIntentPack, taskStateMach
 import { machineCatalogConditionErrors } from '../../lambda/src/lib/task-state-machines';
 import { buildSourceTable, catalogEntryForVariables, sourceLookup, type VariableCatalogEntry } from '../../lambda/src/lib/variables';
 import { imageModelsAllowedFor, modelAllowedFor } from '../config/model-availability';
-import { CONVERSATION_TYPES, classificationAllowedForType, membershipSourceGroups } from '../config/conversation-types';
+import { CONVERSATION_TYPES, classificationAllowedForType, membershipSourceGroups, typesWithManualStages } from '../config/conversation-types';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as eventTargets from 'aws-cdk-lib/aws-events-targets';
 import { defaultProfileRegistry } from '../profile-registry';
+import { WORKFLOW_FUNCTIONS_PARAMETER_ENV, functionsFor, parseWorkflowFunctions, workflowFunctionsErrors, workflowFunctionsParameter } from '../config/workflow-functions';
 import type { AssistantTopology } from '../config/profiles';
-import { grantDirectoryRead } from '../constructs/directory-access';
-import { incidentWatchAlarmPrefixes, incidentWatchPattern, wireEventOpenedConversations } from '../constructs/event-opened-conversations';
-import { eventOpenersAt, openerWatchesAlarms } from '../config/event-openers';
+import { grantDirectoryRead, grantLiveClearance, scimDirectoryDeclared } from '../constructs/directory-access';
+import { deploymentPartition, incidentWatchAlarmPrefixes, incidentWatchPattern, wireEventOpenedConversations } from '../constructs/event-opened-conversations';
+import { ALARM_READ_SCOPE_ENV, declaredServiceAlarmsAt, type AlarmReadScope } from '../config/connectors';
+import { eventOpenersAt, openerWatchesAlarms, ownBusesInUse } from '../config/event-openers';
 import { issuersOf } from '../constructs/trusted-issuers';
 import { ExchangeRole, vendedClassifications } from '../constructs/exchange-role';
 import { clearanceGroups } from '../constructs/clearance-groups';
 import { ConversationCreator, eventTriggerRelayName, eventTriggerRulePrefix, typedCreatorName, eventWatchRulePrefix, twelveCharIds } from '../constructs/conversation-creator';
 import { ClassificationArchiveFunctions } from '../constructs/classification-archive-functions';
-import { userProfileServiceArn } from '../config/issuers';
+import { userProfileServiceArn, visitorClassifications } from '../config/issuers';
 import { assertTypeGroupsRequireTheirClassifications } from '../conversation-type-grants';
 import { assertParticipantRolesAreDeclared, roleGroups } from '../config/participant-roles';
 import { SHIPPED_EVENT_WORKFLOWS, eventWorkflowRoleWarnings } from '../../lambda/src/lib/event-workflow';
+import { ROLE_ADD_ALIAS, SPLIT_MOVE_ALIAS } from '../../lambda/src/lib/creator-callers';
+import { meetingArchiveAlias } from '../../lambda/src/lib/meeting-archive-callers';
+import { CALL_RECORD_ALIAS } from '../../lambda/src/lib/call-record-callers';
+import { TASK_SERVICE_OPERATOR_ALIAS, TASK_SERVICE_ROUTER_ALIAS } from '../../lambda/src/lib/task-service-callers';
+import { connectorsOf } from '../constructs/connectors';
+import { SENDER_ROUTER_ALIAS } from '../../lambda/src/lib/connectors/send-record';
+import { routerIntegrationsParameter } from '../../lambda/src/lib/router/router-integrations';
 import { attachBattle, attachExperiments } from './classification-capabilities';
 import { publishRegistryRow } from '../constructs/registry-row';
+import { FanOutCoordinator } from '../constructs/fan-out-coordinator';
+import { fanOutCoordinatorName, fanOutRecoveryName } from '../../lambda/src/lib/fan-out-delegation';
 import { DeclaredAssistantsSeed, type DeclaredAssistant } from '../constructs/declared-assistants-seed';
 import {
   classificationChannelScopedAllow,
@@ -97,18 +110,23 @@ import {
   modelArnsForClassification,
   resolveSharedSSM,
   alertEmitterWiring,
+  alertRaiserPath,
+  alertRaiserRole,
   putOwnProcessSourceStatement,
+  putManualStageStatements,
   processEventBusName,
   processBusRuleArn,
   routerRoleName,
   processBusSenderPolicy,
+  ownBusRuleArn,
   readOwnAssistantsTagsStatement,
-  abuseControlsWiring,
+  abuseControlsWiring, ABUSE_FAMILIES_OF,
   turnQueueWiring,
   battleResourcesOf,
   experimentsResourcesOf,
   botArnKey,
   processorArnKey,
+  fanOutTableName,
   routerArnKey,
   ASSISTANT_ROLES,
   assistantRolesFor,
@@ -119,6 +137,8 @@ import {
   MessageAnalyticsWiring,
   wireMessageAnalytics,
   driftChannelCreateStatements,
+  channelTypeIsSetOnlyAtCreation,
+  channelTypeIsSetOnlyAtCreationStatement,
   membershipAsAssistantStatements,
   sayThroughRouterWiring,
   CHANNEL_FLOW_ARN_SSM_KEY,
@@ -132,18 +152,43 @@ import {
   SHARED_SSM,
   tagAudience,
   messageTemplateReadStatements,
+  surfaceRowDenies,
   deployOwnedAssistantKey,
   ANALYTICS_PREFIX,
   CAPABILITY_RESOURCES,
   INSTANCE_NAME,
+  serviceAdminArnOf,
+  channelsAnAssistantMayActIn,
+  grantUnqualifiedInvoke,
+  routerNeverWritesConversationFacts,
+  projectedRowReadConditions,
 } from './agent-classification-common';
+import { locationTrackerArn } from './location-tracking-stack';
 import { MEETING_LIFECYCLE_DETAIL_TYPE, MEETING_LIFECYCLE_SOURCE } from '../../lambda/src/lib/meeting-lifecycle';
 import { invitationIndexReadStatement, invitationRecordReadStatement, leadingKeysFor } from '../constructs/token-store';
+import { releaseReaderLeadingKeys, releaseWriterLeadingKeys } from '../../lambda/src/lib/release';
 import { DEADLINE_METRIC_NAMESPACE, DEADLINE_SCHEDULE_FAILED_METRIC } from '../../lambda/src/lib/event-workflow';
 import { GUARDRAIL_NAMESPACE, GUARDRAIL_UNAVAILABLE_METRIC } from '../../lambda/src/lib/guardrail-unavailable';
 import { alarmNamesPathOf } from '../constructs/alarm-names';
+import { boundTheRouter, tagRouterTarget } from '../constructs/router-boundary';
+import { INSTANCE_TAG } from '../tagging';
 
 /** The topology the shared body reads: the registry's, plus the classification it serves. */
+/**
+ * THE ATTRIBUTES OF A PERSON'S RECORD THE PLATFORM ALONE WRITES (DESIGN-PROCESSES section 14.3): the visit a new person came from and
+ * what they registered. A visitor classification's router is denied any write naming them.
+ */
+export const PERSON_RECORD_PLATFORM_ATTRIBUTES = ['visit', 'facts'] as const;
+
+/**
+ * THE FIELDS OF A PERSON'S RECORD A VISITOR CLASSIFICATION'S ROUTER READS AND WRITES: the onboarding mark and the reply preferences,
+ * named to its client (`USER_PROFILE_FIELDS`) and to IAM from this one list, so the client asks for exactly what IAM allows. Every
+ * other field of a member's record, what they registered and the visit they came from included, is out of its reach (tenet D12).
+ */
+export const VISITOR_ROUTER_PROFILE_FIELDS = ['onboardedAt', 'preferences'] as const;
+/** The fields of a person's notices row (`<personId>#notices`), which `readNoticePreferences` names on every read. */
+export const NOTICE_PREFERENCE_FIELDS = ['muted', 'personArn', 'smsConsent', 'callConsent'] as const;
+
 type ResolvedTopology = AssistantTopology & {
   /** The classification value this stack serves (basic/standard/premium), used as the SSM segment.
    *  NOT a profile name: the profile (e.g. `concierge`) is resolved from it via `requireProfileFor`
@@ -154,6 +199,10 @@ type ResolvedTopology = AssistantTopology & {
   componentTag: string;
 };
 
+/** A classification's typed creator's ARN, by its fixed name (`typedCreatorName`). */
+function typedCreatorArnOf(stack: cdk.Stack, classification: string): string {
+  return stack.formatArn({ service: 'lambda', resource: 'function', resourceName: typedCreatorName(classification), arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME });
+}
 
 /** The stack name, without the instance prefix, that serves a classification's assistants. */
 export function assistantsStackName(classification: string): string {
@@ -168,6 +217,8 @@ export interface AssistantsStackProps extends cdk.StackProps {
   /** The attachments bucket (Conversations): members' uploads, deliverables, generated images and golden-set hand-overs. */
   attachmentsBucketName: string;
   attachmentsBucketArn: string;
+  /** The deployment's tracker and the classification whose people publish their own position to it (`locationTracking`). */
+  positionTracking?: { classification: string };
   /** The company bucket (Conversations): the company corpus under `context/` and the platform's self-knowledge. */
   companyBucketName: string;
   companyBucketArn: string;
@@ -226,6 +277,9 @@ export interface AssistantAttachPoints {
   actingRole: iam.IRole;
   /** The router's (the Amazon Lex fulfillment handler's) role. */
   handlerRole: iam.IRole;
+  /** The router's workflows and notices functions' roles (DESIGN-ROUTER-DECOMPOSITION section 4.3). */
+  workflowsRole: iam.IRole;
+  noticesRole: iam.IRole;
   /** Whether the processor runs the full tool loop (the topology's `richProcessor`), which battle and experiments use. */
   richProcessor: boolean;
   /** Whether the router queries the experiments table's indexes (`handlerExperimentsIndex`). */
@@ -275,6 +329,8 @@ export class AssistantsStack extends cdk.Stack {
     // `topo.name` is a classification value of that union, never a profile name. A deployment-defined
     // classification would widen this. Cast keeps the shared boundary helpers strongly typed for the shipped set.
     const classification = topo.name as Classification;
+    // A VISITOR CLASSIFICATION (one the `guest-visitor` type is opened at): its router reaches only the profile fields it uses.
+    const visitorRouter = visitorClassifications(defaultProfileRegistry.outsideClassificationValues()).includes(classification);
     // MAY THIS PROFILE READ AN ATTACHED FILE? Declared once in `config/profiles.ts` and read here for
     // both the S3 grant and `ATTACHMENTS_BUCKET`, so the thing that ENFORCES it and the thing that
     // ADVERTISES it are the same fact. Absent reads false: a profile that never considered the
@@ -335,16 +391,18 @@ export class AssistantsStack extends cdk.Stack {
         appInstanceArn: props.appInstanceArn, token: classification, exchangeRoleArn: props.credentialExchangeRoleArn,
         // A MEMBER READS ITS CONVERSATION'S DASHBOARD with this role (DESIGN-CONVERSATION-DASHBOARDS section 4).
         ...(props.attachmentsBucketArn ? { dashboardsBucketArn: props.attachmentsBucketArn } : {}),
+        ...(props.positionTracking?.classification === classification ? { positionTrackerArn: locationTrackerArn(this.region, this.account) } : {}),
       });
     }
     if (selfPoolId) clearanceGroups(this, classification, selfPoolId);
     // THE CLASSIFICATION'S CONVERSATION CREATOR: the one function that creates a
     // conversation at it, published under its own key for the callers that find it by name at call time.
-    new ConversationCreator(this, 'ConversationCreator', {
+    const conversationCreator = new ConversationCreator(this, 'ConversationCreator', {
       classification, appInstanceArn: props.appInstanceArn,
       channelContextTableName: shared.channelContextName, channelContextTableArn: shared.channelContextArn,
       templateBucketName: props.profileBucketName, templateBucketArn: props.profileBucketArn,
     });
+    conversationCreator.grantLiveClearance(props.appInstanceArn, selfPoolId, issuersOf(this).otherPoolIds());
     // THE SERVICE ADMIN, COMPOSED RATHER THAN RESOLVED FROM SSM AT DEPLOY TIME.
     //
     // It is needed in IAM and not only at runtime: it is the bearer the creation path uses for
@@ -439,6 +497,8 @@ export class AssistantsStack extends cdk.Stack {
     // session, so it is granted on the acting role below - and a call made without a session is refused
     // by IAM rather than made as some wider identity.
     const processorRole = new iam.Role(this, 'ProcessorRole', {
+      // On the raiser path: its error alert is put on the admin notice bus, which admits it by the path (DESIGN-EVENT-TARGETS 13.2).
+      path: alertRaiserPath(),
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole')],
     });
@@ -628,7 +688,9 @@ export class AssistantsStack extends cdk.Stack {
       //
       // TASKS ARE NOT HERE ANY MORE (ADR-033, DESIGN-TASK-ACCESS): every task read and write on the turn
       // path goes through the task service, the second enforcement layer the store never had.
-      actingRole.addToPolicy(new iam.PolicyStatement({ actions: ['s3:PutObject'], resources: [`${props.attachmentsBucketArn}/generated-docs/*`] }));
+      // ITS OWN CLASSIFICATION'S DELIVERABLES ONLY (`generated-docs/<classification>/`, `conversation-files.ts`): the write and the
+      // read a revision makes of the version it revises; another classification's document is outside the grant.
+      actingRole.addToPolicy(new iam.PolicyStatement({ actions: ['s3:PutObject', 's3:GetObject'], resources: [`${props.attachmentsBucketArn}/${deliverablesPrefix(classification)}*`] }));
     }
     // Attachment-in: read the user-uploaded file the current turn references so the processor can
     // attach a Converse image/document block.
@@ -638,8 +700,10 @@ export class AssistantsStack extends cdk.Stack {
     // answers the composer's "may I offer the paperclip" - so the grant, the env and the UI cannot
     // disagree. Under `richProcessor` they could, and did: basic offered the control, had neither,
     // and dropped every file in silence.
+    // ITS OWN CLASSIFICATION'S UPLOADS ONLY (`attachments/<classification>/`): another classification's file is refused by IAM,
+    // and the processor keeps the read to the sender's own upload in the conversation answered (`senderOwnsAttachmentKey`).
     if (attachmentsReadable) {
-      actingRole.addToPolicy(new iam.PolicyStatement({ actions: ['s3:GetObject'], resources: [`${props.attachmentsBucketArn}/attachments/*`] }));
+      actingRole.addToPolicy(new iam.PolicyStatement({ actions: ['s3:GetObject'], resources: [`${props.attachmentsBucketArn}/${uploadsPrefix(classification)}*`] }));
     }
     if (!topo.richProcessor) {
       // Non-rich profile (richProcessor:false): the SAME DynamoDB task grants as above (read/create/
@@ -652,12 +716,12 @@ export class AssistantsStack extends cdk.Stack {
     }
     // An admin alert is a platform action, raised as an `ae.alert` event, so it is the processor's own
     // grant and never the assistant's: the session holds no grant it does not need for its own turn.
-    errAlert.grant(processorRole);
+    errAlert.grant(processorRole, ['assistant-error', 'required-fan-out-undeclared']);
     // THE PROCESSOR'S OWN RECORDS: the abuse counters and circuit, the
     // turn state and the message-analytics row are the platform's bookkeeping about a turn, written on
     // the processor's ambient role. The acting role holds none of them, so an assistant session cannot
     // reset a counter, release another turn's lock or write an analytics row.
-    abuse.grant(processorRole);
+    abuse.grant(processorRole, ABUSE_FAMILIES_OF.processor);
     turnQueue.grant(processorRole);
 
     // Image-gen profiles: image generation on ordinary `image_generation` turns and /battle
@@ -696,8 +760,8 @@ export class AssistantsStack extends cdk.Stack {
           ],
         }),
       );
-      actingRole.addToPolicy(new iam.PolicyStatement({ actions: ['s3:GetObject'], resources: [`${props.attachmentsBucketArn}/attachments/*`] }));
-      actingRole.addToPolicy(new iam.PolicyStatement({ actions: ['s3:PutObject', 's3:GetObject'], resources: [`${props.attachmentsBucketArn}/battle-images/*`] }));
+      actingRole.addToPolicy(new iam.PolicyStatement({ actions: ['s3:GetObject'], resources: [`${props.attachmentsBucketArn}/${uploadsPrefix(classification)}*`] }));
+      actingRole.addToPolicy(new iam.PolicyStatement({ actions: ['s3:PutObject', 's3:GetObject'], resources: [`${props.attachmentsBucketArn}/${generatedImagesPrefix(classification)}*`] }));
     }
 
     // ── Context source catalog (SPEC-CONTEXT-SOURCES-AND-STORES phase 2) ─────────
@@ -829,7 +893,9 @@ export class AssistantsStack extends cdk.Stack {
 
       // THE ONE ALARM NOTIFIER, as for every alarm in the deployment. What this alarm means and what to do
       // is its description, below; the dashboard it links is named in the notifier's environment.
+      const alarmFnRole = alertRaiserRole(this, 'ContextSourceAlarmFunctionServiceRole');
       const alarmFn = new lambdaNodeJs.NodejsFunction(this, 'ContextSourceAlarmFunction', {
+        role: alarmFnRole,
         entry: path.join(__dirname, '../../lambda/src/alarm-to-admin-channel.ts'),
         handler: 'handler',
         runtime: lambda.Runtime.NODEJS_20_X,
@@ -839,7 +905,7 @@ export class AssistantsStack extends cdk.Stack {
           ALARM_DASHBOARD: dashboardName,
         },
       });
-      errAlert.grant(alarmFn.role!);
+      errAlert.grant(alarmFnRole, ['alarm']);
       alarmTopic.addSubscription(new snsSubscriptions.LambdaSubscription(alarmFn));
 
       const alarm = new cloudwatch.Alarm(this, 'ContextSourceFailureRateAlarm', {
@@ -1125,28 +1191,44 @@ export class AssistantsStack extends cdk.Stack {
     if (attachmentsReadable) {
       processorEnv.ATTACHMENTS_BUCKET = props.attachmentsBucketName;
     }
-    // A ROOM'S MEETING TRANSCRIPTS AS GROUNDING (SPEC-ASSISTANT-MEETINGS FR28, DESIGN-WORKFLOWS-AND-TASKS section 6): where
-    // the deployment declares meetings, a turn reads the transcript of a `thread` child it may read, in this classification's
-    // transcript family only, and lists that family to find the newest; and a recorded meeting's summary turn reads that
-    // meeting's transcript segments there (FR66). Its own policy, so a deployment without meetings has none of it.
-    if (props.capabilities?.includes('meetings') && props.attachmentsBucketArn) {
-      processorEnv.TRANSCRIPT_BUCKET = props.attachmentsBucketName;
-      new iam.ManagedPolicy(this, 'AssistantTranscriptRead', {
-        roles: [actingRole],
-        statements: [
-          new iam.PolicyStatement({ sid: 'ReadItsOwnTranscripts', actions: ['s3:GetObject'], resources: [`${props.attachmentsBucketArn}/${transcriptPrefix(classification)}*`] }),
-          new iam.PolicyStatement({
-            sid: 'ListItsOwnTranscripts', actions: ['s3:ListBucket'], resources: [props.attachmentsBucketArn],
-            conditions: { StringLike: { 's3:prefix': [`${transcriptPrefix(classification)}*`] } },
-          }),
-        ],
-      });
+    // WHETHER THIS DEPLOYMENT DECLARES MEETINGS, the processor's attach point (`MEETINGS_ATTACHED`), set from the declaration
+    // itself. A meeting's transcript is its transcript conversation (DESIGN-ASSISTANT-MEETINGS C.9.1), read as the assistant
+    // on its own session, so no bucket and no S3 grant come with it.
+    if (props.capabilities?.includes('meetings')) {
+      processorEnv.MEETINGS_DECLARED = 'true';
     }
     // WHERE A CONVERSATION'S DASHBOARD IS WRITTEN (DESIGN-CONVERSATION-DASHBOARDS section 3). A name only: the write is the
     // acting session's `dashboard` edge, held by a role a dashboard tool is offered to, so every other turn is refused.
     processorEnv.DASHBOARD_BUCKET = props.attachmentsBucketName;
     // THE PAGE TOOL ONLY WHERE ITS DISTRIBUTION STANDS (the `dashboard-pages` capability); the in-app dashboard needs none.
     if (props.capabilities?.includes('dashboard-pages')) processorEnv.DASHBOARD_PAGES = 'true';
+    // A LINK THE PERSON SENT, READ (DESIGN-URL-FETCH-TOOL): the fetcher by its fixed name, and its invoke alone, where the
+    // deployment declares `url-fetch`. The fetcher holds no grant of its own, so this invoke is everything the tool reaches.
+    // EACH CONTEXT FEED'S DIGEST PART (`context-feeds`): read beside the classification's digest, so a feed's documents are listed.
+    if (props.capabilities?.includes('url-fetch')) {
+      // A FLAG, NOT THE NAME: the processor derives the fetcher's name from DEPLOYMENT_FUNCTION_PREFIX (`urlFetcherName`).
+      processorEnv.READS_LINKS = '1';
+      new iam.ManagedPolicy(this, 'ProcessorReadsLinks', {
+        roles: [processorRole],
+        statements: [new iam.PolicyStatement({
+          sid: 'InvokeTheLinkFetcher',
+          actions: ['lambda:InvokeFunction'],
+          resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${CAPABILITY_RESOURCES.urlFetcher}`],
+        })],
+      });
+    }
+    // THE OWNER'S FREE STARTS AND A REQUEST FOR ONE (DESIGN-MEETING-REQUESTS): the scheduler by its fixed name, unqualified, so the
+    // turn is served `availability` and `request` alone; its `console` alias, which answers, is not granted here.
+    if (props.capabilities?.includes('meeting-requests')) {
+      new iam.ManagedPolicy(this, 'ProcessorAsksTheScheduler', {
+        roles: [processorRole],
+        statements: [new iam.PolicyStatement({
+          sid: 'InvokeTheMeetingSchedulerUnqualified',
+          actions: ['lambda:InvokeFunction'],
+          resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${CAPABILITY_RESOURCES.meetingScheduler}`],
+        })],
+      });
+    }
     if (topo.systemPromptParam) {
       // Always reference the param by NAME (it may exist from a preserved prior deploy even if THIS
       // deploy didn't set it); the processor falls back to its default when the param is absent.
@@ -1500,218 +1582,259 @@ export class AssistantsStack extends cdk.Stack {
     // THE PROFILE STORE SWAPS WITH NO CODE CHANGE (C6): an optional Lambda ARN beside the registry.
     const profileServiceArn = userProfileServiceArn(this.node.tryGetContext('userProfileService'));
 
-    const handlerRole = new iam.Role(this, 'AgentHandlerRole', {
-      // A FIXED NAME (DESIGN-PROCESSES section 12): the process event bus admits this classification's process source from this
-      // role's ARN alone, built from the name with no reference to this stack (`createProcessEventBus`).
-      roleName: routerRoleName(classification),
-      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
-      inlinePolicies: {
-        // The handler READS channel classification metadata, member count and recent messages, and
-        // SENDS its own acknowledgment on a bypass turn (ADR-025).
+    // THE ROLES THE ROUTER PASSES, each to one service, named for its boundary (`boundTheRouter`, below).
+    const routerPasses: string[] = [];
+    // AdminGetUser is granted on the FULL set of trusted pools, not just this deployment's own:
+    // the participant roster the prompt grounds on comes from live membership, and a FEDERATED
+    // member's name lives in their home IdP's pool. Same set, same context key
+    // (`notifyAdditionalUserPoolIds`) and same trust boundary as the notification fan-out. With
+    // no additional pools configured this is exactly the single-pool grant it always was.
+    const routerPoolReads = selfPoolId || additionalUserPoolIds.length ? [new iam.PolicyStatement({
+      sid: 'RouterReadsTrustedPoolMembers',
+      // ListUsers resolves a federated person's `sub` to their pool username (`bySubjectOrUsername`, cognito-pool-directory.ts).
+      actions: ['cognito-idp:AdminListGroupsForUser', 'cognito-idp:AdminGetUser', 'cognito-idp:ListUsers'],
+      resources: [...new Set([selfPoolId, ...additionalUserPoolIds].filter(Boolean))].map(
+        (poolId) => `arn:aws:cognito-idp:${this.region}:${this.account}:userpool/${poolId}`,
+      ),
+    })] : [];
+    // THE ROUTER'S THREE ROLES, one per function (DESIGN-ROUTER-DECOMPOSITION section 4.3): turns (`AgentHandler`), workflows
+    // and notices. Each holds the reads every router entry makes (`routerReads`); the turn role alone classifies with a model, and
+    // every other grant below is given to the roles whose functions' code uses it, measured from each entry's import graph
+    // (`each-router-function-reaches-only-its-own-modules.test.ts`). Each role has its own inline and managed policy budgets.
+    const routerReads = (): Record<string, iam.PolicyDocument> => ({
+      // The handler READS channel classification metadata, member count and recent messages, and
+      // SENDS its own acknowledgment on a bypass turn (ADR-025).
+      //
+      // WHY IT SENDS. The handler already composes the acknowledgment text (`getQuickResponse` /
+      // `getTaskPlaceholder`, resolved from the profile version it loaded), so before this the words
+      // were authored here and the ACT was performed elsewhere - by Chime on the Lex path, by the
+      // channel flow on a bypass. One profile-resolved behavior reaching the channel by two routes
+      // is the divergence class the `@all` and round-1 handoffs exist to remove. The Lex path is
+      // unchanged and still materializes from the fulfillment return; this grant covers the bypass
+      // turns, where the assistant now speaks its own acknowledgment.
+      //
+      // The grant goes through `classificationChannelScopedAllow`, which layers the archived-channel
+      // read-only Deny automatically because `chime:SendChannelMessage` is in
+      // `ARCHIVE_DENIED_ACTIONS`. That is asserted by a test rather than left to the helper, because
+      // protection that arrives as a side effect is what disappears quietly when the helper is
+      // bypassed.
+      //
+      // `ListChannelMessages` is here so the drift flow can resolve the MessageId of the message that
+      // triggered it: Chime does not send `CHIME.message.id` as a Lex request attribute, so the id is
+      // read back from the channel and matched on the exact text being handled. Without it the
+      // resolution is denied and
+      // swallowed by its own catch, and the new conversation's link back can only anchor to the
+      // conversation rather than the message. Still classification-scoped through the same helper, so a
+      // classification cannot read another's channels.
+      ChimePolicy: new iam.PolicyDocument({
+        statements: [
+          // `GetChannelMessage` is here for the 1:1 `@all` fall-through: the attachment rides the
+          // message Metadata, which Lex never passes, so the one entry that answers reads the
+          // stored message back. Read-only, and classification-scoped through the same helper.
+          // `UpdateChannelMessage` is what makes the deferral notice ONE message. The design is
+          // that a second queued message updates the notice in place rather than adding another,
+          // and this role could only Send: every update was denied, the notice code fell through
+          // to "post a fresh one rather than going quiet", and a burst of three drew three
+          // near-identical notices - the exact doubling ADR-033 exists to prevent, reached by
+          // an IAM gap rather than by any decision in the code.
+          //
+          // Same classification scope and same bot bearer as the send beside it: this lets the
+          // assistant edit a message in a channel of its own classification, which is what it
+          // already does to resolve its own placeholder from the processor role.
+          // READS ONLY. Everything the router SAYS in a conversation - the placeholder, a refusal, a handover,
+          // the queue notice - goes out on the session of the assistant it routed to (DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION, Phase 1b), which can
+          // act only as that bot. This role can read as the classification's bots, to route, and cannot post
+          // or edit as any of them.
+          ...classificationChannelScopedAllow(classification, props.appInstanceArn, ['chime:DescribeChannel', 'chime:ListChannelMemberships', 'chime:ListChannelMessages', 'chime:GetChannelMessage'], { actor: 'assistant', bearerResources: [`${props.appInstanceArn}/bot/*`] }),
+          // Read the immutable `classification` tag to resolve the served profile. A tag-READ cannot
+          // itself be gated (it is how the profile is learned) — read-only, discloses only the tag.
+          new iam.PolicyStatement({ actions: ['chime:ListTagsForResource'], resources: [`${props.appInstanceArn}/channel/*`] }),
+          // ADR-012 drift scoping: ask the messaging service which channels ALL of this
+          // conversation's human members belong to (`SearchChannels`, MEMBERS…INCLUDES), instead of
+          // reconstructing that intersection from the Aurora archive, which lags exactly when
+          // membership has just changed. A search is an app-instance operation, so it cannot carry
+          // the per-channel tag condition the statement above uses — the BEARER is what bounds it.
+          //
+          // THE ASSISTANT BEARS THE SEARCH, AND THE GRANT HAS TO SAY SO.
+          //
+          // This comment used to read "the bearer is a HUMAN member, not the bot... rejects a bot bearer
+          // outright", and the resources matched that belief: app-instance plus `user/*`. The belief was
+          // disproved on 2026-09-30 and `scoped-channels.ts` was deliberately changed to bear as the
+          // assistant - measured, with a control, in the comment above `searchAs` - but THIS grant was
+          // not widened with it. Half a change landed.
+          //
+          // The cost was invisible, which is why it survived: every search came back AccessDenied on a
+          // `bot/*` resource, the caller fails CLOSED and suggests nothing, so cross-conversation
+          // suggestions simply never appeared and nothing told anyone. Found 2026-10-02 from a WARN line
+          // the e2e's backend-error guard refused to let pass.
+          //
+          // BOUNDED BY THE FILTER, which carries the serving assistant: a search only ever returns channels that
+          // assistant already belongs to. The service admin, by its exact ARN and never any person (tenet D1), bears
+          // the identical retry when the service refuses the assistant for its membership limit.
+          new iam.PolicyStatement({
+            actions: ['chime:SearchChannels'],
+            resources: [props.appInstanceArn, serviceAdminArnOf(props.appInstanceArn), `${props.appInstanceArn}/bot/*`],
+          }),
+        ],
+      }),
+      SSMPolicy: new iam.PolicyDocument({ statements: [
+        new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${botArnKey(classification)}`] }),
+        // SPEC-PORTABLE-PROFILES P2/§6: the router resolves an A/B profileRef variant to the
+        // referenced profile version's model — READ-ONLY on the assistant-definition namespace (reading a
+        // definition is behavior, not a boundary, §7). Writes stay exclusive to the manage-profiles role.
+        new iam.PolicyStatement({ actions: ['ssm:GetParameter', 'ssm:GetParameterHistory'], resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant/*/definition`] }),
+        // ── WHAT A ROOMMATE ADVERTISES, AND NOTHING ELSE ABOUT IT ──────────────────────────────
         //
-        // WHY IT SENDS. The handler already composes the acknowledgment text (`getQuickResponse` /
-        // `getTaskPlaceholder`, resolved from the profile version it loaded), so before this the words
-        // were authored here and the ACT was performed elsewhere - by Chime on the Lex path, by the
-        // channel flow on a bypass. One profile-resolved behavior reaching the channel by two routes
-        // is the divergence class the `@all` and round-1 handoffs exist to remove. The Lex path is
-        // unchanged and still materializes from the fulfillment return; this grant covers the bypass
-        // turns, where the assistant now speaks its own acknowledgment.
+        // A primary routing work to a specialist reads that specialist's ADVERTISEMENT: its intent
+        // keys, their person-facing lines, and its authored boundary. This is a separate parameter
+        // from the definition precisely so this grant can exist: the definition read above is
+        // wildcarded across every assistant and not scoped by classification, so serving the
+        // advertisement from it would make reading a peer's summary indistinguishable from reading
+        // that peer's `instructions`, tool selection, persona and guardrail selection. The design
+        // promises keys and one line and never implementation; this is the half of that promise which
+        // is IAM rather than code (tenet D3: two layers, and the projection is the other one).
         //
-        // The grant goes through `classificationChannelScopedAllow`, which layers the archived-channel
-        // read-only Deny automatically because `chime:SendChannelMessage` is in
-        // `ARCHIVE_DENIED_ACTIONS`. That is asserted by a test rather than left to the helper, because
-        // protection that arrives as a side effect is what disappears quietly when the helper is
-        // bypassed.
-        //
-        // `ListChannelMessages` is here so the drift flow can resolve the MessageId of the message that
-        // triggered it: Chime does not send `CHIME.message.id` as a Lex request attribute, so the id is
-        // read back from the channel and matched on the exact text being handled. Without it the
-        // resolution is denied and
-        // swallowed by its own catch, and the new conversation's link back can only anchor to the
-        // conversation rather than the message. Still classification-scoped through the same helper, so a
-        // classification cannot read another's channels.
-        ChimePolicy: new iam.PolicyDocument({
-          statements: [
-            // `GetChannelMessage` is here for the 1:1 `@all` fall-through: the attachment rides the
-            // message Metadata, which Lex never passes, so the one entry that answers reads the
-            // stored message back. Read-only, and classification-scoped through the same helper.
-            // `UpdateChannelMessage` is what makes the deferral notice ONE message. The design is
-            // that a second queued message updates the notice in place rather than adding another,
-            // and this role could only Send: every update was denied, the notice code fell through
-            // to "post a fresh one rather than going quiet", and a burst of three drew three
-            // near-identical notices - the exact doubling ADR-033 exists to prevent, reached by
-            // an IAM gap rather than by any decision in the code.
-            //
-            // Same classification scope and same bot bearer as the send beside it: this lets the
-            // assistant edit a message in a channel of its own classification, which is what it
-            // already does to resolve its own placeholder from the processor role.
-            // READS ONLY. Everything the router SAYS in a conversation - the placeholder, a refusal, a handover,
-            // the queue notice - goes out on the session of the assistant it routed to (DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION, Phase 1b), which can
-            // act only as that bot. This role can read as the classification's bots, to route, and cannot post
-            // or edit as any of them.
-            ...classificationChannelScopedAllow(classification, props.appInstanceArn, ['chime:DescribeChannel', 'chime:ListChannelMemberships', 'chime:ListChannelMessages', 'chime:GetChannelMessage'], { actor: 'assistant', bearerResources: [`${props.appInstanceArn}/bot/*`] }),
-            // Read the immutable `classification` tag to resolve the served profile. A tag-READ cannot
-            // itself be gated (it is how the profile is learned) — read-only, discloses only the tag.
-            new iam.PolicyStatement({ actions: ['chime:ListTagsForResource'], resources: [`${props.appInstanceArn}/channel/*`] }),
-            // ADR-012 drift scoping: ask the messaging service which channels ALL of this
-            // conversation's human members belong to (`SearchChannels`, MEMBERS…INCLUDES), instead of
-            // reconstructing that intersection from the Aurora archive, which lags exactly when
-            // membership has just changed. A search is an app-instance operation, so it cannot carry
-            // the per-channel tag condition the statement above uses — the BEARER is what bounds it.
-            //
-            // THE ASSISTANT BEARS THE SEARCH, AND THE GRANT HAS TO SAY SO.
-            //
-            // This comment used to read "the bearer is a HUMAN member, not the bot... rejects a bot bearer
-            // outright", and the resources matched that belief: app-instance plus `user/*`. The belief was
-            // disproved on 2026-09-30 and `scoped-channels.ts` was deliberately changed to bear as the
-            // assistant - measured, with a control, in the comment above `searchAs` - but THIS grant was
-            // not widened with it. Half a change landed.
-            //
-            // The cost was invisible, which is why it survived: every search came back AccessDenied on a
-            // `bot/*` resource, the caller fails CLOSED and suggests nothing, so cross-conversation
-            // suggestions simply never appeared and nothing told anyone. Found 2026-10-02 from a WARN line
-            // the e2e's backend-error guard refused to let pass.
-            //
-            // STILL BOUNDED BY THE BEARER, which is what makes it safe either way: the service requires the
-            // searching principal's own ARN among the MEMBERS values, so a search only ever returns channels
-            // that principal already belongs to. `user/*` stays because a human bears the retry when the
-            // service refuses the assistant for its membership limit.
-            new iam.PolicyStatement({
-              actions: ['chime:SearchChannels'],
-              resources: [props.appInstanceArn, `${props.appInstanceArn}/user/*`, `${props.appInstanceArn}/bot/*`],
-            }),
+        // READ-ONLY, and the write stays with the profile manager, which is what makes an
+        // advertisement a statement by its own owner rather than something a peer can edit.
+        new iam.PolicyStatement({
+          sid: 'ReadWhatRoommatesAdvertise',
+          actions: ['ssm:GetParameter'],
+          resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant/*/advertisement`],
+        }),
+        // WHICH ASSISTANT A LEX BOT SERVES. A Lex turn does not say which assistant was addressed
+        // (DESIGN-ADDING-AN-ASSISTANT-ROLE §10a), so the handler resolves it from the Lex bot it
+        // arrived on against these records. `GetParametersByPath` rather than `GetParameter` because
+        // the turn cannot name the record it is looking for - that is the question - and scoped to this
+        // classification's own subtree so it enumerates no other's.
+        new iam.PolicyStatement({
+          actions: ['ssm:GetParameter', 'ssm:GetParametersByPath'],
+          // Both the path and its children: `GetParametersByPath` authorizes against the path itself.
+          resources: [
+            `arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant-assignments/${classification}`,
+            `arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant-assignments/${classification}/*`,
           ],
         }),
-        BedrockPolicy: new iam.PolicyDocument({ statements: [
-          // The classification's selection (a version's `models.classifier`), and the platform's utility model the
-          // intent classifier runs on by default (`CLASSIFIER_MODEL_ID`).
-          new iam.PolicyStatement({ actions: ['bedrock:InvokeModel'], resources: [...new Set([...classificationModelArns, ...utilityModelArns(this.region, this.account)])] }),
-        ] }),
-        SSMPolicy: new iam.PolicyDocument({ statements: [
-          new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${botArnKey(classification)}`] }),
-          // SPEC-PORTABLE-PROFILES P2/§6: the router resolves an A/B profileRef variant to the
-          // referenced profile version's model — READ-ONLY on the assistant-definition namespace (reading a
-          // definition is behavior, not a boundary, §7). Writes stay exclusive to the manage-profiles role.
-          new iam.PolicyStatement({ actions: ['ssm:GetParameter', 'ssm:GetParameterHistory'], resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant/*/definition`] }),
-          // ── WHAT A ROOMMATE ADVERTISES, AND NOTHING ELSE ABOUT IT ──────────────────────────────
+      ] }),
+      DynamoDBPolicy: new iam.PolicyDocument({ statements: [
+        // KEYED READS ONLY ON THE TASK TABLES. `Scan` is absent deliberately and belongs to the
+        // experiments statement below.
+        //
+        // A task is scoped to its conversation by a KEY CONDITION (`channelArn = :ch`), which is
+        // the only thing standing between one classification's assistant and another's tasks: the
+        // grant itself carries no condition, because DynamoDB IAM cannot express one per row. A
+        // `Scan` has no key condition, so granting it here makes that scope unenforceable rather
+        // than merely unasserted, across every conversation and every classification at once.
+        //
+        // The processor's equivalent grant already draws this line (`Scan` on experiments alone);
+        // this one did not, and the only code that would have used it (`scanActiveDueTasks`, the
+        // due-date reminder sweep) has no caller.
+        new iam.PolicyStatement({
+          // THE KEYED READ AND THE PATCH THE ROUTER MAKES ON THE PROFILE STORE, and nothing else: a person's profile row read for
+          // the onboarding gate and their reply preferences, their notices row read for their consent to calls before an agent's
+          // leg is dialed (`readNoticePreferences`), and the onboarding mark and a reply preference written as owned-field patches
+          // (`markOnboarded`, `setReplyPreference`), and a received hand-off's conditional claim of a new person's visit record (`claimVisit`, DESIGN-PROCESSES
+          // section 14.3). No PutItem, no DeleteItem and no Query: no row is replaced, erased or listed here. A patch returns
+          // nothing (`dynamodb:ReturnValues` NONE), so a write never reads a row back.
           //
-          // A primary routing work to a specialist reads that specialist's ADVERTISEMENT: its intent
-          // keys, their person-facing lines, and its authored boundary. This is a separate parameter
-          // from the definition precisely so this grant can exist: the definition read above is
-          // wildcarded across every assistant and not scoped by classification, so serving the
-          // advertisement from it would make reading a peer's summary indistinguishable from reading
-          // that peer's `instructions`, tool selection, persona and guardrail selection. The design
-          // promises keys and one line and never implementation; this is the half of that promise which
-          // is IAM rather than code (tenet D3: two layers, and the projection is the other one).
+          // A VISITOR CLASSIFICATION'S ROUTER PATCHES ITS NAMED FIELDS ALONE (`VISITOR_ROUTER_PROFILE_FIELDS`), and reads them in the
+          // statement below, so no member's registered facts or visit reach the side a visit is handed off from.
+          actions: visitorRouter ? ['dynamodb:UpdateItem'] : ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
+          conditions: visitorRouter
+            ? {
+              'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['personId', ...VISITOR_ROUTER_PROFILE_FIELDS, 'updatedAt'] },
+              StringEqualsIfExists: { 'dynamodb:ReturnValues': ['NONE'] },
+              // A request that carries no `dynamodb:Attributes`, which `ForAllValues` alone would admit, is refused.
+              Null: { 'dynamodb:Attributes': 'false' },
+            }
+            : { StringEqualsIfExists: { 'dynamodb:ReturnValues': ['NONE'] } },
+          resources: [
+          // TASKS ARE NOT HERE ANY MORE (ADR-033, DESIGN-TASK-ACCESS).
           //
-          // READ-ONLY, and the write stays with the profile manager, which is what makes an
-          // advertisement a statement by its own owner rather than something a peer can edit.
-          new iam.PolicyStatement({
-            sid: 'ReadWhatRoommatesAdvertise',
-            actions: ['ssm:GetParameter'],
-            resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant/*/advertisement`],
-          }),
-          // WHICH ASSISTANT A LEX BOT SERVES. A Lex turn does not say which assistant was addressed
-          // (DESIGN-ADDING-AN-ASSISTANT-ROLE §10a), so the handler resolves it from the Lex bot it
-          // arrived on against these records. `GetParametersByPath` rather than `GetParameter` because
-          // the turn cannot name the record it is looking for - that is the question - and scoped to this
-          // classification's own subtree so it enumerates no other's.
-          new iam.PolicyStatement({
-            actions: ['ssm:GetParameter', 'ssm:GetParametersByPath'],
-            // Both the path and its children: `GetParametersByPath` authorizes against the path itself.
-            resources: [
-              `arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant-assignments/${classification}`,
-              `arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant-assignments/${classification}/*`,
-            ],
-          }),
-        ] }),
-        DynamoDBPolicy: new iam.PolicyDocument({ statements: [
-          // KEYED READS ONLY ON THE TASK TABLES. `Scan` is absent deliberately and belongs to the
-          // experiments statement below.
+          // Every task read and write on the turn path goes through the task service, which is the
+          // second enforcement layer this store never had: the grant carries no condition, and the
+          // only thing scoping a read was a channelArn the caller supplied. Leaving the tables here
+          // as well would keep the front door and the back door open at once, and the fallback in
+          // `task-store` would silently prefer the back one on any deployment where the service
+          // ARN was unset.
           //
-          // A task is scoped to its conversation by a KEY CONDITION (`channelArn = :ch`), which is
-          // the only thing standing between one classification's assistant and another's tasks: the
-          // grant itself carries no condition, because DynamoDB IAM cannot express one per row. A
-          // `Scan` has no key condition, so granting it here makes that scope unenforceable rather
-          // than merely unasserted, across every conversation and every classification at once.
-          //
-          // The processor's equivalent grant already draws this line (`Scan` on experiments alone);
-          // this one did not, and the only code that would have used it (`scanActiveDueTasks`, the
-          // due-date reminder sweep) has no caller.
-          new iam.PolicyStatement({
-            actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem', 'dynamodb:Query'],
-            resources: [
-            // TASKS ARE NOT HERE ANY MORE (ADR-033, DESIGN-TASK-ACCESS).
+          // What removes a bypass is not discipline. It is this.
             //
-            // Every task read and write on the turn path goes through the task service, which is the
-            // second enforcement layer this store never had: the grant carries no condition, and the
-            // only thing scoping a read was a channelArn the caller supplied. Leaving the tables here
-            // as well would keep the front door and the back door open at once, and the fallback in
-            // `task-store` would silently prefer the back one on any deployment where the service
-            // ARN was unset.
-            //
-            // What removes a bypass is not discipline. It is this.
-              //
-              // Per-user profile store: the router reads it on WelcomeIntent (once-per-user onboarding
-              // gate) and writes it when the intake completes. Built-in stand-in; unused when an
-              // implementer swaps in their own store via USER_PROFILE_SERVICE_ARN.
-              shared.userProfileArn,
-              // The battle tables a duel's turn reads and writes, and the experiments table the router
-              // scans for the active experiment, are granted on this role in policies of their own, when
-              // declared (`attachBattle`, `attachExperiments`).
-            ],
-          }),
-          // Channel Context store: GetItem for per-turn grounding, plus UpdateItem because this Lambda is
-          // also a conversation-CREATING path.
-          //
-          // The boundary here used to be read-only, on the rule that "writes belong to the create Lambdas".
-          // That rule assumed creation happens only in a create Lambda, and the drift-confirm flow breaks the
-          // assumption: it creates channels from inside this handler (`lib/channel-creation.ts`), and now
-          // enrolls the assistant so the new conversation gets the same composed welcome as any other. That
-          // welcome reads the participant shape, which must be written BEFORE the channel exists
-          // (SPEC-USER-PROFILE-AND-ONBOARDING §2), so the write has to be possible from here.
-          //
-          // Still narrow, and deliberately not the broad set: one GetItem and one UpdateItem are the only
-          // operations any caller in this Lambda performs. No PutItem (which would replace a whole item
-          // rather than patch owned fields), no Delete, no Scan or Query. The alternative — moving drift
-          // channel creation into a create Lambda, which `channel-creation.ts`'s own TODO proposes — keeps
-          // the original boundary and is the better end state; this grant is what makes the welcome correct
-          // in the meantime rather than silently degraded.
-          new iam.PolicyStatement({
-            actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
-            resources: [shared.channelContextArn],
-          }),
-        ] }),
-        // AdminGetUser is granted on the FULL set of trusted pools, not just this deployment's own:
-        // the participant roster the prompt grounds on comes from live membership, and a FEDERATED
-        // member's name lives in their home IdP's pool. Same set, same context key
-        // (`notifyAdditionalUserPoolIds`) and same trust boundary as the notification fan-out. With
-        // no additional pools configured this is exactly the single-pool grant it always was.
-        ...(selfPoolId || additionalUserPoolIds.length ? {
-          CognitoReadPolicy: new iam.PolicyDocument({ statements: [
-            new iam.PolicyStatement({
-              // ListUsers resolves a federated person's `sub` to their pool username (`bySubjectOrUsername`, cognito-pool-directory.ts).
-              actions: ['cognito-idp:AdminListGroupsForUser', 'cognito-idp:AdminGetUser', 'cognito-idp:ListUsers'],
-              resources: [...new Set([selfPoolId, ...additionalUserPoolIds].filter(Boolean))].map(
-                (poolId) => `arn:aws:cognito-idp:${this.region}:${this.account}:userpool/${poolId}`,
-              ),
-            }),
-          ] }),
-        } : {}),
-      },
+            // Per-user profile store: the router reads it on WelcomeIntent (once-per-user onboarding
+            // gate), reads a person's consent to calls from it, and writes it when the intake completes. Built-in
+            // stand-in; unused for profiles when an implementer swaps in their own store via USER_PROFILE_SERVICE_ARN.
+            shared.userProfileArn,
+            // The battle tables a duel's turn reads and writes, and the experiments table the router
+            // scans for the active experiment, are granted on this role in policies of their own, when
+            // declared (`attachBattle`, `attachExperiments`).
+          ],
+        }),
+        // A VISITOR CLASSIFICATION'S ROUTER READS THE NAMED FIELDS ALONE: a person's onboarding mark and reply preferences, and their
+        // notices row's fields for a call's consent, each read naming its attributes, as `projectedRowReadConditions` reads a
+        // conversation's row: a read with no projection carries no `dynamodb:Attributes` and is refused, so the whole record never is read.
+        ...(visitorRouter ? [new iam.PolicyStatement({
+          sid: 'VisitorRouterReadsNamedProfileFieldsOnly',
+          actions: ['dynamodb:GetItem'],
+          resources: [shared.userProfileArn],
+          conditions: {
+            'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['personId', ...VISITOR_ROUTER_PROFILE_FIELDS, ...NOTICE_PREFERENCE_FIELDS] },
+            StringEqualsIfExists: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+            Null: { 'dynamodb:Attributes': 'false' },
+          },
+        })] : []),
+        // A VISIT IS WRITTEN BY THE PLATFORM, NEVER BY THE SIDE THAT HANDS IT OFF (DESIGN-PROCESSES section 14.3). A visitor
+        // classification's router (one the `guest-visitor` type is opened at) puts the new-person hand-off, so it is denied any write naming a person's `visit` or `facts`:
+        // the record a receiving router claims, and what the person registered, are written by the claim handler and the bind
+        // alone. The Deny holds whatever the patch statement above allows, so the bound a hand-off is checked against is IAM's.
+        ...(visitorRouter ? [new iam.PolicyStatement({
+          sid: 'NoVisitOrFactsWriteFromTheSendingSide',
+          effect: iam.Effect.DENY,
+          actions: ['dynamodb:UpdateItem', 'dynamodb:PutItem'],
+          resources: [shared.userProfileArn],
+          conditions: { 'ForAnyValue:StringEquals': { 'dynamodb:Attributes': [...PERSON_RECORD_PLATFORM_ATTRIBUTES] } },
+        })] : []),
+        // Channel Context store: GetItem for per-turn grounding, and UpdateItem for the facts that are the router's own: an
+        // experiment enrollment, an onboarding intake, the refs a room watches, a room's naming, its status message, and an ended
+        // meeting's card. No PutItem, no Delete, no Scan or Query. The router creates no conversation (a moved subject is opened by
+        // the classification's split through `SPLIT_MOVE_ALIAS`), and every fact a creation or a meeting records is held off this
+        // patch by `routerNeverWritesConversationFacts`, in the router's shared managed policy below.
+        new iam.PolicyStatement({
+          actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
+          resources: [shared.channelContextArn],
+        }),
+      ] }),
+      // The pool reads (`routerPoolReads`) ride in the router's shared managed policy below, since this role's inline policies sit near
+      // IAM's size cap.
+    });
+    const routerRole = (id: string, fn: 'workflows' | 'notices' | undefined, extra: Record<string, iam.PolicyDocument> = {}): iam.Role => new iam.Role(this, id, {
+      // A FIXED NAME (DESIGN-PROCESSES section 12): the process event bus admits this classification's process source from the
+      // workflows role's ARN alone, built from the name with no reference to this stack (`createProcessEventBus`).
+      roleName: routerRoleName(classification, fn),
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      inlinePolicies: { ...routerReads(), ...extra },
       managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole')],
     });
+    const handlerRole = routerRole('AgentHandlerRole', undefined, {
+      BedrockPolicy: new iam.PolicyDocument({ statements: [
+        // The classification's selection (a version's `models.classifier`), and the platform's utility model the
+        // intent classifier runs on by default (`CLASSIFIER_MODEL_ID`).
+        new iam.PolicyStatement({ actions: ['bedrock:InvokeModel'], resources: [...new Set([...classificationModelArns, ...utilityModelArns(this.region, this.account)])] }),
+      ] }),
+    });
+    const workflowsRole = routerRole('RouterWorkflowsRole', 'workflows');
+    const noticesRole = routerRole('RouterNoticesRole', 'notices');
+    const routerRoles = [handlerRole, workflowsRole, noticesRole];
+    /** The classification's conversation split, which the router asks to open a moved subject's conversation. */
+    let splitFunctionName: string | undefined;
+    // Grants only a workflow run uses, gathered here and given to the workflows role in its bindings policy below.
+    const workflowsStatements: iam.PolicyStatement[] = [];
     if (drift) {
-      drift.grantTo(handlerRole);
+      for (const role of [handlerRole, workflowsRole]) drift.grantTo(role);
       // ITS OWN MANAGED POLICY, NOT THE ROLE'S DEFAULT POLICY. IAM caps the inline policies on one role
       // at 10,240 bytes combined, and this role's default policy grows with every capability its
       // classification declares: premium's crossed the cap when one action was added here, and the stack
       // rolled back (ServiceLimitExceeded, 2026-10-06). A managed policy carries its own 6,144-byte budget.
-      new iam.ManagedPolicy(this, 'AgentHandlerDriftCreatePolicy', {
-        description: `Drift channel creation for the ${classification} agent handler`,
-        statements: driftChannelCreateStatements(classification, props.appInstanceArn, this.region, this.account, serviceAdminArn, { linkPostedOnSession: true }),
-        roles: [handlerRole],
-      });
+      // A MOVED SUBJECT'S CONVERSATION IS OPENED BY THE CLASSIFICATION'S SPLIT, which the router asks through `SPLIT_MOVE_ALIAS`
+      // (granted with the split below): the router holds no channel creation, and posts the parent's link on its own session.
       // ── CONTINUING A SUBJECT SOMEWHERE ELSE (DESIGN 2.4.2) ──────────────────────────────────
       //
       // ON BY DEFAULT WHEREVER DRIFT AND THE QUEUE BOTH ARE, rather than a third switch an operator
@@ -1737,6 +1860,7 @@ export class AssistantsStack extends cdk.Stack {
       for (const stmt of driftChannelCreateStatements(classification, props.appInstanceArn, this.region, this.account, serviceAdminArn, { linkPostedOnSession: true })) {
         splitRole.addToPolicy(stmt);
       }
+      channelTypeIsSetOnlyAtCreation(this, splitRole);
       // NO VEND INVOKE: the split speaks as nobody. The processor that asked posts the link to each new
       // conversation on its own turn session.
       // The offer it validates against lives on the turn-state record.
@@ -1836,9 +1960,20 @@ export class AssistantsStack extends cdk.Stack {
         actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
         resources: [shared.channelContextArn],
       }));
+      // NO SURFACE ROW AND NO STATUS MESSAGE INDEX (`surfaceRowDenies`): the pair above reaches conversation rows, never a surface's.
+      new iam.ManagedPolicy(this, 'SplitNeverASurfacesRows', { roles: [splitRole], statements: surfaceRowDenies(shared.channelContextArn, classification, { ownStatusMessage: false }) });
 
-      // The processor may ask, and only ask.
-      conversationSplit.grantInvoke(actingRole);
+      // The processor may ask, and only ask: the unqualified function, never the router's alias.
+      grantUnqualifiedInvoke(conversationSplit, actingRole);
+      // THE ROUTER MOVES A SUBJECT THROUGH ITS OWN ALIAS (`SPLIT_MOVE_ALIAS`), which the split serves a move through and nothing
+      // else; the per-turn handler and the workflow runs are its only callers.
+      tagRouterTarget(conversationSplit, classification);
+      const splitMoveAlias = new lambda.Alias(this, 'ConversationSplitRouterMove', { aliasName: SPLIT_MOVE_ALIAS, version: conversationSplit.currentVersion });
+      new iam.Policy(this, 'RouterMovesThroughTheSplit', {
+        roles: [handlerRole, workflowsRole],
+        statements: [new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [splitMoveAlias.functionArn] })],
+      });
+      splitFunctionName = conversationSplit.functionName;
       asyncProcessor.addEnvironment('CONVERSATION_SPLIT_FUNCTION_ARN', conversationSplit.functionArn);
 
       // The ASYNC PROCESSOR needs the same data-plane access as the handler, because the first-turn
@@ -1875,7 +2010,8 @@ export class AssistantsStack extends cdk.Stack {
         || Object.values(cfg.participants?.participantRoles ?? {}).some((r) => r.from.some((src) => 'creator' in src)))
         && classificationAllowedForType(key, classification)
         // A TYPE A MEETING IS HELD IN EXISTS ONLY WITH THE `meetings` CAPABILITY: absent, it has no creator and no grant.
-        && (!cfg.meeting || !!props.capabilities?.includes('meetings')))
+        // and so does a meeting's transcript conversation, which only a meeting opens.
+        && ((!cfg.meeting && !cfg.meetingTranscript) || !!props.capabilities?.includes('meetings')))
       .map(([key]) => key);
     if (eventInitiatedTypes.length > 0) {
       // ITS OWN ROLE, PINNED TO ONE CLASSIFICATION, which is what makes a manually invokable creator
@@ -1896,6 +2032,12 @@ export class AssistantsStack extends cdk.Stack {
       ]) {
         eventCreateRole.addToPolicy(stmt);
       }
+      // THE TYPE TAG IS SET AT CREATION ALONE, in a managed policy of this role's own: a classification whose only typed conversations
+      // are the meetings capability's gains this role when `meetings` is declared, and the stack's shared policy stays as it was.
+      new iam.ManagedPolicy(this, 'TypedCreatorChannelTypeIsSetOnlyAtCreation', {
+        roles: [eventCreateRole],
+        statements: [channelTypeIsSetOnlyAtCreationStatement()],
+      });
 
       // THE CONCERNED CONVERSATION'S CLASSIFICATION TAG. The handler refuses an event whose concerned
       // conversation is at another classification, and it cannot make that check without reading the tag. A tag read
@@ -1993,6 +2135,8 @@ export class AssistantsStack extends cdk.Stack {
       });
       // WHO IT OPENS CONVERSATIONS FOR, which the apply endpoint's invoke is bounded by (`ownInstanceMemberConversationFunctions`).
       tagAudience(typedConversationFromEvent, classification);
+      // THIS CLASSIFICATION'S ROUTER ASKS IT FOR A ROLE ADD (its `role-add` alias), so it is that router's tagged target.
+      tagRouterTarget(typedConversationFromEvent, classification);
       // The group's members are people: each is resolved through Identities and admitted on the groups
       // the directory reports for them. One account is read by subject for the name its welcome greets, and
       // an event naming its person by address is looked up in the pool (`Directory.findByAddress`).
@@ -2019,14 +2163,19 @@ export class AssistantsStack extends cdk.Stack {
       // THE ROUTER'S PART IN THIS CREATOR, in a policy of its own: the bearer read, and the invoke a workflow step's `open`
       // makes (WT120), by the creator's fixed name. A capability that brings a type of its own (`meetings`) adds this
       // policy where the classification had no creator, and changes nothing the router's role already held.
+      // A ROLE ADD (WT127, WT28) goes through the creator's role-add alias, which this role alone is granted and which serves
+      // role adds alone (`creator-callers.ts`): the other principals that invoke the creator hold its name, never this alias.
+      const roleAddAlias = new lambda.Alias(this, 'TypedCreatorRoleAdd', { aliasName: ROLE_ADD_ALIAS, version: typedConversationFromEvent.currentVersion });
       new iam.Policy(this, 'AgentHandlerOpensTypedConversations', {
-        roles: [handlerRole],
+        roles: [workflowsRole],
         statements: [
           serviceAdminParamRead,
           new iam.PolicyStatement({
             actions: ['lambda:InvokeFunction'],
-            resources: [cdk.Stack.of(this).formatArn({ service: 'lambda', resource: 'function', resourceName: typedCreatorName(classification), arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME })],
+            resources: [typedCreatorArnOf(this, classification)],
           }),
+          // By its fixed qualified name, the one the router's boundary names (`boundTheRouter`); the alias above is what it resolves to.
+          new iam.PolicyStatement({ sid: 'AskOwnCreatorForRoleAdds', actions: ['lambda:InvokeFunction'], resources: [`${typedCreatorArnOf(this, classification)}:${roleAddAlias.aliasName}`] }),
         ],
       });
 
@@ -2037,6 +2186,8 @@ export class AssistantsStack extends cdk.Stack {
         actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
         resources: [shared.channelContextArn],
       }));
+      // NO SURFACE ROW AND NO STATUS MESSAGE INDEX (`surfaceRowDenies`): the pair above reaches conversation rows, never a surface's.
+      new iam.ManagedPolicy(this, 'TypedCreatorNeverASurfacesRows', { roles: [eventCreateRole], statements: surfaceRowDenies(shared.channelContextArn, classification, { ownStatusMessage: false }) });
       // THE ROOM IS NAMED FROM THE conversation-name TEMPLATE its assistant words (`conversation-name.ts`), so the
       // creator reads this classification's message templates, as the router does.
       for (const stmt of messageTemplateReadStatements(this, props.profileBucketArn, classification)) eventCreateRole.addToPrincipalPolicy(stmt);
@@ -2046,10 +2197,10 @@ export class AssistantsStack extends cdk.Stack {
       // alarm, and the router invoke its welcomes need (lib/constructs/event-opened-conversations.ts). A
       // direct invoke still works, for the platform's own standing room and for an operator.
       wireEventOpenedConversations(this, { classification, creator: typedConversationFromEvent, creatorRole: eventCreateRole });
-      // THE OPERATOR'S HANDLE ON THE EVENT PATH, for the types an event opens. A meeting's conversation is opened by the
-      // meeting function, never invoked by hand, so it is not listed and a classification whose only typed conversation is
-      // a meeting's has no output to change when `meetings` is declared.
-      const eventOpenedTypes = eventInitiatedTypes.filter((key) => !CONVERSATION_TYPES[key]?.meeting);
+      // THE OPERATOR'S HANDLE ON THE EVENT PATH, for the types an event opens. A meeting's conversation and its transcript's are
+      // opened by the meeting functions, never invoked by hand, so neither is listed and a classification whose only typed
+      // conversations are a meeting's has no output to change when `meetings` is declared.
+      const eventOpenedTypes = eventInitiatedTypes.filter((key) => !CONVERSATION_TYPES[key]?.meeting && !CONVERSATION_TYPES[key]?.meetingTranscript);
       if (eventOpenedTypes.length > 0) new cdk.CfnOutput(this, 'TypedConversationFromEventFunctionName', {
         value: typedConversationFromEvent.functionName,
         description:
@@ -2084,6 +2235,7 @@ export class AssistantsStack extends cdk.Stack {
     assertParticipantRolesAreDeclared({
       membershipGroups: defaultProfileRegistry.membershipGroups(),
       outside: defaultProfileRegistry.outsideClassificationValues(),
+      shared: defaultProfileRegistry.sharedClassificationValues(),
       classifications: [...defaultProfileRegistry.memberClassificationValues(), ...defaultProfileRegistry.outsideClassificationValues()],
     });
     // The groups a participant role is sourced from are reconciled too: the reconcile keeps their holdings (section 6.1).
@@ -2133,18 +2285,25 @@ export class AssistantsStack extends cdk.Stack {
       // for a person a role adds.
       if (roleSourceGroups.length) {
         reconcileRole.addToPolicy(new iam.PolicyStatement({
+          sid: 'ReadParticipantRoleHoldings',
+          actions: ['dynamodb:GetItem'],
+          resources: [shared.channelContextArn],
+          // The conversation's role holdings alone, by a read that names them (`projectedRowReadConditions`).
+          conditions: projectedRowReadConditions([`${props.appInstanceArn}/channel/*`], ['participantRoles']),
+        }));
+        reconcileRole.addToPolicy(new iam.PolicyStatement({
           sid: 'ReconcileParticipantRoleHoldings',
-          actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
+          actions: ['dynamodb:UpdateItem'],
           resources: [shared.channelContextArn],
           conditions: {
             'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['channelArn', 'participantRoles'] },
-            StringEqualsIfExists: { 'dynamodb:ReturnValues': ['NONE'], 'dynamodb:Select': ['SPECIFIC_ATTRIBUTES'] },
+            StringEqualsIfExists: { 'dynamodb:ReturnValues': ['NONE'] },
           },
         }));
         for (const stmt of membershipAsAssistantStatements('ReconcileRoleModeration', props.appInstanceArn, [classification], ['chime:CreateChannelModerator'])) {
           reconcileRole.addToPolicy(stmt);
         }
-        for (const stmt of sayThroughRouterWiring(this, [classification], { resolvesPrimary: false }).statements) reconcileRole.addToPolicy(stmt);
+        for (const stmt of sayThroughRouterWiring(this, [classification], ['workflows'], { resolvesPrimary: false }).statements) reconcileRole.addToPolicy(stmt);
       }
 
       const reconcileFn = new lambdaNodeJs.NodejsFunction(this, 'GroupMembershipReconcile', {
@@ -2160,7 +2319,7 @@ export class AssistantsStack extends cdk.Stack {
           BOT_ARN_PARAM: botArnKey(classification),
           USER_POOL_ID: selfPoolId,
           CHANNEL_CONTEXT_TABLE: shared.channelContextName,
-          ...(roleSourceGroups.length ? sayThroughRouterWiring(this, [classification], { resolvesPrimary: false }).env : {}),
+          ...(roleSourceGroups.length ? sayThroughRouterWiring(this, [classification], ['workflows'], { resolvesPrimary: false }).env : {}),
         },
         bundling: { minify: false, forceDockerBundling: false },
       });
@@ -2187,6 +2346,13 @@ export class AssistantsStack extends cdk.Stack {
         },
         targets: [new eventTargets.LambdaFunction(reconcileFn)],
       });
+      // AN IDENTITY PROVIDER'S PUSHED CHANGE (ADR-070 decision 0): the SCIM receiver tells which AgentEchelon groups it moved, on
+      // the default bus, under the source only its role may put.
+      if (scimDirectoryDeclared(this)) new events.Rule(this, 'DirectoryGroupsChanged', {
+        description: `Reconcile ${classification} conversations whose group an identity provider's SCIM push changed`,
+        eventPattern: { source: ['ae.directory'], detailType: ['Directory groups changed'] },
+        targets: [new eventTargets.LambdaFunction(reconcileFn)],
+      });
       // THE BACKSTOP. Daily, because it only has to catch what the event path dropped.
       new events.Rule(this, 'GroupMembershipBackstop', {
         schedule: events.Schedule.rate(cdk.Duration.days(1)),
@@ -2197,7 +2363,7 @@ export class AssistantsStack extends cdk.Stack {
     // Handler SSM reads: the onboarding-intake schema (all profiles) + the intent pack (intentPackParam
     // profiles). The bot-arn read is in the inline SSMPolicy above; these ride the role's default policy
     // (effective grant is identical regardless of grouping).
-    handlerRole.addToPolicy(
+    for (const role of routerRoles) role.addToPolicy(
       new iam.PolicyStatement({
         actions: ['ssm:GetParameter'],
         resources: [
@@ -2216,7 +2382,7 @@ export class AssistantsStack extends cdk.Stack {
     // deployment default forever while the processor ran the activated version. The grant is
     // `profiles/*` ONLY - the router gets none of the processor's classification-scoped context
     // prefixes.
-    handlerRole.addToPolicy(
+    for (const role of routerRoles) role.addToPolicy(
       new iam.PolicyStatement({
         actions: ['s3:GetObject'],
         resources: [
@@ -2232,9 +2398,20 @@ export class AssistantsStack extends cdk.Stack {
     // `templates/<classification>/` and that classification's pointers whatever its workflows declare. Read-only,
     // this classification's prefix and no other's; managed, because this role's inline policies sit near IAM's
     // size cap. No role of a turn writes a template.
-    new iam.ManagedPolicy(this, 'RouterMessageTemplatesRead', {
-      roles: [handlerRole],
-      statements: messageTemplateReadStatements(this, props.profileBucketArn, classification),
+    //
+    // A CLIENT SURFACE'S ROWS AND ANOTHER CLASSIFICATION'S STATUS MESSAGE INDEX ARE NEVER THE ROUTER'S (`surfaceRowDenies`), in the same
+    // managed policy: the router records its status message id under `status-message#<its classification>#` alone, and writes or reads no
+    // Slack watch and no surface row. They ride here because this role's inline policies sit near IAM's size cap and the role already
+    // attaches IAM's default quota of ten managed policies.
+    const routerSharedManaged = new iam.ManagedPolicy(this, 'RouterMessageTemplatesRead', {
+      roles: routerRoles,
+      statements: [
+        ...messageTemplateReadStatements(this, props.profileBucketArn, classification),
+        ...surfaceRowDenies(shared.channelContextArn, classification, { ownStatusMessage: true }),
+        routerNeverWritesConversationFacts(shared.channelContextArn),
+        channelTypeIsSetOnlyAtCreationStatement(),
+        ...routerPoolReads,
+      ],
     });
 
     const handlerEnv: Record<string, string> = {
@@ -2250,7 +2427,7 @@ export class AssistantsStack extends cdk.Stack {
       // so the router's environment fits Lambda's 4 KB (`a-function-environment-fits-lambdas-limit.test.ts`). Each
       // grant still names the function by its ARN.
       ...(drift && archiveFunctions ? { ...drift.env, AURORA_DATA_PLANE_ARN: archiveFunctions.turnDataPlane.functionName } : {}),
-      ...(drift ? { CHANNEL_FLOW_ARN_PARAM: CHANNEL_FLOW_ARN_SSM_KEY } : {}),
+      ...(splitFunctionName ? { CONVERSATION_SPLIT_FUNCTION_NAME: splitFunctionName } : {}),
       SSM_ROOT,
       ONBOARDING_INTAKE_PARAM: onboardingIntakeParamName,
       ASSISTANT_WELCOME_PARAM: welcomeParamName,
@@ -2274,6 +2451,7 @@ export class AssistantsStack extends cdk.Stack {
       // declares `userProfileService` (C6) reaches its own store instead: the ARN is set below with the
       // invoke grant, and the client prefers it. See SPEC-USER-PROFILE-AND-ONBOARDING.md.
       USER_PROFILE_TABLE: shared.userProfileName,
+      ...(visitorRouter ? { USER_PROFILE_FIELDS: VISITOR_ROUTER_PROFILE_FIELDS.join(',') } : {}),
       ...(profileServiceArn ? { USER_PROFILE_SERVICE_ARN: profileServiceArn } : {}),
       CHANNEL_CONTEXT_TABLE: shared.channelContextName,
       ...(experiments ? { EXPERIMENTS_TABLE: experiments.experimentsName } : {}),
@@ -2289,7 +2467,7 @@ export class AssistantsStack extends cdk.Stack {
     // A TURN THAT CANNOT START IS REPORTED TO AN ADMINISTRATOR (`reportTurnNotStarted`), through the same
     // admin-alert path the processor uses: an `ae.alert` event, and no message send of its own.
     Object.assign(handlerEnv, errAlert.env);
-    errAlert.grant(handlerRole);
+    errAlert.grant(handlerRole, ['turn-not-started']);
     // AN INVITATION'S EVENT IS VERIFIED AGAINST THE INVITATION'S RECORD (ADR-061 decision 1). `invitation-sent` arrives
     // the moment after the record is written, so the router reads that record by the key its writer names, strongly
     // consistent and only the attributes verifying needs (`invitationRecordReadStatement`); the eventually consistent
@@ -2301,11 +2479,32 @@ export class AssistantsStack extends cdk.Stack {
       handlerEnv.TOKENS_TABLE = ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensName);
       const tokensArn = ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensArn);
       new iam.ManagedPolicy(this, 'AgentHandlerInvitationRead', {
-        roles: [handlerRole],
+        roles: [workflowsRole],
         statements: [
           invitationIndexReadStatement(tokensArn, 'VerifyAnInvitationEvent'),
           invitationRecordReadStatement(tokensArn, 'VerifyAJustWrittenInvitation'),
         ],
+      });
+    }
+    // A PERSON-APPROVED RELEASE (DESIGN-PROCESSES section 13): a release item in the token store, keyed
+    // `release#<to>#<from>#<watch kind>#<watch key>#<release id>` (`lib/release.ts`). The releasing classification's TASK SERVICE
+    // writes it (granted with that service's role below), from the approval task's row and the text it recorded at delivery, so no
+    // router holds a write of release items or any read of the attachments bucket. A shared classification's router reads only
+    // the releases addressed to it (`GetItem`, no write), and no other kind of item in the table. Its own managed policy, because
+    // this role's inline policies sit near IAM's size cap.
+    // ONLY WHERE THE CLASSIFICATION DECLARES IT (`releases`, validated at synth): the platform allows a release, the
+    // classification selects it, a version's workflow uses it. A classification that grants a shared one and declares no
+    // release holds no writer grant.
+    const releasesTo = defaultProfileRegistry.releasesFor(classification);
+    const releasedTo = defaultProfileRegistry.sharedClassificationValues().includes(classification);
+    if (releasedTo) {
+      handlerEnv.TOKENS_TABLE = ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensName);
+      new iam.ManagedPolicy(this, 'AgentHandlerReleases', {
+        roles: [workflowsRole],
+        statements: [new iam.PolicyStatement({
+          sid: 'ReadReleasesToThisClassificationOnly', actions: ['dynamodb:GetItem'], resources: [ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensArn)],
+          conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': releaseReaderLeadingKeys(classification) } },
+        })],
       });
     }
     const agentHandler = new lambdaNodeJs.NodejsFunction(this, 'AgentHandler', {
@@ -2318,37 +2517,121 @@ export class AssistantsStack extends cdk.Stack {
       environment: handlerEnv,
       bundling: { minify: false, forceDockerBundling: false },
     });
-    asyncProcessor.grantInvoke(agentHandler);
+    // THE ROUTER'S WORKFLOWS AND NOTICES FUNCTIONS (DESIGN-ROUTER-DECOMPOSITION section 4), each on its own role, with the
+    // router's shared settings; each function's own settings are added to it alone below.
+    const routerWorkflows = new lambdaNodeJs.NodejsFunction(this, 'RouterWorkflows', {
+      entry: path.join(__dirname, '../../lambda/src/router-workflows.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(30),
+      memorySize: drift ? 1024 : 512,
+      role: workflowsRole,
+      environment: { ...handlerEnv },
+      bundling: { minify: false, forceDockerBundling: false },
+    });
+    const routerNotices = new lambdaNodeJs.NodejsFunction(this, 'RouterNotices', {
+      entry: path.join(__dirname, '../../lambda/src/router-notices-entry.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 512,
+      role: noticesRole,
+      environment: { ...handlerEnv },
+      bundling: { minify: false, forceDockerBundling: false },
+    });
+    const routerFunctions = [agentHandler, routerWorkflows, routerNotices];
+    // A TURN HANDS ITS WORKFLOW WORK to its own classification's workflows function (`lib/router/turn-handoff.ts`), named here
+    // and invoked unqualified: the turn role's one grant on it.
+    agentHandler.addEnvironment('ROUTER_WORKFLOWS_FUNCTION', routerWorkflows.functionName);
+    grantUnqualifiedInvoke(routerWorkflows, handlerRole);
+    // The processor's unqualified ARN alone, the one a turn and an agent step dispatch to: its boundary names no version or alias of it.
+    grantUnqualifiedInvoke(asyncProcessor, agentHandler);
+    grantUnqualifiedInvoke(asyncProcessor, routerWorkflows);
+    // A HAND-OFF THE WORKFLOWS FUNCTION COULD NOT RUN IS KEPT, AND RAISED (DESIGN-ROUTER-DECOMPOSITION section 5): an
+    // asynchronous invoke (a welcome, a single-turn intent's run, an event, a deadline) that fails every retry lands in this
+    // queue, whose alarm tells an operator through the one notifier. Its run is keyed by its correlation (`claimEventRun`), so
+    // replaying a kept invoke starts the run once.
+    const workflowsFailed = new sqs.Queue(this, 'RouterWorkflowsFailedQueue', {
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      retentionPeriod: cdk.Duration.days(14),
+    });
+    routerWorkflows.configureAsyncInvoke({ retryAttempts: 2, onFailure: new lambdaDestinations.SqsDestination(workflowsFailed) });
+    const workflowsFailedTopic = new sns.Topic(this, 'RouterWorkflowsFailedTopic', {
+      displayName: `Workflow hand-offs not run (${classification})`,
+    });
+    const workflowsFailedAlarmRole = alertRaiserRole(this, 'RouterWorkflowsFailedAlarmFunctionServiceRole');
+    const workflowsFailedAlarmFn = new lambdaNodeJs.NodejsFunction(this, 'RouterWorkflowsFailedAlarmFunction', {
+      role: workflowsFailedAlarmRole,
+      entry: path.join(__dirname, '../../lambda/src/alarm-to-admin-channel.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(30),
+      environment: { ...errAlert.env },
+    });
+    errAlert.grant(workflowsFailedAlarmRole, ['alarm']);
+    workflowsFailedTopic.addSubscription(new snsSubscriptions.LambdaSubscription(workflowsFailedAlarmFn));
+    const workflowsFailedAlarm = new cloudwatch.Alarm(this, 'RouterWorkflowsFailedAlarm', {
+      alarmName: `${this.stackName}-router-workflows-failed`,
+      alarmDescription:
+        `An asynchronous invoke of the ${classification} router's workflows function failed every retry and is kept in its `
+        + 'failure queue: a welcome, an intent\'s run, an event or a deadline did not run. Read the function\'s log for the '
+        + 'error, fix it, then redrive the queue to the function; each run starts once, keyed by its correlation.',
+      metric: workflowsFailed.metricApproximateNumberOfMessagesVisible({ period: cdk.Duration.minutes(5), statistic: 'Maximum' }),
+      threshold: 0,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    workflowsFailedAlarm.addAlarmAction(new cloudwatchActions.SnsAction(workflowsFailedTopic));
+    workflowsFailedAlarm.addOkAction(new cloudwatchActions.SnsAction(workflowsFailedTopic));
+    // THE SERVICE ADMIN'S EXACT ARN (it re-asks a drift scope's search the assistant is refused for its membership limit) is derived
+    // at runtime from APP_INSTANCE_ARN and SSM_ROOT, both already carried (`serviceAdminArn`, `lib/chime/clients.ts`), so the router's
+    // environment fits Lambda's 4 KB (`a-function-environment-fits-lambdas-limit.test.ts`).
     // THE RUN'S OWNER TEAM, read from its assistant's own tag, on this classification's assistants only (O16).
-    handlerRole.addToPrincipalPolicy(readOwnAssistantsTagsStatement(props.appInstanceArn, classification));
+    workflowsRole.addToPrincipalPolicy(readOwnAssistantsTagsStatement(props.appInstanceArn, classification));
     // A RUN MESSAGE'S PROCESS RIDES ITS OUT-OF-BAND RECORD (SPEC-PROCESSES P8): the router writes that one table, write-only, as
     // the processor does for its turns, so nothing is added to the message's Amazon Chime SDK Metadata.
     wireMessageAnalytics({
-      addEnvironment: (k: string, v: string) => agentHandler.addEnvironment(k, v),
-      addToRolePolicy: (st: iam.PolicyStatement) => handlerRole.addToPrincipalPolicy(st),
+      addEnvironment: (k: string, v: string) => routerWorkflows.addEnvironment(k, v),
+      addToRolePolicy: (st: iam.PolicyStatement) => workflowsRole.addToPrincipalPolicy(st),
     }, props.messageAnalytics);
 
     // A WORKFLOW'S `start_meeting` STEP (the `meetings` capability): the router names its own classification's run entry by
     // its fixed name and may invoke it, and nothing else of the Meetings stack. Each classification has its own run and summary
     // entry, so IAM refuses a router another classification's (tenet D12). That stack deploys after this one, so the name is known here
     // without a reference to it.
+    // THE OWNER'S ANSWER TO A MEETING REQUEST (`meeting-requests`, DESIGN-MEETING-REQUESTS 3): the router reads the request back from
+    // its table, by the table's fixed name, before it says the answer or opens the meeting; it reads and writes nothing else there.
+    // The read rides the router's meetings policy below (`AgentHandlerStartsMeetings`): `meeting-requests` requires `meetings`, and
+    // the router's inline policies and its ten managed policies are both at IAM's bounds.
+    const meetingRequestsTable = props.capabilities?.includes('meeting-requests') ? meetingRequestsTableName(RES_PREFIX) : undefined;
+    if (meetingRequestsTable) {
+      routerWorkflows.addEnvironment('MEETING_REQUESTS_TABLE', meetingRequestsTable);
+      // AN ACCEPTED MEETING'S TIMERS TELL THE OWNER (DESIGN-MEETING-REQUESTS 4): these two notices, and no other, linking to the console.
+      errAlert.grant(workflowsRole, ['meeting-reminder', 'meeting-no-show']);
+      const consoleOrigin = this.node.tryGetContext('adminAppUrl') as string | undefined;
+      if (consoleOrigin) routerWorkflows.addEnvironment('MEETING_CONSOLE_ORIGIN', consoleOrigin);
+    }
+    // A visitor's path is warmed through the creator to this handler (lib/warm-up.ts).
+    conversationCreator.warmsUp(agentHandler);
     if (props.capabilities?.includes('meetings')) {
       // The conversation management function, published by the Conversations stack, which deploys before this one.
       const conversationManagementFunctionArn = ssm.StringParameter.valueForStringParameter(this, `${SSM_ROOT}/admin/conversation-management-function-arn`);
-      agentHandler.addEnvironment('MEETING_RUN_FUNCTION', CAPABILITY_RESOURCES.meetingRun(classification));
+      routerWorkflows.addEnvironment('MEETING_RUN_FUNCTION', CAPABILITY_RESOURCES.meetingRun(classification));
       // AN ENDED MEETING'S CONVERSATION IS ARCHIVED (`archiveEndedMeeting`) by the function every archive goes through.
       // Named by its function name, read out of the published ARN at deploy; the grant below names the ARN.
-      agentHandler.addEnvironment('CONVERSATION_MANAGEMENT_FUNCTION', cdk.Arn.split(conversationManagementFunctionArn, cdk.ArnFormat.COLON_RESOURCE_NAME).resourceName ?? conversationManagementFunctionArn);
+      routerWorkflows.addEnvironment('CONVERSATION_MANAGEMENT_FUNCTION', cdk.Arn.split(conversationManagementFunctionArn, cdk.ArnFormat.COLON_RESOURCE_NAME).resourceName ?? conversationManagementFunctionArn);
       // A MEETING'S SUMMARY, read through its own entry once the meeting's summary schedule fires, to rewrite the ended card.
-      agentHandler.addEnvironment('MEETING_SUMMARY_FUNCTION', CAPABILITY_RESOURCES.meetingSummary(classification));
+      routerWorkflows.addEnvironment('MEETING_SUMMARY_FUNCTION', CAPABILITY_RESOURCES.meetingSummary(classification));
       // The deployment's ring length (`meetingRingSeconds`); a step's own `ringSeconds` comes first, and absent both it is 10.
       const ring = String(this.node.tryGetContext('meetingRingSeconds') ?? '').trim();
-      if (ring) agentHandler.addEnvironment('MEETING_RING_SECONDS', ring);
+      if (ring) for (const fn of [agentHandler, routerWorkflows]) fn.addEnvironment('MEETING_RING_SECONDS', ring);
       // The longest a meeting runs (`meetingMaxMinutes`, 10 to 1440); absent, 90 minutes (`meeting-watch.ts`).
       const maxMinutes = String(this.node.tryGetContext('meetingMaxMinutes') ?? '').trim();
-      if (maxMinutes) agentHandler.addEnvironment('MEETING_MAX_MINUTES', maxMinutes);
+      if (maxMinutes) for (const fn of [agentHandler, routerWorkflows]) fn.addEnvironment('MEETING_MAX_MINUTES', maxMinutes);
       // Whether recording keeps a meeting's audio and video (`meetingMediaRecording`), so the recording notice says so.
-      if (String(this.node.tryGetContext('meetingMediaRecording') ?? '').trim() === 'true') agentHandler.addEnvironment('MEETING_MEDIA_RECORDING', 'true');
+      if (String(this.node.tryGetContext('meetingMediaRecording') ?? '').trim() === 'true') for (const fn of [agentHandler, routerWorkflows]) fn.addEnvironment('MEETING_MEDIA_RECORDING', 'true');
       // A CONVERSATION'S MEETING STARTED OR ENDED (`meeting-started`, `meeting-ended`): this instance's lifecycle events for
       // this classification, handed to the router with the conversation, the meeting and the event, nothing else. The rule
       // reaches the router by its own ARN alone. Anyone who may put events on the default bus can publish this shape, so the
@@ -2361,7 +2644,7 @@ export class AssistantsStack extends cdk.Stack {
           detailType: [MEETING_LIFECYCLE_DETAIL_TYPE],
           detail: { instance: [INSTANCE_NAME], classification: [classification], event: [{ 'anything-but': ['person-attended'] }] },
         },
-        targets: [new eventTargets.LambdaFunction(agentHandler, {
+        targets: [new eventTargets.LambdaFunction(routerWorkflows, {
           event: events.RuleTargetInput.fromObject({
             aeMeeting: {
               channelArn: events.EventField.fromPath('$.detail.channelArn'),
@@ -2384,7 +2667,7 @@ export class AssistantsStack extends cdk.Stack {
           detailType: [MEETING_LIFECYCLE_DETAIL_TYPE],
           detail: { instance: [INSTANCE_NAME], classification: [classification], event: ['person-attended'] },
         },
-        targets: [new eventTargets.LambdaFunction(agentHandler, {
+        targets: [new eventTargets.LambdaFunction(routerWorkflows, {
           event: events.RuleTargetInput.fromObject({
             aeMeeting: {
               channelArn: events.EventField.fromPath('$.detail.channelArn'),
@@ -2400,7 +2683,7 @@ export class AssistantsStack extends cdk.Stack {
         })],
       });
       new iam.ManagedPolicy(this, 'AgentHandlerStartsMeetings', {
-        roles: [handlerRole],
+        roles: [workflowsRole],
         statements: [new iam.PolicyStatement({
           sid: 'StartThisConversationsMeeting',
           actions: ['lambda:InvokeFunction'],
@@ -2417,11 +2700,17 @@ export class AssistantsStack extends cdk.Stack {
           resources: [`arn:${this.partition}:chime:${this.region}:${this.account}:meeting/*`],
         }), new iam.PolicyStatement({
           // AN ENDED MEETING'S CONVERSATION IS ARCHIVED through the one archive sequence, the conversation management
-          // function's, which checks the conversation's own record again (`archiveEndedMeetingConversation`).
+          // function's, which checks the conversation's own record again (`archiveEndedMeetingConversation`). Through this
+          // classification's own alias alone, which serves the meeting archive alone and only for a conversation tagged this
+          // classification (`meeting-archive-callers.ts`); never the unqualified function, which trusts its API Gateway caller.
           sid: 'ArchiveAnEndedMeetingsConversation',
           actions: ['lambda:InvokeFunction'],
-          resources: [conversationManagementFunctionArn],
-        })],
+          resources: [`${conversationManagementFunctionArn}:${meetingArchiveAlias(classification)}`],
+        }), ...(meetingRequestsTable ? [new iam.PolicyStatement({
+          sid: 'ReadsAMeetingRequestBack',
+          actions: ['dynamodb:GetItem'],
+          resources: [`arn:${this.partition}:dynamodb:${this.region}:${this.account}:table/${meetingRequestsTable}`],
+        })] : [])],
       });
     }
 
@@ -2452,27 +2741,29 @@ export class AssistantsStack extends cdk.Stack {
         statements: [new iam.PolicyStatement({
           sid: 'FireThisClassificationsRouter',
           actions: ['lambda:InvokeFunction'],
-          resources: [agentHandler.functionArn, `${agentHandler.functionArn}:*`],
+          // The workflows function's unqualified ARN, the one a schedule targets: never its `call-record` alias or a version.
+          resources: [routerWorkflows.functionArn],
         })],
       });
-      new iam.ManagedPolicy(this, 'AgentHandlerDeadlineSchedules', {
-        roles: [handlerRole],
-        statements: [
-          new iam.PolicyStatement({
-            sid: 'ManageThisClassificationsDeadlines',
-            actions: ['scheduler:CreateSchedule', 'scheduler:DeleteSchedule'],
-            resources: [deadlineSchedules],
-          }),
-          new iam.PolicyStatement({
-            sid: 'PassThisClassificationsSchedulerRole',
-            actions: ['iam:PassRole'],
-            resources: [deadlineRole.roleArn],
-            conditions: { StringEquals: { 'iam:PassedToService': 'scheduler.amazonaws.com' } },
-          }),
-        ],
-      });
-      agentHandler.addEnvironment('EVENT_DEADLINE_GROUP', deadlineGroupName);
-      agentHandler.addEnvironment('EVENT_DEADLINE_ROLE_ARN', deadlineRole.roleArn);
+      // THE DEADLINE GRANTS RIDE IN THE WORKFLOWS ROLE'S BINDINGS POLICY, not one of their own, so the role stays within IAM's
+      // default quota of ten managed policies (`enforceManagedPolicyQuota`) beside the Connectors stack's
+      // `RouterIntegrationGrants-<classification>`, which attaches to it by its fixed name.
+      workflowsStatements.push(
+        new iam.PolicyStatement({
+          sid: 'ManageThisClassificationsDeadlines',
+          actions: ['scheduler:CreateSchedule', 'scheduler:DeleteSchedule'],
+          resources: [deadlineSchedules],
+        }),
+        new iam.PolicyStatement({
+          sid: 'PassThisClassificationsSchedulerRole',
+          actions: ['iam:PassRole'],
+          resources: [deadlineRole.roleArn],
+          conditions: { StringEquals: { 'iam:PassedToService': 'scheduler.amazonaws.com' } },
+        }),
+      );
+      routerWorkflows.addEnvironment('EVENT_DEADLINE_GROUP', deadlineGroupName);
+      routerWorkflows.addEnvironment('EVENT_DEADLINE_ROLE_ARN', deadlineRole.roleArn);
+      routerPasses.push(deadlineRole.roleArn);
 
       // A DEADLINE THAT COULD NOT BE SCHEDULED IS RAISED, NOT SWEPT FOR (ADR-061 decision 1, decided): the router retries
       // the create with backoff in the same call, then counts `DeadlineScheduleFailed`, and this alarm tells an operator
@@ -2480,14 +2771,16 @@ export class AssistantsStack extends cdk.Stack {
       const deadlineAlarmTopic = new sns.Topic(this, 'EventDeadlineAlarmTopic', {
         displayName: `Deadline schedules not created (${classification})`,
       });
+      const deadlineAlarmRole = alertRaiserRole(this, 'EventDeadlineAlarmFunctionServiceRole');
       const deadlineAlarmFn = new lambdaNodeJs.NodejsFunction(this, 'EventDeadlineAlarmFunction', {
+        role: deadlineAlarmRole,
         entry: path.join(__dirname, '../../lambda/src/alarm-to-admin-channel.ts'),
         handler: 'handler',
         runtime: lambda.Runtime.NODEJS_20_X,
         timeout: cdk.Duration.seconds(30),
         environment: { ...errAlert.env },
       });
-      errAlert.grant(deadlineAlarmFn.role!);
+      errAlert.grant(deadlineAlarmRole, ['alarm']);
       deadlineAlarmTopic.addSubscription(new snsSubscriptions.LambdaSubscription(deadlineAlarmFn));
       const deadlineAlarm = new cloudwatch.Alarm(this, 'EventDeadlineUnscheduledAlarm', {
         alarmName: `${this.stackName}-event-deadline-unscheduled`,
@@ -2515,32 +2808,41 @@ export class AssistantsStack extends cdk.Stack {
     // ── THE INCIDENT WATCH (ADR-061 slice 5): `alarm-state-changed` FROM ITS ONE SOURCE ──────────────────────────────
     //
     // Built where a conversation type this classification opens declares an opener that names an alarm its room watches
-    // (`watchesAlarm`, `lib/config/event-openers.ts`). One rule on the account's default bus matches a CloudWatch alarm
-    // state change of this deployment's alarms (`incidentWatchAlarmPrefixes`) and hands the router the alarm's name and
-    // the state it reported, nothing else. `LambdaFunction` admits this rule's ARN alone to the router's resource policy.
-    // The router reads the alarm back by name before anything runs, under the one alarm read below, which reaches this
-    // deployment's alarms and no other. Both are deny-tested in `the-incident-watch-reaches-only-its-own-router.test.ts`.
-    if (eventOpenersAt(CONVERSATION_TYPES, classification).some((o) => openerWatchesAlarms(o.opener))) {
-      const prefixes = incidentWatchAlarmPrefixes();
+    // (`watchesAlarm`, `lib/config/event-openers.ts`), and where a connector whose events concern this classification declares
+    // the alarms that page its vendor's services (`services[].alarms`, ADR-069 decision 13), which a linked incident's room
+    // watches. One rule on the account's default bus matches a CloudWatch alarm state change by the alarm's ARN, the event's
+    // own resource: this deployment's alarms by their name prefixes (`incidentWatchAlarmPrefixes`) and each declared alarm
+    // exactly; it hands the router the alarm's ARN and the state it reported, nothing else. `LambdaFunction` admits this
+    // rule's ARN alone to the router's resource policy. The router reads the alarm back before anything runs, under the one
+    // alarm read below, which reaches the same alarms and no other, and checks the same set in code (`ALARM_READ_SCOPE`,
+    // the second layer). Both are deny-tested in `the-incident-watch-reaches-only-its-own-router.test.ts` and, deployed,
+    // by row 8 of `scripts/deny-test-connector-boundary.mjs`.
+    // THE ALARM READ rides the router's event-trigger policy below, so the role stays within IAM's managed-policy quota.
+    const alarmReadStatements: iam.PolicyStatement[] = [];
+    const watchesOwnAlarms = eventOpenersAt(CONVERSATION_TYPES, classification).some((o) => openerWatchesAlarms(o.opener));
+    const declaredAlarms = this.node.tryGetContext('connectors') ? declaredServiceAlarmsAt(connectorsOf(this).entries, classification) : [];
+    const prefixes = watchesOwnAlarms ? incidentWatchAlarmPrefixes() : [];
+    const alarmReadScope: AlarmReadScope = { prefixes, alarms: declaredAlarms };
+    if (prefixes.length || declaredAlarms.length) {
+      // Told only where it names an alarm: an absent scope admits nothing (`alarmReadScope`), and every byte counts against Lambda's 4 KB.
+      routerWorkflows.addEnvironment(ALARM_READ_SCOPE_ENV, JSON.stringify(alarmReadScope));
       const watchRule = new events.Rule(this, 'IncidentWatchAlarmChanges', {
-        description: `Hands ${classification}'s router each state change of this deployment's alarms, for the conversations that watch them`,
-        eventPattern: incidentWatchPattern(prefixes),
+        description: `Hands ${classification}'s router each state change of this deployment's alarms and its declared ones, for the conversations that watch them`,
+        eventPattern: incidentWatchPattern(prefixes, declaredAlarms, { region: this.region, account: this.account, partition: deploymentPartition(this.region) }),
       });
-      watchRule.addTarget(new eventTargets.LambdaFunction(agentHandler, {
+      watchRule.addTarget(new eventTargets.LambdaFunction(routerWorkflows, {
         event: events.RuleTargetInput.fromObject({
-          aeAlarm: { alarmName: events.EventField.fromPath('$.detail.alarmName'), state: events.EventField.fromPath('$.detail.state.value') },
+          aeAlarm: { alarmArn: events.EventField.fromPath('$.resources[0]'), state: events.EventField.fromPath('$.detail.state.value') },
         }),
         retryAttempts: 4,
         maxEventAge: cdk.Duration.hours(1),
       }));
-      new iam.ManagedPolicy(this, 'AgentHandlerAlarmRead', {
-        roles: [handlerRole],
-        statements: [new iam.PolicyStatement({
-          sid: 'ReadThisDeploymentsAlarms',
-          actions: ['cloudwatch:DescribeAlarms'],
-          resources: prefixes.map((p) => `arn:aws:cloudwatch:${this.region}:${this.account}:alarm:${p}*`),
-        })],
-      });
+      alarmReadStatements.push(new iam.PolicyStatement({
+        sid: 'ReadThisDeploymentsAlarms',
+        actions: ['cloudwatch:DescribeAlarms'],
+        // THE PREFIXES AND EACH DECLARED ALARM BY ITS EXACT ARN: no wildcard reaches an alarm no connector declares.
+        resources: [...prefixes.map((p) => `arn:${deploymentPartition(this.region)}:cloudwatch:${this.region}:${this.account}:alarm:${p}*`), ...declaredAlarms],
+      }));
     }
 
     // ── PROPOSALS (ADR-061 decision 8, rule 8): THE ASSISTANT RECORDS WHAT ITS AGENT STEP PROPOSES ──────────────
@@ -2579,13 +2881,13 @@ export class AssistantsStack extends cdk.Stack {
     }
 
     if (profileServiceArn) {
-      agentHandler.addToRolePolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [profileServiceArn] }));
+      for (const fn of routerFunctions) fn.addToRolePolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [profileServiceArn] }));
     }
     // WHO A PERSON IS, BY AppInstanceUser: the router names the sender and the room's members and reads the
     // sender's clearance through the directory, which reaches each person's issuer subject through
     // Identities. Its pool reads are in CognitoReadPolicy above; this adds the table and index reads, as its
     // own managed policy because this role's inline policies sit near IAM's size cap.
-    grantDirectoryRead(agentHandler, {
+    for (const fn of routerFunctions) grantDirectoryRead(fn, {
       appInstanceArn: props.appInstanceArn,
       userPoolId: selfPoolId,
       additionalPoolIds: additionalUserPoolIds,
@@ -2594,7 +2896,7 @@ export class AssistantsStack extends cdk.Stack {
     });
     // THE ROUTER POSTS ON A SPEAK SESSION, whose edge carries the conversation read its boundary check makes, so
     // it waits for every grant policy: a router updated before the speak edge would be refused that read.
-    for (const policy of grantCatalog.policies) agentHandler.node.addDependency(policy);
+    for (const policy of grantCatalog.policies) for (const fn of routerFunctions) fn.node.addDependency(policy);
     // THE HANDOVER INVOKES THIS SAME FUNCTION as the assistant that owns the chain.
     //
     // A message answers the TASK, not whoever it was addressed to, so an assistant that receives one it
@@ -2657,7 +2959,7 @@ export class AssistantsStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_20_X,
       timeout: cdk.Duration.seconds(10),
       memorySize: 128,
-      environment: { ROUTER_ARN: agentHandler.functionArn },
+      environment: { ROUTER_ARN: routerWorkflows.functionArn },
       bundling: { minify: true, forceDockerBundling: false },
       // AT MOST THIS MANY EVENTS IN FLIGHT (WT122): a storm waits in the relay's queue rather than fanning out, and the router refuses
       // an event older than the policy's maxEventAgeSeconds when it arrives. Dev's value is small on purpose; a production deployment
@@ -2665,8 +2967,9 @@ export class AssistantsStack extends cdk.Stack {
       retryAttempts: 0,
       reservedConcurrentExecutions: Number(this.node.tryGetContext('eventTriggerRelayConcurrency') ?? 2),
     });
-    agentHandler.grantInvoke(eventTriggerRelay);
-    agentHandler.addToRolePolicy(new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [cdk.Arn.format({ service: 'ssm', resource: 'parameter', resourceName: `${SSM_ROOT}/event-triggers/policy`.replace(/^\//, '') }, this)] }));
+    // The router's unqualified ARN alone: its `call-record` alias is the Twilio ingress's.
+    grantUnqualifiedInvoke(routerWorkflows, eventTriggerRelay);
+    routerWorkflows.addToRolePolicy(new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [cdk.Arn.format({ service: 'ssm', resource: 'parameter', resourceName: `${SSM_ROOT}/event-triggers/policy`.replace(/^\//, '') }, this)] }));
     // A RELAY THAT THROTTLES is a storm the concurrency is holding back, which an operator should hear about.
     new cloudwatch.Alarm(this, 'EventTriggerRelayThrottled', {
       alarmName: `${this.stackName}-event-trigger-relay-throttled`,
@@ -2684,9 +2987,9 @@ export class AssistantsStack extends cdk.Stack {
       principal: new iam.ServicePrincipal('events.amazonaws.com'),
       sourceArn: `arn:aws:events:${this.region}:${this.account}:rule/${eventWatchRulePrefix(classification)}*`,
     });
-    agentHandler.addEnvironment('WATCH_RULE_ARN_PREFIX', `arn:aws:events:${this.region}:${this.account}:rule/${eventWatchRulePrefix(classification)}`);
+    routerWorkflows.addEnvironment('WATCH_RULE_ARN_PREFIX', `arn:aws:events:${this.region}:${this.account}:rule/${eventWatchRulePrefix(classification)}`);
     // THE PROCESS EVENT BUS (DESIGN-PROCESSES section 12): the one bus a hand-off is put on, and its watch rules are read on.
-    agentHandler.addEnvironment('PROCESS_EVENT_BUS', processEventBusName());
+    routerWorkflows.addEnvironment('PROCESS_EVENT_BUS', processEventBusName());
     // A HAND-OFF'S RULES ARE ON THE PROCESS EVENT BUS, and reach the same relay: only this classification's, by their prefixes.
     eventTriggerRelay.addPermission('ProcessBusTriggerRules', {
       principal: new iam.ServicePrincipal('events.amazonaws.com'),
@@ -2696,6 +2999,14 @@ export class AssistantsStack extends cdk.Stack {
       principal: new iam.ServicePrincipal('events.amazonaws.com'),
       sourceArn: processBusRuleArn(this, `${eventWatchRulePrefix(classification)}*`),
     });
+    // THE OWN EVENT BUSES THIS CLASSIFICATION OPENS FROM (`ownBusesInUse`): a watch rule for a source one of them carries is on that bus, and
+    // reaches the same relay: only this classification's watch rules there, by their prefix.
+    for (const key of ownBusesInUse(CONVERSATION_TYPES, [classification])) {
+      eventTriggerRelay.addPermission(`OwnBusWatchRules${key.replace(/[^A-Za-z0-9]/g, '')}`, {
+        principal: new iam.ServicePrincipal('events.amazonaws.com'),
+        sourceArn: ownBusRuleArn(this, key, `${eventWatchRulePrefix(classification)}*`),
+      });
+    }
     // THIS CLASSIFICATION'S PROCESS SOURCE IS ITS ROUTER'S ALONE, on the bus's own policy (layer one), held by this stack so it
     // comes and goes with the classification; the router's identity statement below is layer two.
     processBusSenderPolicy(this, classification);
@@ -2703,11 +3014,60 @@ export class AssistantsStack extends cdk.Stack {
     // 11.3): the router reads that record, and nothing else of the receiver's.
     // A MANAGED POLICY, since the handler's inline policy is at its bound: what an event trigger's run reads before it starts,
     // and the one hand-off put a run may make (the role holds as many managed policies as IAM allows, so this one carries it).
+    // A CALL'S RECORD (DESIGN-TELEPHONY section 4) IS ASKED THROUGH THE ROUTER'S `call-record` ALIAS, created only where a declared
+    // twilio connector carries this classification's calls; the Connectors stack grants that connector's ingress the invoke on
+    // it by its qualified name, and the router serves a call's record through it alone (`call-record-callers.ts`).
+    if (this.node.tryGetContext('connectors') && connectorsOf(this).entries.some((c) => c.vendor === 'twilio' && c.telephony?.classification === classification)) {
+      new lambda.Alias(this, 'RouterCallRecord', { aliasName: CALL_RECORD_ALIAS, version: routerWorkflows.currentVersion });
+    }
+    // THE DEPLOYMENT'S OWN FUNCTIONS A WORKFLOW MAY CALL (`workflowFunctions`, DESIGN-EVENT-TARGETS 14.3, WT139): this router is given
+    // the declarations of those its classification may call, in its environment, and the invoke of their ARNs alone, so a function
+    // declared for another classification is refused by IAM (tenet D12). Refused at synth where the declaration does not stand.
+    const declaredFunctions = parseWorkflowFunctions(this.node.tryGetContext('workflowFunctions'));
+    const functionErrors = workflowFunctionsErrors(declaredFunctions, {
+      classifications: defaultProfileRegistry.classificationValues(),
+      ...(cdk.Token.isUnresolved(this.account) ? {} : { account: this.account }),
+      ...(cdk.Token.isUnresolved(this.region) ? {} : { region: this.region }),
+      ownPrefixes: [STACK_PREFIX, RES_PREFIX],
+    });
+    if (functionErrors.length) throw new Error(`workflowFunctions cannot be synthesized:\n  ${functionErrors.join('\n  ')}`);
+    const ownFunctions = functionsFor(declaredFunctions, classification);
+    const functionsParameter = workflowFunctionsParameter(SSM_ROOT, classification);
+    if (Object.keys(ownFunctions).length) {
+      // Published in this classification's own parameter, which its router alone is granted to read, and named in its environment.
+      const value = JSON.stringify(ownFunctions);
+      new ssm.StringParameter(this, 'WorkflowFunctionsParam', {
+        parameterName: functionsParameter,
+        stringValue: value,
+        tier: Buffer.byteLength(value, 'utf8') > 4096 ? ssm.ParameterTier.ADVANCED : ssm.ParameterTier.STANDARD,
+        description: 'The deployment functions the workflows of this classification may call (workflowFunctions, DESIGN-EVENT-TARGETS 14.3).',
+      });
+      routerWorkflows.addEnvironment(WORKFLOW_FUNCTIONS_PARAMETER_ENV, functionsParameter);
+    }
     new iam.ManagedPolicy(this, 'AgentHandlerReadsEventTriggerBindings', {
-      roles: [handlerRole],
+      roles: [workflowsRole],
       statements: [
+        ...workflowsStatements,
+        ...(Object.keys(ownFunctions).length ? [new iam.PolicyStatement({
+          sid: 'CallsItsDeclaredFunctions', actions: ['lambda:InvokeFunction'],
+          resources: [...new Set(Object.values(ownFunctions).map((fn) => fn.arn))],
+        }), new iam.PolicyStatement({
+          sid: 'ReadsItsDeclaredFunctions', actions: ['ssm:GetParameter'],
+          resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${functionsParameter}`],
+        })] : []),
+        // ITS INTEGRATIONS (a connector's sender, a contact center, a call carrier) are each granted by the stack that owns it, onto
+        // this role by its fixed name, and published in one parameter the router reads (`router-integrations.ts`): this stack
+        // names none. It reads that one parameter, whose absence is no integration, never an error.
+        new iam.PolicyStatement({
+          sid: 'ReadsTheIntegrationsItIsGiven', actions: ['ssm:GetParameter'],
+          resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${routerIntegrationsParameter(SSM_ROOT, classification)}`],
+        }),
         // A HAND-OFF IS PUT ON THE PROCESS EVENT BUS, ON THIS CLASSIFICATION'S OWN PROCESS SOURCE, and no other (SPEC-PROCESSES P4).
         putOwnProcessSourceStatement(this, classification),
+        // THE ALARM THE ROOM WATCHES, read only where an opener at this classification watches alarms (ADR-061 slice 5).
+        ...alarmReadStatements,
+        // A TYPE'S MANUAL STAGES (`manualStages`), on its declared bus and source, only where this classification serves the type.
+        ...putManualStageStatements(this, typesWithManualStages().filter((t) => classificationAllowedForType(t.typeKey, classification)).map((t) => t.manualStages)),
         new iam.PolicyStatement({
           sid: 'ReadTheConnectorReceiversRecordName', actions: ['ssm:GetParameter'],
           resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${CONNECTOR_REPLAY_TABLE_PARAM}`],
@@ -2720,7 +3080,11 @@ export class AssistantsStack extends cdk.Stack {
         new iam.PolicyStatement({
           sid: 'ReadOwnWatchRuleBindings', actions: ['events:ListTagsForResource'],
           // A HAND-OFF'S WATCH RULE is on the process event bus (DESIGN-PROCESSES section 12).
-          resources: [`arn:aws:events:${this.region}:${this.account}:rule/${twelveCharIds(eventWatchRulePrefix(classification))}`, processBusRuleArn(this, twelveCharIds(eventWatchRulePrefix(classification)))],
+          // AN OWN BUS'S WATCH RULE is on that bus (`ownBusesInUse`).
+          resources: [
+            `arn:aws:events:${this.region}:${this.account}:rule/${twelveCharIds(eventWatchRulePrefix(classification))}`, processBusRuleArn(this, twelveCharIds(eventWatchRulePrefix(classification))),
+            ...ownBusesInUse(CONVERSATION_TYPES, [classification]).map((key) => ownBusRuleArn(this, key, twelveCharIds(eventWatchRulePrefix(classification)))),
+          ],
         }),
       ],
     });
@@ -2728,10 +3092,12 @@ export class AssistantsStack extends cdk.Stack {
     // A WORKFLOW STEP OPENS A CHILD CONVERSATION (WT120) through this classification's own creator, by its fixed name, and no other.
     // The invoke itself is granted with the creator (`AgentHandlerOpensTypedConversations`).
     if (eventInitiatedTypes.length > 0) {
-      agentHandler.addEnvironment('TYPED_CREATOR_NAME', typedCreatorName(classification));
+      routerWorkflows.addEnvironment('TYPED_CREATOR_NAME', typedCreatorName(classification));
     }
-    abuse.grant(handlerRole);
-    turnQueue.grant(handlerRole);
+    for (const role of [handlerRole, workflowsRole]) {
+      abuse.grant(role, ABUSE_FAMILIES_OF.router);
+      turnQueue.grant(role);
+    }
     // `sourceAccount` is the confused-deputy condition, and it is load-bearing rather than hygiene.
     //
     // A Lex fulfillment code hook controls the request attributes it sends, and `isFlowEntry(event)`
@@ -2779,6 +3145,20 @@ export class AssistantsStack extends cdk.Stack {
         new iam.PolicyStatement({
           actions: ['lambda:InvokeFunction'],
           resources: [agentHandler.functionArn],
+        }),
+        // A run's hand-back and a meeting's summary go to the workflows function (DESIGN-ROUTER-DECOMPOSITION section 4).
+        new iam.PolicyStatement({
+          sid: 'HandARunBackToItsWorkflows',
+          actions: ['lambda:InvokeFunction'],
+          resources: [routerWorkflows.functionArn],
+        }),
+        new iam.PolicyStatement({
+          sid: 'ReadItsWorkflowsFunctionByName',
+          actions: ['ssm:GetParameter'],
+          resources: [cdk.Arn.format(
+            { service: 'ssm', resource: 'parameter', resourceName: routerArnKey(classification, 'workflows').replace(/^\//, '') },
+            this,
+          )],
         }),
         // ITSELF, to resume an answer parked for a reading (ADR-033, `lib/parked-turn.ts`). The reading
         // and the answer it resumes are both this classification's turns, so the target is this one
@@ -2867,9 +3247,23 @@ export class AssistantsStack extends cdk.Stack {
         // Set only where a pack exists, exactly as the handler's is: an absent pointer is the
         // documented "run the defaults" path, not a degraded one.
         ...(topo.intentPackParam ? { ASSISTANT_INTENT_PACK_PARAM: intentPackParamName, PROFILE_BODY_BUCKET: props.profileBucketName } : {}),
+        // THE SHARED CLASSIFICATIONS THIS ONE RELEASES TO (DESIGN-PROCESSES section 13), and the token store the release item is put in.
+        ...(releasesTo.length ? { RELEASES_TO: releasesTo.join(','), TOKENS_TABLE: ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensName) } : {}),
       },
       bundling: { minify: false, forceDockerBundling: false },
     });
+
+    // THE ONE WRITER OF THIS CLASSIFICATION'S RELEASE ITEMS (DESIGN-PROCESSES section 13): `PutItem` only where the key leads
+    // `release#<to>#<own>#`, for each shared classification this one releases to, and no read of the table. It reads no file: the
+    // text it releases is the one it recorded when the drafting assistant delivered the document.
+    if (releasesTo.length) {
+      // THE APPROVER'S CLEARANCE FOR THE CLASSIFICATION A RELEASE GOES TO is read live before the item is written.
+      grantLiveClearance(taskService, { appInstanceArn: props.appInstanceArn, userPoolId: selfPoolId, additionalPoolIds: additionalUserPoolIds });
+      taskServiceRole.addToPrincipalPolicy(new iam.PolicyStatement({
+        sid: 'WriteOwnReleasesOnly', actions: ['dynamodb:PutItem'], resources: [ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensArn)],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': releaseWriterLeadingKeys(classification, releasesTo) } },
+      }));
+    }
 
     // And the read that makes the pointer mean anything. Read-only, on the ONE parameter, and only
     // for a profile that has a pack: `hydrateIntentPackFromSsm` logs and keeps the defaults when the
@@ -2899,7 +3293,7 @@ export class AssistantsStack extends cdk.Stack {
     // call time (no deploy-time reference, so no cycle with the router that invokes this service), the invoke scoped to
     // this instance's router of THIS classification, and this classification's assignment records read to refuse an
     // assistant that is not its own. Deny-tested in `a-task-service-reaches-only-its-own-router.test.ts`.
-    const taskServiceNames = sayThroughRouterWiring(this, [classification]);
+    const taskServiceNames = sayThroughRouterWiring(this, [classification], ['workflows']);
     for (const stmt of taskServiceNames.statements) taskService.addToRolePolicy(stmt);
     for (const [k, v] of Object.entries({ ...taskServiceNames.env, SSM_ROOT })) taskService.addEnvironment(k, v);
 
@@ -2916,31 +3310,75 @@ export class AssistantsStack extends cdk.Stack {
     }));
     taskService.addEnvironment('FACT_STREAM_NAME', factStreamName);
 
-    // Both halves of a turn ask it. `grantInvoke` is safe here where it was not for the router: the
-    // service references neither function, so there is no edge back and no cycle to close.
-    taskService.grantInvoke(actingRole);
-    taskService.grantInvoke(handlerRole);
-    asyncProcessor.addEnvironment('TASK_SERVICE_ARN', taskService.functionArn);
-    agentHandler.addEnvironment('TASK_SERVICE_ARN', taskService.functionName);
+    // ── A CARD'S DOCUMENT, DOWNLOADED FROM A CLIENT SURFACE (integrated edition PLAN, Phase 4b) ─────────────────────────
+    //
+    // The card view signs a short-lived GET for the version an approval binds to (`documentDownloadUrl`), after the check a press
+    // passes. Read alone, on this classification's deliverables and uploads alone, so a link it signs reaches no other
+    // classification's file even where the key check were missed.
+    if (props.attachmentsBucketArn && props.attachmentsBucketName) {
+      taskService.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'SignItsOwnDocumentDownloads',
+        actions: ['s3:GetObject'],
+        resources: [`${props.attachmentsBucketArn}/${deliverablesPrefix(classification)}*`, `${props.attachmentsBucketArn}/${uploadsPrefix(classification)}*`],
+      }));
+      taskService.addEnvironment('DOCUMENTS_BUCKET', props.attachmentsBucketName);
+    }
 
-    new lambda.CfnPermission(this, 'AgentHandlerLexInvoke', {
-      action: 'lambda:InvokeFunction',
-      functionName: agentHandler.functionName,
-      principal: 'lexv2.amazonaws.com',
-      sourceAccount: this.account,
-    });
+    // ── WHO ASKS IT, EACH BY THE QUALIFIER IT IS GRANTED (`task-service-callers.ts`) ─────────────────────────────────────
+    //
+    // Both halves of a turn ask it. The processor, on the acting role, is granted the unqualified function alone, which serves
+    // the turn's ops. The router asks through the `router` alias, which this role alone is granted by its qualified ARN, and
+    // which alone serves a run's claims, waits and start fact. The operator plane asks through the `operator` alias, granted by
+    // the admin services stack by its qualified pattern. The service refuses each op through any other qualifier, so a session
+    // holding the unqualified function writes no run's state and no run's start.
+    const taskServiceRouterAlias = new lambda.Alias(this, 'TaskServiceRouterAlias', { aliasName: TASK_SERVICE_ROUTER_ALIAS, version: taskService.currentVersion });
+    new lambda.Alias(this, 'TaskServiceOperatorAlias', { aliasName: TASK_SERVICE_OPERATOR_ALIAS, version: taskService.currentVersion });
+    grantUnqualifiedInvoke(taskService, actingRole);
+    for (const role of [handlerRole, workflowsRole]) role.addToPrincipalPolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [taskServiceRouterAlias.functionArn] }));
+    asyncProcessor.addEnvironment('TASK_SERVICE_ARN', taskService.functionArn);
+    for (const fn of [agentHandler, routerWorkflows]) fn.addEnvironment('TASK_SERVICE_ARN', `${taskService.functionName}:${TASK_SERVICE_ROUTER_ALIAS}`);
+
+    // WHO MAY INVOKE IT FROM AMAZON LEX: each provisioned bot's own alias, one permission per bot, written by the
+    // provisioner when it builds the bot and reconciled on every seed (`allowLexToFulfill`, `reconcileLexInvoke`). No
+    // permission here admits the Lex service for the whole account: a code hook chooses the request attributes it sends,
+    // and one decides whether the router posts a message itself (ADR-025).
     const handlerArn = agentHandler.functionArn;
 
     // WHO MAY ASK FOR A SESSION: the processor, which runs the turn. It holds no `sts:AssumeRole` of its
     // own on the acting role, and the role does not trust it.
     assistantVend.grantInvoke(processorRole);
     asyncProcessor.addEnvironment('ASSISTANT_VEND_ARN', assistantVend.functionArn);
+
+    // ── THE FAN-OUT RUNTIME (DESIGN-MULTI-AGENT-STRANDS-RUNTIME) ─────────────────────────────────────────────
+    //
+    // This classification's own record, coordinator and recovery, idle until a version declares a `delegation` block and a
+    // turn of that intent calls `delegate_subtasks`. The processor records and starts a fan-out, and settles it, as the
+    // assistant, on the acting role. The coordinator has a fixed name the processor derives from the prefix and classification
+    // it already carries, so the processor's environment names no coordinator and the coordinator's exact grant on the
+    // processor closes no loop.
+    const fanOut = new FanOutCoordinator(this, 'FanOut', {
+      classification,
+      baseEnvironment: processorEnv,
+      vendArn: assistantVend.functionArn,
+      processor: asyncProcessor,
+      functionName: fanOutCoordinatorName(STACK_PREFIX, classification),
+      recoveryFunctionName: fanOutRecoveryName(STACK_PREFIX, classification),
+      tableName: fanOutTableName(classification),
+      ...(props.messageAnalytics ? { messageAnalytics: props.messageAnalytics } : {}),
+      tokensTable: ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.tokensName),
+      factStreamName,
+    });
+    fanOut.grantDispatch(actingRole);
+    // BY ITS FIXED NAME, not the table's token: the processor's environment sits near Lambda's limit.
+    asyncProcessor.addEnvironment('FAN_OUT_TABLE', fanOutTableName(classification));
     // WHO MAY DECIDE: the router writes the routing record for every turn it dispatches, and for its own
     // invocation, whose conversation calls it makes as the assistant it routed to.
-    turnRouting.grant(handlerRole, 'dynamodb:PutItem');
-    agentHandler.addEnvironment('TURN_ROUTING_TABLE', turnRouting.tableName);
-    assistantVend.grantInvoke(handlerRole);
-    agentHandler.addEnvironment('ASSISTANT_VEND_ARN', assistantVend.functionName);
+    for (const fn of routerFunctions) {
+      turnRouting.grant(fn.role!, 'dynamodb:PutItem');
+      fn.addEnvironment('TURN_ROUTING_TABLE', turnRouting.tableName);
+      grantUnqualifiedInvoke(assistantVend, fn.role!);
+      fn.addEnvironment('ASSISTANT_VEND_ARN', assistantVend.functionName);
+    }
     // For the routing services in other stacks (the channel flow, the battle orchestrator).
     new ssm.StringParameter(this, 'AssistantVendArnParam', {
       parameterName: vendArnKey(classification),
@@ -2959,6 +3397,17 @@ export class AssistantsStack extends cdk.Stack {
     // the routers of member conversations is bounded by this tag rather than a list (`memberRoutersByNameStatements`).
     tagAudience(agentHandler, classification);
     tagAudience(routerArnParam, classification);
+    // THE WORKFLOWS AND NOTICES FUNCTIONS, published beside the turn function's under the same tags, so a caller granted one
+    // of them by name finds it (`resolveRouterArn`, DESIGN-ROUTER-DECOMPOSITION section 4.2).
+    for (const [fn, func] of [['workflows', routerWorkflows], ['notices', routerNotices]] as const) {
+      const param = new ssm.StringParameter(this, fn === 'workflows' ? 'RouterWorkflowsArnParam' : 'RouterNoticesArnParam', {
+        parameterName: routerArnKey(classification, fn),
+        stringValue: func.functionArn,
+        description: `The ${classification} router's ${fn} function`,
+      });
+      tagAudience(func, classification);
+      tagAudience(param, classification);
+    }
 
     // The task service, for the admin plane. It lives in another stack and asks every
     // classification about a conversation, because a channel belongs to one and the console does
@@ -3038,6 +3487,8 @@ export class AssistantsStack extends cdk.Stack {
       classification,
       actingRole,
       handlerRole,
+      workflowsRole,
+      noticesRole,
       richProcessor: topo.richProcessor,
       handlerExperimentsIndex: topo.handlerExperimentsIndex === true,
       battleWired: Boolean(battle),
@@ -3048,6 +3499,66 @@ export class AssistantsStack extends cdk.Stack {
     // declaration above.
     if (this.attachPoints.battleWired) attachBattle(this, this.attachPoints);
     if (props.experiments) attachExperiments(this, this.attachPoints);
+
+    // ── THE ROUTER'S BOUNDARY (tenet D3, two layers; `router-boundary.ts`) ────────────────────────────────
+    // The router enters every turn and holds grants from many helpers, so its role carries a boundary like every other role a
+    // turn acts through: the actions it takes, and denies of what it never reaches whatever its grants become. Each function it
+    // invokes that serves this classification alone carries `ae-router-target` = this classification, and the boundary admits
+    // those by the tag, so its size is the same whatever capabilities and connectors are declared; a target that cannot carry one
+    // classification's tag is named (conversation management's alias, the senders' `router` aliases, a declared profile store).
+    // A grant outside it fails the synth (`routerGrantsOutsideTheBoundary`).
+    const lambdaArn = (name: string) => `arn:${this.partition}:lambda:${this.region}:${this.account}:function:${name}`;
+    for (const target of [assistantVend, asyncProcessor, taskService, ...(archiveFunctions ? [archiveFunctions.turnDataPlane] : [])]) {
+      tagRouterTarget(target, classification);
+    }
+    // ONE BOUNDARY PER ROUTER FUNCTION (DESIGN-ROUTER-DECOMPOSITION section 4.3): the same denies on each, and each allow cut to
+    // its function. The turn function keeps the router's name pattern for its self-invoke and names its workflows function; the
+    // workflows function passes the scheduler role and invokes a workflow's targets; the notices function invokes nothing but
+    // the vend and the profile service.
+    const routerReach = {
+      classification,
+      appInstanceArn: props.appInstanceArn,
+      appInstances: `arn:aws:chime:${this.region}:${this.account}:app-instance/*`,
+      serviceAdminArn,
+      channelClassifications: channelsAnAssistantMayActIn(classification as Classification),
+      routerTags: { classification, [INSTANCE_TAG]: INSTANCE_NAME },
+      identitiesTableArn: ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.identitiesArn),
+    };
+    const ingressSalts = [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:${RES_PREFIX}/connector/*/ingress-salt-??????`];
+    const abuseCircuit = [`arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/abuse/circuit`];
+    boundTheRouter(this, handlerRole, {
+      ...routerReach,
+      tagged: [],
+      invokes: [routerWorkflows.functionArn, ...(profileServiceArn ? [profileServiceArn] : [])],
+      routerPattern: `arn:aws:lambda:${this.region}:${this.account}:function:${STACK_PREFIX}*-AgentHandler*`,
+      self: agentHandler.functionArn,
+      passes: [],
+      secrets: ingressSalts,
+      parameterWrites: abuseCircuit,
+    }, 'turns');
+    boundTheRouter(this, workflowsRole, {
+      ...routerReach,
+      tagged: [lambdaArn(CAPABILITY_RESOURCES.meetingRun(classification)), lambdaArn(CAPABILITY_RESOURCES.meetingSummary(classification))],
+      invokes: [
+        `${ssm.StringParameter.valueForStringParameter(this, `${SSM_ROOT}/admin/conversation-management-function-arn`)}:${meetingArchiveAlias(classification)}`,
+        `arn:aws:lambda:${this.region}:${this.account}:function:${RES_PREFIX}-connector-sender-*:${SENDER_ROUTER_ALIAS}`,
+        `arn:aws:lambda:${this.region}:${this.account}:function:${RES_PREFIX}-twilio-sender-*:router`,
+        ...(profileServiceArn ? [profileServiceArn] : []),
+        ...new Set(Object.values(ownFunctions).map((fn) => fn.arn)),
+      ],
+      passes: routerPasses,
+      secrets: ingressSalts,
+      parameterWrites: abuseCircuit,
+      queueWrites: [workflowsFailed.queueArn],
+    }, 'workflows');
+    boundTheRouter(this, noticesRole, {
+      ...routerReach,
+      tagged: [],
+      invokes: [...(profileServiceArn ? [profileServiceArn] : [])],
+      passes: [],
+      secrets: [],
+      parameterWrites: [],
+    }, 'notices');
 
     new cdk.CfnOutput(this, 'ClassificationAsyncProcessorArn', { value: asyncProcessor.functionArn });
     new cdk.CfnOutput(this, 'ClassificationAppInstanceBotArn', { value: this.appInstanceBotArn });

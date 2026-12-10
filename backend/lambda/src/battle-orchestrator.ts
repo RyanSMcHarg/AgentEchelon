@@ -149,7 +149,7 @@ export async function handler(event: BattleOrchestratorEvent): Promise<void> {
     await emitBattleComplete(battleId, 'closed:no-classification', channelArn);
     return;
   }
-  const roundRouterArn = await resolveRouterArn(duelClassification);
+  const roundRouterArn = await resolveRouterArn(duelClassification, 'turns');
   if (!roundRouterArn) {
     console.error('[BattleOrchestrator] no router published for this duel; round 2 will not fire and the duel is ended', {
       classification: duelClassification,

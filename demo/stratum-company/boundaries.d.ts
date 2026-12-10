@@ -30,3 +30,11 @@ export declare const PREMIUM_BOUNDARY: string;
  * IAM fact, not a promise about restraint.
  */
 export declare const OPS_BOUNDARY: string;
+/** `shared`'s customer assistant: a customer reads everything it writes. */
+export declare const VISIT_DESK_BOUNDARY: string;
+/** `shared`'s dispatch role: it posts a visit's status and nothing else. */
+export declare const DISPATCH_BOUNDARY: string;
+/** `field`'s assistant: the field team's manuals and photos, never a customer's conversation. */
+export declare const FIELD_ASSIST_BOUNDARY: string;
+/** `support`'s assistant: internal sources and the shared and field conversations its people reach. */
+export declare const SUPPORT_DESK_BOUNDARY: string;

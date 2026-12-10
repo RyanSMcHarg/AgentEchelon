@@ -19,6 +19,7 @@ import {
   documentSha256,
   requirementsOf,
 } from '../../lambda/src/lib/delivered-document';
+import { processorSource } from '../helpers/processor-source';
 
 const BODY = '# Q3 churn report\n\nChurn fell to 2.1 percent.';
 const SHA = documentSha256(BODY);
@@ -111,7 +112,7 @@ describe('the archive key a delivered document is copied to', () => {
 describe('the processor records the reference on the turn', () => {
   const read = (...segments: string[]): string =>
     fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', ...segments), 'utf8');
-  const core = read('lib', 'async-processor-core.ts');
+  const core = processorSource();
   const processor = read('assistant-async-processor.ts');
 
   it('hashes every generated document as it uploads it', () => {

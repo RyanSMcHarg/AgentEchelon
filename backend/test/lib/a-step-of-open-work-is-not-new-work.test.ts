@@ -28,6 +28,7 @@ import { buildIntentStrategy } from '../../lambda/src/lib/active-profile';
 import { stepOutputOf } from '../../lambda/src/lib/step-models';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
 import { getModelCatalog, type BackendModelDefinition, type BackendModelKey } from '../../lib/config/model-strategy';
+import { processorSource } from '../helpers/processor-source';
 
 const SERVED = new Set(['data_extraction', 'report_generation']);
 const DELIVER = 'The results look right - format the final table and deliver it as a downloadable document.';
@@ -179,7 +180,7 @@ describe('the router reads the decision per open task, and the turn records it',
     const base = { messageNumber: 2, classification: 'premium', role: 'assistant' } as never;
     expect(buildAnalyticsMetadata({ ...(base as object), routedAs: 'continues_task' } as never).routedAs).toBe('continues_task');
     expect(buildAnalyticsMetadata(base).routedAs).toBeUndefined();
-    const core = fs.readFileSync(path.join(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     expect(core).toContain('...(event.routedAs && { routedAs: event.routedAs }),');
   });
 });

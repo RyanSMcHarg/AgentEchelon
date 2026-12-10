@@ -1,0 +1,38 @@
+{
+  "event": "recording.transcript_completed",
+  "event_ts": 0,
+  "payload": {
+    "account_id": "<replaced by the run: the account the zoom connector declares>",
+    "object": {
+      "id": 0,
+      "uuid": "ae-e2e-fixture-meeting-uuid==",
+      "host_id": "ae-e2e-fixture-host",
+      "account_id": "<replaced by the run>",
+      "topic": "<replaced by the run: the topic the platform gave the meeting>",
+      "type": 1,
+      "start_time": "2026-01-01T00:00:00Z",
+      "timezone": "UTC",
+      "host_email": "host@example.com",
+      "duration": 5,
+      "total_size": 1024,
+      "recording_count": 1,
+      "share_url": "https://zoom.us/rec/share/ae-e2e-fixture",
+      "recording_files": [
+        {
+          "id": "ae-e2e-fixture-transcript",
+          "meeting_id": "ae-e2e-fixture-meeting-uuid==",
+          "recording_start": "2026-01-01T00:00:00Z",
+          "recording_end": "2026-01-01T00:05:00Z",
+          "file_type": "TRANSCRIPT",
+          "file_size": 1024,
+          "file_extension": "VTT",
+          "play_url": "https://zoom.us/rec/play/ae-e2e-fixture",
+          "download_url": "<replaced by the run: the recorded transcript's Zoom download URL>",
+          "status": "completed",
+          "recording_type": "audio_transcript"
+        }
+      ]
+    }
+  },
+  "download_token": "<replaced by the run>"
+}

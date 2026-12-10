@@ -15,6 +15,8 @@ import { redirectRequesterMoves } from '../../lambda/src/lib/async-processor-cor
 import { handleAdvanceTaskStateTool } from '../../lambda/src/lib/task-tools';
 import type { TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
 import type { Task } from '../../lambda/src/lib/task-tracking';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const I = 'arn:aws:chime:us-east-1:1:app-instance/i';
 const DISPATCH = {
@@ -70,8 +72,8 @@ describe('the moves a redirect may take on the task it named', () => {
 });
 
 describe('the limit reaches the advance, and the router keeps such a request out of the redirect set', () => {
-  const core = readFileSync(resolve(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const core = processorSource();
+  const router = routerSource();
 
   it('the processor hands a redirected task its own limit, and the turn\'s own task the turn\'s', () => {
     expect(core).toMatch(/const moves = redirected\s*\? redirectRequesterMoves\(targetTask, taskContext\.machines, \(taskContext as TurnTaskLoopContext\)\.turnPersonId\)\s*: taskContext\.requesterMoves;/);

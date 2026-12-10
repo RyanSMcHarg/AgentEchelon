@@ -40,7 +40,8 @@ describe('the admin notices, on the AdminServices template', () => {
   });
 
   it('DENY: the trigger service can switch no security notice, change no notice rule, and target nothing but a relay', () => {
-    const policies = Object.values(t.findResources('AWS::IAM::Policy')) as Array<{ Properties: { PolicyDocument: { Statement: Statement[] } } }>;
+    // A role's managed policies grant as its inline ones do, so both are read.
+    const policies = [...Object.values(t.findResources('AWS::IAM::Policy')), ...Object.values(t.findResources('AWS::IAM::ManagedPolicy'))] as Array<{ Properties: { PolicyDocument: { Statement: Statement[] } } }>;
     const all = policies.flatMap((p) => p.Properties.PolicyDocument.Statement);
     const switching = all.filter((s) => s.Sid === 'SwitchOperationalNotices');
     expect(switching).toHaveLength(1);

@@ -16,7 +16,7 @@ const require = createRequire(import.meta.url);
 const { resolveStackPrefix } = require('./stack-lookup.cjs');
 
 /** The deployment's profile API, read from the AdminApi stack's `AdminApiUrl` output. */
-export async function profileApiClient({ env = process.env, region = env.AWS_REGION || 'us-east-1' } = {}) {
+export async function profileApiClient({ env = process.env, region = env.AWS_REGION || 'us-east-1', prefix = '/admin/profiles' } = {}) {
   const stack = `${resolveStackPrefix(env)}AdminApi`;
   const out = await new CloudFormationClient({ region }).send(new DescribeStacksCommand({ StackName: stack }));
   const base = (out.Stacks?.[0]?.Outputs?.find((o) => o.OutputKey === 'AdminApiUrl')?.OutputValue || '').replace(/\/$/, '');
@@ -25,7 +25,7 @@ export async function profileApiClient({ env = process.env, region = env.AWS_REG
 
   /** A GET when `body` is undefined, else a JSON POST. */
   async function call(path, body) {
-    const url = new URL(`${base}/admin/profiles${path}`);
+    const url = new URL(`${base}${prefix}${path}`);
     const method = body === undefined ? 'GET' : 'POST';
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const signed = await signer.sign({

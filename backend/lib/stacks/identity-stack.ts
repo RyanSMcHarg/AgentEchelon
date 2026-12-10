@@ -23,24 +23,39 @@ import {
   adminPlaneMembershipStatements,
   serviceAdminArnOf,
   ownInstanceFunctionsOnly,
+  invokeByPattern,
   INSTANCE_NAME,
   EVERY_CLASSIFICATION,
+  archivedChannelReadOnlyDeny,
+  createAdminNoticeBus,
 } from './agent-classification-common';
+import { locationTrackerArn } from './location-tracking-stack';
+import { locationBindingsTableName, locationTrackerName } from '../config/location-tracking';
+import { meetingRequestsTableName } from '../config/meeting-requests';
+import { MEETING_PERSON_INDEX } from '../../lambda/src/lib/meeting-store';
 import { edgeIssuers, edgeVerificationErrors } from '../config/edge-verification';
+import { scimDirectoryTableName } from '../constructs/directory-access';
 import { defaultProfileRegistry as profiles } from '../profile-registry';
 import { publishRegistryRow, registryBucket, registryHealthAlarms } from '../constructs/registry-row';
 import { COGNITO_LIFECYCLE_EVENTS } from '../../lambda/src/lib/issuer-lifecycle';
 import { grantAccountStateRead, grantLiveClearance } from '../constructs/directory-access';
-import { issuersOf, trustedIssuersJson } from '../constructs/trusted-issuers';
+import { functionLogsBoundary, permissionsBoundary, inThisAccount } from '../constructs/permissions-boundary';
+import { INBOUND_REPLY_PREFIX, emailReplyPosterRoleArns } from '../config/email-reply-posters';
+import { issuerRegistryMarker, issuersOf, publishIssuerRegistry } from '../constructs/trusted-issuers';
 import { PROVISIONERS, SubjectProvisioner, type ProvisionerCaller } from '../constructs/subject-provisioner';
 import { contactCopiesDeclared, grantContactCopyParams } from '../constructs/contact-copy';
 import type { RouteSource, RouteSpec } from '../constructs/http-api';
+import { VendorAccountLink } from '../constructs/vendor-account-link';
+import { IdpAccountLinker } from '../constructs/idp-account-linker';
+import type { RuntimeConnector } from '../config/connectors';
+import type { RuntimeIdpProvisioning } from '../config/idp-provisioning';
 import { GuestIssuer } from '../constructs/guest-issuer';
 import { GUEST_VISITOR_TYPE, upgradePathsOf } from '../config/conversation-types';
-import { grantServerEventAppend } from '../constructs/server-event-writer';
+import { dataPlaneAliasInvoke, grantServerEventAppend } from '../constructs/server-event-writer';
 import { InvitationLinkIssuer } from '../constructs/invitation-link-issuer';
 import { clearanceGroups } from '../constructs/clearance-groups';
-import { MEMBERSHIP_GROUP_PRECEDENCE_BASE } from '../config/profiles';
+import { MEMBERSHIP_GROUP_PRECEDENCE_BASE, registryPathOf } from '../config/profiles';
+import { registryReadStatements } from '../constructs/profile-registry-readers';
 import {
   ExchangeRole, assumeAnyVendRoleStatements, vendedClassifications, EXCHANGE_ROLE_ARN_PARAM_ROOT, type VendToken,
 } from '../constructs/exchange-role';
@@ -49,11 +64,26 @@ export interface IdentityStackProps extends cdk.StackProps {
   appInstanceArn: string;
   /** Whether `admin` is declared: the admin console's own app client is created on this deployment's pool. */
   adminConsoleClient?: boolean;
+  /** The classification whose people may ask for a position session, to the deployment's tracker (`locationTracking`). */
+  positionClassification?: string;
+  /** Whether `meeting-requests` is declared: offboarding erases a person's requests, and an export reads them, by the table's fixed name. */
+  meetingRequests?: boolean;
   /**
    * The connector grant revoker's function name, when a declared connector takes per-person grants (K3):
    * offboarding invokes it for the person's grants. The Connectors stack grants the invoke beside it.
    */
   connectorGrantsFunction?: string;
+  /**
+   * The declared connectors that link a person's vendor account, in their runtime form (P-13): each that declares `link`, and each
+   * client surface that links by a token. The vendor-account link routes (`VendorAccountLink`) exist only where one is declared
+   * (tenet D10): with none, the deployment has no link route, table or role.
+   */
+  linkingConnectors?: readonly RuntimeConnector[];
+  /**
+   * The issuers whose identity provider links the vendor accounts it provisions, and the connectors they provision (SPEC-CONNECTORS,
+   * "Linking from the identity provider's assignment"). The linker (`IdpAccountLinker`) exists only where one is declared (tenet D10).
+   */
+  idpProvisioning?: { provisioning: readonly RuntimeIdpProvisioning[]; connectors: readonly RuntimeConnector[] };
   /**
    * The `provisioned-only` issuers each caller may provision a subject for (P-13, `provisionerIssuers`):
    * the admin backend's, with `admin`, and the connector receiver's, with `connectors`. A caller absent here
@@ -62,7 +92,7 @@ export interface IdentityStackProps extends cdk.StackProps {
   subjectProvisioners?: Partial<Record<ProvisionerCaller, string[]>>;
   /**
    * Whether the deployment receives email replies (M-8): `notifications` is declared with a `replyDomain`.
-   * The reply poster's role is created here, beside the `restricted` role it assumes.
+   * The reply poster's role is created here; it assumes no role.
    */
   emailReplies?: boolean;
   /**
@@ -97,6 +127,12 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
   public readonly selfClientIds: string[];
   /** The person credential exchange, on `PersonApi`. */
   public readonly routes: RouteSpec[];
+  /** The SCIM receiver's store (ADR-070 decision 0), where an issuer declares `directory: 'scim'`; read by every directory reader. */
+  public scimTable?: dynamodb.Table;
+  /** The vendor-account link routes (P-13), only where a declared connector links. */
+  public readonly vendorAccountLink?: VendorAccountLink;
+  /** The identity provider's account linker, only where an issuer's provisioning links a declared connector. */
+  public readonly idpAccountLinker?: IdpAccountLinker;
   /**
    * The role offboarding runs on (the issuer-event handler, and the console's delete through it). Exposed
    * so the stacks that own a person's records grant it on those records, with the resource and out of a
@@ -126,10 +162,10 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
   /** The subject provisioners, by the caller each one serves (P-13). The caller's stack grants itself the invoke. */
   public readonly subjectProvisioners: Partial<Record<ProvisionerCaller, lambda.IFunction>> = {};
   /**
-   * The role the email reply poster runs on (M-8), when the deployment receives replies, and the
-   * `restricted` role it assumes to post as the person. The Notifications stack builds the function.
+   * The role the email reply poster runs on (M-8), when the deployment receives replies. It assumes no role: a reply is
+   * posted by the classification's relay (`email-reply.ts`). The Notifications stack builds the function.
    */
-  public readonly replyPoster?: { roleArn: string; restrictedRoleArn: string };
+  public readonly replyPoster?: { roleArn: string };
 
   constructor(scope: Construct, id: string, props: IdentityStackProps) {
     super(scope, id, props);
@@ -162,16 +198,18 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
     const exchangeOrigins = sharedOrigins(this);
     const appUrlForExchange = exchangeOrigins.join(',');
     // A person's vend roles, their bearer-pinned statements and their boundaries are `ExchangeRole`
-    // (`lib/constructs/exchange-role.ts`), built here for the `restricted` role and the admin plane, and by
+    // (`lib/constructs/exchange-role.ts`), built here for the admin plane, and by
     // each `Assistants-<classification>` stack for its own classification.
 
     // ── THE TRUSTED-ISSUER REGISTRY (lib/config/issuers.ts) ─────────────────────────────────────────
     //
     // Which issuers a person may sign in through, how each names its subject, and where each one's
-    // clearance comes from. The exchange, offboarding and the directory read it as `TRUSTED_ISSUERS`;
-    // the exchange's authorizer admits its pools; its other pools' lifecycle events offboard.
+    // clearance comes from. Published here, once, as a parameter beside the classification rows; every function
+    // that keys a person reads it from there (its `TRUSTED_ISSUERS` says so), the exchange's authorizer admits its
+    // pools, and its other pools' lifecycle events offboard.
     const issuers = issuersOf(this);
-    const trustedIssuersJsonValue = trustedIssuersJson(this, this.selfPoolId);
+    publishIssuerRegistry(this, this.selfPoolId);
+    const trustedIssuersEnv = issuerRegistryMarker(this);
     const lifecyclePoolIds = issuers.lifecyclePoolIds();
 
     // The exchange Lambda's own execution role (assumes the classification roles + creates
@@ -198,45 +236,57 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
               'chime:TagResource',
             ],
             resources: [`${props.appInstanceArn}/user/*`, props.appInstanceArn],
+          }),
+          // THE SERVICE ADMIN IS NO CALLER: this exchange never creates, renames or tags it, so it can never stamp a classification on
+          // the service admin and make it a bearer that classification's roles admit.
+          new iam.PolicyStatement({
+            sid: 'NeverTheServiceAdmin',
+            effect: iam.Effect.DENY,
+            actions: ['chime:CreateAppInstanceUser', 'chime:UpdateAppInstanceUser', 'chime:TagResource'],
+            resources: [serviceAdminArnOf(props.appInstanceArn)],
           })],
         }),
       },
       managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole')],
     });
 
-    // THE `restricted` ROLE, which is not a classification: bounded by the session scope and
-    // by membership rather than by a classification tag (SPEC-CONVERSATION-SECURITY section 4a, footnote 1). The
-    // same construct as every vend role, on the same path, with the same pins on its trust policy.
-    const exchangeRoleRestricted = new ExchangeRole(this, 'ExchangeRoleRestricted', {
-      appInstanceArn: props.appInstanceArn, token: 'restricted', exchangeRoleArn: credentialExchangeRole.roleArn,
-    }).role;
-
-    // ── THE EMAIL REPLY POSTER (M-8): A PERSON'S REPLY, ON THE PERSON'S OWN ROLE ──────────────────
+    // ── THE EMAIL REPLY POSTER'S ROLE (M-8) ─────────────────────────────────────────────────────────────────
     //
-    // A reply that passes its token, DMARC and From checks is posted as the person, on
-    // this role, with the same `person` and `classification`
-    // assertions on the assume and on the tagging, so the bearer is pinned exactly as it is for the exchange.
-    // Its role holds the assume and nothing else here; the Notifications stack adds what the poster reads.
+    // A reply that passes its token, DMARC, From, clearance and membership checks is posted by the conversation's
+    // classification's relay, attributed to the person in metadata (`email-reply.ts`, tenet D1). The role posts nothing itself:
+    // it assumes one classification's reply poster (`EmailReplyRelayPoster-<classification>`, Notifications) with a session policy
+    // naming the one conversation the verified reply token names, and no vend role trusts it, so it never bears a person. The
+    // Notifications stack adds what the poster reads and which posters it assumes.
+    //
+    // ITS BOUNDARY IS ITS OWN REACH (tenet D3): its logs, the reads the reply's checks make (a reply token, the stored mail, a
+    // person's issuer record, contact and groups, a conversation's tags), and `sts:AssumeRole` on this instance's reply posters
+    // alone. Whatever its grants grow to, the role sends no message, reads no membership, and assumes no other role.
     if (props.emailReplies) {
+      const pools = `arn:aws:cognito-idp:${this.region}:${this.account}:userpool/*`;
+      const replyPosterBoundary = permissionsBoundary(this, 'EmailReplyPosterBoundary',
+        'The boundary of the email reply function: its checks\' reads, and assuming this instance\'s reply posters alone', [
+          functionLogsBoundary(),
+          new iam.PolicyStatement({ sid: 'BoundaryReadsAReplyTokenAndARecord', actions: ['dynamodb:GetItem', 'dynamodb:Query', 'kms:Decrypt'], resources: inThisAccount(['dynamodb:GetItem', 'kms:Decrypt']) }),
+          new iam.PolicyStatement({ sid: 'BoundaryTheStoredReplyAlone', actions: ['s3:GetObject', 's3:DeleteObject'], resources: [`arn:aws:s3:::*/${INBOUND_REPLY_PREFIX}*`] }),
+          new iam.PolicyStatement({ sid: 'BoundaryAPersonsIssuerRecord', actions: ['chime:DescribeAppInstanceUser'], resources: [`${props.appInstanceArn}/user/*`] }),
+          new iam.PolicyStatement({ sid: 'BoundaryAConversationsTags', actions: ['chime:ListTagsForResource'], resources: [`${props.appInstanceArn}/channel/*`] }),
+          new iam.PolicyStatement({
+            sid: 'BoundaryAPersonsContactAndGroups', actions: ['cognito-idp:AdminGetUser', 'cognito-idp:AdminListGroupsForUser', 'cognito-idp:ListUsers'], resources: [pools],
+          }),
+          new iam.PolicyStatement({ sid: 'BoundaryAssumesItsReplyPostersAlone', actions: ['sts:AssumeRole'], resources: [emailReplyPosterRoleArns(this.account)] }),
+          // THE PROFILE REGISTRY, which the function loads before it decides anything. Its role is imported where the function is
+          // built, so the read `ProfileRegistryReaders` adds there reaches the role and not this boundary; it is named here.
+          ...registryReadStatements(this, registryPathOf(SSM_ROOT)).map((st) => new iam.PolicyStatement({ sid: `Boundary${st.sid}`, actions: st.actions, resources: st.resources })),
+        ]);
       const replyPosterRole = new iam.Role(this, 'EmailReplyPosterRole', {
         assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+        permissionsBoundary: replyPosterBoundary,
         managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole')],
       });
-      const restrictedPin = {
-        StringLike: { 'aws:RequestTag/person': '*' },
-        StringEquals: { 'aws:RequestTag/classification': 'restricted' },
-      };
-      exchangeRoleRestricted.assumeRolePolicy?.addStatements(new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        principals: [new iam.ArnPrincipal(replyPosterRole.roleArn)],
-        actions: ['sts:AssumeRole', 'sts:TagSession'],
-        conditions: restrictedPin,
-      }));
-      replyPosterRole.addToPolicy(new iam.PolicyStatement({
-        actions: ['sts:AssumeRole', 'sts:TagSession'],
-        resources: [exchangeRoleRestricted.roleArn],
-      }));
-      this.replyPoster = { roleArn: replyPosterRole.roleArn, restrictedRoleArn: exchangeRoleRestricted.roleArn };
+      // An archived conversation is read-only for every chat-plane writer (ADR-017), so a reply to one is refused at the
+      // send, whatever the Notifications stack grants the poster.
+      replyPosterRole.addToPolicy(archivedChannelReadOnlyDeny(props.appInstanceArn));
+      this.replyPoster = { roleArn: replyPosterRole.roleArn };
     }
     // ── THE ADMIN PLANE'S VEND ROLE, HERE; EVERY OTHER CLASSIFICATION'S, IN ITS OWN STACK ─────────────────
     //
@@ -275,7 +325,10 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
       // A path A bind assesses the visit (a model call, bounded at 8 s) before it opens the continuation,
       // inside the HTTP API's 30-second integration limit. Every other exchange finishes in well under 15.
       timeout: cdk.Duration.seconds(28),
-      memorySize: 256,
+      // A VISITOR'S START is a dozen AWS calls, most of them on a connection the instance has not opened yet. Lambda gives CPU
+      // in proportion to memory, and at 256 MB the TLS handshakes alone took a cold start past nine seconds; 1024 MB is the
+      // visitor waiting on the work, not on the CPU.
+      memorySize: 1024,
       role: credentialExchangeRole,
       environment: {
         APP_INSTANCE_ARN: props.appInstanceArn,
@@ -286,7 +339,9 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
         ...(this.selfPoolId ? { USER_POOL_ID: this.selfPoolId } : {}),
         // ONE EXCHANGE FOR EVERY ISSUER: the registry decides the subject, the clearance and the
         // classifications it may grant, and admin.
-        TRUSTED_ISSUERS: trustedIssuersJsonValue,
+        TRUSTED_ISSUERS: trustedIssuersEnv,
+        // A POSITION SESSION, for the declared classification alone, to this deployment's tracker.
+        ...(props.positionClassification ? { POSITION_CLASSIFICATION: props.positionClassification, POSITION_TRACKER_ARN: locationTrackerArn(this.region, this.account) } : {}),
       },
       bundling: { minify: false, forceDockerBundling: false, externalModules: ['@aws-sdk/*'] },
     });
@@ -361,6 +416,14 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
       indexName: 'byPerson',
       partitionKey: { name: 'personArn', type: dynamodb.AttributeType.STRING },
     });
+    // WHICH ROWS A NAMESPACE HOLDS (an issuer's or a connector's), by each row's `issuer`: a Query here names its namespace as the leading
+    // key, so a reader is held to its own namespaces by IAM, which no Scan of the table can be. The key and the person alone.
+    identitiesTable.addGlobalSecondaryIndex({
+      indexName: 'byIssuer',
+      partitionKey: { name: 'issuer', type: dynamodb.AttributeType.STRING },
+      projectionType: dynamodb.ProjectionType.INCLUDE,
+      nonKeyAttributes: ['personArn'],
+    });
     this.identitiesTable = identitiesTable;
     // GetItem to resolve and to read a subject's `revoked` marker, PutItem to reserve (conditional). The
     // exchange never remaps or removes a row (offboarding does, on its own role); its one update is below.
@@ -392,10 +455,29 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
     }));
     // A registry the edge cannot verify is refused at synth by PersonApi, which every deployment builds, so
     // no deployed exchange runs with an empty list; Identity alone (a stack test) links nobody with one.
+    // ONLY EACH LINKABLE ISSUER'S ID AND ITS CHECKS: the entry itself is `TRUSTED_ISSUERS` above, joined by id at
+    // read (`linkIssuersFromEnv`), so the registry travels once and the exchange's environment stays inside
+    // Lambda's 4 KB.
     const linkContext = { deploymentId: INSTANCE_NAME, omitGuest: true };
     credentialExchangeFn.addEnvironment('LINK_ISSUERS', edgeVerificationErrors(issuers, this.selfClientIds, linkContext).length
       ? '[]'
-      : this.toJsonString(edgeIssuers(issuers, this.selfPoolId, this.region, this.selfClientIds, linkContext)));
+      : this.toJsonString(edgeIssuers(issuers, this.selfPoolId, this.region, this.selfClientIds, linkContext)
+        .map(({ id, verify }) => ({ id, verify }))));
+    // A PERSON MADE KNOWN BEFORE THEY SIGNED IN SIGNS IN FOR THE FIRST TIME (`awaitingFirstSignIn`, DESIGN-EVENT-TARGETS section 14.5):
+    // the exchange clears that one marker, on the keys of the issuers the deployment's own app makes its people known in, and nothing else.
+    const appIssuerIds = props.subjectProvisioners?.apps ?? [];
+    if (appIssuerIds.length) {
+      credentialExchangeRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'ClearTheFirstSignInMarkerOnly',
+        actions: ['dynamodb:UpdateItem'],
+        resources: [identitiesTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': appIssuerIds.map((i) => `${i}|*`) },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['issuerSubject', 'awaitingFirstSignIn'] },
+          StringEqualsIfExists: { 'dynamodb:ReturnValues': ['NONE'] },
+        },
+      }));
+    }
     // A PROVISIONED SUBJECT IS BOUND, ONCE (P-13): `pending` becomes `active` on the rows of the
     // provisioned-only issuers, and on no other key.
     const provisionedOnlyIds = issuers.provisionedOnly().map((e) => e.id);
@@ -434,7 +516,78 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
     this.routes = [
       { api: 'person', method: 'POST', path: '/exchange-credentials', handler: credentialExchangeFn, capability: 'core' },
     ];
+    // A PERSON LINKS THEIR OWN VENDOR ACCOUNT (P-13): a layer of the connectors that link (tenet D10). Where none is declared there
+    // is no link route, state table or role; the code is core and ships, inert, in every deployment.
+    if (props.linkingConnectors?.length) {
+      this.vendorAccountLink = new VendorAccountLink(this, 'VendorAccountLink', {
+        appInstanceArn: props.appInstanceArn,
+        selfPoolId: this.selfPoolId,
+        resourcePrefix: RES_PREFIX,
+        identities: identitiesTable,
+        accessLog: accessLogTable,
+        issuerIds: issuers.entries.map((i) => i.id),
+        linking: props.linkingConnectors,
+      });
+      this.routes.push(...this.vendorAccountLink.routes);
+    }
+    // AN IDENTITY PROVIDER'S SCIM PROVISIONING (ADR-070 decision 0): built only where an issuer declares `directory: 'scim'`. The
+    // provider pushes the people it assigns and the groups it pushes to `/scim/v2/{issuer}/...`, served by this exchange so `Identities`
+    // keeps its one writer. The store is written by this role alone and read by every directory reader; each issuer's bearer token
+    // (`<instance>/idp/<issuer>/scim-token`) is read by this role alone; a membership move is told on the default bus as `ae.directory`.
+    const scimIssuerIds = issuers.entries.filter((e) => e.directory === 'scim').map((e) => e.id);
+    if (scimIssuerIds.length) {
+      const scimTable = new dynamodb.Table(this, 'ScimDirectoryTable', {
+        // A FIXED NAME, so every directory reader in another stack is granted exactly this table (`grantDirectoryRead`).
+        tableName: scimDirectoryTableName(),
+        partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
+        sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
+        billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+        encryption: dynamodb.TableEncryption.AWS_MANAGED,
+        pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+        // The provider's own push is the source: a table lost is pushed again in full by its next sync.
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      });
+      this.scimTable = scimTable;
+      credentialExchangeRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'ScimStoreWrite', actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:Query'], resources: [scimTable.tableArn],
+      }));
+      credentialExchangeRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'ScimTokensAlone', actions: ['secretsmanager:GetSecretValue'],
+        resources: scimIssuerIds.map((id) => `arn:aws:secretsmanager:${this.region}:${this.account}:secret:${RES_PREFIX}/idp/${id}/scim-token-??????`),
+      }));
+      credentialExchangeRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'ScimTellsDirectoryChanges', actions: ['events:PutEvents'],
+        resources: [`arn:aws:events:${this.region}:${this.account}:event-bus/default`],
+        conditions: { StringEquals: { 'events:source': 'ae.directory' } },
+      }));
+      credentialExchangeFn.addEnvironment('SCIM_TABLE', scimTable.tableName);
+      credentialExchangeFn.addEnvironment('SCIM_TOKEN_PREFIX', `${RES_PREFIX}/idp/`);
+      for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const) {
+        this.routes.push({ api: 'person', method, path: '/scim/v2/{issuer}/{proxy+}', handler: credentialExchangeFn, capability: 'core', auth: 'none', throttle: { rate: 20, burst: 40 } });
+      }
+    }
+    // THE IDENTITY PROVIDER LINKS THE VENDOR ACCOUNTS IT PROVISIONS: core code, built only where an issuer declares it and a connector
+    // names it. Its rule needs the issuer's partner event bus, associated before the deploy, as a connector's does.
+    if (props.idpProvisioning?.provisioning.length) {
+      this.idpAccountLinker = new IdpAccountLinker(this, 'IdpAccountLinker', {
+        appInstanceArn: props.appInstanceArn,
+        resourcePrefix: RES_PREFIX,
+        identities: identitiesTable,
+        accessLog: accessLogTable,
+        issuerIds: issuers.entries.map((i) => i.id),
+        provisioning: props.idpProvisioning.provisioning,
+        connectors: props.idpProvisioning.connectors,
+        // A PERSON'S OWN LINK AND THE PROVIDER'S ARE SERIALIZED BY ONE HOLD, where a person may link their own accounts.
+        ...(this.vendorAccountLink ? { linkStateTable: this.vendorAccountLink.stateTable } : {}),
+      });
+    }
     this.credentialExchangeRoleArn = credentialExchangeRole.roleArn;
+
+    // ── THE ADMIN NOTICE BUS (DESIGN-EVENT-TARGETS 13.2) ─────────────────────────────────────────────────
+    //
+    // Here, not in Messaging: this stack deploys before every stack that raises a notice, and it owns the credential exchange role,
+    // the one raiser with a generated name that other stacks name, so the bus's policy names that role by its own token.
+    createAdminNoticeBus(this, { exchangeRoleArn: credentialExchangeRole.roleArn });
 
     // ── THE GUEST ISSUER (A7, L16), WHEN THE REGISTRY DECLARES ONE ─────────────────────────────────
     //
@@ -487,13 +640,15 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
       resources: [`${props.appInstanceArn}/user/*`],
     }));
     // A DASHBOARD READ IS VENDED AFTER THE CONVERSATION CHECK THE PRESIGNER MAKES (DESIGN-CONVERSATION-DASHBOARDS section 4): the
-    // caller's membership, looked up with the caller as bearer, the conversation's classification tag and the live clearance.
+    // caller's membership, looked up bearing the service admin by its exact ARN and never the caller (tenet D1), the
+    // conversation's classification tag and the live clearance.
     // Reads only; the bucket is found by name at call time, under the key the conversations stack publishes.
     credentialExchangeRole.addToPolicy(new iam.PolicyStatement({
       sid: 'DashboardConversationCheck',
       actions: ['chime:DescribeChannelMembership', 'chime:ListTagsForResource'],
-      resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+      resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
     }));
+    credentialExchangeFn.addEnvironment('SERVICE_ADMIN_ARN', serviceAdminArnOf(props.appInstanceArn));
     credentialExchangeRole.addToPolicy(new iam.PolicyStatement({
       sid: 'DashboardBucketName',
       actions: ['ssm:GetParameter'],
@@ -604,10 +759,11 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
         // Membership cleanup (SPEC-CREDENTIAL-EXCHANGE §5b), bearing the app-instance admin (SPEC-MODERATION).
         ChimeMembership: new iam.PolicyDocument({
           statements: [
-            // The deleted person's channels: the person listed, bearing the service admin.
+            // The deleted person's channels: the person listed, bearing the service admin by its exact ARN, never the
+            // person (tenet D1). The person listed is a request parameter.
             new iam.PolicyStatement({
               actions: ['chime:ListChannelMembershipsForAppInstanceUser'],
-              resources: [`${props.appInstanceArn}/user/*`],
+              resources: [serviceAdminArnOf(props.appInstanceArn)],
             }),
             // AND THE LEAVE FROM EACH: in a channel of any declared
             // classification, the admin plane's included, because a deleted person leaves every
@@ -617,9 +773,10 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
               channelClassifications: EVERY_CLASSIFICATION,
               actions: ['chime:DeleteChannelMembership'],
             }),
-            // ERASURE FOLLOWS THE UPGRADE TAG (P-12): a channel's tags are read to find a claimed
-            // conversation's `upgradedFrom`, and in the visitor's conversation it names the person's and the
-            // visitor's messages are listed and deleted, bearing the service admin.
+            // ERASURE FOLLOWS THE VISIT (P-12): the person's `visit` record names the visitor's conversation, and a
+            // channel's tags are read to find the `upgradedFrom` of a conversation a claim made before the record
+            // opened; in the visitor's conversation either names, the person's and the visitor's messages are listed
+            // and deleted, bearing the service admin.
             new iam.PolicyStatement({
               sid: 'UpgradeTagRead',
               actions: ['chime:ListTagsForResource'],
@@ -627,7 +784,7 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
             }),
             // Present where a guest issuer is declared (there is no visitor's conversation without one), and only
             // in a conversation for outside people: the channel it erases in is the visitor's conversation the
-            // claimed conversation's own `upgradedFrom` tag names, which is created with the `audience` tag
+            // person's record or a claimed conversation's `upgradedFrom` tag names, which is created with the `audience` tag
             // `outside` (`audienceTagFor`), so the grant names no classification and no conversation of the
             // deployment's own people.
             ...(issuers.guest() ? [
@@ -720,13 +877,10 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
               actions: ['firehose:PutRecordBatch'],
               resources: [`arn:aws:firehose:${this.region}:${this.account}:deliverystream/${ANALYTICS_PREFIX}-client-events`],
             }),
-            new iam.PolicyStatement({
-              actions: ['lambda:InvokeFunction'],
-              // This instance's data plane only: the prefix pattern alone also matches an instance whose
-              // prefix starts with this one, so the `Instance` tag bounds it.
-              resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${STACK_PREFIX}Archive*DataPlaneLambda*`],
-              conditions: ownInstanceFunctionsOnly(),
-            }),
+            // This instance's data plane only: the prefix pattern alone also matches an instance whose
+            // prefix starts with this one, so the `Instance` tag bounds it.
+            // ITS RECORD AND THE PERSON'S ERASURE, through those two aliases alone (`data-plane-aliases.ts`).
+            dataPlaneAliasInvoke(this, 'InvokeTheDataPlane', ['events', 'erase']),
           ],
         }),
       },
@@ -766,36 +920,57 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
         ...(props.battle ? { CHANNEL_BATTLE_CONFIG_NAME_PARAM: SHARED_SSM.channelBattleConfigName } : {}),
         ABUSE_CONTROLS_NAME_PARAM: SHARED_SSM.abuseControlsName,
         ATTACHMENTS_BUCKET_ARN_PARAM: SHARED_SSM.attachmentsBucketArn,
-        // `Tokens`: a person's email and claim tokens are deleted with them, and a path B registration record when erasure follows the upgrade tag.
+        // `Tokens`: a person's email and claim tokens are deleted with them, and a path B registration record when erasure follows the visit.
         TOKENS_NAME_PARAM: SHARED_SSM.tokensName,
         CLIENT_EVENTS_DELIVERY_STREAM: `${ANALYTICS_PREFIX}-client-events`,
         AURORA_DATA_PLANE_ARN_PARAM: SHARED_SSM.auroraDataPlaneArn,
         // The registry's other pools whose lifecycle events offboard; their accounts are never deleted.
         ...(lifecyclePoolIds.length ? { OFFBOARDING_OTHER_POOL_IDS: lifecyclePoolIds.join(',') } : {}),
         // Each pool's subjects are keyed by its registry id.
-        TRUSTED_ISSUERS: trustedIssuersJsonValue,
+        TRUSTED_ISSUERS: trustedIssuersEnv,
         // A person's connector grants are revoked at the vendor through this function (K3).
         ...(props.connectorGrantsFunction ? { CONNECTOR_GRANTS_FUNCTION: props.connectorGrantsFunction } : {}),
+        // A person's positions are erased with them, where the deployment tracks them (`locationTracking`).
+        ...(props.positionClassification ? { POSITION_TRACKER_NAME: locationTrackerName(STACK_PREFIX), POSITION_BINDINGS_TABLE: locationBindingsTableName(STACK_PREFIX) } : {}),
+        // A person's meeting requests are erased with them, where the deployment takes them (`meeting-requests`).
+        ...(props.meetingRequests ? { MEETING_REQUESTS_TABLE: meetingRequestsTableName(RES_PREFIX) } : {}),
       },
       bundling: { minify: false, forceDockerBundling: false },
     });
     this.offboardingFunction = offboardingFn;
+    if (props.positionClassification) {
+      offboardingRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'ErasePositionHistory', actions: ['geo:BatchDeleteDevicePositionHistory'], resources: [locationTrackerArn(this.region, this.account)],
+      }));
+      offboardingRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'ErasePositionBindings', actions: ['dynamodb:GetItem', 'dynamodb:DeleteItem'],
+        resources: [cdk.Arn.format({ service: 'dynamodb', resource: 'table', resourceName: locationBindingsTableName(STACK_PREFIX) }, this)],
+      }));
+    }
+
+    if (props.meetingRequests) {
+      const requests = cdk.Arn.format({ service: 'dynamodb', resource: 'table', resourceName: meetingRequestsTableName(RES_PREFIX) }, this);
+      offboardingRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'EraseMeetingRequests', actions: ['dynamodb:Query', 'dynamodb:DeleteItem'],
+        resources: [requests, `${requests}/index/${MEETING_PERSON_INDEX}`],
+      }));
+    }
 
     // ── THE SUBJECT PROVISIONERS (P-13): one per caller, beside the table they write ─────────────────
     for (const caller of PROVISIONERS) {
       const issuerIds = props.subjectProvisioners?.[caller] ?? [];
       if (!issuerIds.length) continue;
-      const provisioner = new SubjectProvisioner(this, `SubjectProvisioner${caller === 'admin' ? 'Admin' : 'Connectors'}`, {
+      const Caller = caller === 'admin' ? 'Admin' : caller === 'apps' ? 'Apps' : 'Connectors';
+      const provisioner = new SubjectProvisioner(this, `SubjectProvisioner${Caller}`, {
         caller,
         issuerIds,
         identities: identitiesTable,
         accessLog: accessLogTable,
         appInstanceArn: props.appInstanceArn,
-        trustedIssuersJson: trustedIssuersJsonValue,
+        trustedIssuers: trustedIssuersEnv,
       });
       this.subjectProvisioners[caller] = provisioner.fn;
       // What the pending-row deny-test reads: the function, and the role IAM holds to its issuers.
-      const Caller = caller === 'admin' ? 'Admin' : 'Connectors';
       new cdk.CfnOutput(this, `SubjectProvisioner${Caller}FunctionName`, { value: provisioner.fn.functionName, description: `provisionSubject for the ${caller} caller (P-13)` });
       new cdk.CfnOutput(this, `SubjectProvisioner${Caller}RoleArn`, { value: provisioner.role.roleArn, description: `The role the ${caller} subject provisioner writes pending rows on` });
     }

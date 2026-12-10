@@ -9,6 +9,7 @@
 import { CloudWatchClient, DescribeAlarmsCommand, GetMetricDataCommand, ListMetricsCommand, type Dimension, type MetricDataQuery, type MetricDataResult } from '@aws-sdk/client-cloudwatch';
 import type { AwsCredentialIdentity } from '@aws-sdk/types';
 import { isThisDeployments, readOneMetric, toReading } from './deployment-health.js';
+import { alarmRefOf, answersAlarmRef } from './alarm-ref.js';
 
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 
@@ -114,11 +115,16 @@ function pointsOf(r: MetricDataResult | undefined): DashboardSeries['points'] {
 }
 
 /** The watched alarm, its metric's series and the series beside it. Never throws: an alarm that cannot be read is said to be unavailable. */
-async function readAlarm(client: CloudWatchClient, now: number, name: string): Promise<{ alarm?: DashboardAlarm; series?: DashboardSeries[]; unavailable?: boolean }> {
+async function readAlarm(client: CloudWatchClient, now: number, watched: string): Promise<{ alarm?: DashboardAlarm; series?: DashboardSeries[]; unavailable?: boolean }> {
+  // BY ITS ARN OR, ON A ROW WRITTEN BEFORE THE ARN, ITS BARE NAME (ADR-069 decision 13): asked by the name, and an ARN is answered only
+  // by the alarm of exactly that ARN.
+  const ref = alarmRefOf(watched);
+  if (!ref) return { unavailable: true };
+  const name = ref.name;
   try {
     const res = await client.send(new DescribeAlarmsCommand({ AlarmNames: [name], AlarmTypes: ['MetricAlarm'], MaxRecords: 1 }));
     const a = res.MetricAlarms?.[0];
-    if (!a) return { unavailable: true };
+    if (!a || !answersAlarmRef(ref, a.AlarmArn)) return { unavailable: true };
     // THE HEALTH READ'S OWN CLEANING of an alarm's untrusted reason and its time, so the two never disagree about an alarm.
     const reading = toReading(a);
     const alarm: DashboardAlarm = {

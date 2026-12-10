@@ -17,9 +17,9 @@
 import { stripComments } from '../helpers/strip-comments';
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from '../helpers/processor-source';
 
-const CORE = path.join(__dirname, '..', '..', 'lambda', 'src', 'lib', 'async-processor-core.ts');
-const src = fs.readFileSync(CORE, 'utf8');
+const src = processorSource();
 
 /** Source with comments stripped, so the rationale above cannot satisfy a check. */
 const code = stripComments(src);

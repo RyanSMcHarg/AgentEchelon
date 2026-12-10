@@ -81,13 +81,25 @@ describe('a team room whose lead role has no single holder', () => {
     expect(mockSend.mock.calls.some(([c]) => c.input.MemberArn === '' || c.input.ChannelModeratorArn === '')).toBe(false);
   });
 
-  it('the creator completes a standing room without its lead, and refuses to open a new one without it', () => {
+  it('the creator completes a standing room without its lead, and opens a new one without it (ADR-070 decision 3)', () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const creator = require('fs').readFileSync(require('path').resolve(__dirname, '../../lambda/src/typed-conversation-from-event.ts'), 'utf8') as string;
     expect(creator).toMatch(/soleHolderOf\(detail\.conversationType, detail\.forRole\)\.catch\(async \(err\) => \{\s*if \(!detail\.teamRoom && !detail\.patternRoom\) throw err;\s*if \(detail\.patternRoom\) await handBackStandingPatternRoom\(detail, err\);\s*else await completeTeamRoomWithoutLead/);
     const leadless = creator.slice(creator.indexOf('async function completeTeamRoomWithoutLead'), creator.indexOf('/** Hand the run that asked'));
-    expect(leadless).toMatch(/if \(!\(await channelStands\(channelArn, bearerArn\)\)\) throw leadErr;/);
+    // A ROOM THAT DOES NOT STAND IS OPENED, AS A TEAM ROOM, WITH NO LEAD: no lead member, no moderator for one, no participant role.
+    // A `claims` issuer lists no group outside a sign-in, so the first open waited for a lead that could not be named (dev).
+    const opens = leadless.slice(leadless.indexOf('if (!(await channelStands(channelArn, bearerArn)))'), leadless.indexOf('return;'));
+    expect(opens).toContain('createConversationFromEvent({');
+    expect(opens).toContain('teamRoom: true');
+    expect(opens).toContain("userArn: ''");
+    expect(opens).toContain('participantRoles: {}');
+    expect(opens).not.toMatch(/roleModerators/);
+    // Without the deployment's channel flow nothing is created, and the lead's refusal is the answer.
+    expect(opens).toMatch(/if \(!channelFlowArn\) throw leadErr;/);
+    // A room that stands is completed as before.
     expect(leadless).toContain("leadArn: ''");
+    // ONLY A TEAM ROOM: a pattern room or another type with no single holder still refuses.
+    expect(creator).toMatch(/if \(!detail\.teamRoom && !detail\.patternRoom\) throw err;/);
   });
 });
 
@@ -96,7 +108,8 @@ describe('whether a channel stands', () => {
     const { channelStands } = await import('../../lambda/src/lib/channel-creation');
     mockSend.mockResolvedValueOnce({ Channel: {} });
     await expect(channelStands(ROOM, ADMIN)).resolves.toBe(true);
-    for (const name of ['NotFoundException', 'ForbiddenException']) {
+    // IAM'S REFUSAL TOO: a channel never created carries no classification tag, so a tag-conditioned read is refused by IAM first.
+    for (const name of ['NotFoundException', 'ForbiddenException', 'AccessDeniedException']) {
       mockSend.mockRejectedValueOnce(Object.assign(new Error(name), { name }));
       await expect(channelStands(ROOM, ADMIN)).resolves.toBe(false);
     }

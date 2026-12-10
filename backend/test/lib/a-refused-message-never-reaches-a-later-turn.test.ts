@@ -42,6 +42,7 @@ jest.mock('@aws-sdk/client-dynamodb', () => ({ DynamoDBClient: jest.fn() }), { v
 import { refusedMessageIds } from '../../lambda/src/lib/refused-message';
 import { withTurnDeclaration, turnDeclarationOf, refusalsThatFit } from '../../lambda/src/lib/turn-declaration';
 import { loadChannelHistory } from '../../lambda/src/lib/async-processor-core';
+import { processorSource } from '../helpers/processor-source';
 
 const BOT = 'arn:aws:chime:us-east-1:111:app-instance/i/bot/advisor';
 const USER = 'arn:aws:chime:us-east-1:111:app-instance/i/user/person-1';
@@ -107,8 +108,8 @@ describe('every writer and reader of the declaration', () => {
   const read = (file: string) => readFileSync(join(__dirname, '../../lambda/src', file), 'utf8');
 
   it('the turn the input guardrail stopped declares the message it refused on the reply it posts', () => {
-    expect(read('lib/async-processor-core.ts')).toMatch(/params\.guardrailBlocked\s+\? refusalsThatFit\(\[\.\.\.new Set\(\[event\.answersMessageId \|\| event\.userMessageId, \.\.\.\(event\.foldedMessageIds \?\? \[\]\)\]\)\]/);
-    expect(read('lib/async-processor-core.ts')).toMatch(/withTurnDeclaration\(longResponseResult\.content, \{ blocks: refused \}\)/);
+    expect(processorSource()).toMatch(/params\.guardrailBlocked\s+\? refusalsThatFit\(\[\.\.\.new Set\(\[event\.answersMessageId \|\| event\.userMessageId, \.\.\.\(event\.foldedMessageIds \?\? \[\]\)\]\)\]/);
+    expect(processorSource()).toMatch(/withTurnDeclaration\(longResponseResult\.content, \{ blocks: refused \}\)/);
   });
 
   it('the running summary is built without the refused exchange', () => {

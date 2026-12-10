@@ -18,7 +18,7 @@
  * existence is what its readers take to mean a battle is enabled, and the context row is the store every
  * creating path already writes and no member can read or write.
  */
-import type { Classification } from '../../../lib/config/model-strategy.js';
+import type { Classification } from '../../../lib/config/model-strategy';
 import {
   cachedEnrollableExperiments,
   assignVariant, isConversationScoped, listEnrollableExperiments, pinFor, type Experiment, type ExperimentVariant,

@@ -120,3 +120,16 @@
 .admin-process-stage-table tr.admin-process-row-now > * { background: color-mix(in srgb, var(--warning) 12%, var(--surface-0)); }
 .admin-process-stage-table tr.admin-process-row-unreached > * { color: var(--text-tertiary); }
 .admin-process-stage-table .admin-process-node-flag { display: block; margin-top: 2px; }
+/* A FANNED-OUT STAGE: its compute under its time, and its leaves under its cost. */
+.admin-process-stage-table .admin-process-stage-compute { display: block; margin-top: 2px; font-size: var(--text-xs); color: var(--text-secondary); }
+
+/* A STAGE'S FAN-OUT DRILL (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 8.1): its facts in a row, its leaves in the stage table's
+   style, each leaf's tool calls as a compact list. Scrolls sideways inside itself, so a narrow screen never scrolls the page. */
+.admin-process-fan-out { margin-top: var(--space-3); padding-top: var(--space-2); border-top: 1px solid var(--surface-200); }
+.admin-process-fan-out-facts { display: flex; flex-wrap: wrap; gap: var(--space-3); margin: var(--space-2) 0; }
+.admin-process-fan-out-facts > div { display: flex; flex-direction: column; }
+.admin-process-fan-out-facts dt { font-size: var(--text-xs); color: var(--text-secondary); }
+.admin-process-fan-out-facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.admin-process-fan-out-scroll { overflow-x: auto; }
+.admin-process-fan-out-tools { margin: var(--space-1) 0; padding-left: var(--space-4); font-size: var(--text-sm); }
+.admin-process-fan-out-archive { margin: var(--space-1) 0; padding: var(--space-2); max-height: 16rem; overflow: auto; white-space: pre-wrap; font-size: var(--text-sm); }

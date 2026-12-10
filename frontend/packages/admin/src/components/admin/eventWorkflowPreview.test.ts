@@ -35,9 +35,9 @@ const opens = (opening: Record<string, unknown>, types?: string[], prompt?: stri
 
 describe('what one welcome says', () => {
   it('reads the opening of a typed text welcome and of a structured welcome from the workflow itself', () => {
-    expect(welcomeSays(OPS_WELCOME['welcome-ops']).opening?.text).toMatch(/^\{\{eventSummary\}\}\nAsk me what's happening/);
+    expect(welcomeSays(OPS_WELCOME['welcome-incident']).opening?.text).toMatch(/^\{\{eventSummary\}\}\nAsk me what's happening/);
     expect(welcomeSays(OPS_WELCOME.welcome).opening).toMatchObject({ companyName: 'Stratum Technologies', examples: expect.arrayContaining(['Which alarms are in alarm, and what do they cover?']) });
-    expect(welcomeSays(ADVISOR_WELCOME['welcome-ops-team']).runs).toBe(false);
+    expect(welcomeSays(ADVISOR_WELCOME['welcome-team']).runs).toBe(false);
   });
 
   it('agrees with the welcome a kind of room selects, for every seeded welcome', () => {
@@ -67,7 +67,7 @@ describe('the opening, previewed with the router\'s composer', () => {
   });
 
   it('shows each field the room fills as a marked placeholder, and keeps every line', () => {
-    const p = previewOpening(OPS_WELCOME['welcome-ops'], mark, 'ops');
+    const p = previewOpening(OPS_WELCOME['welcome-incident'], mark, 'ops');
     expect(p.source).toBe('text');
     expect(p.content).toBe([
       '‹eventSummary›',

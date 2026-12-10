@@ -134,3 +134,44 @@ describe('membership on a drift creator is conditioned on the classification (st
     }
   });
 });
+
+/**
+ * EVERY CREATOR CREATES UNTAGGED AND THEN TAGS THE NEW CHANNEL ALONE (`createConversationCore`). Its tag grant reaches `channel/*`
+ * and nothing else, so no creator can write the service admin's or the app instance's `classification`; the classification and the
+ * audience are pinned on that one tag call, the create refuses any tag key, and a channel whose tag did not land is deleted, as
+ * the service admin, only while it carries no classification.
+ */
+describe('a creator holds a tag grant on the channel alone, and creates untagged', () => {
+  const ADMIN = `${APP}/user/agent-echelon-admin`;
+  type Json = { Sid?: string; Action?: string | string[]; Resource?: string | string[]; Condition?: Record<string, Record<string, unknown>> };
+  const list = <T>(v: T | T[] | undefined): T[] => (v === undefined ? [] : ([] as T[]).concat(v));
+  const statements: Json[] = driftChannelCreateStatements('premium' as never, APP, 'us-east-1', '111122223333', ADMIN, { linkPostedOnSession: true })
+    .map((s) => s.toStatementJson() as Json);
+  const tags = statements.filter((x) => list(x.Action).includes('chime:TagResource'));
+
+  it('tags no app instance, no service admin and no bot', () => {
+    expect(tags.length).toBeGreaterThan(0);
+    expect(tags.flatMap((j) => list(j.Resource))).toEqual([`${APP}/channel/*`]);
+    expect(statements.some((j) => j.Sid === 'DriftStampOwnClassificationOnlyOnBearer')).toBe(false);
+  });
+
+  it('pins its own classification and audience on the tag, and a channel already of another classification is refused', () => {
+    const [grant] = tags;
+    expect(grant.Condition?.StringEquals).toEqual(expect.objectContaining({ 'aws:RequestTag/classification': ['premium'], 'aws:RequestTag/audience': ['members'] }));
+    expect(grant.Condition?.StringEqualsIfExists).toEqual(expect.objectContaining({ 'aws:ResourceTag/classification': ['premium'] }));
+  });
+
+  it('DENY: a create carrying any tag key is refused; it creates as the service admin alone', () => {
+    const create = statements.find((j) => j.Sid === 'DriftCreateConversation')!;
+    expect(create.Condition).toEqual({ Null: { 'aws:TagKeys': 'true' } });
+    expect(list(create.Resource).sort()).toEqual([APP, `${APP}/channel/*`, ADMIN].sort());
+  });
+
+  it('deletes only a channel that carries no classification, as the service admin', () => {
+    const del = statements.filter((j) => list(j.Action).includes('chime:DeleteChannel'));
+    expect(del.map((j) => [list(j.Resource), j.Condition ?? null])).toEqual([
+      [[`${APP}/channel/*`], { Null: { 'aws:ResourceTag/classification': 'true' } }],
+      [[ADMIN], null],
+    ]);
+  });
+});

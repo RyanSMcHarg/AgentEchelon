@@ -19,6 +19,7 @@ import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import { DASHBOARD_CSP } from '../../lambda/src/lib/dashboard-render';
 import { DASHBOARD_PAGE_OBJECTS } from '../../lambda/src/lib/dashboard-keys';
+import { serviceAdminArnOf } from '../stacks/agent-classification-common';
 
 /**
  * THE BUCKET'S ONE GRANT TO THE PAGE DISTRIBUTION, added by the bucket's own stack when `dashboard-pages` is declared: CloudFront
@@ -118,10 +119,12 @@ export class DashboardDistribution extends Construct {
       },
     });
     secret.grantRead(this.linkFunction);
+    // The caller's membership (`lib/conversation-access.ts`), bearing the service admin by its exact ARN, never the caller (tenet D1).
     this.linkFunction.addToRolePolicy(new iam.PolicyStatement({
       actions: ['chime:DescribeChannelMembership'],
-      resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+      resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
     }));
+    this.linkFunction.addEnvironment('SERVICE_ADMIN_ARN', serviceAdminArnOf(props.appInstanceArn));
     this.linkFunction.addToRolePolicy(new iam.PolicyStatement({
       actions: ['chime:ListTagsForResource'],
       resources: [`${props.appInstanceArn}/channel/*`],

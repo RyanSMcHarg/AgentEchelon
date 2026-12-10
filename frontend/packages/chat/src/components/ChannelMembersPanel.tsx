@@ -5,7 +5,7 @@ import { useAwsClient } from '../providers/AwsClientProvider';
 import { chimeService } from '../services/chimeService';
 import { removeConversationMember } from '../services/conversationManagementService';
 import type { ChannelMember } from '@ae/shared';
-import { personApiServes } from '@ae/shared';
+import { personApiServes, personIdFromArn } from '@ae/shared';
 import {
   type ChannelBattleConfig,
   getBattleConfig,
@@ -14,6 +14,7 @@ import {
 } from '../services/channelBattleService';
 import type { Experiment } from '@ae/shared';
 import './ChannelMembersPanel.css';
+import CallHostControls from './CallHostControls';
 
 interface ChannelMembersPanelProps {
   isOpen: boolean;
@@ -49,7 +50,27 @@ function initialsFrom(name: string): string {
 
 const ChannelMembersPanel: React.FC<ChannelMembersPanelProps> = ({ isOpen, onClose, onBattleConfigChange }) => {
   const { t } = useTranslation();
-  const { activeConversation, channelMembers } = useConversations();
+  const { activeConversation, channelMembers, sendMessage } = useConversations();
+  const [callingArn, setCallingArn] = useState<string | null>(null);
+  // A CALL IS ASKED FOR BY THE PERSON'S OWN MESSAGE (SPEC-TELEPHONY FR1, FR9): it mentions the one member and carries the call
+  // directive, and the notification bridge places the call after its own checks. Shown only where the type relays `call`.
+  const callsHere = !!activeConversation && !activeConversation.archived && !!activeConversation.relays?.includes('call');
+  const handleCall = async (member: DecoratedMember) => {
+    const id = personIdFromArn(member.userArn);
+    if (!activeConversation || !id || id.includes('/')) return;
+    const name = (member.name || id).replace(/[<>|\n]/g, ' ').trim() || id;
+    setCallingArn(member.userArn);
+    try {
+      await sendMessage(
+        t('membersPanel.call.message', { mention: `@<${name}|${id}>`, interpolation: { escapeValue: false } }),
+        undefined,
+        { notifyCall: true },
+        { id: activeConversation.id, conversationArn: activeConversation.conversationArn },
+      );
+    } finally {
+      setCallingArn(null);
+    }
+  };
   // Canonical caller ARN: AwsClientProvider exposes the reactive
   // chimeService userArn: the person's AppInstanceUser ARN, as the credential exchange returned it.
   // Read from here rather than useAuth().user so every chat surface compares against the one value
@@ -309,6 +330,14 @@ const ChannelMembersPanel: React.FC<ChannelMembersPanelProps> = ({ isOpen, onClo
         </section>
       )}
 
+      {/* THE CALL VIEW'S HOST CONTROLS: offered to a moderator where the type relays calls; the server decides who hosts. */}
+      {callsHere && isCurrentUserModerator && activeConversation?.conversationArn && (
+        <CallHostControls
+          conversationArn={activeConversation.conversationArn}
+          nameOf={(arn) => decorated.find((m) => m.userArn === arn)?.name ?? personIdFromArn(arn) ?? ''}
+        />
+      )}
+
       {decorated.length === 0 ? (
         <p className="channel-members-panel-empty">{t('membersPanel.empty')}</p>
       ) : (
@@ -344,6 +373,18 @@ const ChannelMembersPanel: React.FC<ChannelMembersPanelProps> = ({ isOpen, onClo
                     {t(`membersPanel.role.${member.role}`)}
                   </div>
                 </div>
+                {callsHere && !member.isBot && !member.isSelf && member.userArn.includes('/user/') && (
+                  <button
+                    type="button"
+                    className="channel-members-panel-call"
+                    onClick={() => void handleCall(member)}
+                    disabled={callingArn === member.userArn}
+                    title={t('membersPanel.call.help')}
+                    aria-label={t('membersPanel.call.label', { name: member.name })}
+                  >
+                    {t('membersPanel.call.button')}
+                  </button>
+                )}
                 {canRemove && (
                   <button
                     type="button"

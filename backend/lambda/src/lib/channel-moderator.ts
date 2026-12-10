@@ -21,6 +21,7 @@ import {
   ListChannelModeratorsCommand,
 } from '@aws-sdk/client-chime-sdk-messaging';
 import { sessionClient } from './assistant-session.js';
+import { serviceAdminArn } from './chime/clients.js';
 
 const messagingClient = sessionClient(ChimeSDKMessagingClient, {});
 
@@ -29,14 +30,14 @@ export interface ModeratorReader { send(command: unknown): Promise<unknown> }
 
 /**
  * WHETHER A PERSON MODERATES A CONVERSATION, asked of Amazon Chime SDK for that one moderator (`DescribeChannelModerator`)
- * with the person as their own bearer, through the caller's client. The one per-person check every meeting decision and
- * every other caller holding that action reads; any failure denies, and one that is not the service's plain "no" is logged.
- * A function that acts as the app instance's service admin asks with that bearer (`opts.bearer`), never as the person.
+ * through the caller's client, bearing the service admin by its exact ARN (`serviceAdminArn`, or `opts.bearer`), never the
+ * person, so no role bears a person (tenet D1). The one per-person check every meeting decision and every other caller
+ * holding that action reads; any failure denies, and one that is not the service's plain "no" is logged.
  */
 export async function personModeratesChannel(
   messaging: ModeratorReader, channelArn: string, personArn: string, opts: { bearer?: string } = {},
 ): Promise<boolean> {
-  const bearer = opts.bearer ?? personArn;
+  const bearer = opts.bearer ?? serviceAdminArn();
   if (!channelArn || !personArn || !bearer) return false;
   try {
     await messaging.send(new DescribeChannelModeratorCommand({ ChannelArn: channelArn, ChannelModeratorArn: personArn, ChimeBearer: bearer }));
@@ -51,21 +52,21 @@ export async function personModeratesChannel(
 /**
  * True iff `callerArn` is a current moderator of `channelArn`.
  *
- * The caller's own ARN is the bearer: a member may list the moderators of a channel they belong to, so
- * this needs no elevated identity and grants none. A non-member's call fails at Chime and returns false,
- * which is the right answer anyway.
+ * Read bearing the service admin by its exact ARN (`serviceAdminArn`), never the caller, so no role bears a person
+ * (tenet D1). A non-member is on no channel's moderator list, so the answer is the one the caller's own read gave.
  */
 export async function callerIsChannelModerator(
   channelArn: string,
   callerArn: string,
 ): Promise<boolean> {
-  if (!channelArn || !callerArn) return false;
+  const bearer = serviceAdminArn();
+  if (!channelArn || !callerArn || !bearer) return false;
   try {
     let nextToken: string | undefined;
     do {
       const res = await messagingClient.send(new ListChannelModeratorsCommand({
         ChannelArn: channelArn,
-        ChimeBearer: callerArn,
+        ChimeBearer: bearer,
         MaxResults: 50,
         NextToken: nextToken,
       }));

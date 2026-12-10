@@ -50,6 +50,7 @@ jest.mock('../../lambda/src/lib/auth', () => ({
   callerHolderToken: () => state.token,
 }));
 jest.mock('../../lambda/src/lib/chime/clients', () => ({
+  ...jest.requireActual('../../lambda/src/lib/chime/clients'),
   chimeMessagingClient: () => ({
     send: async (cmd: { constructor: { name: string }; input: Record<string, unknown> }) => {
       sent.push({ name: cmd.constructor.name, input: cmd.input });
@@ -93,6 +94,9 @@ process.env.BUCKET_NAME = 'attachments';
 const { handler } = require('../../lambda/presigned-url/index.js');
 
 let opened = 0;
+/** The classification a conversation's files are keyed under: the one it was created with (premium where its tag cannot be read). */
+const clsOf = (c: string): string => { const t = tags.get(`${APP}/channel/${c}`); return t && /^[a-z0-9-]+$/.test(t) ? t : 'premium'; };
+
 /** A new conversation, created with `classification`, or with no readable tag when it is null. */
 function conversation(classification: string | null = 'premium'): string {
   opened += 1;
@@ -102,12 +106,10 @@ function conversation(classification: string | null = 'premium'): string {
 }
 
 const FAMILIES: Array<[string, (c: string) => string]> = [
-  ['attachments', (c) => `attachments/${c}/${PERSON}/1-notes.pdf`],
-  ['generated-docs', (c) => `generated-docs/${c}/report.docx`],
-  ['battle-images', (c) => `battle-images/${c}/image.png`],
-  // A meeting's transcript (SPEC-ASSISTANT-MEETINGS FR28): the conversation's own, at the conversation's classification.
-  ['transcripts', (c) => `transcripts/premium/${c}/m-1.md`],
-  // A meeting's audio and video recording (SPEC-ASSISTANT-MEETINGS FR70): the same rule as its transcript.
+  ['attachments', (c) => `attachments/${clsOf(c)}/${c}/${PERSON}/1-notes.pdf`],
+  ['generated-docs', (c) => `generated-docs/${clsOf(c)}/${c}/report.docx`],
+  ['battle-images', (c) => `battle-images/${clsOf(c)}/${c}/image.png`],
+  // A meeting's audio and video recording (SPEC-ASSISTANT-MEETINGS FR70): the conversation's own, at its classification.
   ['recordings', (c) => `recordings/premium/${c}/m-1/p-1/media/composited-video/cp-1.mp4`],
 ];
 
@@ -131,7 +133,13 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
-describe('a meeting transcript is signed only as its own conversation\'s, at its classification', () => {
+describe('no transcript key is signed: a meeting\'s transcript is its transcript conversation (DESIGN-ASSISTANT-MEETINGS C.9.1)', () => {
+  it('DENIED: the conversation\'s own transcript key, at its own classification, for a cleared member who hosted the meeting', async () => {
+    const c = conversation('premium');
+    expect(await download(c, `transcripts/premium/${c}/m-1.md`)).toMatchObject({ status: 403, body: { code: 'FILE_KEY_NOT_OWNED' } });
+    expect(signed).toEqual([]);
+  });
+
   it('DENIED: a key naming another classification than the conversation carries, for a cleared member', async () => {
     const c = conversation('premium');
     expect(await download(c, `transcripts/standard/${c}/m-1.md`)).toMatchObject({ status: 403, body: { code: 'FILE_KEY_NOT_OWNED' } });
@@ -143,6 +151,28 @@ describe('a meeting transcript is signed only as its own conversation\'s, at its
     const other = conversation('premium');
     expect(await download(c, `transcripts/premium/${other}/m-1.md`)).toMatchObject({ status: 403 });
     expect(await download(c, `transcripts/premium/${c}/m-1/segments/1-r1.json`)).toMatchObject({ status: 403 });
+    expect(signed).toEqual([]);
+  });
+});
+
+// L12: A GENERATED IMAGE'S KEY IS SIGNED ONLY IN THE SHAPE ITS WRITER GIVES IT, so no traversal or other character reaches the signer.
+describe('a generated image is signed only under its exact key shape', () => {
+  it('signs the shape persistImageGenOutput writes', async () => {
+    const c = conversation('premium');
+    expect((await download(c, `battle-images/premium/${c}/2026-11-12T10-00-00-000Z-0.png`)).status).toBe(200);
+  });
+
+  it.each([
+    ['a parent-directory segment', (c: string) => `battle-images/premium/${c}/../attachments/premium/${c}/x.png`],
+    ['a nested path', (c: string) => `battle-images/premium/${c}/sub/image.png`],
+    ['another extension', (c: string) => `battle-images/premium/${c}/image.pdf`],
+    ['an unexpected character', (c: string) => `battle-images/premium/${c}/image%2F.png`],
+    ['another conversation', () => 'battle-images/premium/c0ffee00-0000-0000-0000-999999999999/image.png'],
+    ['another classification', (c: string) => `battle-images/standard/${c}/image.png`],
+    ['the earlier layout, which names no classification', (c: string) => `battle-images/${c}/image.png`],
+  ])('DENIED: %s', async (_why, key) => {
+    const c = conversation('premium');
+    expect(await download(c, key(c))).toMatchObject({ status: 403, body: { code: 'FILE_KEY_NOT_OWNED' } });
     expect(signed).toEqual([]);
   });
 });
@@ -165,8 +195,8 @@ describe("a meeting recording is signed only as its own conversation's, at its c
   });
 });
 
-describe("a meeting's transcript and recording are signed for its hosts alone", () => {
-  const MEETING_FILES = FAMILIES.filter(([f]) => f === 'transcripts' || f === 'recordings');
+describe("a meeting's recording is signed for its hosts alone", () => {
+  const MEETING_FILES = FAMILIES.filter(([f]) => f === 'recordings');
 
   it.each(MEETING_FILES)('DENIED: %s for a cleared member of its conversation who did not host the meeting', async (_family, keyOf) => {
     const c = conversation();
@@ -188,7 +218,7 @@ describe("a meeting's transcript and recording are signed for its hosts alone", 
     state.moderates = true;
     expect((await download(c, keyOf(c))).status).toBe(200);
     const asked = sent.find((x) => x.name === 'DescribeChannelModeratorCommand');
-    expect(asked?.input).toMatchObject({ ChannelArn: ROOM_ARN, ChannelModeratorArn: `${APP}/user/${PERSON}`, ChimeBearer: `${APP}/user/${PERSON}` });
+    expect(asked?.input).toMatchObject({ ChannelArn: ROOM_ARN, ChannelModeratorArn: `${APP}/user/${PERSON}`, ChimeBearer: process.env.SERVICE_ADMIN_ARN });
   });
 
   it.each(MEETING_FILES)('DENIED: %s of a meeting whose record names no host, for a member who does not moderate its room', async (_family, keyOf) => {
@@ -223,7 +253,7 @@ describe('a conversation file is signed only for a cleared member', () => {
     expect(signed).toEqual([keyOf(c)]);
     // The membership is asked with the caller as bearer, so only their own membership can answer.
     const lookup = sent.find((s) => s.name === 'DescribeChannelMembershipCommand');
-    expect(lookup?.input).toMatchObject({ MemberArn: `${APP}/user/${PERSON}`, ChimeBearer: `${APP}/user/${PERSON}` });
+    expect(lookup?.input).toMatchObject({ MemberArn: `${APP}/user/${PERSON}`, ChimeBearer: process.env.SERVICE_ADMIN_ARN });
   });
 
   it('signs an upload for a member cleared for the conversation', async () => {
@@ -231,7 +261,7 @@ describe('a conversation file is signed only for a cleared member', () => {
     const res = await upload(c);
     expect(res.status).toBe(200);
     expect(signed).toHaveLength(1);
-    expect(signed[0]).toMatch(new RegExp(`^attachments/${c}/${PERSON}/`));
+    expect(signed[0]).toMatch(new RegExp(`^attachments/${clsOf(c)}/${c}/${PERSON}/`));
   });
 
   it('DENIED: an upload in a conversation whose type turns attachments off, and signs nothing', async () => {
@@ -276,7 +306,7 @@ describe('a conversation file is signed only for a cleared member', () => {
   it('DENIED: a console session, which is an operator\'s credential and not a person\'s', async () => {
     state.source = 'console-session';
     const c = conversation();
-    expect(await download(c, `generated-docs/${c}/report.docx`))
+    expect(await download(c, `generated-docs/${clsOf(c)}/${c}/report.docx`))
       .toMatchObject({ status: 403, body: { code: 'NOT_A_PERSON_SESSION' } });
     expect(sent).toEqual([]);
     expect(signed).toEqual([]);
@@ -285,7 +315,7 @@ describe('a conversation file is signed only for a cleared member', () => {
   it('reads nothing about a conversation for a caller who is not its member', async () => {
     state.member = false;
     const c = conversation();
-    expect((await download(c, `generated-docs/${c}/report.docx`)).status).toBe(403);
+    expect((await download(c, `generated-docs/${clsOf(c)}/${c}/report.docx`)).status).toBe(403);
     expect(sent.map((s) => s.name)).toEqual(['DescribeChannelMembershipCommand']);
   });
 
@@ -302,12 +332,12 @@ describe('a conversation file is signed only for a cleared member', () => {
   it('DENIED: a caller with no clearance at all', async () => {
     state.token = undefined;
     const c = conversation();
-    expect(await download(c, `generated-docs/${c}/report.docx`)).toMatchObject({ status: 403, body: { code: 'NOT_CLEARED' } });
+    expect(await download(c, `generated-docs/${clsOf(c)}/${c}/report.docx`)).toMatchObject({ status: 403, body: { code: 'NOT_CLEARED' } });
   });
 
   it('reads a conversation\'s classification once, and its membership on every request', async () => {
     const c = conversation();
-    const key = `generated-docs/${c}/report.docx`;
+    const key = `generated-docs/${clsOf(c)}/${c}/report.docx`;
     await download(c, key);
     await download(c, key);
     expect(sent.filter((s) => s.name === 'ListTagsForResourceCommand')).toHaveLength(1);
@@ -321,17 +351,17 @@ describe('a conversation file is signed only for a cleared member', () => {
     // The presigner's role reads every channel's tags, so a denial is a missing grant: 503, never a
     // business answer that hides it.
     const denied = conversation('DENIED');
-    expect(await download(denied, `generated-docs/${denied}/r.docx`))
+    expect(await download(denied, `generated-docs/${clsOf(denied)}/${denied}/r.docx`))
       .toMatchObject({ status: 503, body: { code: 'UNAVAILABLE' } });
     const throttled = conversation('THROTTLED');
-    expect(await download(throttled, `generated-docs/${throttled}/r.docx`))
+    expect(await download(throttled, `generated-docs/${clsOf(throttled)}/${throttled}/r.docx`))
       .toMatchObject({ status: 503, body: { code: 'UNAVAILABLE' } });
     expect(signed).toEqual([]);
   });
 
   it('reads an unreadable classification again on the next request rather than remembering the refusal', async () => {
     const c = conversation(null);
-    const key = `generated-docs/${c}/report.docx`;
+    const key = `generated-docs/${clsOf(c)}/${c}/report.docx`;
     expect((await download(c, key)).status).toBe(403);
     expect((await download(c, key)).status).toBe(403);
     expect(sent.filter((s) => s.name === 'ListTagsForResourceCommand')).toHaveLength(2);

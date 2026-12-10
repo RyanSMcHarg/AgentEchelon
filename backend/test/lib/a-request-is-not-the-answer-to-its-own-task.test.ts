@@ -32,6 +32,7 @@ import * as path from 'path';
 import type { TaskStateMachine } from '../../lambda/src/lib/task-state-machines';
 import { DeliveryOption } from '../../lambda/src/lib/delivery-options';
 import type { Task } from '../../lambda/src/lib/task-tracking';
+import { routerSource } from '../helpers/router-source';
 
 const CHANNEL = 'arn:aws:chime:us-east-1:111:app-instance/i/channel/c1';
 const REQUESTER = 'sub-requester';
@@ -130,7 +131,7 @@ describe('the waiting task is not answered by the message that opened it', () =>
 });
 
 describe('the router reads the refusal as nothing resumed', () => {
-  const SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+  const SRC = routerSource();
 
   it('passes the inbound message id at both call sites', () => {
     const calls = SRC.split('await applyUserResponseToTask({').slice(1);
@@ -155,7 +156,7 @@ describe('the router reads the refusal as nothing resumed', () => {
 });
 
 describe('a drift offer on a targeted request is targeted', () => {
-  const SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+  const SRC = routerSource();
   const at = SRC.indexOf('if (driftResponse) {');
   const branch = SRC.slice(at, SRC.indexOf('return formatLexResponse(event, driftResponse.messages);', at));
 
@@ -173,7 +174,7 @@ describe('a drift offer on a targeted request is targeted', () => {
   it('declares the turn targeted, which is what makes the flow entry post it to the sender alone', () => {
     expect(branch).toContain("[BYPASS_TARGETED_ATTR]: '1'");
     // `postAsAssistant` is the poster for a flow entry and targets exactly what this attribute declares.
-    const poster = SRC.slice(SRC.indexOf('async function postAsAssistant('), SRC.indexOf('const runTurn = async'));
+    const poster = SRC.slice(SRC.indexOf('async function postAsAssistant('), SRC.indexOf('\n}\n', SRC.indexOf('async function postAsAssistant(')));
     expect(poster).toContain("event.requestAttributes?.[BYPASS_TARGETED_ATTR] === '1' && !!senderArn");
     expect(poster).toContain('Target: [{ MemberArn: senderArn }]');
   });

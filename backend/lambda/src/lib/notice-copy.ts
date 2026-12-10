@@ -8,6 +8,8 @@ export const DEFAULT_NOTICE_COPY = {
   /** `/battle` with no prompt after it. */
   battleNeedsPrompt:
     'Add a prompt after /battle and both assistants will answer it, for example: /battle what should we prioritise next quarter?',
+  /** A call the person asked for was not placed: the deployment reached a spend limit on calls (`call-limits.ts`). */
+  callLimitReached: 'Calls are paused for now, so this call was not placed. Please try again later.',
   /** `/battle end` with no duel running. */
   battleNoneRunning: 'There is no battle running in this conversation, so there is nothing to end.',
   /** `/battle end` from someone who neither started the duel nor moderates the room. */
@@ -102,6 +104,17 @@ export const DEFAULT_NOTICE_COPY = {
   completedWithoutSummary: 'That is done.',
   // A tool loop changed nothing and produced no answer (`AssistantCopy.nothingChanged`).
   nothingChanged: 'I was not able to produce an answer to that, and nothing was changed. Please try again.',
+  // A fan-out's reply where some of its parts did not finish (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 9).
+  fanOutPartial: 'This answer is partial: {failed} of {total} parts did not finish. Ask again to retry them.',
+  // A fan-out where no part finished: nothing to answer from, and nothing was changed.
+  fanOutNothingFinished: 'I could not finish any part of that, and nothing was changed. Please ask again.',
+  // A task step that requires a tool (a fan-out, for example) was answered without it, so the task stays in the step
+  // (ADR-064 decision 3): the answer says the step is not done and how to finish it (`AssistantCopy.stepRequirementNotMet`).
+  stepRequirementNotMet: 'This step is not done yet: the work it needs did not run here, so it stays open. Ask me again in the conversation to finish it.',
+  // The same step, where the assistant's active version cannot run what the step requires (a fan-out its version declares no
+  // delegation for), so asking again cannot finish it: the answer says the step stays open until its setup changes
+  // (`AssistantCopy.stepRequirementUnconfigured`). The operators are told once per version (`required-fan-out-undeclared`).
+  stepRequirementUnconfigured: 'This step is not done yet: the work it needs is not set up for me to run here, so it stays open until an administrator changes my setup. Asking again will not finish it.',
   // A battle side declined round 2; its placeholder resolves to this (`AssistantCopy.battleNoRebuttal`).
   battleNoRebuttal: 'No rebuttal.',
   // A long answer was cut short because a later part could not be posted (`AssistantCopy.answerTruncated`).
@@ -154,6 +167,27 @@ export const DEFAULT_NOTICE_COPY = {
   triageAskInFlight: 'Before I start: do you still want me to finish what I was working on, or drop it?',
   // Closes the reading by inviting a correction (`AssistantCopy.triageInviteCorrection`).
   triageInviteCorrection: 'Tell me if you want a different order, or something dropped.',
+  // "Get me a person" (WT28) was asked, and the type's escalation role is being brought in (`AssistantCopy.personRequested`).
+  personRequested: 'I have asked for a person to join this conversation. They will see everything said here.',
+  // Nobody could be brought in: none on duty, or none cleared for this conversation (`AssistantCopy.personUnavailable`).
+  personUnavailable: 'No one could be brought into this conversation just now. Please send /person again in a few minutes.',
+  // The conversation's type declares no person to bring in (`AssistantCopy.personNotOffered`).
+  personNotOffered: 'This conversation has no one to bring in. Please contact support through your usual channel.',
+  // The owner accepted the meeting the person asked for (DESIGN-MEETING-REQUESTS 3). `{when}` in the owner's time zone, `{length}` minutes.
+  meetingAccepted: 'Your {length}-minute meeting on {when} is confirmed. The meeting opens here, in this conversation, a few minutes before it starts.',
+  // The owner declined it: no time is set (DESIGN-MEETING-REQUESTS 3).
+  meetingDeclined: 'The meeting you asked for on {when} was declined, so no time is set. I can offer other times if you would like.',
+  // An accepted meeting starts soon (DESIGN-MEETING-REQUESTS 4). `{when}` in the owner's time zone, `{minutes}` until it starts.
+  meetingReminder: 'Your {length}-minute meeting on {when} starts in {minutes} minutes. It opens here, in this conversation.',
+  // An accepted meeting was cancelled, by the person or the owner (DESIGN-MEETING-REQUESTS 4).
+  meetingCancelled: 'Your meeting on {when} is cancelled. I can offer other times if you would like.',
+  // A request still waiting was withdrawn: nothing was booked (DESIGN-MEETING-REQUESTS 4).
+  meetingWithdrawn: 'Your request for a meeting on {when} is withdrawn, so nothing is booked.',
+  // The owner accepted the new time the person asked for, or moved the meeting (DESIGN-MEETING-REQUESTS 4).
+  meetingMoved: 'Your meeting is moved to {when}, for {length} minutes. It opens here, in this conversation, a few minutes before it starts.',
+  // The owner declined the new time: the meeting stands at its time.
+  meetingMoveDeclined: 'The new time you asked for, {when}, was declined, so your meeting stays on {was}.',
+  meetingMoveWithdrawn: 'Your request to move your meeting to {when} is withdrawn, so your meeting stays on {was}.',
 } as const;
 
 export type NoticeCopyKey = keyof typeof DEFAULT_NOTICE_COPY;
@@ -188,9 +222,18 @@ export const NOTICE_VARIABLES: Partial<Record<NoticeCopyKey, Record<string, Noti
     notifySubject: { binding: 'value:text' },
   },
   briefingReady: { source: { binding: 'value:text' } },
+  fanOutPartial: { failed: { binding: 'value:text' }, total: { binding: 'value:text' } },
   meetingArrivalBrief: { brief: { binding: 'value:longText' }, accounts: { binding: 'value:text' } },
   assistantUnavailable: { name: { binding: 'assistant:displayName' } },
   battleSideDidNotFinish: { name: { binding: 'assistant:displayName' } },
+  meetingAccepted: { when: { binding: 'value:text' }, length: { binding: 'value:text' } },
+  meetingDeclined: { when: { binding: 'value:text' } },
+  meetingReminder: { when: { binding: 'value:text' }, length: { binding: 'value:text' }, minutes: { binding: 'value:text' }, notifyPerson: { binding: 'value:arn' } },
+  meetingCancelled: { when: { binding: 'value:text' } },
+  meetingWithdrawn: { when: { binding: 'value:text' } },
+  meetingMoved: { when: { binding: 'value:text' }, length: { binding: 'value:text' } },
+  meetingMoveDeclined: { when: { binding: 'value:text' }, was: { binding: 'value:text' } },
+  meetingMoveWithdrawn: { when: { binding: 'value:text' }, was: { binding: 'value:text' } },
 };
 
 /** Who reads each notice that names a person: the room, or the one person it is addressed to. */
@@ -199,6 +242,15 @@ export const NOTICE_AUDIENCE: Partial<Record<NoticeCopyKey, 'room' | 'addressed'
   memberJoined: 'room',
   memberWelcome: 'addressed',
   meetingArrivalBrief: 'addressed',
+  callLimitReached: 'addressed',
+  meetingAccepted: 'addressed',
+  meetingDeclined: 'addressed',
+  meetingReminder: 'addressed',
+  meetingCancelled: 'addressed',
+  meetingWithdrawn: 'addressed',
+  meetingMoved: 'addressed',
+  meetingMoveDeclined: 'addressed',
+  meetingMoveWithdrawn: 'addressed',
 };
 
 /**

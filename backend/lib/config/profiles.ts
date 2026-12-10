@@ -61,6 +61,9 @@ export interface AssistantTopology {
   handlerExperimentsIndex: boolean;
 }
 
+/** Who a classification's conversations are for: its own people, people from outside it, or both (`audience`). */
+export type Audience = 'members' | 'outside' | 'shared';
+
 /** A deployment-defined data/sensitivity label (the channel `classification` tag value). */
 export interface DeploymentClassification {
   /** The tag value, e.g. 'confidential'. */
@@ -200,13 +203,29 @@ export interface DeploymentClassification {
    *
    * `outside`: people from outside the deployment, the anonymous visitor the guest issuer vends
    * (`kind: 'guest'`, `lib/config/issuers.ts`) and the signed-in customer a path B claim opens a conversation for. An outside classification grants
-   * only itself, no clearance group names it, and it is never where content whose classification cannot
+   * itself and, at most, shared classifications; no clearance group names it, and it is never where content whose classification cannot
    * be established is stamped (`failClosedContentValue`): withholding that content from everyone but the
    * deployment's least trusted readers would be the opposite of withholding it. The chat app's conversation
    * header shows the audience to its members, and an outside conversation's composer says it is visible to
    * the customer (`clientClassifications`, carried to the clients as the `Classifications` output).
+   *
+   * `shared`: conversations the deployment's own people and people from outside it are both members of, such as a
+   * service visit a customer and a technician share. It grants only itself; a member classification or an outside
+   * one may list it in `grants`, and an issuer for outside people may reach it beside its outside classifications. Like
+   * an outside classification it is never the admin plane, never `battleCapable`, never holds the briefing and is never
+   * where content whose classification cannot be established is stamped. The roles that serve the deployment's own
+   * people in every conversation are denied on its conversations (`neverAnOutsideConversation`), and its composer says
+   * external people can see it (SPEC-CONVERSATION-SECURITY, "The shared audience").
    */
-  audience?: 'members' | 'outside';
+  audience?: Audience;
+  /**
+   * THE SHARED CLASSIFICATIONS THIS ONE RELEASES PERSON-APPROVED TEXT TO (DESIGN-PROCESSES section 13). The platform allows a
+   * release; a classification selects it here; a version's workflow uses it. Only where it is declared does this
+   * classification's task service hold the write of release items, pinned to `release#<to>#<own>#*`, and stamp the targets
+   * it may address. Each value is a shared classification (`audience: 'shared'`) this one grants and is not itself; a shared,
+   * outside or admin-plane classification declares none. Absent means it releases nothing.
+   */
+  releases?: string[];
   /**
    * THE COLOR A CLIENT DRAWS THIS CLASSIFICATION'S BADGE IN: one of the design system's categorical palette,
    * `cls-1` to `cls-8` (`--cls-<n>` and `--cls-<n>-bg`, DESIGN-SYSTEM.md). Categorical, so no color reads
@@ -362,7 +381,7 @@ export interface AssistantProfile {
    *
    * ONE SOURCE FOR THREE THINGS, and that is the point of declaring it here rather than at any of
    * them. `assistant-profile-stack` reads it to set `ATTACHMENTS_BUCKET` and to grant
-   * `s3:GetObject` on `attachments/*`, and the channel-config endpoint reads it to tell the composer
+   * `s3:GetObject` on its own classification's uploads (`attachments/<classification>/*`), and the channel-config endpoint reads it to tell the composer
    * whether to offer the paperclip. Split across those three, they drift - and the drift is silent
    * in the worst direction: the grant is what actually enforces this, so a surface that disagrees
    * lets somebody upload a file into a turn that cannot open it.
@@ -424,7 +443,17 @@ export interface ProfilesConfig {
    * Never a key of `groupClearance`: a group either grants a clearance or requires one, not both.
    */
   membershipGroups?: Record<string, string>;
+  /**
+   * THE DEPLOYMENT'S OWN CONVERSATION TYPES (`conversationTypes` in deploy.config.json, DESIGN-CONVERSATION-TYPES section 8),
+   * beside the core types the platform ships: type key -> its declaration. Each names the classifications it is permitted at,
+   * and each of those classifications' registry rows carries it, so every handler runs the types its deployment declares
+   * (`installDeploymentConversationTypes`). Checked at synth by `deploymentConversationTypeErrors`.
+   */
+  conversationTypes?: Record<string, DeclaredConversationType>;
 }
+
+/** A deployment's declared conversation type, as its registry row carries it (`ConversationTypeConfig`). */
+export type DeclaredConversationType = import('./conversation-types').ConversationTypeConfig;
 
 /**
  * THERE IS NO `failClosedTo`, AND ITS ABSENCE IS THE POINT.
@@ -898,17 +927,28 @@ export function resolveDeploymentProfiles(raw: unknown): ProfilesConfig {
  *   - `profiles`: the profiles it serves: its primary's (`profile`) and each role's (`<role>-<value>`).
  *   - `groupClearance`: the groups that clear for it.
  *   - `membershipGroups`: the membership groups that require it.
+ *   - `conversationTypes`: the deployment's declared types permitted at it (`ProfilesConfig.conversationTypes`).
  */
 export interface ClassificationRegistryRow {
   classification: DeploymentClassification;
   profiles: AssistantProfile[];
   groupClearance: Record<string, string>;
   membershipGroups?: Record<string, string>;
+  conversationTypes?: Record<string, DeclaredConversationType>;
 }
 
 /** The SSM path the rows are published under, below an instance's SSM root. */
 export function registryPathOf(ssmRoot: string): string {
   return `${ssmRoot}/registry/classification`;
+}
+
+/**
+ * THE TRUSTED-ISSUER REGISTRY'S PARAMETER, beside the classification rows under the same root (`publishIssuerRegistry`,
+ * `lib/constructs/trusted-issuers.ts`). Derived from the rows' path, so a function told that path needs no second name.
+ */
+export function issuerRegistryKeyOf(registryPath: string): string {
+  if (!/\/classification$/.test(registryPath)) throw new Error(`the issuer registry sits beside the classification rows; ${registryPath} is not their path`);
+  return registryPath.replace(/\/classification$/, '/issuers');
 }
 
 /** The environment variable naming the registry's path to every function the app builds. */
@@ -959,11 +999,14 @@ export function registryRowsOf(config: ProfilesConfig): ClassificationRegistryRo
     const pick = (m: Record<string, string> | undefined): Record<string, string> =>
       Object.fromEntries(Object.entries(m ?? {}).filter(([, target]) => target === c.value));
     const membershipGroups = pick(config.membershipGroups);
+    const conversationTypes = Object.fromEntries(Object.entries(config.conversationTypes ?? {})
+      .filter(([, t]) => (t.classifications ?? []).includes(c.value)));
     return {
       classification: c.adminPlane ? { ...c, grants: [c.value] } : { ...c },
       profiles: config.profiles.filter((p) => names.includes(p.name)),
       groupClearance: pick(config.groupClearance),
       ...(Object.keys(membershipGroups).length ? { membershipGroups } : {}),
+      ...(Object.keys(conversationTypes).length ? { conversationTypes } : {}),
     };
   });
   const orphans = config.profiles.filter((p) => !owned.has(p.name)).map((p) => p.name);
@@ -990,7 +1033,9 @@ export const ADVANCED_PARAMETER_LIMIT = 8192;
  * than a standard parameter holds. Throws for a row that does not fit an advanced parameter compressed.
  */
 export function registryRowValue(row: ClassificationRegistryRow): string {
-  const json = JSON.stringify(row);
+  // SSM REFUSES A VALUE HOLDING `{{`, its parameter-reference syntax, and a name template is `{{label}}`. In JSON two braces in
+  // a row occur only inside a string, so the second is written as its escape: the value parses to the same row.
+  const json = JSON.stringify(row).split('{{').join('{\\u007b');
   if (Buffer.byteLength(json, 'utf8') <= STANDARD_PARAMETER_LIMIT) return json;
   const packed = `gz64:${gzipSync(Buffer.from(json, 'utf8'), { level: 9 }).toString('base64')}`;
   if (packed.length > ADVANCED_PARAMETER_LIMIT) {
@@ -1032,19 +1077,27 @@ export function profilesConfigFromRows(rows: readonly ClassificationRegistryRow[
   }
   const groupClearance: Record<string, string> = {};
   const membershipGroups: Record<string, string> = {};
+  const conversationTypes: Record<string, DeclaredConversationType> = {};
   for (const r of sorted) {
     Object.assign(groupClearance, r.groupClearance ?? {});
     Object.assign(membershipGroups, r.membershipGroups ?? {});
+    for (const [key, t] of Object.entries(r.conversationTypes ?? {})) {
+      if (conversationTypes[key] && JSON.stringify(conversationTypes[key]) !== JSON.stringify(t)) {
+        throw new Error(`profile registry: conversation type '${key}' is published twice, differently`);
+      }
+      conversationTypes[key] = t;
+    }
   }
   const config: ProfilesConfig = { classifications, profiles: [...profiles.values()], groupClearance };
   if (Object.keys(membershipGroups).length) config.membershipGroups = membershipGroups;
+  if (Object.keys(conversationTypes).length) config.conversationTypes = conversationTypes;
   validateProfilesConfig(config);
   return config;
 }
 
 /** One item the runtime assembly left out of the set, and why (`profilesConfigFromPublishedRows`). */
 export interface RegistryDrop {
-  kind: 'unreadable-row' | 'duplicate-row' | 'dangling-grant' | 'conflicting-profile';
+  kind: 'unreadable-row' | 'duplicate-row' | 'dangling-grant' | 'conflicting-profile' | 'conflicting-type';
   /** The classification whose row the item was in, when the row could be read. */
   classification?: string;
   detail: string;
@@ -1113,7 +1166,24 @@ export function profilesConfigFromPublishedRows(values: readonly string[]): { co
     }
     return losing.length ? { ...r, profiles: r.profiles.filter((p) => !losing.includes(p)) } : r;
   });
-  return { config: profilesConfigFromRows(resolved), dropped };
+  // A CONVERSATION TYPE PUBLISHED TWICE, DIFFERENTLY, is the first copy by classification value; the others are left out.
+  const typeCopies = new Map<string, string>();
+  const typed = resolved.map((r): ClassificationRegistryRow => {
+    if (!r.conversationTypes) return r;
+    const kept: Record<string, DeclaredConversationType> = {};
+    for (const [key, t] of Object.entries(r.conversationTypes)) {
+      const copy = JSON.stringify(t);
+      const first = typeCopies.get(key);
+      if (first !== undefined && first !== copy) {
+        dropped.push({ kind: 'conflicting-type', classification: r.classification.value, detail: `conversation type '${key}' differs from the copy kept` });
+        continue;
+      }
+      typeCopies.set(key, copy);
+      kept[key] = t;
+    }
+    return { ...r, conversationTypes: kept };
+  });
+  return { config: profilesConfigFromRows(typed), dropped };
 }
 
 /**
@@ -1129,6 +1199,9 @@ export function canonicalProfilesConfig(config: ProfilesConfig): ProfilesConfig 
     groupClearance: byKey(config.groupClearance),
   };
   if (config.membershipGroups && Object.keys(config.membershipGroups).length) out.membershipGroups = byKey(config.membershipGroups);
+  if (config.conversationTypes && Object.keys(config.conversationTypes).length) {
+    out.conversationTypes = Object.fromEntries(Object.entries(config.conversationTypes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  }
   return out;
 }
 
@@ -1327,21 +1400,24 @@ export function validateProfilesConfig(config: ProfilesConfig): void {
 
   // ── AN OUTSIDE CLASSIFICATION IS REACHED BY ITS OWN PEOPLE ALONE ────────────────────────────────
   //
-  // Its people are not the deployment's (an anonymous visitor), so it grants only itself, and nothing
-  // the deployment's own people hold reaches it: no other classification grants it and no clearance
-  // group names it. A member joining a visitor's conversation is a decision made per conversation
-  // (a hand-off, **NOT BUILT**), never a standing grant.
+  // Its people are not the deployment's (an anonymous visitor, a customer), so it grants itself and, at most,
+  // shared classifications, and nothing the deployment's own people hold reaches it: no other classification
+  // grants it and no clearance group names it. The deployment's own people meet people from outside it in a
+  // conversation at a shared classification, which both sides' grants name (SPEC-CONVERSATION-SECURITY, "The shared
+  // audience"), and no member ever joins an outside conversation.
+  const sharedValues = new Set(classifications.filter((c) => c.audience === 'shared').map((c) => c.value));
   for (const c of classifications) {
-    if (c.audience !== undefined && c.audience !== 'members' && c.audience !== 'outside') {
-      throw new Error(`profiles config: classification '${c.value}' audience must be 'members' or 'outside'`);
+    if (c.audience !== undefined && c.audience !== 'members' && c.audience !== 'outside' && c.audience !== 'shared') {
+      throw new Error(`profiles config: classification '${c.value}' audience must be 'members', 'outside' or 'shared'`);
     }
     if (c.audience !== 'outside') continue;
     if (c.adminPlane) throw new Error(`profiles config: classification '${c.value}' is the admin plane and cannot have an outside audience`);
     // Battle Mode is the deployment's own people's tool, and its shared roles are denied every outside
     // conversation (`neverAnOutsideConversation`), so a duel declared here would be refused by IAM.
     if (c.battleCapable) throw new Error(`profiles config: outside classification '${c.value}' declares battleCapable; Battle Mode never reaches an outside conversation`);
-    if (c.grants.length !== 1 || c.grants[0] !== c.value) {
-      throw new Error(`profiles config: outside classification '${c.value}' grants only itself; it grants ${c.grants.join(', ')}`);
+    const beyond = c.grants.filter((g) => g !== c.value && !sharedValues.has(g));
+    if (!c.grants.includes(c.value) || beyond.length) {
+      throw new Error(`profiles config: outside classification '${c.value}' grants itself and shared classifications only; it grants ${c.grants.join(', ')}`);
     }
     for (const other of classifications) {
       if (other.value !== c.value && other.grants?.includes(c.value)) {
@@ -1350,6 +1426,39 @@ export function validateProfilesConfig(config: ProfilesConfig): void {
     }
     for (const [group, target] of Object.entries(groupClearance || {})) {
       if (target === c.value) throw new Error(`profiles config: groupClearance['${group}'] names the outside classification '${c.value}'; its people come from its own issuer`);
+    }
+  }
+
+  // ── A SHARED CLASSIFICATION IS REACHED BY DECLARED GRANTS FROM EITHER SIDE, AND REACHES NOTHING ITSELF ────────
+  //
+  // Its conversations hold the deployment's own people and people from outside it at once. It grants only itself, so
+  // holding it reaches no other conversation, and it is reached by a classification whose `grants` name it: a member
+  // classification's (an employee, a technician) or an outside one's (a customer). Battle Mode never reaches it, for
+  // the reason it never reaches an outside conversation.
+  for (const c of classifications) {
+    if (c.audience !== 'shared') continue;
+    if (c.adminPlane) throw new Error(`profiles config: classification '${c.value}' is the admin plane and cannot have a shared audience`);
+    if (c.battleCapable) throw new Error(`profiles config: shared classification '${c.value}' declares battleCapable; Battle Mode never reaches a conversation outside people are in`);
+    if (c.grants.length !== 1 || c.grants[0] !== c.value) {
+      throw new Error(`profiles config: shared classification '${c.value}' grants only itself; it grants ${c.grants.join(', ')}`);
+    }
+  }
+
+  // A RELEASE IS DECLARED, NEVER INFERRED (DESIGN-PROCESSES section 13): each target is a shared classification the releasing
+  // one grants, and only a member classification of the deployment's own people releases.
+  for (const c of classifications) {
+    if (c.releases === undefined) continue;
+    if (!Array.isArray(c.releases) || !c.releases.length || c.releases.some((r) => typeof r !== 'string')) {
+      throw new Error(`profiles config: classification '${c.value}' releases is a non-empty list of shared classifications`);
+    }
+    if (c.adminPlane || c.audience === 'outside' || c.audience === 'shared') {
+      throw new Error(`profiles config: classification '${c.value}' declares releases; only a member classification of the deployment's own people releases`);
+    }
+    for (const r of c.releases) {
+      const target = classifications.find((t) => t.value === r);
+      if (!target || target.audience !== 'shared' || r === c.value || !c.grants.includes(r)) {
+        throw new Error(`profiles config: classification '${c.value}' releases '${r}', which is not a shared classification it grants`);
+      }
     }
   }
 
@@ -1369,6 +1478,7 @@ export function validateProfilesConfig(config: ProfilesConfig): void {
   for (const b of briefing) {
     if (b.adminPlane) throw new Error(`profiles config: '${b.value}' declares holdsBriefing and is the admin plane, which holds no conversation`);
     if (b.audience === 'outside') throw new Error(`profiles config: '${b.value}' declares holdsBriefing and is an outside classification; a briefing is for the deployment's own people`);
+    if (b.audience === 'shared') throw new Error(`profiles config: '${b.value}' declares holdsBriefing and is a shared classification; a briefing is for the deployment's own people`);
   }
 
   // every groupClearance target exists
@@ -1473,7 +1583,7 @@ export function validateProfilesConfig(config: ProfilesConfig): void {
 export interface ClientClassification {
   value: string;
   displayName: string;
-  audience: 'members' | 'outside';
+  audience: Audience;
   badgeToken: BadgeToken;
   grants: string[];
   /** True when a conversation is held at it: it deploys an assistant stack (a `topology`). */

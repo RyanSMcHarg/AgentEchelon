@@ -33,7 +33,7 @@
  * - `queue-edit`: edits the queue notice, which a notice cannot express.
  * - `admin-alert`: posts an alert as the admin assistant in the admin notification channel, through
  *   `deliverAdminNotice`, and as no conversational assistant. One component does: the `AdminServices`
- *   stack's alert poster. Every other alert is raised as an `ae.alert` event (`postAdminNotice`), which
+ *   stack's admin notice run. Every other alert is raised as an `ae.alert` event (`postAdminNotice`), which
  *   speaks as nobody.
  */
 export type SpeakerKind = 'turn' | 'router' | 'queue-edit' | 'admin-alert';
@@ -62,13 +62,37 @@ export const SPEAKERS: readonly Speaker[] = [
     constructId: 'ProcessorRole',
     kind: 'turn',
     reason: 'The processor answers a turn on the session the vend mints for the routed assistant. Its error alert is an ae.alert event, which speaks as nobody.',
-    handlers: ['lambda/src/lib/async-processor-core.ts'],
+    handlers: ['lambda/src/lib/turn-identity.ts'],
+  },
+  {
+    constructId: 'FanOutFanOutCoordinatorRole',
+    kind: 'turn',
+    reason: 'A fan-out\'s coordinator finishes the turn the processor handed it: it vends the orchestrating assistant\'s session and posts the collated reply in place of the turn\'s placeholder, and the leaves\' proposal cards, as that assistant.',
+    handlers: ['lambda/src/fan-out-coordinator.ts'],
+  },
+  {
+    constructId: 'FanOutFanOutRecoveryRole',
+    kind: 'turn',
+    reason: 'A fan-out\'s on-failure recovery replaces the turn\'s placeholder with the orchestrating assistant\'s fail-soft line when the coordinator did not finish, so no placeholder is left spinning. Its handler is the coordinator\'s module.',
+    handlers: [],
   },
   {
     constructId: 'AgentHandlerRole',
     kind: 'router',
-    reason: 'The router records each turn and speaks its acknowledgment, every notice, and each duel side\'s round placeholder and marker clears as the routed assistant.',
-    handlers: ['lambda/src/router-agent-handler.ts'],
+    reason: 'The router\'s turn function records each turn and speaks its acknowledgment, and each duel side\'s round placeholder and marker clears, as the routed assistant.',
+    handlers: ['lambda/src/lib/router/run-turn.ts'],
+  },
+  {
+    constructId: 'RouterWorkflowsRole',
+    kind: 'router',
+    reason: 'The router\'s workflows function (DESIGN-ROUTER-DECOMPOSITION 4) records a workflow run\'s routing and speaks its steps, a welcome and an event\'s opening as the run\'s assistant. Its handlers are the turn\'s and the notices\' speaking modules, which its runs reach.',
+    handlers: [],
+  },
+  {
+    constructId: 'RouterNoticesRole',
+    kind: 'router',
+    reason: 'The router\'s notices function says every notice another component names to the router, as the conversation\'s assistant.',
+    handlers: ['lambda/src/lib/router/router-notices.ts'],
   },
   {
     constructId: 'PostProcessingRole',
@@ -77,10 +101,17 @@ export const SPEAKERS: readonly Speaker[] = [
     handlers: ['lambda/src/lib/triage-on-arrival.ts'],
   },
   {
-    constructId: 'AdminAlertPosterFunction',
+    constructId: 'AdminNoticeRunFunction',
     kind: 'admin-alert',
-    reason: 'The AdminServices stack\'s one rule delivers every ae.alert here, and it posts each into the admin notification channel as the admin assistant.',
-    handlers: ['lambda/src/admin-alert-poster.ts'],
+    reason: 'The admin notice run (DESIGN-EVENT-TARGETS 13.1): each notice rule on the admin notice bus delivers its notices here, and it says each in the admin notifications conversation as the admin assistant.',
+    handlers: ['lambda/src/admin-notice-run.ts'],
+  },
+  {
+    constructId: 'AdminAssistantTurnFunction',
+    kind: 'turn',
+    reason: 'The admin assistant answers a private question from an admin in the admin conversation (DESIGN-ADMIN-AGENT-NOTIFICATIONS 5.1), as the admin assistant and to that admin alone.',
+    // A BEARER STATEMENT, the admin assistant's own ARN on its role, not a vended session: no handler imports a speaking helper.
+    handlers: [],
   },
 ];
 

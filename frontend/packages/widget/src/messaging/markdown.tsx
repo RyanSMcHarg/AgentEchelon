@@ -3,7 +3,8 @@
 // The frame is a small bundle, so it builds React elements from a small parser rather than carrying a
 // Markdown library. It never uses dangerouslySetInnerHTML, and link hrefs are limited to http(s) and
 // mailto, so neither a model nor a prompt-injected message can inject markup or a javascript: URL.
-// Covers paragraphs, bullet and numbered lists, headings, bold, italic, inline code, links and bare URLs.
+// Covers paragraphs, bullet and numbered lists, headings, block quotes, fenced code, tables, bold, italic,
+// inline code, links and bare URLs. It renders no <img>: an image written in a message is a link the visitor may open.
 
 import type { ReactNode } from 'react';
 
@@ -45,10 +46,6 @@ function splitByRegex(
   return out;
 }
 
-function hideBroken(e: { currentTarget: HTMLImageElement }): void {
-  e.currentTarget.style.display = 'none';
-}
-
 function parseInline(text: string): ReactNode[] {
   let nodes: Node[] = [text];
   // `code`
@@ -57,14 +54,19 @@ function parseInline(text: string): ReactNode[] {
       {m[1]}
     </code>
   ));
-  // ![alt](url): a Markdown image (https only); broken images hide themselves.
-  nodes = splitByRegex(nodes, /!\[([^\]]*)\]\((https:\/\/[^)\s]+)\)/g, (m, key) => (
-    <img key={key} className="aeaw__img" src={m[2]} alt={m[1]} loading="lazy" onError={hideBroken} />
-  ));
-  // bare https image URL (by extension) → inline image
-  nodes = splitByRegex(nodes, /(https:\/\/[^\s<>()]+\.(?:png|jpe?g|gif|webp|avif))(?:\?[^\s<>()]*)?/gi, (m, key) => (
-    <img key={key} className="aeaw__img" src={m[0]} alt="" loading="lazy" onError={hideBroken} />
-  ));
+  // ![alt](url): a Markdown image is shown as a link labeled with its alt text (or its URL), never loaded, so text a
+  // model or a member wrote never makes the frame fetch from another host on render. A URL that is not http(s) or
+  // mailto is shown as its label alone. A bare image URL is an ordinary bare URL (below).
+  nodes = splitByRegex(nodes, /!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, key) => {
+    const href = safeHref(m[2]);
+    return href ? (
+      <a key={key} href={href} target="_blank" rel="noopener noreferrer nofollow" className="aeaw__link">
+        {m[1] || href}
+      </a>
+    ) : (
+      <span key={key}>{m[1]}</span>
+    );
+  });
   // [label](url)
   nodes = splitByRegex(nodes, /\[([^\]]+)\]\(([^)\s]+)\)/g, (m, key) => {
     const href = safeHref(m[2]);
@@ -96,6 +98,17 @@ function parseInline(text: string): ReactNode[] {
 const BULLET = /^\s*[-*]\s+(.*)$/;
 const ORDERED = /^\s*\d+[.)]\s+(.*)$/;
 const HEADING = /^(#{1,4})\s+(.*)$/;
+const FENCE = /^\s*```\s*([\w-]*)\s*$/;
+const QUOTE = /^\s*>\s?(.*)$/;
+/** A table's delimiter row: `| --- | :-: |`, with each cell one or more dashes and optional colons. */
+const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+
+/** A table row's cells, with the optional outer pipes removed and an escaped pipe kept in its cell. */
+function tableCells(line: string): string[] {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.replace(/\\\|/g, '|').trim());
+}
+
+const isTableHeader = (line: string, next: string | undefined): boolean => line.includes('|') && next !== undefined && next.includes('-') && TABLE_DELIMITER.test(next);
 
 export function renderMarkdown(text: string): ReactNode {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -122,10 +135,58 @@ export function renderMarkdown(text: string): ReactNode {
     list = null;
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (!line.trim()) {
       flushPara();
       flushList();
+      continue;
+    }
+    const fence = FENCE.exec(line);
+    if (fence) {
+      flushPara();
+      flushList();
+      const code: string[] = [];
+      i++;
+      for (; i < lines.length && !FENCE.test(lines[i]); i++) code.push(lines[i]);
+      blocks.push(
+        <pre key={`c${key++}`} className="aeaw__pre" tabIndex={0} {...(fence[1] ? { 'data-language': fence[1] } : {})}>
+          <code>{code.join('\n')}</code>
+        </pre>,
+      );
+      continue;
+    }
+    if (isTableHeader(line, lines[i + 1])) {
+      flushPara();
+      flushList();
+      const header = tableCells(line);
+      i += 2;
+      const rows: string[][] = [];
+      for (; i < lines.length && lines[i].trim() && lines[i].includes('|'); i++) rows.push(tableCells(lines[i]));
+      i--;
+      blocks.push(
+        <div key={`t${key++}`} className="aeaw__table-wrap" tabIndex={0}>
+          <table className="aeaw__table">
+            <thead>
+              <tr>{header.map((c, n) => <th key={n} scope="col">{parseInline(c)}</th>)}</tr>
+            </thead>
+            <tbody>
+              {rows.map((row, r) => (
+                <tr key={r}>{header.map((_, n) => <td key={n}>{parseInline(row[n] ?? '')}</td>)}</tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+    const q = QUOTE.exec(line);
+    if (q) {
+      flushPara();
+      flushList();
+      const quoted = [q[1]];
+      while (i + 1 < lines.length && QUOTE.test(lines[i + 1])) quoted.push(QUOTE.exec(lines[++i])![1]);
+      blocks.push(<blockquote key={`q${key++}`} className="aeaw__quote">{parseInline(quoted.join('\n'))}</blockquote>);
       continue;
     }
     const h = HEADING.exec(line);

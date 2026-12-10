@@ -53,7 +53,7 @@ Honest feedback was requested. Five notes are already built, two rest on a premi
 
 ### Already built, needing promotion or renaming rather than construction
 
-**"Need to add [placeholder to post-processing delay] to analytics."** It exists. `answer_ms` is defined in `v_turn_latency` as the final answer less the placeholder (`schema/052-a-queued-message-that-was-answered-is-a-response.sql:161`), documented at `LATENCY-TARGETS.md:149` as "the half of E2E the person spends watching a placeholder." It is derived at read, so it cannot drift from the instants it is defined against. The work is to promote it from the audit panel to a headline leg, not to measure it.
+**"Need to add [placeholder to post-processing delay] to analytics."** It exists. `answer_ms` is defined in `v_turn_latency` as the final answer less the placeholder (`analytics-aurora/schema/052-a-queued-message-that-was-answered-is-a-response.sql:161`), documented at `LATENCY-TARGETS.md:149` as "the half of E2E the person spends watching a placeholder." It is derived at read, so it cannot drift from the instants it is defined against. The work is to promote it from the audit panel to a headline leg, not to measure it.
 
 There is a real gap underneath the ask, and it is larger than "show the leg." **The console can attribute latency to polling, the model, tools, the guard and every router step, but it cannot attribute any latency to post-processing at all.**
 

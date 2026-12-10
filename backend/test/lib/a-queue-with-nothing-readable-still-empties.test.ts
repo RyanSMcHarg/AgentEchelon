@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * INVARIANT B (ADR-033): every message that enters the queue leaves it.
  *
@@ -217,9 +218,7 @@ describe('the stage a drain was showing does not outlive the clear', () => {
     // It ran above the branch, and only clearQueue removes queueStatus - so a channel that could not
     // be read left the stage on 'clearing' permanently, and every later drain failed its first
     // advance because 'reviewing' is legal only from waiting-or-absent.
-    const src: string = fs.readFileSync(
-      path.resolve(ROOT, 'lambda/src/lib/async-processor-core.ts'), 'utf8',
-    );
+    const src: string = processorSource();
     const branch = src.indexOf('    if (proposal) {');
     const stage = src.indexOf("await showStage('clearing');");
     expect(branch).toBeGreaterThan(-1);

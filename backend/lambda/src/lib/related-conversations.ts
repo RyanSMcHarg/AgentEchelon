@@ -13,7 +13,7 @@
  * conversation whose members cannot be read is not read.
  */
 import type { ChannelContext } from './channel-context-client.js';
-import { relationOf } from '../../../lib/config/conversation-types.js';
+import { relationOf } from '../../../lib/config/conversation-types';
 import { CONVERSATION_ID } from './dashboard-keys.js';
 import { appInstanceArnOf } from './person-arn.js';
 

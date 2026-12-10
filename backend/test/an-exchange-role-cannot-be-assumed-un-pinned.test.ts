@@ -18,7 +18,7 @@
  * source and visible in the trust document. This asserts the shape a reviewer would have to diff two
  * statements by hand to see.
  */
-import { adminServicesTemplate, identityTemplate } from './helpers/synth';
+import { adminServicesTemplate, basicClassificationTemplate, identityTemplate } from './helpers/synth';
 
 
 interface TrustStatement {
@@ -27,11 +27,16 @@ interface TrustStatement {
 }
 
 /**
- * Every exchange role, by logical id, with its trust statements: the person exchange's classification roles
- * (Identity) and the admin plane's (AdminServices, assumed only by the admin credential exchange).
+ * Every exchange role, by logical id, with its trust statements: a conversational classification's vend role (built by its
+ * own `Assistants-<classification>` stack, here `basic`), the admin plane's chat vend role (Identity) and the admin plane's
+ * (AdminServices, assumed only by the admin credential exchange).
  */
 function exchangeRoles(): Array<{ id: string; statements: TrustStatement[] }> {
-  const roles = { ...identityTemplate().findResources('AWS::IAM::Role'), ...adminServicesTemplate().findResources('AWS::IAM::Role') };
+  const roles = {
+    ...Object.fromEntries(Object.entries(basicClassificationTemplate().findResources('AWS::IAM::Role')).map(([id, r]) => [`${id}Basic`, r])),
+    ...identityTemplate().findResources('AWS::IAM::Role'),
+    ...adminServicesTemplate().findResources('AWS::IAM::Role'),
+  };
 
   return Object.entries(roles)
     // The classification roles and the admin-plane role. `CredentialExchangeRole` itself is the Lambda's own
@@ -50,12 +55,12 @@ const actionsOf = (s: TrustStatement): string[] =>
 describe('an exchange role cannot be assumed un-pinned', () => {
   it('synthesizes the classification roles and the admin plane, so the assertions below are not vacuous', () => {
     const found = exchangeRoles().map((r) => r.id);
-    // One per declared classification, plus `restricted`, plus the admin plane. The exact names
-    // depend on the deployment's declared classifications, so this asserts the shape rather than a
-    // list that a rename would break.
+    // A conversational classification's, the admin plane's chat role and the admin plane's. No membership-bounded role
+    // (`restricted`) exists: every vend role bears only the person its session names.
     expect(found.length).toBeGreaterThanOrEqual(3);
+    expect(found.some((id) => id.endsWith('Basic'))).toBe(true);
     expect(found.some((id) => id.includes('AdminPlane'))).toBe(true);
-    expect(found.some((id) => id.includes('Restricted'))).toBe(true);
+    expect(found.some((id) => id.includes('Restricted'))).toBe(false);
   });
 
   it('conditions sts:AssumeRole itself on the bearer and the classification, on every one', () => {

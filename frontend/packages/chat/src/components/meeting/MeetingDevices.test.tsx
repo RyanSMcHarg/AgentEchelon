@@ -6,11 +6,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import '@ae/shared/i18n';
 import en from '@ae/shared/locales/en.json';
-import { MeetingDeviceMenu, MeetingPreJoin } from './MeetingDevices';
-import { readDeviceChoices, requestMediaAccess, pickDevice } from '../../services/meetingDevices';
+import { MeetingDeviceMenu, MeetingPreJoin } from '@ae/shared/meeting/components/meeting/MeetingDevices.tsx';
+import { readDeviceChoices, requestMediaAccess, pickDevice } from '@ae/shared/meeting/services/meetingDevices.ts';
 
 const mockMeeting = vi.fn();
-vi.mock('../../providers/MeetingProvider', () => ({ useMeeting: () => mockMeeting() }));
+vi.mock('@ae/shared/meeting/providers/MeetingProvider.tsx', () => ({ useMeeting: () => mockMeeting() }));
 
 const device = (kind: MediaDeviceKind, deviceId: string, label: string) => ({ kind, deviceId, label, groupId: '', toJSON: () => ({}) });
 let listed: ReturnType<typeof device>[] = [];

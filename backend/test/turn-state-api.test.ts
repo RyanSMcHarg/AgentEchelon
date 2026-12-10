@@ -35,7 +35,7 @@ jest.mock('../lambda/src/lib/auth', () => ({
   callerHolderToken: () => 'premium',
 }));
 /** The service's answer to anything this file does not refuse: the conversation's classification tag, or nothing. */
-const answerOf = (cmd: any) => (cmd.__t === 'ListTags' ? { Tags: [{ Key: 'classification', Value: 'premium' }] } : {});
+const answerOf = (cmd: any) => (cmd.__t === 'ListTags' ? { Tags: [{ Key: 'classification', Value: 'premium' }] } : cmd.__t === 'GetMessage' ? { ChannelMessage: {} } : {});
 // SPREAD, NOT ENUMERATE. A mock that LISTS a first-party module's exports is a snapshot
 // of it: adding one export to `turn-lock` made this file fail at import, in tests that have nothing to
 // say about the new function. Worse than a failed assertion, because it reports one error instead of N
@@ -49,6 +49,8 @@ jest.mock('../lambda/src/lib/turn-lock.js', () => ({
 
 const APP = 'arn:aws:chime:us-east-1:1:app-instance/i';
 process.env.APP_INSTANCE_ARN = APP;
+const ADMIN = `${APP}/user/agent-echelon-admin`;
+process.env.SERVICE_ADMIN_ARN = ADMIN;
 process.env.ALLOWED_ORIGIN = 'https://app.example';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -125,15 +127,32 @@ describe('what comes back', () => {
     expect(body(res)).toEqual({ busy: true, queued: ['m1', 'm2'], noticeId: 'n1' });
   });
 
-  it('omits a queued message this caller cannot read', async () => {
-    // A targeted message they are not on. Filtered by ASKING the service as the caller, so the
-    // answer is the service's rather than this code's reconstruction of it.
+  it('omits a queued message the responder cannot read', async () => {
     mockChime.mockImplementation((cmd: any) => (
       cmd.__t === 'GetMessage' && cmd.input.MessageId === 'm2'
         ? Promise.reject(new Error('Forbidden'))
         : Promise.resolve(answerOf(cmd))
     ));
     expect(body(await api.handler(req())).queued).toEqual(['m1']);
+  });
+
+  it("a targeted message is seen by its sender and its targets alone, as the person's own read saw it", async () => {
+    const message: Record<string, unknown> = {
+      m1: { Sender: { Arn: `${APP}/user/bob` }, Target: [{ MemberArn: `${APP}/user/bob` }, { MemberArn: `${APP}/bot/bot1` }] },
+      m2: { Sender: { Arn: `${APP}/user/bob` }, Target: [{ MemberArn: `${APP}/user/alice` }, { MemberArn: `${APP}/bot/bot1` }] },
+      m3: { Sender: { Arn: `${APP}/user/alice` }, Target: [{ MemberArn: `${APP}/bot/bot1` }] },
+      m4: { Sender: { Arn: `${APP}/user/bob` } },
+    };
+    mockRead.mockResolvedValue({ busy: true, queued: ['m1', 'm2', 'm3', 'm4'] });
+    mockChime.mockImplementation((cmd: any) => (
+      cmd.__t === 'GetMessage' ? Promise.resolve({ ChannelMessage: message[cmd.input.MessageId] }) : Promise.resolve(answerOf(cmd))
+    ));
+    expect(body(await api.handler(req())).queued).toEqual(['m2', 'm3', 'm4']);
+  });
+
+  it('refuses a responder id that names no assistant', async () => {
+    const res = await api.handler(req({ queryStringParameters: { channelArn: CHANNEL, responderId: 'bot1/../x' } }));
+    expect(res.statusCode).toBe(400);
   });
 
   it('still reports BUSY when every queued message is hidden', async () => {
@@ -147,20 +166,20 @@ describe('what comes back', () => {
     expect(out.queued).toEqual([]);
   });
 
-  it('reads the caller as the bearer, never the assistant', async () => {
+  it('never bears the caller: the membership read bears the service admin, a message read the responder', async () => {
     await api.handler(req());
-    // Every call that takes a bearer; the tag read takes none.
-    const bearers = mockChime.mock.calls.filter(([c]: any[]) => c.__t !== 'ListTags').map(([c]: any[]) => c.input.ChimeBearer);
-    expect(bearers.length).toBeGreaterThan(0);
-    expect(bearers.every((b: string) => b === `${APP}/user/alice`)).toBe(true);
+    const bearers = (t: string) => mockChime.mock.calls.filter(([c]: any[]) => c.__t === t).map(([c]: any[]) => c.input.ChimeBearer);
+    expect(bearers('DescribeMembership')).toEqual([ADMIN]);
+    expect(bearers('GetMessage')).toEqual([`${APP}/bot/bot1`, `${APP}/bot/bot1`]);
   });
 
-  it('reads as the PERSON the token resolves to, never the token sub', async () => {
+  it('asks about the PERSON the token resolves to, never the token sub', async () => {
     const PERSON = '0190f5c2-7b3a-7c11-9d2e-5a6b7c8d9e0f';
     await api.handler(asPerson(req(), PERSON));
+    const members = mockChime.mock.calls.filter(([c]: any[]) => c.__t === 'DescribeMembership').map(([c]: any[]) => c.input.MemberArn);
+    expect(members).toEqual([`${APP}/user/${PERSON}`]);
     const bearers = mockChime.mock.calls.filter(([c]: any[]) => c.__t !== 'ListTags').map(([c]: any[]) => c.input.ChimeBearer);
-    expect(bearers.length).toBeGreaterThan(0);
-    expect(bearers.every((b: string) => b === `${APP}/user/${PERSON}`)).toBe(true);
+    expect(bearers).not.toContain(`${APP}/user/${PERSON}`);
   });
 
   it('carries no message CONTENT', async () => {

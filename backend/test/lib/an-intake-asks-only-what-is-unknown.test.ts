@@ -29,6 +29,7 @@ import {
 } from '../../lambda/src/lib/onboarding-intake';
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 /** The reported deployment: the two fields that drove this, declared as asserted. */
 const STRATUM: IntakeConfig = {
@@ -153,8 +154,7 @@ describe('the config parser is strict about assertions', () => {
 
 describe('the other half of the rule: an intake runs at conversation OPEN', () => {
   it('is applied on the WelcomeIntent path, not in front of a waiting question', () => {
-    const router = fs.readFileSync(
-      path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const idx = router.indexOf('intakeAfterChecking(');
     expect(idx).toBeGreaterThan(-1);
     // The nearest enclosing marker above the call is the WelcomeIntent branch.
@@ -163,8 +163,7 @@ describe('the other half of the rule: an intake runs at conversation OPEN', () =
   });
 
   it('spends no tool call to decide - "checked" is cheap by decision', () => {
-    const router = fs.readFileSync(
-      path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     // The whole check, from the facts it is given to the intake it starts.
     const from = router.indexOf('const intakeFacts');
     const call = router.slice(from, router.indexOf('startIntake(', from));

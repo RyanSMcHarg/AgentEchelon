@@ -18,6 +18,11 @@
  *   npm run demo:outage -- recover                   the recovery: tells a running outage to ramp back, or ramps back itself
  *   npm run demo:outage -- status                    the alarm, the last minutes of each metric, and the room's call
  *   npm run demo:outage -- reset                     healthy data until the alarm is OK again
+ *   npm run demo:outage -- setup --integrated        the integrated edition: the alarm notifies an SNS topic that PagerDuty's
+ *                                                    Amazon CloudWatch integration is subscribed to, so the outage pages and the
+ *                                                    recovery resolves; the integration key is read from the deployer's
+ *                                                    uncommitted demo/portable-assistants/integrated/pagerduty-integration.json
+ *   npm run demo:outage -- reset --integrated        the alarm's actions emptied, the subscription and the topic deleted
  * Options: --region=<dimension value> --service=<dimension value> --hours=<baseline hours, setup>
  *
  * A foreground loop, stopped with Ctrl+C, bounded by --minutes. Each minute prints one line.
@@ -27,6 +32,8 @@
  * calls, one DescribeAlarms, and with --recover-on-call up to three DynamoDB reads. The alarm already exists ($0.10 a month).
  */
 import { createRequire } from 'node:module';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -100,7 +107,7 @@ async function contextTable() {
 }
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }));
 /** The watched room's row and its meeting conversation's row, read-only. */
-const callRows = async () => o.readCallRows(ddb, await contextTable(), o.ALARM_NAME);
+const callRows = async () => o.readCallRows(ddb, await contextTable(), o.ALARM_NAME, (await readAlarm().catch(() => undefined))?.AlarmArn);
 
 const nextTick = () => new Promise((resolve) => { const t = setTimeout(resolve, o.minuteOf(Date.now()) + 62_000 - Date.now()); stop.timer = t; });
 const stop = { timer: null };
@@ -183,8 +190,47 @@ async function status() {
 
 const okAgain = (state, alarm) => state.phase === 'healthy' && alarm?.StateValue === 'OK';
 
+/** One AWS CLI call, its JSON answer, or a stop naming the call (the integration key is never printed). */
+function awsCli(argv, what) {
+  const r = spawnSync('aws', [...argv, '--region', REGION], { encoding: 'utf8', shell: process.platform === 'win32' });
+  if (r.status !== 0) { console.error(`Stopped: ${what} failed: ${(r.stderr || '').trim().slice(0, 300)}`); process.exit(1); }
+  try { return JSON.parse(r.stdout || '{}'); } catch { return {}; }
+}
+
+/** The alarm, put again with its definition unchanged and these actions. */
+async function setAlarmActions(actions) {
+  const before = await readAlarm();
+  if (!before) { console.error('No alarm yet: run `setup` first.'); process.exit(1); }
+  await cw.send(new PutMetricAlarmCommand({ ...o.alarmInput(before, dims), ...actions, ActionsEnabled: true }));
+}
+
+/** THE INTEGRATED EDITION'S ALARM PATH: the topic, PagerDuty's subscription, and the alarm's ALARM and OK actions. */
+async function setupIntegrated() {
+  const file = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', o.PAGERDUTY_INTEGRATION_FILE);
+  let key;
+  try { key = o.pagerDutyIntegrationOf(fs.readFileSync(file, 'utf8')); } catch (err) { console.error(err.code === 'ENOENT' ? `Copy ${o.PAGERDUTY_INTEGRATION_FILE.replace('.json', '.example.json')} to ${o.PAGERDUTY_INTEGRATION_FILE} and set the key.` : err.message); process.exit(1); }
+  const plan = o.pagerDutyAlarmPlan(key);
+  await setup();
+  const topicArn = awsCli(plan.createTopic, 'creating the topic').TopicArn;
+  awsCli(plan.subscribe(topicArn), 'subscribing PagerDuty');
+  await setAlarmActions(plan.alarmActions(topicArn));
+  console.log(`PagerDuty: ${o.ALARM_NAME} notifies ${plan.topic} on ALARM and OK; PagerDuty's CloudWatch integration confirms the subscription itself.`);
+  console.log("The edition starts the incident from PagerDuty's page: detach the client edition's alarm trigger on incident-triage if it is attached.");
+}
+
+async function resetIntegrated() {
+  const topics = awsCli(['sns', 'list-topics', '--output', 'json'], 'listing topics').Topics ?? [];
+  const topicArn = topics.map((t) => t.TopicArn).find((a) => a?.endsWith(`:${o.PAGERDUTY_TOPIC}`));
+  const subs = topicArn ? (awsCli(['sns', 'list-subscriptions-by-topic', '--topic-arn', topicArn, '--output', 'json'], 'listing subscriptions').Subscriptions ?? []) : [];
+  const plan = o.pagerDutyResetPlan(topicArn || '', subs.map((s) => s.SubscriptionArn));
+  await setAlarmActions(plan.alarmActions);
+  for (const u of plan.unsubscribe) awsCli(u, 'unsubscribing');
+  if (topicArn) awsCli(plan.deleteTopic, 'deleting the topic');
+  console.log(`PagerDuty: ${o.ALARM_NAME} has no actions; ${topicArn ? `${o.PAGERDUTY_TOPIC} is deleted` : 'there was no topic'}.`);
+}
+
 switch (opts.command) {
-  case 'setup': await setup(); break;
+  case 'setup': await (opts.integrated ? setupIntegrated() : setup()); break;
   case 'outage': {
     if (loopRunning()) { console.error('A loop is already running; stop it with Ctrl+C first.'); process.exit(1); }
     // AN INCIDENT OPENS ON THE ALARM'S CHANGE INTO ALARM: an alarm already there never changes, so the outage would open nothing.
@@ -204,6 +250,7 @@ switch (opts.command) {
   }
   case 'reset': {
     if (loopRunning()) { console.error('A loop is running; stop it with Ctrl+C first.'); process.exit(1); }
+    if (opts.integrated) { await resetIntegrated(); break; }
     const a = await readAlarm();
     if (a?.StateValue === 'OK') { console.log('The alarm is OK.'); break; }
     await run('healthy', { until: okAgain });

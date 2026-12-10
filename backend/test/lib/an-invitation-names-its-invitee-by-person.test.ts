@@ -91,12 +91,12 @@ function world(opts: { classification?: string; type?: string | null; archived?:
       const name = cmd.constructor.name;
       const i = cmd.input;
       if (name === 'DescribeChannelCommand') {
-        if (!members.has(i.ChimeBearer)) throw Object.assign(new Error('no'), { name: 'ForbiddenException' });
+        if (![ADMIN, process.env.SERVICE_ADMIN_ARN].includes(i.ChimeBearer)) throw Object.assign(new Error('no'), { name: 'ForbiddenException' });
         return { Channel: { ChannelArn: CH, Name: 'Quarterly plan' } };
       }
-      // A person's own membership, looked up as them (`lib/conversation-access.ts`).
+      // A person's membership, looked up bearing the service admin (`lib/conversation-access.ts`).
       if (name === 'DescribeChannelMembershipCommand') {
-        if (i.MemberArn !== i.ChimeBearer || !members.has(i.MemberArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
+        if (![ADMIN, process.env.SERVICE_ADMIN_ARN].includes(i.ChimeBearer) || !members.has(i.MemberArn)) throw Object.assign(new Error('no'), { name: 'NotFoundException' });
         return { ChannelMembership: {} };
       }
       if (name === 'ListTagsForResourceCommand') {
@@ -169,6 +169,23 @@ describe('issuing an invitation: every refusal comes before anything is minted',
     expect(w.minted).toEqual([]);
     expect(w.added).toEqual([]);
     expect(w.rows.size).toBe(0);
+  });
+
+  // L11: THE CALLER'S REACH IS READ BEFORE ANY FACT OF THE CONVERSATION IS ANSWERED. A caller who is not a member, or whose live
+  // clearance no longer reaches it, learns nothing of whether it is archived or what its type declares.
+  it.each([
+    ['a non-member, of an archived conversation', { members: [OTHER], archived: true }, undefined, 'NOT_A_MEMBER'],
+    ['a non-member, of a type that declares no invitations', { members: [OTHER], type: 'ops' }, undefined, 'NOT_A_MEMBER'],
+    ['a member no longer cleared, of an archived conversation', { archived: true }, ['basic'], undefined],
+  ])('DENY: %s is refused for their reach, never told the conversation\'s facts', async (_what, worldOpts, liveClearance, code) => {
+    __clearLiveClearance();
+    const w = world(worldOpts as never);
+    if (liveClearance) w.deps.clearance = { clearedByGroups: jest.fn(async () => liveClearance) };
+    const res = await invite(w);
+    expect(res.statusCode).toBe(403);
+    if (code) expect(parse(res).code).toBe(code);
+    expect(['CONVERSATION_ARCHIVED', 'INVITATIONS_NOT_DECLARED']).not.toContain(parse(res).code);
+    expect(w.minted).toEqual([]);
   });
 
   it('refuses a link where the deployment declares no invitation-link issuer', async () => {

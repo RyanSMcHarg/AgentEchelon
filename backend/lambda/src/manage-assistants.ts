@@ -59,8 +59,8 @@ import {
 } from '@aws-sdk/client-ssm';
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
-import { TEAM_NAME_PATTERN } from '../../lib/config/profiles.js';
-import { getModelCatalog, type BackendModelKey } from '../../lib/config/model-strategy.js';
+import { TEAM_NAME_PATTERN } from '../../lib/config/profiles';
+import { getModelCatalog, type BackendModelKey } from '../../lib/config/model-strategy';
 import { parseJsonBody, callerCanManageAssistants, callerActor, callerPersonArn, consoleSessionOf, respond as authRespond } from './lib/auth.js';
 import { ASSISTANT_ID_PATTERN } from './lib/assistant-acting-policy.js';
 import { displayNameErrors } from './lib/display-name.js';
@@ -193,8 +193,10 @@ export async function createErrors(req: Partial<CreateRequest>): Promise<string[
   else if (profiles.isReservedAssistantName(id)) errs.push(`'${id}' is a classification, a declared assistant, an alt, or a composed role name, and is reserved`);
   if (!profiles.isConversational(c) || profiles.resolveClassification(c) !== c) errs.push(`'${c}' is not a conversational classification`);
   // THE DEPLOYMENT'S OWN CLASSIFICATIONS ONLY: an outside classification is served by the assistant its stack deploys,
-  // and a runtime assistant in a visitor's or a customer's conversation is **NOT BUILT**.
+  // and a runtime assistant in a visitor's or a customer's conversation is **NOT BUILT**. A shared classification is served
+  // by the roles its deployment declares, so a runtime assistant in it is refused as well.
   else if (profiles.audienceOf(c) === 'outside') errs.push(`'${c}' is an outside classification, which takes no runtime assistant`);
+  else if (profiles.audienceOf(c) === 'shared') errs.push(`'${c}' is a shared classification, which takes no runtime assistant`);
   else if (!profiles.rolesFor(c).includes(role)) errs.push(`'${role}' is not a role the ${c} classification declares`);
   errs.push(...displayNameErrors(req.displayName, { required: true }));
   const d = req.descriptor;

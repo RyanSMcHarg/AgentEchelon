@@ -5,8 +5,9 @@ import { InfoTooltip } from './AdminHelp';
 import { queryAnalytics } from '../../services/analyticsService';
 import { exportProfile, listProfiles } from '../../services/profileService';
 import type { AnalyticsDateRange } from '@ae/shared';
-import { declaredStages, endToEnd, joinWaitsOf, outcomeCopy, percentile, processShapeOf, runStages, shapeOfVersion, stageResponsible, stageSummary, stepTimesOf, type DeclaredStage, type JoinPartRef, type JoinWait, type ProcessShape, type StageRun, type StageSpan } from './processStages';
+import { declaredStages, endToEnd, joinWaitsOf, outcomeCopy, percentile, processShapeOf, runStages, shapeOfVersion, stageOfSpans, stageResponsible, stageSummary, stepTimesOf, type DeclaredStage, type JoinPartRef, type JoinWait, type ProcessShape, type StageRun, type StageSpan } from './processStages';
 import WorkflowEditorLink from './WorkflowEditorLink';
+import FanOutDrill from './FanOutDrill';
 import { useUrlViews, viewParam } from './consoleViewUrl';
 import './ProcessesPanel.css';
 
@@ -127,6 +128,11 @@ const ProcessesPanel: React.FC<{
   const narrow = useNarrow();
   const [state, setState] = useState<{ rows: Row[] | null; unsupported: boolean; error: boolean; truncated?: boolean }>({ rows: null, unsupported: false, error: false });
   const [declared, setDeclared] = useState<Record<string, DeclaredProcess & { owner: string }>>({});
+  /**
+   * WHETHER THE VERSIONS' LISTING HAS ANSWERED. Each process's owner, label and workflows come from it, so the list waits for it:
+   * a list drawn before it shows a raw name and "—" for an owner the process has, which reads as having none.
+   */
+  const [listingSettled, setListingSettled] = useState(false);
   /** Each process's shape, read from its owner's active version (null where it could not be read). */
   const [shapes, setShapes] = useState<Record<string, ProcessShape | null>>({});
   /** Each assistant's versions, from the listing: which version number a run's version (its config id) is. */
@@ -139,6 +145,8 @@ const ProcessesPanel: React.FC<{
   const [selected, setSelected] = useState<string | null>(() => viewParam('process'));
   /** The flow shows every run, or one process id's. */
   const [runPick, setRunPick] = useState<string>('all');
+  /** The stage whose fan-outs are open, with the fan-out ids its runs recorded; none until a person opens one. */
+  const [fanOutOpen, setFanOutOpen] = useState<{ stage: string; ids: string[] } | null>(null);
   /** One process id opened from the runs, read by that id, with what the read returned (null while it is read). */
   const [drill, setDrill] = useState<{ id: string; rows: Row[] | null; error: boolean } | null>(() => {
     const id = viewParam('processRun');
@@ -171,6 +179,7 @@ const ProcessesPanel: React.FC<{
   useEffect(() => {
     let cancelled = false;
     setState({ rows: null, unsupported: false, error: false });
+    setListingSettled(false);
     if (firstRead.current) firstRead.current = false; else setDrill(null);
     const extra: Record<string, string> = {};
     if (assistant) extra.agentType = assistant;
@@ -190,7 +199,8 @@ const ProcessesPanel: React.FC<{
       }
       setDeclared(out);
       setVersions(Object.fromEntries(ps.map((p) => [p.profileName, ((p as { versions?: Array<{ version: number; configId: string }> }).versions ?? []).map((v) => ({ version: v.version, configId: v.configId }))])));
-    }).catch(() => undefined);
+      setListingSettled(true);
+    }).catch(() => { if (!cancelled) setListingSettled(true); });
     return () => { cancelled = true; };
   }, [dateRange, assistant, classification]);
 
@@ -216,7 +226,10 @@ const ProcessesPanel: React.FC<{
   const names = [...new Set([...Object.keys(declared), ...processRows.map((p) => String(p.process ?? ''))].filter(Boolean))];
   const current = selected && names.includes(selected) ? selected : null;
   const shownProcess = drill ? String((drill.rows ?? []).find((r) => r.dimension === 'run')?.process ?? current ?? '') : current ?? '';
-  useEffect(() => { setRunPick('all'); setVersionPick('all'); if (current) detailHeading.current?.focus(); }, [current]);
+  useEffect(() => { setRunPick('all'); setVersionPick('all'); setFanOutOpen(null); if (current) detailHeading.current?.focus(); }, [current]);
+  // AN OPEN FAN-OUT DRILL BELONGS TO THE RUNS IT WAS OPENED ON: another run, version or window closes it, so its ids are
+  // never read under a selection they were not taken from.
+  useEffect(() => { setFanOutOpen(null); }, [runPick, versionPick, dateRange]);
 
   // THE STAGES' NAMES, DESCRIPTIONS AND ORDER, from the owner's active version: its workflows and the labels their steps declare.
   // THE OWNER: the assistant whose active version declares the process, else the one whose versions include the version its
@@ -296,7 +309,8 @@ const ProcessesPanel: React.FC<{
   const startOf = (rs: Row[]) => Math.min(...rs.map((r) => num(r.started_at) ?? Infinity));
   const processIds = [...byProcess.keys()].sort((a, b) => startOf(byProcess.get(b)!) - startOf(byProcess.get(a)!));
   const spansOf = (rs: Row[]) => rs.flatMap((r) => runStages(r, runShape(r)));
-  const spanFor = (spans: StageSpan[], s: { workflow: string; step: string }) => spans.find((x) => x.workflow === s.workflow && x.step === s.step);
+  // A STAGE OF ONE PROCESS IS ITS PASSES TAKEN TOGETHER (a loop back to it is another pass): its time their sum.
+  const spanFor = (spans: StageSpan[], s: { workflow: string; step: string }) => stageOfSpans(spans, s);
 
   // EVERY STAGE THE PROCESS DECLARES, reached or not: its workflows in the process's order, each one's stages as its version
   // declares them. With no version read, the stages its runs took, in run order.
@@ -308,14 +322,38 @@ const ProcessesPanel: React.FC<{
   const summaryOf = (s: DeclaredStage) => summary.find((x) => x.workflow === s.workflow && x.step === s.step);
   const openHere = (s: DeclaredStage) => processIds.filter((id) => spanFor(spansOf(byProcess.get(id)!), s)?.end === null).length;
 
-  // WHO ANSWERED EACH STAGE AND WHAT IT COST, from the runs' own step records (`step_costs`): the assistant that posted it, and its
-  // model spend per run that reached it, priced on the server from the one rate table.
+  // WHO ANSWERED EACH STAGE AND WHAT IT COST, from the runs' own step records (`step_costs`), priced on the server from the one
+  // rate table. EVERY COST HERE IS PER PROCESS OVER THE SAME PROCESSES, the ended ones with any priced model spend, as the cost
+  // per process is: a stage's cost is its spend across them divided by their count, a process that never reached it adding
+  // nothing, so the stages and "Other steps" add up to the cost per process. An open process has spent only part of what it will,
+  // so it is never averaged in.
   type StepCost = { step: string; assistant: string | null; usd: number | null; unpriced?: number };
   const costsOf = (r: Row): StepCost[] => (Array.isArray(r.step_costs) ? r.step_costs as StepCost[] : []);
+  const pricedIds = processIds.filter((id) => endToEnd(byProcess.get(id)!).ms !== null && byProcess.get(id)!.some((r) => costsOf(r).some((c) => c.usd !== null)));
+  const perPricedProcess = (spendOf: (r: Row, c: StepCost) => boolean): number | null => {
+    if (!pricedIds.length) return null;
+    const total = pricedIds.reduce((a, id) => a + byProcess.get(id)!.reduce((b, r) => b + costsOf(r).filter((c) => c.usd !== null && spendOf(r, c)).reduce((x, c) => x + c.usd!, 0), 0), 0);
+    return total / pricedIds.length;
+  };
   const stageUsage = (s: DeclaredStage) => {
     const costs = runs.filter((r) => r.workflow === s.workflow).flatMap((r) => costsOf(r).filter((c) => c.step === s.step));
-    const priced = costs.filter((c) => c.usd !== null);
-    return { assistant: costs.find((c) => c.assistant)?.assistant ?? null, usd: priced.length ? priced.reduce((a, c) => a + c.usd!, 0) / priced.length : null };
+    const spent = costs.some((c) => c.usd !== null);
+    return { assistant: costs.find((c) => c.assistant)?.assistant ?? null, usd: spent ? perPricedProcess((r, c) => r.workflow === s.workflow && c.step === s.step) : null };
+  };
+  // A STAGE THAT FANNED OUT (`step_fan_outs`): its compute, the leaves' and its own turn's model and tool time, per run that
+  // fanned out; its leaves; and how many of its collations were partial. A stage with no fan-out has none and shows none.
+  type StepFanOut = { step: string; leaves: number; partialCollations: number; computeMs: number; fanOutIds?: string[] };
+  const fanOutsOf = (r: Row): StepFanOut[] => (Array.isArray(r.step_fan_outs) ? r.step_fan_outs as StepFanOut[] : []);
+  const stageFanOut = (s: DeclaredStage, of: Row[]) => {
+    const xs = of.filter((r) => r.workflow === s.workflow).flatMap((r) => fanOutsOf(r).filter((f) => f.step === s.step));
+    if (!xs.length) return null;
+    return {
+      leaves: xs.reduce((a, f) => a + f.leaves, 0),
+      partial: xs.reduce((a, f) => a + f.partialCollations, 0),
+      computeMs: xs.reduce((a, f) => a + f.computeMs, 0) / xs.length,
+      // EACH FAN-OUT THE STAGE RAN, once, which the drill opens one at a time.
+      ids: [...new Set(xs.flatMap((f) => (Array.isArray(f.fanOutIds) ? f.fanOutIds : [])))],
+    };
   };
   // FROM A PROCESS DOWN TO ITS WORKFLOWS AND CONVERSATIONS: each run names the assistant whose workflow it is (its run key) and
   // the conversation it ran in, so a workflow opens in that assistant's editor and a run opens where it ran.
@@ -329,13 +367,12 @@ const ProcessesPanel: React.FC<{
       )}
     </span>
   );
-  // THE SPEND OF STEPS NO STAGE SHOWS (an unlabeled step's turns), per process on average, so the stages and this line add up
-  // to the cost per process. Null where no such step was priced.
+  // THE SPEND OF STEPS NO STAGE SHOWS (an unlabeled step's turns, and a run's turns that named no step), per process over the
+  // same processes, so the stages and this line add up to the cost per process. Null where no such spend was priced.
   const otherSpend = (() => {
     const labeled = new Set(stages.map((st) => st.workflow + '|' + st.step));
-    const per = processIds.map((id) => byProcess.get(id)!.flatMap((r) => costsOf(r).filter((c) => c.usd !== null && !labeled.has(String(r.workflow) + '|' + c.step)).map((c) => c.usd!)));
-    const any = per.some((xs) => xs.length);
-    return any ? per.reduce((a, xs) => a + xs.reduce((b, v) => b + v, 0), 0) / processIds.length : null;
+    const other = (r: Row, c: StepCost) => !labeled.has(String(r.workflow) + '|' + c.step);
+    return runs.some((r) => costsOf(r).some((c) => c.usd !== null && other(r, c))) ? perPricedProcess(other) : null;
   })();
   const teamOf = (wf: string) => (String(runs.find((r) => r.workflow === wf)?.owner_team ?? '') || null);
   // THE TEAM OR ASSISTANT ANSWERABLE FOR A STAGE, in words: the assistant that answered it and its team, a person's role and
@@ -355,26 +392,27 @@ const ProcessesPanel: React.FC<{
   const figuresOf = (ids: string[]) => {
     const e2es = ids.map((id) => endToEnd(byProcess.get(id)!));
     const ended = ids.filter((_, i) => e2es[i].ms !== null);
-    const succeeded = ended.filter((id) => byProcess.get(id)!.every((r) => r.disposition === 'success'));
+    const succeeded = ended.filter((id) => succeededOf(byProcess.get(id)!));
     const times = e2es.map((e) => e.ms).filter((v): v is number => v !== null).sort((a, b) => a - b);
-    // A PROCESS'S COST IS EVERY PRICED TURN OF EVERY ONE OF ITS RUNS, its unlabeled steps' turns included. A process with no
-    // priced turn has no cost, never a cost of nothing, and one whose model the rate table cannot price says so.
-    const totals = ids.map((id) => {
+    // A PROCESS'S COST IS EVERY PRICED TURN OF EVERY ONE OF ITS RUNS, its unlabeled steps' turns included, read over the ended
+    // processes alone, since an open one has spent only part of it. A process with no priced turn has no cost, never a cost of
+    // nothing, and one whose model the rate table cannot price says so.
+    const totals = ended.map((id) => {
       const cs = byProcess.get(id)!.flatMap(costsOf);
       const priced = cs.filter((c) => c.usd !== null);
       return { usd: priced.length ? priced.reduce((a, c) => a + c.usd!, 0) : null, unpriced: cs.some((c) => (c.unpriced ?? 0) > 0) };
     });
     const priced = totals.filter((c) => c.usd !== null).map((c) => c.usd!);
     return {
-      started: ids.length, ended: ended.length, succeeded: succeeded.length, p50: percentile(times, 0.5), p95: percentile(times, 0.95),
+      started: ids.length, ended: ended.length, succeeded: succeeded.length, open: ids.length - ended.length, p50: percentile(times, 0.5), p95: percentile(times, 0.95),
       usd: priced.length ? priced.reduce((a, v) => a + v, 0) / priced.length : null, unpriced: totals.some((c) => c.unpriced),
     };
   };
   const fig = figuresOf(processIds);
   const kpis = [
     { key: 'started', label: t('admin.processes.kpi.started'), value: String(fig.started), note: '' },
-    { key: 'succeeded', label: t('admin.processes.kpi.succeeded'), value: String(fig.succeeded), note: t('admin.processes.kpi.ofEnded', { share: pct(fig.succeeded, fig.ended), ended: fig.ended }) },
-    { key: 'open', label: t('admin.processes.kpi.open'), value: String(Math.max(0, fig.started - fig.ended)), note: '' },
+    { key: 'succeeded', label: t('admin.processes.kpi.succeeded'), value: String(fig.succeeded), note: t('admin.processes.kpi.ofEnded', { share: pct(fig.succeeded, fig.ended), ended: fig.ended, open: fig.open }) },
+    { key: 'open', label: t('admin.processes.kpi.open'), value: String(fig.open), note: '' },
     { key: 'e2e', label: t('admin.processes.kpi.endToEnd'), value: fmtDuration(fig.p50), note: t('admin.processes.kpi.p95', { time: fmtDuration(fig.p95) }) },
     {
       key: 'cost', label: t('admin.processes.kpi.cost'), value: fig.usd === null && fig.unpriced ? t('admin.processes.kpi.unpriced') : fmtUsd(fig.usd),
@@ -403,11 +441,12 @@ const ProcessesPanel: React.FC<{
       const ids = idsOfVersion(c);
       const e2es = ids.map((id) => endToEnd(allById.get(id)!));
       const ended = ids.filter((_, i) => e2es[i].ms !== null);
-      const succeeded = ended.filter((id) => allById.get(id)!.every((r) => r.disposition === 'success'));
+      const succeeded = ended.filter((id) => succeededOf(allById.get(id)!));
       const times = e2es.map((e) => e.ms).filter((v): v is number => v !== null).sort((a, b) => a - b);
-      const costs = ids.map((id) => allById.get(id)!.flatMap(costsOf).filter((x) => x.usd !== null).reduce((a, x) => a + x.usd!, 0));
+      // THE SAME DENOMINATOR AS THE COST PER PROCESS: the ended processes with priced spend, never one with none counted as free.
+      const costs = ended.map((id) => allById.get(id)!.flatMap(costsOf).filter((x) => x.usd !== null)).filter((xs) => xs.length).map((xs) => xs.reduce((a, x) => a + x.usd!, 0));
       const stageMs = (st: DeclaredStage) => {
-        const xs = ids.map((id) => allById.get(id)!.flatMap((r) => runStages(r, runShape(r))).find((x) => x.workflow === st.workflow && x.step === st.step)?.ms).filter((v): v is number => v != null).sort((a, b) => a - b);
+        const xs = ids.map((id) => stageOfSpans(allById.get(id)!.flatMap((r) => runStages(r, runShape(r))), st)?.ms).filter((v): v is number => v != null).sort((a, b) => a - b);
         return percentile(xs, 0.5);
       };
       return { ids, ended, succeeded, p50: percentile(times, 0.5), usd: costs.length ? costs.reduce((a, v) => a + v, 0) / costs.length : null, stageMs };
@@ -494,11 +533,15 @@ const ProcessesPanel: React.FC<{
                 const oneCost = pickedSpans
                   ? byProcess.get(runPick)!.filter((r) => r.workflow === s.workflow).flatMap(costsOf).filter((c) => c.step === s.step && c.usd !== null).reduce<number | null>((a, c) => (a ?? 0) + c.usd!, null)
                   : null;
+                const fan = stageFanOut(s, pickedSpans ? byProcess.get(runPick)! : runs);
                 return (
                   <tr key={`${s.workflow}-${s.step}`} className={`admin-process-row-${tone}`} data-testid={`process-stage-${s.workflow}-${s.step}`}>
                     <th scope="row">
                       <span className="admin-process-stage-n">{t('admin.processes.stages.n', { n: i + 1 })}</span>{' '}
                       <span className="admin-process-stage-label">{s.label}</span>
+                      {displayShape?.finalStage?.workflow === s.workflow && displayShape.finalStage.step === s.step && (
+                        <span className="admin-process-node-flag" data-testid={`process-stage-final-${s.workflow}-${s.step}`}>{t('admin.processes.stages.final')}</span>
+                      )}
                       {s.description && <span className="admin-process-stage-about">{s.description}</span>}
                       <span className="admin-process-stage-workflow">
                         {t('admin.processes.stages.inWorkflow')}{' '}
@@ -510,19 +553,40 @@ const ProcessesPanel: React.FC<{
                       {pickedSpans
                         ? (span ? (here ? t('admin.processes.flow.hereNow') : t('admin.processes.flow.done')) : joinFor(s) ? joinSaid(joinFor(s)!) : t('admin.processes.flow.notReached'))
                         : (sum ? t('admin.processes.stages.reachedOf', { count: sum.reached, of: processIds.length }) : t('admin.processes.flow.notReached'))}
+                      {!pickedSpans && sum && sum.passes > sum.reached && <span className="admin-process-stage-compute" data-testid={`process-stage-passes-${s.workflow}-${s.step}`}>{t('admin.processes.stages.passes', { count: sum.passes })}</span>}
+                      {pickedSpans && span && span.passes > 1 && <span className="admin-process-stage-compute" data-testid={`process-stage-passes-${s.workflow}-${s.step}`}>{t('admin.processes.stages.passes', { count: span.passes })}</span>}
                       {stuck > 0 && <span className="admin-process-node-flag">{t('admin.processes.flow.openHere', { count: stuck })}</span>}
                     </td>
                     <td>
                       {pickedSpans
                         ? (span ? (here ? t('admin.processes.open') : fmtDuration(span.ms)) : '—')
                         : (sum ? t('admin.processes.stages.times', { p50: fmtDuration(sum.p50_ms), p95: fmtDuration(sum.p95_ms) }) : '—')}
+                      {fan && <span className="admin-process-stage-compute" data-testid={`process-stage-compute-${s.workflow}-${s.step}`}>{t('admin.processes.stages.compute', { time: fmtDuration(fan.computeMs) })}</span>}
                     </td>
-                    <td data-testid={`process-stage-cost-${s.workflow}-${s.step}`}>{fmtUsd(pickedSpans ? oneCost : stageUsage(s).usd)}</td>
+                    <td data-testid={`process-stage-cost-${s.workflow}-${s.step}`}>
+                      {(() => {
+                        // A STAGE A PERSON OR THE PLATFORM ANSWERS RUNS NO MODEL: it says so rather than showing a blank cost.
+                        const usd = pickedSpans ? oneCost : stageUsage(s).usd;
+                        return usd === null && stageResponsible(s.def).kind !== 'assistant' ? t('admin.processes.stages.noModelSpend') : fmtUsd(usd);
+                      })()}
+                      {fan && <span className="admin-process-stage-compute" data-testid={`process-stage-leaves-${s.workflow}-${s.step}`}>{fan.ids.length
+                        ? <button type="button" className="btn-link" aria-expanded={fanOutOpen?.stage === `${s.workflow}|${s.step}`} data-testid={`process-stage-leaves-open-${s.workflow}-${s.step}`}
+                          onClick={() => setFanOutOpen(fanOutOpen?.stage === `${s.workflow}|${s.step}` ? null : { stage: `${s.workflow}|${s.step}`, ids: fan.ids })}>{t('admin.processes.stages.leaves', { count: fan.leaves })}</button>
+                        : t('admin.processes.stages.leaves', { count: fan.leaves })}</span>}
+                      {fan && fan.partial > 0 && <span className="admin-process-node-flag" data-testid={`process-stage-partial-${s.workflow}-${s.step}`}>{t('admin.processes.stages.partial', { count: fan.partial })}</span>}
+                    </td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
+          {stages.some((s) => stageFanOut(s, pickedSpans ? byProcess.get(runPick)! : runs)) && (
+            <p className="admin-help-text" data-testid="process-stage-fan-out-help">{t('admin.processes.stages.fanOutHelp')}</p>
+          )}
+          {fanOutOpen && (
+            <FanOutDrill fanOutIds={fanOutOpen.ids} dateRange={dateRange} assistant={assistant} classification={classification}
+              fmtDuration={fmtDuration} fmtUsd={fmtUsd} onClose={() => setFanOutOpen(null)} />
+          )}
           {!pickedSpans && otherSpend !== null && (
             <p className="admin-help-text" data-testid="process-stage-other-cost">{t('admin.processes.stages.otherCost', { cost: fmtUsd(otherSpend) })}</p>
           )}
@@ -751,7 +815,7 @@ const ProcessesPanel: React.FC<{
       {state.truncated && !drill && <p className="admin-info-banner" data-testid="processes-truncated">{t('admin.processes.truncated')}</p>}
       {state.unsupported ? <p className="admin-info-banner">{t('admin.processes.unsupported')}</p>
         : state.error ? <p className="admin-error" role="alert">{t('admin.processes.error')}</p>
-          : state.rows === null ? <p className="admin-help-text">{t('admin.processes.loading')}</p>
+          : state.rows === null || !listingSettled ? <p className="admin-help-text" data-testid="processes-loading">{t('admin.processes.loading')}</p>
             : drill ? (
               <section aria-labelledby="process-drill-title" data-testid="process-drill">
                 {/* EVERY LEVEL ABOVE IS A LINK: all processes, then the process this id is a run of. */}
@@ -781,3 +845,12 @@ const ProcessesPanel: React.FC<{
 };
 
 export default ProcessesPanel;
+
+/**
+ * WHETHER A PROCESS SUCCEEDED, as the server decides it (`process_succeeded`: every run succeeded and its final stage ended on no
+ * deadline or failure); from a server that does not say, every run succeeded.
+ */
+function succeededOf(runs: Array<Record<string, unknown>>): boolean {
+  const said = runs.find((r) => typeof r.process_succeeded === 'boolean');
+  return said ? said.process_succeeded === true : runs.every((r) => r.disposition === 'success');
+}

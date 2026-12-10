@@ -25,6 +25,7 @@
 import {
   readingToolSpec, proposalFromReadingTool, readingToolRefusal, READING_TOOL_NAME,
 } from '../../lambda/src/lib/turn-triage-proposal';
+import { processorSource } from '../helpers/processor-source';
 
 const M1 = 'msg-0000-1111';
 const M2 = 'msg-0000-2222';
@@ -652,9 +653,7 @@ describe('a refused reading says why, as a shape', () => {
   });
 
   it('rides the warning the drain logs when it derives a reading instead', () => {
-    const core = require('fs').readFileSync(
-      require('path').resolve(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8',
-    ) as string;
+    const core = processorSource();
     const at = core.indexOf("'[AsyncProcessor][triage] the reply was not a usable reading; deriving one'");
     expect(at).toBeGreaterThan(-1);
     expect(core.slice(at, at + 900)).toContain('toolRefusal: readingToolRefusal(params.reading, event.triage.ids)');

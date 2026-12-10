@@ -204,14 +204,10 @@ describe('a meeting\'s transcription and its transcript (FR28)', () => {
     }
   });
 
-  it('writes and reads the conversation store\'s transcript family only, and lists it only under that prefix', () => {
-    const s3 = policiesOf().filter((s) => actions(s).some((a) => a.startsWith('s3:')) && flat(s.Resource).includes('transcripts/'));
-    expect(s3.length).toBeGreaterThan(0);
-    const objectGrants = policiesOf().filter((s) => (s.Sid === 'TranscriptObjects' || s.Sid === 'TranscriptSegmentWrites'));
-    for (const s of objectGrants) expect(flat(s.Resource)).toMatch(/\/transcripts\/\*/);
-    // The person routes only file segments; they never read a transcript back.
-    expect(policiesOf().find((s) => s.Sid === 'TranscriptSegmentWrites')).toEqual(expect.objectContaining({ Action: 's3:PutObject' }));
-    for (const s of policiesOf().filter((x) => x.Sid === 'TranscriptListing')) expect(flat(s.Condition)).toBe('{"StringLike":{"s3:prefix":["transcripts/*"]}}');
+  it("DENY: grants no role of the meetings stack any S3 action on the conversation store's transcript family (C.9.1)", () => {
+    const s3 = policiesOf().filter((s) => actions(s).some((a) => a.startsWith('s3:')));
+    expect(s3.filter((s) => flat(s.Resource).includes('transcripts/') || flat(s.Condition ?? {}).includes('transcripts/'))).toEqual([]);
+    expect(policiesOf().filter((s) => ['TranscriptObjects', 'TranscriptSegmentWrites', 'TranscriptListing'].includes(String(s.Sid)))).toEqual([]);
   });
 
   it('transcribes from the start only where the deployment says so', () => {

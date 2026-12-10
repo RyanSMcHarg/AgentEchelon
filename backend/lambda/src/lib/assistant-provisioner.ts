@@ -25,7 +25,8 @@ import {
   UpdateAppInstanceBotCommand,
   type ChimeSDKIdentityClient,
 } from '@aws-sdk/client-chime-sdk-identity';
-import { ListBotsCommand, type LexModelsV2Client } from '@aws-sdk/client-lex-models-v2';
+import { DescribeBotAliasCommand, ListBotsCommand, type LexModelsV2Client } from '@aws-sdk/client-lex-models-v2';
+import type { LambdaClient } from '@aws-sdk/client-lambda';
 import { assistantBotConfiguration, PROVISIONER_TAG, RUNTIME_PROVISIONER } from './assistant-identity.js';
 import {
   createDraftBot,
@@ -34,12 +35,20 @@ import {
   allowChimeToInvoke,
   lexBotAliasArn,
   deleteBot,
+  allowLexToFulfill,
+  revokeLexFulfill,
+  lexInvokeStatements,
+  TEST_ALIAS_ID,
 } from './assistant-lex-bot.js';
 
-/** The Amazon Chime SDK identity and Amazon Lex clients a build or a removal at one classification runs with. */
+/**
+ * The clients a build or a removal at one classification runs with: the Amazon Chime SDK identity, Amazon Lex, and
+ * Lambda for the permission that lets each bot invoke its fulfillment function.
+ */
 export interface ProvisionerClients {
   identity: Pick<ChimeSDKIdentityClient, 'send'>;
   lex: LexModelsV2Client;
+  lambda: Pick<LambdaClient, 'send'>;
 }
 
 /** The ids a build has created so far, recorded as it goes so a build killed partway can be removed. */
@@ -123,6 +132,11 @@ export async function buildIdentity(
   // Text conversation logs: one record per Lex invocation is what tells "Lex asked twice" from "the router
   // ran one turn twice" (`lib/correlation.ts`).
   await configureBotAlias(lex, built.lexBotId, aliasId, spec.fulfillmentArn, spec.logGroupArn || undefined);
+  // ONLY THIS BOT'S ALIAS MAY INVOKE ITS FULFILLMENT FUNCTION (`allowLexToFulfill`): granted before the identity
+  // exists, so the identity's first turn finds it.
+  await allowLexToFulfill(clients.lambda, {
+    fulfillmentArn: spec.fulfillmentArn, region: spec.region, accountId: spec.account, botId: built.lexBotId, botAliasId: aliasId,
+  });
   await allowChimeToInvoke(lex, {
     region: spec.region, accountId: spec.account, botId: built.lexBotId, botAliasId: aliasId, appInstanceArn: spec.appInstanceArn,
   });
@@ -264,4 +278,54 @@ export async function renameIdentity(clients: ProvisionerClients, botArn: string
     Configuration: configuration,
   }));
   return 'renamed';
+}
+
+/**
+ * THE FUNCTION ADMITS EXACTLY THE BOTS THAT FULFILL THROUGH IT. Run after a seed at the function's classification:
+ * every Amazon Lex bot this session can read whose test alias names `fulfillmentArn` gets its alias-scoped permission
+ * (`allowLexToFulfill`), which also grants it to the bots built before permissions were per alias; and a `lex-<botId>`
+ * statement whose bot no longer exists in the account is removed. A bot that is listed but cannot be read, or that
+ * fulfills elsewhere, is left as it is: only a bot's absence from the account's own listing removes its permission,
+ * so a read that fails never takes an assistant down. Any other failure throws, and the deploy that ran the seed
+ * fails rather than leaving an assistant unreachable.
+ */
+export async function reconcileLexInvoke(
+  clients: ProvisionerClients,
+  args: { fulfillmentArn: string; region: string; account: string },
+): Promise<{ granted: string[]; revoked: string[] }> {
+  const listed = new Set<string>();
+  const fulfilling: string[] = [];
+  let nextToken: string | undefined;
+  do {
+    const page = await clients.lex.send(new ListBotsCommand({ maxResults: 100, ...(nextToken ? { nextToken } : {}) }));
+    for (const b of page.botSummaries ?? []) {
+      if (!b.botId) continue;
+      listed.add(b.botId);
+      let target: string | undefined;
+      try {
+        const alias = await clients.lex.send(new DescribeBotAliasCommand({ botId: b.botId, botAliasId: TEST_ALIAS_ID }));
+        target = Object.values(alias.botAliasLocaleSettings ?? {})
+          .map((l) => l?.codeHookSpecification?.lambdaCodeHook?.lambdaARN).find((a): a is string => !!a);
+      } catch (err) {
+        // Another classification's bot (its tags refuse this session), or a bot with no test alias: not this function's.
+        if (!isAccessDenied(err) && !isNotFound(err)) throw err;
+      }
+      if (target === args.fulfillmentArn) fulfilling.push(b.botId);
+    }
+    nextToken = page.nextToken;
+  } while (nextToken);
+  const present = await lexInvokeStatements(clients.lambda, args.fulfillmentArn);
+  const granted: string[] = [];
+  for (const botId of fulfilling) {
+    if (present.get(botId) === lexBotAliasArn(args.region, args.account, botId, TEST_ALIAS_ID)) continue;
+    await allowLexToFulfill(clients.lambda, { fulfillmentArn: args.fulfillmentArn, region: args.region, accountId: args.account, botId, botAliasId: TEST_ALIAS_ID });
+    granted.push(botId);
+  }
+  const revoked: string[] = [];
+  for (const botId of present.keys()) {
+    if (listed.has(botId)) continue;
+    await revokeLexFulfill(clients.lambda, args.fulfillmentArn, botId);
+    revoked.push(botId);
+  }
+  return { granted, revoked };
 }

@@ -19,8 +19,20 @@
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { routerSource, routerSourceFiles } from '../helpers/router-source';
 
-const ROUTER = join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts');
+const SRC = join(__dirname, '..', '..', 'lambda', 'src');
+
+/** Every real call in the router's source files (excluding the import and prose mentions), by file and 1-based line. */
+function callSitesOf(): Array<{ file: string; n: number; lines: string[] }> {
+  return routerSourceFiles().flatMap((file) => {
+    const lines = readFileSync(join(SRC, file), 'utf8').split('\n');
+    return lines
+      .map((line, i) => ({ line, n: i + 1 }))
+      .filter(({ line }) => /await resolveChannelSize\(/.test(line))
+      .map(({ n }) => ({ file, n, lines }));
+  });
+}
 
 /**
  * How far after the call a `refused` check may appear. Generous enough for the destructuring and the
@@ -30,13 +42,7 @@ const ROUTER = join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handle
 const WINDOW = 12;
 
 describe('every channel-size read in the router honors a refusal', () => {
-  const source = readFileSync(ROUTER, 'utf8');
-  const lines = source.split('\n');
-
-  /** Line numbers (1-based) of real calls, excluding the import and prose mentions. */
-  const callSites = lines
-    .map((line, i) => ({ line, n: i + 1 }))
-    .filter(({ line }) => /await resolveChannelSize\(/.test(line));
+  const callSites = callSitesOf();
 
   it('finds the call sites at all, so an empty result cannot pass as compliance', () => {
     // Without this, a rename of `resolveChannelSize` would empty the list and every assertion below
@@ -47,39 +53,32 @@ describe('every channel-size read in the router honors a refusal', () => {
   it.each(
     // Jest needs the cases at collection time; the label carries the line number so a failure names
     // the exact call rather than "case 3".
-    (() => {
-      const src = readFileSync(ROUTER, 'utf8').split('\n');
-      return src
-        .map((line, i) => ({ line, n: i + 1 }))
-        .filter(({ line }) => /await resolveChannelSize\(/.test(line))
-        .map(({ n }) => [`router-agent-handler.ts:${n}`, n] as [string, number]);
-    })(),
-  )('%s is followed by a refusal check', (_label, n) => {
+    callSitesOf().map(({ file, n, lines }) => [`${file}:${n}`, n, lines] as [string, number, string[]]),
+  )('%s is followed by a refusal check', (_label, n, lines) => {
     const window = lines.slice(n - 1, n - 1 + WINDOW).join('\n');
     expect(window).toMatch(/\.refused\b/);
   });
 });
 
 describe('the refusal helper stays a silent close', () => {
-  const source = readFileSync(ROUTER, 'utf8');
+  const source = routerSource();
+  /** The helper's own body: from its declaration to its closing brace. */
+  const helperOf = (): string => {
+    const from = source.indexOf('function refuseAtClassificationBoundary');
+    return source.slice(from, source.indexOf('\n}\n', from));
+  };
 
   it('returns the silent response rather than composing user-facing content', () => {
     // The whole point of decision 1 is that NOTHING is returned for Amazon Chime SDK to materialize
     // into a room this assistant may not act in. A well-meaning "I cannot help here" added to this
     // helper would post that sentence into exactly the room the boundary refused.
-    const helper = source.slice(
-      source.indexOf('function refuseAtClassificationBoundary'),
-      source.indexOf('async function resolveChannelClassification'),
-    );
+    const helper = helperOf();
     expect(helper).toContain('formatLexSilentResponse');
     expect(helper).not.toMatch(/content:\s*['"`]/);
   });
 
   it('records the refusal through the shared recorder', () => {
-    const helper = source.slice(
-      source.indexOf('function refuseAtClassificationBoundary'),
-      source.indexOf('async function resolveChannelClassification'),
-    );
+    const helper = helperOf();
     // The SecurityEvent and the counted metric live in `lib/access-denial.ts` rather than inline
     // here, because emitters are discovered from source and each must be exercisable on its own
     // (`emf-schema.test.ts` fails the build otherwise). What this guards is that the refusal path

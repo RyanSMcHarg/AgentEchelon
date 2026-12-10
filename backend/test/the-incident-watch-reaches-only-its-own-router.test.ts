@@ -7,16 +7,21 @@
  *    router through it.
  *  - Within the classification's stack, the identities that may invoke the router are the declared ones: the router
  *    itself (a handover), the processor (an agent step's hand-back and triage), and the scheduler role (a deadline).
- *  - The incident watch's rule matches a CloudWatch alarm state change of this deployment's alarms alone, and hands the
- *    router the alarm's name and state, nothing else.
+ *  - The incident watch's rule matches a CloudWatch alarm state change of this deployment's alarms alone, by the alarm's ARN
+ *    (ADR-069 decision 13), and hands the router the alarm's ARN and state, nothing else.
  *  - DENY: the router reads alarms of this deployment alone, by name prefix, never every alarm in the account, and a
  *    classification that watches no alarm holds no alarm read and no rule.
+ *  - DENY: where a connector whose events concern a classification declares the alarms that page its services, that
+ *    classification's router reads them, and its rule matches them, by their exact ARNs, beside the prefixes; no other
+ *    classification's router reads them; and the router's code-side check (`ALARM_READ_SCOPE`) names the same set its grant does.
  */
 import * as cdk from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { assistantsOf } from './helpers/assistants';
 import { CLASSIFICATION_TEST_PROPS } from './helpers/synth';
+import { BUNDLING_STACKS } from 'aws-cdk-lib/cx-api';
 import { incidentWatchAlarmPrefixes } from '../lib/constructs/event-opened-conversations';
+import { alarmReadAllowed, alarmReadScope } from '../lambda/src/lib/alarm-ref';
 
 type Statement = { Sid?: string; Effect?: string; Action: unknown; Resource: unknown; Condition?: Record<string, Record<string, unknown>> };
 type Resource = { Type: string; Properties?: Record<string, any> };
@@ -46,7 +51,7 @@ function statementsWithRoles(resources: Record<string, Resource>): Array<{ roles
 describe('the router is invoked by its declared sources alone (deny tests)', () => {
   const premium = synthAssistants('premium');
   const standard = synthAssistants('standard');
-  const routerOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::Lambda::Function' && /^AgentHandler[0-9A-F]{8}$/.test(id))!;
+  const routerOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::Lambda::Function' && /^RouterWorkflows[0-9A-F]{8}$/.test(id))!;
   const ruleOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::Events::Rule' && /^IncidentWatchAlarmChanges/.test(id));
   const permissionsOf = (r: Record<string, Resource>) => Object.values(r)
     .filter((x) => x.Type === 'AWS::Lambda::Permission' && text(x.Properties?.FunctionName).includes(routerOf(r)));
@@ -85,23 +90,26 @@ describe('the router is invoked by its declared sources alone (deny tests)', () 
     }
   });
 
-  it('the incident watch\'s rule matches this deployment\'s alarm changes and hands the router their name and state alone', () => {
+  it('the incident watch\'s rule matches this deployment\'s alarm changes by the alarm\'s ARN and hands the router its ARN and state alone', () => {
     const rule = premium[ruleOf(premium)!].Properties!;
+    const { account, region } = CLASSIFICATION_TEST_PROPS.env;
     expect(rule.EventPattern).toEqual({
       source: ['aws.cloudwatch'], 'detail-type': ['CloudWatch Alarm State Change'],
-      detail: { alarmName: incidentWatchAlarmPrefixes().map((prefix) => ({ prefix })) },
+      resources: incidentWatchAlarmPrefixes().map((p) => ({ prefix: `arn:aws:cloudwatch:${region}:${account}:alarm:${p}` })),
     });
     expect(rule.EventBusName).toBeUndefined();
     expect(rule.Targets).toHaveLength(1);
     expect(text(rule.Targets[0].Arn)).toContain(routerOf(premium));
     const transformer = rule.Targets[0].InputTransformer;
-    expect(Object.keys(transformer.InputPathsMap).sort()).toEqual(['detail-alarmName', 'detail-state-value']);
-    expect(JSON.parse(transformer.InputTemplate.replace(/"?<(detail-alarmName|detail-state-value)>"?/g, '"x"'))).toEqual({ aeAlarm: { alarmName: 'x', state: 'x' } });
+    const keys = Object.keys(transformer.InputPathsMap).sort();
+    expect(Object.values(transformer.InputPathsMap).sort()).toEqual(['$.detail.state.value', '$.resources[0]']);
+    const template = keys.reduce((t: string, k: string) => t.split(`<${k}>`).join('x'), transformer.InputTemplate as string).replace(/"?x"?/g, '"x"');
+    expect(JSON.parse(template)).toEqual({ aeAlarm: { alarmArn: 'x', state: 'x' } });
   });
 
   it('DENY: the router reads this deployment\'s alarms alone, by name, and a classification that watches none reads none', () => {
     const routerReads = (r: Record<string, Resource>) => statementsWithRoles(r)
-      .filter(({ roles, statement }) => roles.some((role) => /^AgentHandlerRole/.test(role)) && list(statement.Action).some((a) => String(a).startsWith('cloudwatch:Describe')));
+      .filter(({ roles, statement }) => roles.some((role) => /^RouterWorkflowsRole/.test(role)) && list(statement.Action).some((a) => String(a).startsWith('cloudwatch:Describe')));
     const reads = routerReads(premium);
     expect(reads).toHaveLength(1);
     expect(list(reads[0].statement.Action)).toEqual(['cloudwatch:DescribeAlarms']);
@@ -124,7 +132,7 @@ describe('with meetings declared, the router is still invoked by its declared so
   };
   const premium = synth('premium');
   const standard = synth('standard');
-  const routerOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::Lambda::Function' && /^AgentHandler[0-9A-F]{8}$/.test(id))!;
+  const routerOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::Lambda::Function' && /^RouterWorkflows[0-9A-F]{8}$/.test(id))!;
   const rulesOf = (r: Record<string, Resource>) => Object.keys(r).filter((id) => r[id].Type === 'AWS::Events::Rule' && /^(IncidentWatchAlarmChanges|MeetingLifecycle|MeetingAttended)/.test(id));
   const permissionsOf = (r: Record<string, Resource>) => Object.values(r)
     .filter((x) => x.Type === 'AWS::Lambda::Permission' && text(x.Properties?.FunctionName).includes(routerOf(r)));
@@ -161,7 +169,7 @@ describe('with meetings declared, the router is still invoked by its declared so
 
   it('DENY: the router may read a meeting\'s state and nothing else of Amazon Chime SDK meetings, so an end is confirmed by the service', () => {
     const reads = statementsWithRoles(standard)
-      .filter(({ roles, statement }) => roles.some((role) => /^AgentHandlerRole/.test(role)) && list(statement.Action).some((a) => /^chime:.*Meeting/.test(String(a))));
+      .filter(({ roles, statement }) => roles.some((role) => /^RouterWorkflowsRole/.test(role)) && list(statement.Action).some((a) => /^chime:.*Meeting/.test(String(a))));
     expect(reads).toHaveLength(1);
     expect(list(reads[0].statement.Action)).toEqual(['chime:GetMeeting']);
     expect(text(reads[0].statement.Resource)).toMatch(/:meeting\/\*/);
@@ -169,7 +177,7 @@ describe('with meetings declared, the router is still invoked by its declared so
 
   it('the router invokes the meeting entries by ARNs in the stack\'s own partition', () => {
     const invokes = statementsWithRoles(standard)
-      .filter(({ roles, statement }) => roles.some((role) => /^AgentHandlerRole/.test(role)) && ['StartThisConversationsMeeting', 'ReadThisConversationsMeetingSummary'].includes(String(statement.Sid)));
+      .filter(({ roles, statement }) => roles.some((role) => /^RouterWorkflowsRole/.test(role)) && ['StartThisConversationsMeeting', 'ReadThisConversationsMeetingSummary'].includes(String(statement.Sid)));
     expect(invokes).toHaveLength(2);
     for (const { statement } of invokes) {
       expect(text(statement.Resource)).not.toContain('arn:aws:lambda');
@@ -179,22 +187,18 @@ describe('with meetings declared, the router is still invoked by its declared so
 
   it('the router archives an ended meeting\'s conversation through the conversation management function alone', () => {
     const invokes = statementsWithRoles(standard)
-      .filter(({ roles, statement }) => roles.some((role) => /^AgentHandlerRole/.test(role)) && statement.Sid === 'ArchiveAnEndedMeetingsConversation');
+      .filter(({ roles, statement }) => roles.some((role) => /^RouterWorkflowsRole/.test(role)) && statement.Sid === 'ArchiveAnEndedMeetingsConversation');
     expect(invokes).toHaveLength(1);
     expect(list(invokes[0].statement.Action)).toEqual(['lambda:InvokeFunction']);
     expect(text(invokes[0].statement.Resource)).toContain("conversationmanagementfunctionarn");
   });
 
-  it('DENY: a turn reads and lists meeting transcripts of its own classification only', () => {
-    const reads = statementsWithRoles(standard).filter(({ statement }) => ['ReadItsOwnTranscripts', 'ListItsOwnTranscripts'].includes(String(statement.Sid)));
-    expect(reads.map((r) => r.statement.Sid).sort()).toEqual(['ListItsOwnTranscripts', 'ReadItsOwnTranscripts']);
-    const get = reads.find((r) => r.statement.Sid === 'ReadItsOwnTranscripts')!.statement;
-    expect(list(get.Action)).toEqual(['s3:GetObject']);
-    expect(text(get.Resource)).toContain('/transcripts/standard/*');
-    const listing = reads.find((r) => r.statement.Sid === 'ListItsOwnTranscripts')!.statement;
-    expect(listing.Condition).toEqual({ StringLike: { 's3:prefix': ['transcripts/standard/*'] } });
-    // Without meetings no turn reads a transcript.
-    expect(statementsWithRoles(synthAssistants('standard')).filter(({ statement }) => statement.Sid === 'ReadItsOwnTranscripts')).toHaveLength(0);
+  it('DENY: a turn reads no meeting transcript object: the transcript is its transcript conversation (C.9.1)', () => {
+    const all = statementsWithRoles(standard);
+    expect(all.length).toBeGreaterThan(0);
+    const grants = all.filter(({ statement }) => text(statement.Resource ?? '').includes('transcripts/')
+      || JSON.stringify(statement.Condition ?? {}).includes('transcripts/'));
+    expect(grants).toEqual([]);
   });
 
   it('DENY: the meeting creator reads a room\'s membership only in this classification\'s conversations, bearing the service admin', () => {
@@ -211,5 +215,55 @@ describe('with meetings declared, the router is still invoked by its declared so
     const without = statementsWithRoles(synthAssistants('standard'))
       .filter(({ statement }) => list(statement.Action).includes('chime:DescribeChannelMembership') && /^EventCreateReadRoomMembership/.test(String(statement.Sid)));
     expect(without).toHaveLength(0);
+  });
+});
+
+describe('the alarms a connector declares for its services are read by its classification\'s router alone (deny tests)', () => {
+  const { account, region } = CLASSIFICATION_TEST_PROPS.env;
+  const DECLARED = `arn:aws:cloudwatch:${region}:${account}:alarm:Customer-API-availability`;
+  const connectors = [{
+    id: 'pagerduty', vendor: 'pagerduty', subscribes: ['incident.trigger'], eventSource: 'aws.partner/pagerduty.com/test-incidents', classification: 'premium',
+    services: [{ id: 'PEXAMPL', alarms: [DECLARED] }],
+  }];
+  const synth = (classification: string): Record<string, Resource> => {
+    const app = new cdk.App({ context: { [BUNDLING_STACKS]: [], capabilities: ['connectors'], connectors } });
+    const stack = assistantsOf(classification)(app, `AgentEchelonAssistants-${classification}`, CLASSIFICATION_TEST_PROPS as never);
+    return (Template.fromStack(stack).toJSON() as { Resources: Record<string, Resource> }).Resources;
+  };
+  const premium = synth('premium');
+  const standard = synth('standard');
+  const routerOf = (r: Record<string, Resource>) => Object.keys(r).find((id) => r[id].Type === 'AWS::Lambda::Function' && /^RouterWorkflows[0-9A-F]{8}$/.test(id))!;
+  const readsOf = (r: Record<string, Resource>) => statementsWithRoles(r)
+    .filter(({ roles, statement }) => roles.some((role) => /^RouterWorkflowsRole/.test(role)) && list(statement.Action).includes('cloudwatch:DescribeAlarms'));
+  const scopeOf = (r: Record<string, Resource>) => alarmReadScope(r[routerOf(r)].Properties!.Environment.Variables.ALARM_READ_SCOPE);
+
+  it('the router reads each declared alarm by its exact ARN beside the prefixes, and no wildcard reaches another alarm', () => {
+    const reads = readsOf(premium);
+    expect(reads).toHaveLength(1);
+    const resources = list(reads[0].statement.Resource).map(text);
+    expect(resources).toContain(JSON.stringify(DECLARED));
+    expect(resources).toHaveLength(incidentWatchAlarmPrefixes().length + 1);
+    for (const res of resources) expect(res).not.toMatch(/:alarm:\*/);
+  });
+
+  it('the incident watch matches the declared alarm by its exact ARN', () => {
+    const rule = premium[Object.keys(premium).find((id) => premium[id].Type === 'AWS::Events::Rule' && /^IncidentWatchAlarmChanges/.test(id))!];
+    expect(rule.Properties!.EventPattern.resources).toContain(DECLARED);
+  });
+
+  it('the code-side check names the same alarms the grant does, and admits no undeclared, unprefixed alarm', () => {
+    const scope = scopeOf(premium);
+    expect(scope).toEqual({ prefixes: incidentWatchAlarmPrefixes(), alarms: [DECLARED] });
+    expect(alarmReadAllowed({ name: 'Customer-API-availability', arn: DECLARED }, scope)).toBe(true);
+    expect(alarmReadAllowed({ name: 'Customer-API-availability' }, scope)).toBe(true);
+    expect(alarmReadAllowed({ name: 'Billing-availability', arn: `arn:aws:cloudwatch:${region}:${account}:alarm:Billing-availability` }, scope)).toBe(false);
+    expect(alarmReadAllowed({ name: 'Customer-API-availability', arn: `arn:aws:cloudwatch:${region}:222233334444:alarm:Customer-API-availability` }, scope)).toBe(false);
+  });
+
+  it('DENY: another classification\'s router reads no declared alarm, and with nothing declared or watched holds no read and no rule', () => {
+    expect(readsOf(standard)).toHaveLength(0);
+    expect(scopeOf(standard)).toEqual({ prefixes: [], alarms: [] });
+    expect(alarmReadAllowed({ name: 'Customer-API-availability', arn: DECLARED }, scopeOf(standard))).toBe(false);
+    expect(Object.values(standard).some((x) => x.Type === 'AWS::Events::Rule' && text(x.Properties?.EventPattern).includes('CloudWatch Alarm State Change'))).toBe(false);
   });
 });

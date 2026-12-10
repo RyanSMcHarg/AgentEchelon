@@ -14,7 +14,7 @@ import * as path from 'path';
 import { describe, expect, it, vi, beforeEach, beforeAll, afterAll } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { ApiError } from '@ae/shared';
-import WorkflowTriggers, { FILTER_MIN_CHARS, formOfTrigger, platformEventsOf, summarizePattern, arnName, whereOfTrigger } from './EventTriggerPanel';
+import WorkflowTriggers, { FILTER_MIN_CHARS, formOfTrigger, patternTargetRefusal, platformEventsOf, summarizePattern, arnName, whereOfTrigger } from './EventTriggerPanel';
 import { declaredTypesFor } from './EventWorkflowEditor';
 import { CapabilityTestProvider } from '../../capabilities';
 import { CONVERSATION_TYPES } from '../../../../../../backend/lib/config/conversation-types.ts';
@@ -199,6 +199,16 @@ describe('Edit opens the form with the trigger as it is', () => {
     expect(value('trigger-where-watched-type')).toBe('ops');
     expect(value('trigger-kind')).toBe('ops-incident');
     expect(value('trigger-key-path')).toBe('$.detail.incidentId');
+  });
+
+  it('a watched trigger\'s declared values are said on its line and kept by an edit, which the form does not change', async () => {
+    const values = { etaMinutes: { type: 'number' } };
+    listed({ id: 'abc', workflow: 'w', ruleArn: null, pattern: JSON.stringify({ source: ['ae.ops'], 'detail-type': ['Incident updated'] }), kind: 'ops-incident', keyPath: '$.detail.incidentId', values });
+    renderSection(onEvent(['ops']));
+    expect(await screen.findByTestId('trigger-line-abc')).toHaveTextContent("Passes the event's etaMinutes to the workflow.");
+    fireEvent.click(screen.getByTestId('trigger-edit-abc'));
+    fireEvent.click(screen.getByTestId('trigger-save'));
+    await waitFor(() => expect(svc.attachEventTrigger).toHaveBeenCalledWith('ops', 'premium', 'w', { platformEvent: { source: 'ae.ops', detailType: 'Incident updated' } }, expect.objectContaining({ kind: 'ops-incident', keyPath: '$.detail.incidentId' }), undefined, 'abc', values));
   });
 
   it('a lifecycle event saves as the workflow\'s own event and types, with an unaccepted invitation\'s deadline', () => {
@@ -478,5 +488,22 @@ describe('what a trigger listens for', () => {
   it('DENY: a process source or an admin notice is never offered as an AgentEchelon event', () => {
     expect(platformEventsOf({ allowedEventTypes: [{ source: 'ae.ops', detailType: 'Incident opened' }, { source: 'ae.alert', detailType: 'A' }, { source: 'ae.process.standard', detailType: 'x.y' }] })).toEqual([{ source: 'ae.ops', detailType: 'Incident opened' }]);
     expect(platformEventsOf(null)).toEqual([]);
+  });
+});
+
+describe('a hand-off reaches a person\'s own conversation only where it declares the person (DESIGN-PROCESSES section 14.3)', () => {
+  beforeAll(() => { (CONVERSATION_TYPES as Record<string, unknown>)['test-own-panel'] = { classifications: ['premium'], initiation: 'system', conversationPattern: 'main:{person}' }; });
+  afterAll(() => { delete (CONVERSATION_TYPES as Record<string, unknown>)['test-own-panel']; });
+
+  it('offers a {person} type for a hand-off that declares a person field of type id, and says why otherwise', () => {
+    expect(patternTargetRefusal('test-own-panel', true, 'ae.process.guest', true)).toBeUndefined();
+    expect(patternTargetRefusal('test-own-panel', true, 'ae.process.guest', false)).toBe('noPersonField');
+    expect(patternTargetRefusal('test-own-panel', false, 'ae.ops')).toBe('needsConnectorFact');
+  });
+
+  it('says the refusal in the console\'s words', () => {
+    const en = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../../shared/src/locales/en.json'), 'utf8'));
+    expect(en.admin.eventTrigger.errors.HANDOFF_NO_PERSON_FIELD).toBeTruthy();
+    expect(JSON.stringify(en)).toContain('patternLeftOut_noPersonField');
   });
 });

@@ -277,7 +277,8 @@ const { stacks, retired } = standingStacks();
 stacks.forEach((s) => guard(s.name, 'stack'));
 const rounds = (() => {
   try {
-    return plan.deletionRounds(stacks, importsOf(stacks), REGION);
+    // AN ATTACHMENT BY NAME orders like an import: the Connectors stack's grants on a router role go before that role's stack.
+    return plan.deletionRounds(stacks, plan.withNamedAttachments(stacks, importsOf(stacks), PREFIX), REGION);
   } catch (err) {
     console.error(`\n✗ ${err.message}\n`);
     return process.exit(1);

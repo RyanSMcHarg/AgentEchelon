@@ -21,11 +21,12 @@ jest.mock('../../lambda/src/lib/channel-classification', () => ({
 jest.mock('../../lib/profile-registry', () => ({ ...jest.requireActual('../../lib/profile-registry'), loadProfileRegistry: jest.fn(async () => undefined) }));
 
 import { readChannelContext as getChannelContext } from '../../lambda/src/lib/channel-context-client';
-import { isTransientEntryCode } from '../../lambda/src/router-agent-handler';
+import { isTransientEntryCode } from '../../lambda/src/lib/router/meetings-rooms';
 import { meetingEventsIn } from '../../lambda/src/lib/meeting-event-reader';
 import { MEETING_SUMMARY_DELAY_SECONDS, meetingSummaryFiringOf } from '../../lambda/src/lib/event-deadlines';
 import { handler, __setMessagingClient } from '../../lambda/src/meeting-summary';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -55,7 +56,7 @@ describe('the firing', () => {
 });
 
 describe('the router', () => {
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
   const fnOf = (name: string) => {
     const start = router.indexOf(`export async function ${name}(`);
     return router.slice(start, router.indexOf('\nexport async function', start + 10));
@@ -81,7 +82,7 @@ describe('the router', () => {
       'tagsUnlessGone(firing.channelArn)', 'roomRefusal(meetingTags)',
       'readChannelContext(firing.channelArn, { consistent: true })', 'last.meetingId !== firing.meetingId', '!last.endedCardBy',
       'summarizeConversationMeeting(fn, firing.channelArn, firing.meetingId)', 's?.ok && s.ended && s.people',
-      'rewriteEndedCard(firing.channelArn, firing.meetingId, { transcriptKey, figures })',
+      'rewriteEndedCard(firing.channelArn, firing.meetingId, { figures })',
     ].map((t) => fn.indexOf(t));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -90,7 +91,8 @@ describe('the router', () => {
     expect(rewrite).toContain('const bearer = last.endedCardBy;');
     expect(rewrite).toContain('ChimeBearer: bearer');
     expect(rewrite).toContain('cardWording(await cardSpeaker(bearer, cardIn))');
-    expect(rewrite).toContain("const name = figures || last.summary ? 'meeting-summary' : 'meeting-ended';");
+    // A meeting's card is the summary card once figures or a summary exist; a call's is the call's own pair of cards.
+    expect(rewrite).toMatch(/const name = last\.startedVia === 'call'\s+\? \(last\.summary \? CALL_SUMMARY_CARD : CALL_ENDED_CARD\)\s+: figures \|\| last\.summary \? 'meeting-summary' : 'meeting-ended';/);
   });
 
   it('reaches the summary through the deadline entry it already has', () => {
@@ -99,7 +101,7 @@ describe('the router', () => {
 
   it('starts nothing without the capability', async () => {
     delete process.env.MEETING_SUMMARY_FUNCTION;
-    const { handleMeetingSummaryFired } = await import('../../lambda/src/router-agent-handler');
+    const { handleMeetingSummaryFired } = await import('../../lambda/src/lib/router/meetings');
     expect(await handleMeetingSummaryFired({ kind: 'meeting', channelArn: CHANNEL, meetingId: M })).toEqual({ ran: false, reason: 'not wired' });
   });
 });
@@ -213,7 +215,7 @@ describe('the entry is a reader', () => {
   it('is invoked by its own classification\'s router by its fixed name, only with the capability', () => {
     const profile = read('lib/stacks/assistant-profile-stack.ts');
     const gated = profile.slice(profile.indexOf("if (props.capabilities?.includes('meetings')) {"), profile.indexOf('// ── DEADLINES (ADR-061 decision 1)'));
-    expect(gated).toContain("agentHandler.addEnvironment('MEETING_SUMMARY_FUNCTION', CAPABILITY_RESOURCES.meetingSummary(classification))");
+    expect(gated).toContain("routerWorkflows.addEnvironment('MEETING_SUMMARY_FUNCTION', CAPABILITY_RESOURCES.meetingSummary(classification))");
     expect(gated).toContain('function:${CAPABILITY_RESOURCES.meetingSummary(classification)}');
   });
 });

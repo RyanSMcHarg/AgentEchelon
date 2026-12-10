@@ -14,6 +14,7 @@ import {
 } from '../../lambda/src/lib/event-policy';
 import { SHIPPED_EVENT_WORKFLOWS, eventWorkflowErrors } from '../../lambda/src/lib/event-workflow';
 import { DEFAULT_TASK_STATE_MACHINES, PLATFORM_MACHINE_KEYS } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const read = (p: string) => readFileSync(resolve(__dirname, '../..', p), 'utf8');
 
@@ -61,8 +62,8 @@ describe('the policy', () => {
 });
 
 describe('the router holds the policy and the open incidents before any model call', () => {
-  const router = read('lambda/src/router-agent-handler.ts');
-  const handler = router.slice(router.indexOf('async function openIncidents'), router.indexOf('DELETE THE DEADLINE SCHEDULES'));
+  const router = routerSource();
+  const handler = router.slice(router.indexOf('async function openIncidents'), router.indexOf('type WatchBinding'));
   const at = (s: string) => { const i = handler.indexOf(s); expect(i).toBeGreaterThan(-1); return i; };
 
   it('in this order: switched off, not allowed, the same resource, the cap, then the run', () => {
@@ -103,8 +104,8 @@ describe('the admin action holds the policy at attach', () => {
     expect(api).toContain("if (route === '/admin/event-policy') {");
     expect(api).toMatch(/if \(route !== TRIGGERS_ROUTE && route !== REMOVE_ROUTE\) return respond\(event, 404/);
   });
-  it('copies a rule on the default event bus only', () => {
-    expect(api).toContain('a rule on a custom bus cannot be copied yet');
+  it("copies a rule on the default event bus or one of the deployment's own buses only", () => {
+    expect(api).toContain('a rule on another custom bus cannot be copied');
   });
   it('takes the rule\'s retries from the policy', () => {
     expect(api).toMatch(/MaximumRetryAttempts: policy\.retryAttempts, MaximumEventAgeInSeconds: policy\.maxEventAgeSeconds/);
@@ -125,12 +126,13 @@ describe('the relay is bounded and heard', () => {
 });
 
 describe('the incident is a task the on-call resolves', () => {
-  it('is a platform machine with one open state, a confirmation of a resolve mid-runbook, and one resolution', () => {
+  it('is a platform machine with one open state, its acknowledged stage, a confirmation of a resolve mid-runbook, and one resolution', () => {
     expect(PLATFORM_MACHINE_KEYS).toContain('incident_ownership');
     const m = DEFAULT_TASK_STATE_MACHINES.incident_ownership;
     expect(m.initial).toBe('open');
-    expect(m.states.open.transitions).toEqual(['resolved', 'confirming_resolve']);
-    expect(m.states.confirming_resolve.transitions).toEqual(['resolved', 'open']);
+    expect(m.states.open.transitions).toEqual(['acknowledged', 'resolved', 'confirming_resolve']);
+    expect(m.states.acknowledged.transitions).toEqual(['resolved', 'confirming_resolve']);
+    expect(m.states.confirming_resolve.transitions).toEqual(['resolved', 'open', 'acknowledged']);
     expect(m.states.resolved.terminal).toBe('success');
   });
 

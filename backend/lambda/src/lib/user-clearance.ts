@@ -22,7 +22,7 @@
  * router answers at the channel's classification, which IAM already decided the person may act in).
  */
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
-import { DEPLOYMENT_ISSUER_ID, expandIssuer, type TrustedIssuer } from '../../../lib/config/issuers.js';
+import { DEPLOYMENT_ISSUER_ID, expandIssuer, type TrustedIssuer } from '../../../lib/config/issuers';
 import type { ClearanceSource } from './clearance-source.js';
 import { createDirectory, defaultDirectory, type ClearanceEvidence, type Directory } from './membership-source.js';
 import { groupsOnlySeams } from './issuer-seams.js';

@@ -20,6 +20,7 @@ import { toolCallRecord, TOOL_ARGS_MAX_CHARS, TOOL_RESULT_MAX_CHARS, type ToolCa
 import { TOOL_REGISTRY, toolOwnerOf } from '../../lambda/src/lib/tool-registry';
 import { decideWithoutJudge, parseToolJudgement, ownerFor, runToolPass, NO_TOOL } from '../../lambda/src/analytics-aurora/tool-judge';
 import { handler, TOOL_OUTCOME_COLUMNS } from '../../lambda/src/analytics-aurora/analytics-query';
+import { processorSource } from '../helpers/processor-source';
 
 const call = (name: string, over: Partial<ToolCallRecord> = {}): ToolCallRecord =>
   ({ name, args: '{}', result: '{}', ok: true, ...over });
@@ -39,7 +40,7 @@ describe('a call is recorded with what it asked for and what came back', () => {
   });
 
   it('rides the out-of-band record with the tools the turn held, never the Chime metadata', () => {
-    const core = fs.readFileSync(path.join(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     expect(core).toMatch(/\.\.\.\(params\.toolCalls\?\.length \? \{ toolCalls: params\.toolCalls \} : \{\}\)/);
     expect(core).toMatch(/toolsOffered: offeredToolSpecs\.map\(toolSpecName\)/);
   });

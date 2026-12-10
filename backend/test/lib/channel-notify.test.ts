@@ -14,6 +14,7 @@ import {
   notifyDirective,
 } from '../../lambda/src/lib/channel-notify';
 import type { Directory } from '../../lambda/src/lib/membership-source';
+import { composeEmail, type EmailContent, type EmailRecipient } from '../../lambda/src/lib/notification';
 import { poolIssuer, testDirectory } from '../helpers/directory';
 
 const APP = 'arn:aws:chime:us-east-1:1:app-instance/a';
@@ -72,7 +73,8 @@ describe('parseNotifyDirective', () => {
     expect(parseNotifyDirective('{ not json')).toBeNull();
     expect(parseNotifyDirective(JSON.stringify({ foo: 1 }))).toBeNull();
     expect(parseNotifyDirective(JSON.stringify({ notify: {} }))).toBeNull(); // no transport
-    expect(parseNotifyDirective(JSON.stringify({ notify: { sms: true } }))).toBeNull(); // not a transport
+    expect(parseNotifyDirective(JSON.stringify({ notify: { sms: 'yes' } }))).toBeNull(); // sms is a transport only as `true`
+    expect(parseNotifyDirective(JSON.stringify({ notify: { sms: true } }))?.notify).toEqual({ email: false, sms: true }); // the SMS selector
   });
 
   test('notifySubject is carried', () => {
@@ -364,7 +366,9 @@ describe('a mention addresses the email, to members only', () => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         chime: chime(members) as any, directory: directoryOf(),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        send: (async (r: Array<{ email: string }>, msg: { bodyText: string; subject: string }) => { sent.push({ to: r.map((x) => x.email), text: msg.bodyText, subject: msg.subject } as never); return { sent: r.map((x) => x.email), failed: [] }; }) as any,
+        send: (async (r: Array<{ email: string }>, msg: { bodyText: string; subject: string; open?: { line: string } }) => { sent.push({ to: r.map((x) => x.email), text: msg.open ? `${msg.bodyText}
+
+${msg.open.line}` : msg.bodyText, subject: msg.subject } as never); return { sent: r.map((x) => x.email), failed: [] }; }) as any,
       },
     });
 
@@ -495,8 +499,10 @@ describe('a notification links into the conversation it is about', () => {
         chime: taggedChime('premium') as any,
         directory: directoryOf(),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        send: (async (_r: unknown, content: { bodyText: string; bodyHtml?: string }) => {
-          sent.push(content);
+        // EACH RECIPIENT'S MAIL AS IT IS COMPOSED: the link a mail opens is rendered by `composeEmail`.
+        send: (async (r: EmailRecipient[], content: EmailContent) => {
+          const mail = composeEmail(r[0], content);
+          sent.push({ bodyText: mail.text, bodyHtml: mail.html });
           return { sent: ['lead@example.com'], failed: [] };
         }) as any,
       },

@@ -27,6 +27,7 @@
  *
  * No token is exported usable: a token record holds only its hash, and the hash is dropped too.
  */
+import { uploadConversationPrefixes } from './conversation-files.js';
 import { GetCommand, QueryCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import { DescribeAppInstanceUserCommand } from '@aws-sdk/client-chime-sdk-identity';
 import { ListTagsForResourceCommand as ListChannelTagsCommand } from '@aws-sdk/client-chime-sdk-messaging';
@@ -37,6 +38,7 @@ import {
   type MemberIdentityEntry, type OffboardedStore, type OffboardingActor, type OffboardingDeps, type PersonStores,
 } from './offboarding.js';
 import { adminTwinIdFor, adminTwinOwnerId, appInstanceArnOf, personIdFromArn, userArnFor } from './person-arn.js';
+import { attributedPersonOf, isMessageOfPeople } from './relayed-message.js';
 import { parseIssuerSubjectKey, type IdentityRow } from './person-identity.js';
 import { contactCopyKey } from './claims-directory.js';
 import { noticePreferencesKey } from './notice-preferences.js';
@@ -45,6 +47,7 @@ import { UPGRADE_SOURCE_PERSON_TAG, UPGRADE_SOURCE_TAG } from './upgrade.js';
 import { everyChannelMessage } from './chime/history.js';
 import { hourKeyAt, userBudgetKey } from './abuse-control-keys.js';
 import { mapBounded } from './bounded-map.js';
+import { MEETING_PERSON_INDEX } from './meeting-store.js';
 import { appendServerEvent } from './event-archive.js';
 
 type Sender = { send(command: unknown): Promise<any> };
@@ -131,21 +134,30 @@ export const EXPORT_READERS: Readonly<Record<ExportedStore, Reader>> = {
   async upgradeSources(c) {
     if (!c.personExists || !c.bearer) return section([]);
     const rows: unknown[] = [];
+    const visits: Array<{ conversation?: string; source: string; visitor?: string }> = [];
     for (const channelArn of await channelsOf(c.personArn, c.bearer, c.deps)) {
       const tags = (await c.deps.messaging.send(new ListChannelTagsCommand({ ResourceARN: channelArn })))?.Tags as Array<{ Key?: string; Value?: string }> | undefined;
       const source = tags?.find((t) => t.Key === UPGRADE_SOURCE_TAG)?.Value;
-      if (!source || appInstanceArnOf(source) !== c.deps.appInstanceArn) continue;
-      const visitor = tags?.find((t) => t.Key === UPGRADE_SOURCE_PERSON_TAG)?.Value;
-      const senders = new Set([c.personArn, ...(visitor ? [visitor] : [])]);
+      if (source) visits.push({ conversation: channelArn, source, visitor: tags?.find((t) => t.Key === UPGRADE_SOURCE_PERSON_TAG)?.Value });
+    }
+    // A VISIT THAT BECAME THIS NEW ACCOUNT is named by their record (`visit`), as erasure follows it.
+    const recorded = c.stores.userProfile ? (await getItem(c.deps.doc, c.stores.userProfile, { personId: c.personId }))?.visit as { conversation?: unknown; visitor?: unknown } | undefined : undefined;
+    if (typeof recorded?.conversation === 'string' && !visits.some((v) => v.source === recorded.conversation)) {
+      visits.push({ source: recorded.conversation, ...(typeof recorded.visitor === 'string' ? { visitor: recorded.visitor } : {}) });
+    }
+    for (const { conversation: channelArn, source, visitor } of visits) {
+      if (appInstanceArnOf(source) !== c.deps.appInstanceArn) continue;
+      const senders = new Set([c.personArn, ...(visitor && appInstanceArnOf(visitor) === c.deps.appInstanceArn ? [visitor] : [])]);
       let messages: unknown[] = [];
       try {
         messages = (await everyChannelMessage(c.deps.messaging, source, c.bearer))
-          .filter((m) => senders.has(m.Sender?.Arn ?? ''))
-          .map((m) => ({ messageId: m.MessageId, sentAt: m.CreatedTimestamp, sender: m.Sender?.Arn, content: m.Content }));
+          // The relay's lines attributed to either person are theirs too, as offboarding erases them (`isMessageOfPeople`).
+          .filter((m) => isMessageOfPeople(m, senders))
+          .map((m) => ({ messageId: m.MessageId, sentAt: m.CreatedTimestamp, sender: m.Sender?.Arn, content: m.Content, ...(senders.has(m.Sender?.Arn ?? '') ? {} : { attributedTo: attributedPersonOf(m) }) }));
       } catch (err) {
         if ((err as { name?: string }).name !== 'NotFoundException') throw err;
       }
-      rows.push({ conversation: channelArn, visitorConversation: source, messages });
+      rows.push({ ...(channelArn ? { conversation: channelArn } : {}), visitorConversation: source, messages });
     }
     return section(rows);
   },
@@ -230,13 +242,16 @@ export const EXPORT_READERS: Readonly<Record<ExportedStore, Reader>> = {
   },
   async attachments(c) {
     if (!c.stores.attachmentsBucket) return absent();
-    const conversations: string[] = [];
-    let ContinuationToken: string | undefined;
-    do {
-      const page = await c.deps.s3.send(new ListObjectsV2Command({ Bucket: c.stores.attachmentsBucket, Prefix: 'attachments/', Delimiter: '/', ContinuationToken }));
-      for (const p of page?.CommonPrefixes || []) if (p.Prefix) conversations.push(p.Prefix);
-      ContinuationToken = page?.NextContinuationToken;
-    } while (ContinuationToken);
+    const conversations = await uploadConversationPrefixes(async (prefix) => {
+      const found: string[] = [];
+      let ContinuationToken: string | undefined;
+      do {
+        const page = await c.deps.s3.send(new ListObjectsV2Command({ Bucket: c.stores.attachmentsBucket, Prefix: prefix, Delimiter: '/', ContinuationToken }));
+        for (const p of page?.CommonPrefixes || []) if (p.Prefix) found.push(p.Prefix);
+        ContinuationToken = page?.NextContinuationToken;
+      } while (ContinuationToken);
+      return found;
+    });
     const rows: unknown[] = [];
     await mapBounded(conversations, 8, async (conversation) => {
       let token: string | undefined;
@@ -250,6 +265,22 @@ export const EXPORT_READERS: Readonly<Record<ExportedStore, Reader>> = {
   },
   async connectorGrants() {
     return { deployed: true, held: false, rows: [], notBuilt: 'Whether the person holds a connector grant is the Connectors stack\'s to list, and that listing is NOT BUILT; a grant itself is a vendor credential and is never exported.' };
+  },
+  async positionHistory(c) {
+    if (!c.deps.positionHistory) return absent();
+    return { deployed: true, held: false, rows: [], notBuilt: 'Where the deployment tracks positions, erasure deletes the history the tracker holds for the device id that is the person id, and the binding the location bridge holds of them; reading either into an export is NOT BUILT.' };
+  },
+  async meetingRequests(c) {
+    if (!c.deps.meetingRequestsTable) return absent();
+    const items = await queryAll(c.deps.doc, {
+      TableName: c.deps.meetingRequestsTable, IndexName: MEETING_PERSON_INDEX,
+      KeyConditionExpression: 'personId = :p', ExpressionAttributeValues: { ':p': c.personId },
+    });
+    // What they asked and how it was answered; the owner's id and the table's own keys are not the person's.
+    return section(items.filter((i) => String(i.pk ?? '').startsWith('request#')).map((i) => ({
+      requestId: i.requestId, channelArn: i.channelArn, start: i.start, length: i.length, purpose: i.purpose, status: i.status,
+      createdAt: i.createdAt, ...(i.answeredAt ? { answeredAt: i.answeredAt } : {}),
+    })));
   },
   async personTokens(c) {
     if (!c.stores.tokens) return absent();

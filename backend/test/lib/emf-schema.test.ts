@@ -43,16 +43,20 @@ import {
   recordPrivateMessageWithoutTarget,
 } from '../../lambda/src/lib/private-command';
 import { recordAttachmentOverBudget } from '../../lambda/src/lib/attachment-budget';
-import { recordNotificationOutcome } from '../../lambda/src/lib/notify-on-delivery';
+import { recordNotificationOutcome, recordTextOutcome } from '../../lambda/src/lib/notify-on-delivery';
+import { countTextReply } from '../../lambda/src/lib/telephony/twilio-receivers';
 import { DeliveryOption } from '../../lambda/src/lib/delivery-options';
 import { countReplyOutcome } from '../../lambda/src/email-reply';
 import { guestMetric } from '../../lambda/src/guest-session';
 import { countAssertionRefused } from '../../lambda/src/lib/host-assertion-metric';
+import { countAccepted, countRefusal } from '../../lambda/src/lib/webhook-ingress';
 import { invitationMetric } from '../../lambda/src/lib/invitations';
-import { scheduleInvitationDeadline } from '../../lambda/src/router-agent-handler';
+import { scheduleInvitationDeadline } from '../../lambda/src/lib/router/deadlines';
 import { SHIPPED_EVENT_WORKFLOWS } from '../../lambda/src/lib/event-workflow';
 import { recordCheck } from '../../lambda/src/lib/conversation-access';
 import { recordClientFailures, recordsFromReport } from '../../lambda/src/lib/meeting-client-events';
+import { postAdminNotice } from '../../lambda/src/lib/admin-notice';
+import { runAdminNotice } from '../../lambda/src/admin-notice-run';
 
 interface EmfDoc {
   _aws: {
@@ -211,6 +215,13 @@ const CALLERS: Array<{ module: string; label: string; emit: () => Promise<EmfDoc
     emit: async () => capture(() => { guestMetric('GuestRefused', { Reason: 'unavailable' }); guestMetric('GuestSigningThrottled'); }),
   },
   {
+    // A vendor webhook refused, by vendor and reason and by vendor and connector, and one accepted, by vendor and connector:
+    // the ingress alarms watch those series, so every named dimension must be on the line.
+    module: 'lambda/src/lib/webhook-ingress.ts',
+    label: 'countRefusal and countAccepted',
+    emit: async () => capture(() => { countRefusal('slack', 'slack', 'events', 'bad-signature'); countAccepted('slack', 'slack', 'events'); }),
+  },
+  {
     // A host assertion refused, by the check that refused it, with and without the issuer.
     module: 'lambda/src/lib/host-assertion-metric.ts',
     label: 'countAssertionRefused',
@@ -226,7 +237,7 @@ const CALLERS: Array<{ module: string; label: string; emit: () => Promise<EmfDoc
     // An invitation's deadline that could not be scheduled after every attempt (ADR-061 decision 1). The
     // classification's alarm watches the `Classification` series, so the value must be on the line, driven
     // here through the router's own default emitter rather than an injected one.
-    module: 'lambda/src/router-agent-handler.ts',
+    module: 'lambda/src/lib/router/deadlines.ts',
     label: 'scheduleInvitationDeadline (every create attempt fails)',
     emit: async () => captureAsync(async () => {
       const err = jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -522,7 +533,16 @@ const CALLERS: Array<{ module: string; label: string; emit: () => Promise<EmfDoc
       recordNotificationOutcome({ emailed: 2, skipped: 1, failed: 1 });
       // A fan-out that reached everybody publishes one document, not three empty ones.
       recordNotificationOutcome({ emailed: 1, skipped: 0, failed: 0 });
+      // A text fan-out's outcomes, in the same namespace under names of their own.
+      recordTextOutcome({ texted: 2, skipped: 1, failed: 1 });
+      recordTextOutcome({ texted: 1, skipped: 0, failed: 0 });
     }),
+  },
+  {
+    // An inbound text's outcome, the SMS twin of an email reply's. Dimensionless, one series per outcome.
+    module: 'lambda/src/lib/telephony/twilio-receivers.ts',
+    label: 'countTextReply (posted, unrouted, opt-out and refused)',
+    emit: async () => capture(() => { countTextReply('Posted'); countTextReply('Unrouted'); countTextReply('OptOut'); countTextReply('Refused'); }),
   },
   {
     // A person-route check, by use, outcome and tag source. `Instance` is named only where the function
@@ -539,6 +559,30 @@ const CALLERS: Array<{ module: string; label: string; emit: () => Promise<EmfDoc
       } finally {
         if (prior === undefined) delete process.env.ALERT_INSTANCE; else process.env.ALERT_INSTANCE = prior;
       }
+    }),
+  },
+  {
+    // A notice that could not be raised, by instance: the series AdminServices alarms on.
+    module: 'lambda/src/lib/admin-notice.ts',
+    label: 'postAdminNotice unraised',
+    // The raiser's `_alert` line beside it is a plain record, not an EMF document, so only the documents are checked.
+    emit: async () => (await captureAsync(async () => {
+      // No instance here, so nothing is sent and the notice is counted as not raised.
+      const prior = { instance: process.env.ALERT_INSTANCE };
+      try {
+        delete process.env.ALERT_INSTANCE;
+        await postAdminNotice({ content: 'c', subject: 's', messageType: 't' });
+      } finally {
+        if (prior.instance === undefined) delete process.env.ALERT_INSTANCE; else process.env.ALERT_INSTANCE = prior.instance;
+      }
+    })).filter((d) => d && typeof d === 'object' && '_aws' in d),
+  },
+  {
+    // A notice the admin notice run refused (an unknown key, so nothing else runs), by instance: the series AdminServices alarms on.
+    module: 'lambda/src/admin-notice-run.ts',
+    label: 'runAdminNotice refused',
+    emit: async () => captureAsync(async () => {
+      await runAdminNotice({ key: 'no-such-notice', event: { source: 'ae.alert', 'detail-type': 'x', id: 'e1', time: '', detail: { instance: 'dev', notice: { content: 'c', subject: 's', messageType: 'x' } } } }, {} as never);
     }),
   },
   {

@@ -51,14 +51,15 @@ import type { LegacyWelcome } from './legacy-welcome-migration.js';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { createHash } from 'node:crypto';
 import { defaultProfileRegistry } from '../../../lib/profile-registry';
-import type { AssistantProfile } from '../../../lib/config/profiles.js';
-import type { IntentRouteDefinition, RouteKey, BackendModelKey } from '../../../lib/config/model-strategy.js';
+import type { AssistantProfile } from '../../../lib/config/profiles';
+import type { RouteKey } from '../../../lib/config/model-strategy';
 import { ALL_TOOL_NAMES, unknownTools } from './tool-registry.js';
-import { IMAGE_GEN_MODELS, type ImageGenModelKey } from './image-gen-models.js';
-import { IMAGE_ROUTE_KEY, imagePrimaryOf, isImageModelKey, isImageRoute, routeKindError, textRoutesOf } from './image-route.js';
+import type { ImageGenModelKey } from './image-gen-models.js';
+import { IMAGE_ROUTE_KEY, imagePrimaryOf, isImageModelKey, isImageRoute, routeKindError } from './image-route.js';
 import { stepShapeErrors, type IntentRoute } from './step-models.js';
 import { type TaskStateMachine, type ConfirmPolicy, CONFIRM_POLICIES, PLATFORM_MACHINE_KEYS, isPlatformMachineKey } from './task-state-machines.js';
-import { validateIntentPackBody, versionMachinesErrors, intentKeysOf, needsOf, resolveStoredPack, UNIVERSAL_INTENT_KEYS, WORK_MANAGEMENT_INTENT_KEYS, type IntentPack, type StoredIntentPack } from './intent-pack.js';
+import { DELEGATE_SUBTASKS_TOOL_NAME } from './fan-out-delegation.js';
+import { validateIntentPackBody, versionMachinesErrors, intentKeysOf, needsOf, resolveStoredPack, UNIVERSAL_INTENT_KEYS, type IntentPack, type StoredIntentPack } from './intent-pack.js';
 import { parseIntakeConfig, type IntakeConfig } from './onboarding-intake.js';
 import { platformRoutesServedOn, retiredRouteKeyError, seedByIntentFromGlobalStrategy, TRIVIAL_ROUTE_KEYS } from './model-resolver.js';
 import { hydrateBodies, type ProfileBodyRef } from './profile-bodies.js';
@@ -68,7 +69,7 @@ import { canonicalize } from './canonical-json.js';
 import type { WorkflowLayout } from './workflow-layout.js';
 import { isNoActiveVersion } from './active-label.js';
 import { isTransientReadError, readWithRetry as retryTransient } from './transient-retry.js';
-import { modelFits, outputOf } from '../../../lib/config/model-availability.js';
+import { modelFits, outputOf } from '../../../lib/config/model-availability';
 import { buildSourceTable, sourceLookup, whenErrors, withUnreadCatalog } from './variables.js';
 import { GOLDEN_SET_CAPACITY } from './golden-upload.js';
 
@@ -456,6 +457,14 @@ export interface AssistantCopy {
    * so. Whatever a deployment writes must make clear nothing was done, or somebody will assume it was.
    */
   nothingChanged?: string;
+  /** A fan-out's reply where some parts did not finish; carries {failed} and {total}. */
+  fanOutPartial?: string;
+  /** A fan-out where no part finished. */
+  fanOutNothingFinished?: string;
+  /** A task step's answer when a tool the step requires did not run, so the task stays in the step; says how to finish it. */
+  stepRequirementNotMet?: string;
+  /** The same step's answer where the active version cannot run what the step requires, so asking again cannot finish it. */
+  stepRequirementUnconfigured?: string;
   /** What a battle side's round-2 placeholder becomes when it declines to rebut. */
   battleNoRebuttal?: string;
   /** The note after a long answer whose later parts could not be posted. Says the answer is incomplete. */
@@ -557,6 +566,29 @@ export interface AssistantCopy {
   triageAskInFlight?: string;
   /** Closes the reading by inviting the person to change the order or drop something. */
   triageInviteCorrection?: string;
+  /** "Get me a person" (WT28) was asked; the type's escalation role is being brought in. */
+  personRequested?: string;
+  /** Nobody could be brought in: none on duty, or none cleared for the conversation. */
+  personUnavailable?: string;
+  /** The conversation's type declares no one to bring in. */
+  personNotOffered?: string;
+  /** The owner accepted the meeting the person asked for: when, how long, and that it opens in the conversation. */
+  meetingAccepted?: string;
+  /** The owner declined the meeting the person asked for. */
+  meetingDeclined?: string;
+  /** An accepted meeting starts soon: when, how long, and how many minutes until it starts. */
+  meetingReminder?: string;
+  /** An accepted meeting was cancelled. */
+  meetingCancelled?: string;
+  /** A request still waiting was withdrawn. */
+  meetingWithdrawn?: string;
+  /** A meeting was moved to a new time. */
+  meetingMoved?: string;
+  /** The new time asked for was declined; the meeting stands. */
+  meetingMoveDeclined?: string;
+  meetingMoveWithdrawn?: string;
+  /** A call the person asked for was not placed: a deployment's spend limit on calls refused it. */
+  callLimitReached?: string;
   /**
    * What this assistant says when a turn died and its retries are spent.
    *
@@ -751,7 +783,7 @@ export interface ProfileDefinitionBody {
   intentWorkflows?: Record<string, import('./intent-workflow.js').IntentWorkflow>;
   /**
    * THE PROCESSES THIS ASSISTANT'S TEAM OWNS (SPEC-PROCESSES P1): each one's label, the workflows it links by id, and its
-   * declared metrics. Inline on the definition, never offloaded.
+   * declared metrics. A body of the profile store, stored as `processesRef` (DESIGN-PROCESSES section 4.2).
    */
   processes?: Record<string, import('./event-workflow.js').VersionProcess>;
   /**
@@ -761,6 +793,13 @@ export interface ProfileDefinitionBody {
    * (`versionVariablesErrors`); it cannot declare a source or change a source's trust.
    */
   variables?: Record<string, import('./variables.js').VersionVariable>;
+  /**
+   * WHICH INTENTS FAN OUT, AND HOW (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.3): an intent key to its delegation
+   * block. A turn of a named intent is offered `delegate_subtasks`; a turn of any other is not. The leaf model is one this
+   * version answers on and the leaf tools are this version's own read-only tools (`versionDelegationErrors`). Part of
+   * what the assistant does, so hashed into `configId`; turned off by activating a version without it.
+   */
+  delegation?: import('./fan-out-delegation.js').VersionDelegation;
   /**
    * RETIRED (W1): a version stored before the welcome became a workflow may carry its welcome here. Nothing reads it:
    * the welcome is the version's `assistant-joined` workflow, and `npm run migrate-legacy-welcome` carries a stored
@@ -883,6 +922,19 @@ export interface ProfileDefinition extends ProfileDefinitionBody {
    */
   eventWorkflowsListed?: Array<{ name: string; on: string; types?: string[] }>;
   eventRoleTasks?: Array<{ workflow: string; step: string; role: string; machine: string }>;
+  /** WHERE THE FAN-OUTS' BODY IS STORED (`offloadBodies`): envelope, not body, on the same terms as `eventWorkflowsRef`. */
+  delegationRef?: ProfileBodyRef;
+  /**
+   * WHERE THE PROCESSES' BODY IS STORED (`offloadBodies`): envelope, not body, on the same terms as `eventWorkflowsRef`. Nothing
+   * is kept beside it: a reader of the stored parameter reads the body (`storedProcessesOf`).
+   */
+  processesRef?: ProfileBodyRef;
+  /**
+   * WHAT THE OFFLOADED FAN-OUTS MAY REACH, each intent's leaf model and tools, kept beside `delegationRef` because the vend decides
+   * a leaf's session from the parameter alone (`grantDefinitionOf`). ENVELOPE, NOT BODY: never hashed, and derived again from
+   * the block whenever the body is written, by the same writer, so it cannot say more than the block does.
+   */
+  delegationReach?: import('./fan-out-delegation.js').DelegationReach;
   /**
    * WHERE THE CONSOLE DRAWS EACH WORKFLOW STEP (ADR-061 decision 7): inline only on a definition the console reads or is about
    * to write, and stored as `layoutRef` (`offloadBodies`), never inline in the parameter. ENVELOPE, NOT BODY: absent from
@@ -1006,6 +1058,8 @@ const RUNTIME_EDITABLE_KEYS: ReadonlyArray<keyof ProfileDefinitionBody> = [
   'processes',
   // WHICH VALUES IT READS, and what it says when one is missing, are part of what it says.
   'variables',
+  // WHICH INTENTS FAN OUT is part of what it does: a version with a delegation block is a different version.
+  'delegation',
   // WHAT IT MUST BE MEASURED ON is a statement about this assistant, changed through a version like the rest of it.
   'goldenSet',
   // WHAT IT IS CALLED IS PART OF WHAT IT IS, on the same terms as `copy` above: a rename that did not
@@ -1124,7 +1178,8 @@ export function versionMachineErrors(pack: { machines?: unknown } | undefined, t
       for (const [state, def] of Object.entries(states)) {
         const named = [
           ...(Array.isArray(def?.tools) ? def.tools : []),
-          ...(Array.isArray(def?.requiresTool) ? def.requiresTool : []),
+          // A required fan-out is offered by the version's `delegation` block, never by `tools` (`requiredFanOutErrors`).
+          ...(Array.isArray(def?.requiresTool) ? def.requiresTool.filter((t) => t !== DELEGATE_SUBTASKS_TOOL_NAME) : []),
         ];
         const outside = [...new Set(named)].filter((t) => typeof t === 'string' && !allowed.has(t));
         if (outside.length) {
@@ -1427,6 +1482,7 @@ export function bodyFrom(obj: Partial<ProfileDefinitionBody>): ProfileDefinition
     ...(obj.intentWorkflows !== undefined ? { intentWorkflows: obj.intentWorkflows as ProfileDefinitionBody['intentWorkflows'] } : {}),
     ...(obj.processes !== undefined ? { processes: obj.processes as ProfileDefinitionBody['processes'] } : {}),
     ...(obj.variables !== undefined ? { variables: obj.variables as ProfileDefinitionBody['variables'] } : {}),
+    ...(obj.delegation !== undefined ? { delegation: obj.delegation as ProfileDefinitionBody['delegation'] } : {}),
     ...(obj.welcome !== undefined ? { welcome: obj.welcome as LegacyWelcome } : {}),
     // THIS IS A WHITELIST, so a field absent from it is SILENTLY DROPPED from every stored body -
     // which is what happened to `displayName`. It was declared on the body type, validated on the way
@@ -1870,6 +1926,8 @@ export interface ResolvedActiveProfile {
   processes?: ProfileDefinitionBody['processes'];
   /** The variables this version names (`ProfileDefinitionBody.variables`). */
   variables?: ProfileDefinitionBody['variables'];
+  /** The intents this version fans out on (`ProfileDefinitionBody.delegation`). */
+  delegation?: ProfileDefinitionBody['delegation'];
   contextSources?: string[];
 }
 
@@ -2094,7 +2152,7 @@ export async function resolveProfileVersion(
  */
 /** A stored definition with its body pointers dropped, for a `withoutBodies` read: its persona and pack fall to the seed. */
 function withoutBodyPointers(def: ProfileDefinition): ProfileDefinition {
-  const { personaRef: _persona, intentPackRef: _pack, intentWorkflowsRef: _workflows, eventWorkflowsRef: _events, ...rest } = def;
+  const { personaRef: _persona, intentPackRef: _pack, intentWorkflowsRef: _workflows, eventWorkflowsRef: _events, delegationRef: _delegation, delegationReach: _reach, processesRef: _processes, ...rest } = def;
   return rest as ProfileDefinition;
 }
 
@@ -2135,6 +2193,20 @@ export function resolveFromDefinition(
     throw new Error(
       `[active-profile] '${profileName}' version ${def.configId} was resolved without hydrating its `
       + 'event-workflows pointer; call hydrateBodies on a stored definition before serving it.',
+    );
+  }
+  // AND FOR THE FAN-OUTS: unhydrated, each fanning intent would answer alone while reporting this version.
+  // AND FOR THE PROCESSES: unhydrated, every linked run would start with no process id while reporting this version.
+  if (def.processesRef && def.processes === undefined) {
+    throw new Error(
+      `[active-profile] '${profileName}' version ${def.configId} was resolved without hydrating its `
+      + 'processes pointer; call hydrateBodies on a stored definition before serving it.',
+    );
+  }
+  if (def.delegationRef && def.delegation === undefined) {
+    throw new Error(
+      `[active-profile] '${profileName}' version ${def.configId} was resolved without hydrating its `
+      + 'delegation pointer; call hydrateBodies on a stored definition before serving it.',
     );
   }
   // The seed this merges over is resolved HERE rather than by the caller: an experiment variant must not
@@ -2191,6 +2263,7 @@ export function resolveFromDefinition(
     intentWorkflows: def.intentWorkflows,
     processes: def.processes,
     variables: def.variables,
+    delegation: def.delegation,
     contextSources: def.contextSources,
   };
   // EVERY VERSION THIS CONTAINER SERVES IS ONE A TASK MAY HAVE STARTED ON, so its machines are recorded by configId

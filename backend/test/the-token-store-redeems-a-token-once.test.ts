@@ -61,7 +61,9 @@ describe('the key and the record', () => {
   });
 
   it('names every kind the plan does, each with its one writer', () => {
-    expect(Object.keys(TOKEN_KINDS).sort()).toEqual(['assertion-jti', 'claim', 'guest-bind', 'guest-family', 'guest-refresh', 'invitation', 'proposal', 'registration', 'reply', 'unsubscribe']);
+    expect(Object.keys(TOKEN_KINDS).sort()).toEqual(['assertion-jti', 'claim', 'guest-bind', 'guest-family', 'guest-refresh', 'invitation', 'proposal', 'registration', 'release', 'reply', 'unsubscribe']);
+    // A summary released by one classification's task service to a shared one (`lib/release.ts`): keyed by its addresses, bounded.
+    expect(TOKEN_KINDS.release).toEqual({ writer: 'task-service', redemption: 'bounded', built: true });
     // An agent step's proposal (ADR-061 decision 8): written by the processor, applied once by its addressee.
     expect(TOKEN_KINDS.proposal).toEqual({ writer: 'assistant', redemption: 'single-use', built: true });
     expect(TOKEN_KINDS.unsubscribe.redemption).toBe('bounded');

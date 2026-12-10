@@ -26,6 +26,10 @@ import { parseNotifyDirective } from '../lambda/src/lib/channel-notify';
 const CHANNEL = { channelArn: 'arn:chan', bearerArn: 'arn:bot' };
 const sent = () => mockSend.mock.calls.map((c) => c[0].input);
 const raised = () => mockEventsSend.mock.calls.flatMap((c) => c[0].input.Entries).map((e: { Detail: string }) => JSON.parse(e.Detail));
+/** The `admin_notice_unraised` lines a spied `console.log` saw, each carrying its own metric (embedded metric format). */
+const unraisedLines = (spy: jest.SpyInstance): Array<Record<string, unknown>> => spy.mock.calls
+  .map((c) => { try { return JSON.parse(String(c[0])) as Record<string, unknown>; } catch { return {}; } })
+  .filter((l) => l._event === 'admin_notice_unraised');
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -84,19 +88,31 @@ describe('posting an admin notice into the channel', () => {
 });
 
 describe('raising an admin notice', () => {
-  it('is an ae.alert event on the bus, and no message', async () => {
+  it('is an ae.alert event on the admin notice bus, and no message', async () => {
     expect(await postAdminNotice({ content: 'x', subject: 'y', messageType: 'clean_copy_run' })).toBe(true);
     expect(mockSend).not.toHaveBeenCalled();
     const entries = mockEventsSend.mock.calls[0][0].input.Entries;
-    expect(entries).toEqual([expect.objectContaining({ Source: 'ae.alert', DetailType: 'clean_copy_run' })]);
+    expect(entries).toEqual([expect.objectContaining({ EventBusName: 'agent-echelon-admin-notices', Source: 'ae.alert', DetailType: 'clean_copy_run' })]);
     expect(raised()[0]).toEqual({ instance: 'agent-echelon', notice: { content: 'x', subject: 'y', messageType: 'clean_copy_run' } });
+  });
+
+  it('DENY: with no instance, names no bus and puts nothing anywhere, the default bus included, and says it was not raised', async () => {
+    delete process.env.ALERT_INSTANCE;
+    const out = jest.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await postAdminNotice({ content: 'x', subject: 'y', messageType: 't' })).toBe(false);
+    expect(mockEventsSend).not.toHaveBeenCalled();
+    expect(unraisedLines(out)).toEqual([expect.objectContaining({ messageType: 't', reason: 'no-instance', NoticeUnraised: 1 })]);
+    out.mockRestore();
+    process.env.ALERT_INSTANCE = 'agent-echelon';
   });
 
   it('reports a refused entry as not raised', async () => {
     mockEventsSend.mockResolvedValue({ FailedEntryCount: 1, Entries: [{ ErrorCode: 'AccessDenied' }] });
-    const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const out = jest.spyOn(console, 'log').mockImplementation(() => {});
     expect(await postAdminNotice({ content: 'x', subject: 'y', messageType: 't' })).toBe(false);
-    err.mockRestore();
+    // ONE LINE CARRYING ITS OWN METRIC, which an alarm in AdminServices tells (DESIGN-EVENT-TARGETS 13.1).
+    expect(unraisedLines(out)).toEqual([expect.objectContaining({ messageType: 't', reason: 'AccessDenied', NoticeUnraised: 1 })]);
+    out.mockRestore();
   });
 });
 

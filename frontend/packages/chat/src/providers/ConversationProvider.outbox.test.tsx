@@ -143,6 +143,15 @@ describe('ConversationProvider - the outbox', () => {
     expect(localStorage.getItem('ae.composer.v1.outbox.self')).toBeNull();
   });
 
+  it('a text or a call asked for rides the message as its notify directive, which the bridge reads', async () => {
+    await mountWithConversationOpen();
+    sendMessage.mockResolvedValue(sent('m4', 'late'));
+    await act(async () => { await held.ctx!.sendMessage('late', undefined, { notifySms: true, mentionArns: ['arn:aws:chime:us-east-1:1:app-instance/i/user/tech'] }); });
+    expect(JSON.stringify(sendMessage.mock.calls.at(-1))).toContain('"notify":{"sms":true}');
+    await act(async () => { await held.ctx!.sendMessage('call', undefined, { notifyCall: true, notifySms: true }); });
+    expect(JSON.stringify(sendMessage.mock.calls.at(-1))).toContain('"notify":{"call":true,"sms":true}');
+  });
+
   it('a confirmed send leaves nothing in the outbox', async () => {
     await mountWithConversationOpen();
     sendMessage.mockResolvedValue(sent('m3', 'hello'));

@@ -31,6 +31,14 @@ export default defineConfig({
     globals: true,
     environment: 'jsdom',
     setupFiles: './src/test/setup.ts',
+    // THE DEPLOYMENT'S DECLARATIONS ARE NOT THE TESTS': `gen-frontend-env.mjs` writes whichever deployment it last read into `.env`,
+    // and a test that needs a declaration passes its own. Blank here, every run sees the widget's own defaults.
+    env: {
+      VITE_WIDGET_GUEST_NOTICE: '',
+      VITE_WIDGET_PHONE_CONSENT: '',
+      VITE_WIDGET_CONVERSATION_CATEGORIES: '',
+      VITE_WIDGET_CONTACT_KINDS: '',
+    },
     root: '.',
   },
 })

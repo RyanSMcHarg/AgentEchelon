@@ -10,6 +10,7 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { SHIPPED_EVENT_WORKFLOWS, eventWorkflowErrors, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
+import { routerSource } from '../helpers/router-source';
 
 const clone = (wf: EventWorkflow) => JSON.parse(JSON.stringify(wf)) as EventWorkflow & { states: Record<string, Record<string, Record<string, unknown>>> };
 
@@ -39,7 +40,7 @@ describe('what a step may declare', () => {
 });
 
 describe('the asked turn carries it, and the processor delivers it', () => {
-  const router = readFileSync(join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const processor = readFileSync(join(__dirname, '../../lambda/src/assistant-async-processor.ts'), 'utf8');
   it('the router hands the asking step\'s delivery to the asked turn', () => {
     expect(router).toMatch(/\.\.\.\(def\.deliver === 'file' \? \{ deliver: 'file' as const \} : \{\}\)/);

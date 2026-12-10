@@ -4,20 +4,20 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { TOKEN_OPEN, encodeAddressTokens, type AddressableMember, type MemberNameResolver } from '@ae/shared/utils/addressTokens.ts';
 import { remarkAddressChips, withAddressChips } from './addressChips';
-import { hasMarkdownPrefix, withoutMarkdownPrefix } from '../utils/markdownPrefix';
+import { hasMarkdownPrefix, withoutMarkdownPrefix } from '@ae/shared/utils/markdownPrefix.ts';
 import { meetingLinkConversation, meetingWindowRequest, openMeetingWindow } from '../utils/meetingWindow';
 import { openConversationLinkInPlace } from '../hooks/useConversationDeepLink';
 import { openTranscript, transcriptLinkTarget } from '../utils/transcriptLink';
 
-/** An ended meeting card's hosts, by person id, and the reader's own id: its transcript and recording are the hosts'. */
+/** An ended meeting card's hosts, by person id, and the reader's own id: its recording is the hosts'. */
 export interface MeetingFiles { hosts: readonly string[]; viewerId: string }
 const MeetingFilesContext = createContext<MeetingFiles | undefined>(undefined);
 
 /**
- * A MEETING TRANSCRIPT'S OR RECORDING'S LINK (`?transcript=<key>`, `?recording=<key>`, `utils/transcriptLink.ts`): the server
- * signs it only for the meeting's hosts (SPEC-ASSISTANT-MEETINGS FR28, FR70). On a card that names its hosts, a host is offered
- * it to view and to download, and anyone else is told it is the hosts' instead of a link that would be refused. Either way
- * it says so in place when it could not be opened.
+ * A MEETING RECORDING'S LINK (`?recording=<key>`, `utils/transcriptLink.ts`): the server signs it only for the meeting's hosts
+ * (SPEC-ASSISTANT-MEETINGS FR70). On a card that names its hosts, a host is offered it to view and to download, and anyone
+ * else is told it is the hosts' instead of a link that would be refused. Either way it says so in place when it could not be
+ * opened. The meeting's transcript is its transcript conversation, a conversation link every member of the meeting follows.
  */
 function TranscriptAnchor({ transcript, children, ...props }: React.ComponentPropsWithoutRef<'a'> & { transcript: { key: string; conversationId: string } }) {
   const { t } = useTranslation();
@@ -133,6 +133,17 @@ const MARKDOWN_COMPONENTS = {
         </a>
       )
       : <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>;
+  },
+  // A MESSAGE'S TEXT LOADS NO IMAGE. An image a conversation holds is an attachment, shown by `AttachmentDisplay`
+  // through the presigned path; markdown in a message names a URL anyone could have written, so it is shown as a
+  // link the reader may choose to open, never fetched on render. Nothing in a message's text reaches another host
+  // without a click.
+  img: ({ src, alt, node: _node }: React.ComponentPropsWithoutRef<'img'> & { node?: unknown }) => {
+    const href = typeof src === 'string' && /^https:\/\//i.test(src) ? src : undefined;
+    const label = alt || href || '';
+    return href
+      ? <a className="message-image-link" href={href} target="_blank" rel="noopener noreferrer nofollow">{label}</a>
+      : <span className="message-image-link">{label}</span>;
   },
 };
 

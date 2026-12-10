@@ -210,7 +210,7 @@ describe('a stop leaves the queue alone', () => {
   it('nothing clears the queue because of a stop', () => {
     // `clearQueue` has one legitimate caller: the turn that has just turned those messages into
     // tasks. A stop-conditioned clear anywhere is the defect returning.
-    for (const rel of ['lib/triage-on-arrival.ts', 'assistant-async-processor.ts', 'lib/async-processor-core.ts']) {
+    for (const rel of ['lib/triage-on-arrival.ts', 'assistant-async-processor.ts', 'lib/async-processor-core.ts', 'lib/turn-contract.ts', 'lib/turn-identity.ts', 'lib/turn-history.ts', 'lib/turn-tools.ts', 'lib/turn-delivery.ts', 'lib/turn-task-transitions.ts', 'lib/turn-record.ts', 'lib/turn-documents.ts', 'lib/turn-guardrails.ts', 'lib/turn-prompt.ts', 'lib/turn-duel.ts']) {
       expect(/wasStoppedSince[sS]{0,400}?clearQueue/.test(read(rel))).toBe(false);
     }
   });

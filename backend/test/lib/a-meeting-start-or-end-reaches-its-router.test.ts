@@ -12,9 +12,10 @@ import { EVENT_WORKFLOW_EVENTS, eventRunKey } from '../../lambda/src/lib/event-w
 import { eventNaturalKey } from '../../lambda/src/lib/event-natural-key';
 import { EVENT_FIELDS } from '../../lambda/src/lib/variables';
 import { durationMinutes, lifecycleEventOf, readLifecycleHandoff } from '../../lambda/src/lib/meeting-lifecycle';
-import { handleMeetingLifecycle } from '../../lambda/src/router-agent-handler';
+import { handleMeetingLifecycle } from '../../lambda/src/lib/router/meetings';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -54,7 +55,7 @@ describe('the router checks before anything happens', () => {
   });
 
   it('reads the tag, the archive state and its own record of the meeting, in that order, before the card and the run', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     const start = router.indexOf('export async function handleMeetingLifecycle(');
     const fn = router.slice(start, router.indexOf('\nexport async function', start + 10));
     const order = [
@@ -72,7 +73,7 @@ describe('the router checks before anything happens', () => {
   });
 
   it('emails the room on a person\'s start, as a workflow\'s start does, its button opening the meeting window', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     const start = router.indexOf('export async function handleMeetingLifecycle(');
     const fn = router.slice(start, router.indexOf('\nexport async function', start + 10));
     expect(fn).toContain('content: (chat) => (started ? `@humans ${chat}` : chat)');
@@ -85,7 +86,7 @@ describe('the router checks before anything happens', () => {
 
 /** One function of the router's source, from its declaration to the next top-level function. */
 const routerFn = (name: string): string => {
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
   const start = router.search(new RegExp(`\\n(export )?async function ${name}[(<]`));
   expect(start).toBeGreaterThan(-1);
   const next = router.slice(start + 10).search(/\n(export )?async function /);
@@ -96,8 +97,10 @@ describe('the call of an incident room names its incident', () => {
   it('is announced by the alarm the room watches, from its own record, and what the alarm reports now', () => {
     const fn = routerFn('meetingStartedCard');
     // The alarm comes from the server-only row the creator wrote, never from the event or the message.
-    expect(fn).toContain("typeof record?.watchedAlarm === 'string' && record.watchedAlarm ? record.watchedAlarm : ''");
-    expect(fn).toContain('alarmStateNow(incident)');
+    // By its ARN, or its bare name on a row written before the ARN (ADR-069 decision 13), and said by its name.
+    expect(fn).toContain('const watched = alarmRefOf(record?.watchedAlarm);');
+    expect(fn).toContain("const incident = watched?.name ?? '';");
+    expect(fn).toContain('alarmStateNow(watched.arn ?? watched.name)');
     expect(fn).toContain('(incident ? MEETING_INCIDENT_TEMPLATE : MEETING_NOTICE_TEMPLATE)');
   });
 
@@ -122,7 +125,7 @@ describe('the call of an incident room names its incident', () => {
     expect(routerFn('postMeetingCard')).toContain('sayMeetingCard(');
     expect(routerFn('sayMeetingCard')).toContain('meetingCardTemplate(args.name, args.assistant, args.version, args.room, { shipped })');
     expect(routerFn('handleMeetingLifecycle')).toContain('const speaker = await cardSpeaker(primary.botArn, room);');
-    expect(read('lambda/src/router-agent-handler.ts')).toContain("...(speaker.decision.decision === 'decline' ? {} : { assistant: speaker.decision.profile.name }), version: speaker.served?.version");
+    expect(routerSource()).toContain("...(speaker.decision.decision === 'decline' ? {} : { assistant: speaker.decision.profile.name }), version: speaker.served?.version");
   });
 
   it('says the alarm in the room and the email, and leaves the reason out where CloudWatch gave none', () => {

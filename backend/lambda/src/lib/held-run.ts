@@ -25,6 +25,8 @@ import { parentArnOf } from './related-conversations.js';
 export interface HeldRunRecords {
   hold: (input: { waitId: string; channelArn: string; continuation: Record<string, unknown> }) => Promise<{ claimed: boolean; reason?: string }>;
   read: (input: { waitId: string; channelArn: string }) => Promise<Record<string, unknown> | null>;
+  /** A connector fact's record given back once a run and a fact met on it (`releaseFactWait`); only a fact wait has it. */
+  releaseFact?: (input: { waitId: string; channelArn: string; met: { runKey: string; step: string } | 'ended' }) => Promise<boolean>;
 }
 
 /**
@@ -49,6 +51,14 @@ export const joinDeadlineWaitId = (runKey: string, step: string): string => `wai
  * run-wait schedule, and goes on as `timed-out` where the creator never handed the run back.
  */
 export const OPEN_WAIT_PREFIX = 'wait-open-';
+/** A wait on a connector fact (ADR-069 decision 5): one record per conversation and fact type, which the run and the fact meet on. */
+export const FACT_WAIT_PREFIX = 'wait-fact-';
+export const factWaitId = (detailType: string): string => `${FACT_WAIT_PREFIX}${contentHash12({ fact: detailType })}`;
+/**
+ * The mark that one vendor event of a type has met its conversation's wait: written once it met it, read before it meets it again,
+ * so a redelivery after the record was given back (`releaseFactWait`) never stands as a new arrival for the next wait.
+ */
+export const factSeenId = (detailType: string, eventId: string): string => `${factWaitId(detailType)}-seen-${contentHash12({ eventId })}`;
 /** The record an `open` step's backstop is held under, in the conversation whose run asked for the child. */
 export const openBackstopWaitId = (runKey: string, step: string): string => `${OPEN_WAIT_PREFIX}${contentHash12({ runKey, step })}`;
 /** How long an `open` step waits for the creator to hand the run back before its backstop takes the failure edge, in minutes. */
@@ -124,8 +134,11 @@ export async function holdUntilEnded(
   if (out.reason !== 'already_claimed') return { failed: true };
   const there = await records.read({ waitId, channelArn }).catch(() => null);
   if (!there) return { failed: true };
-  // THE OTHER SIDE CAME FIRST: its ending is the record. Otherwise the record is this run's own, held by a redelivery.
-  return typeof there[ENDED] === 'string' ? { came: there[ENDED] as string } : { held: true };
+  // THE OTHER SIDE CAME FIRST: its ending is the record. Otherwise the record is this run's own, held by a redelivery; one another
+  // run holds (its run key or step differs) is never read as this run's, and the step fails rather than wait on nothing.
+  if (typeof there[ENDED] === 'string') return { came: there[ENDED] as string };
+  const own = (k: string) => continuation[k] === undefined || there[k] === continuation[k];
+  return own('runKey') && own('step') ? { held: true } : { failed: true };
 }
 
 /**

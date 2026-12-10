@@ -16,7 +16,7 @@ related:
 
 ## Issue & the state that forced the decision
 
-> **This section records the state at decision time, not today's.** Option D is implemented: the terminal model call offers tool specs and runs a self-hosted, in-Lambda tool loop (`lib/async-processor-core.ts:1478-1688`), and `load_company_context` is one of the tools it answers (`:1656`). The gap described below, a tool that is deployed but never fires, is closed.
+> **This section records the state at decision time, not today's.** Option D is implemented: the terminal model call offers tool specs and runs a self-hosted, in-Lambda tool loop (`lib/async-processor-core.ts:563`), and `load_company_context` is one of the tools it answers (`:1656`). The gap described below, a tool that is deployed but never fires, is closed.
 
 What a team wants from this layer is an assistant that answers grounded in the right, access-appropriate company knowledge, while the deployer keeps fine-grained control over which model (and which provider) handles each kind of request and what it costs. The build-vs-adopt question underneath is whether to hand that orchestration to a managed runtime (Bedrock Agents) or keep it in AE's own pipeline - the decision this ADR makes. Current state is what forces the question: AE's per-tier Bedrock Agents and their action groups - notably the tier-scoped `load_company_context` (PR #16) - are **deployed but never executed at runtime**. The terminal model call is the **Converse API with no tool loop**, so the tool never fires. That breaks the product's defense-in-depth story (basic should decline product questions; premium should cite financials) because nothing invokes the tier-scoped retrieval.
 

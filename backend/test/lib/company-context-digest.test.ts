@@ -85,16 +85,21 @@ describe('loadContextDigest', () => {
     const digest: DigestEntry[] = [
       { title: 'Financial data', description: 'ARR', classification: 'premium' },
     ];
-    mockS3Send.mockResolvedValue({
-      Body: { transformToString: async () => JSON.stringify(digest) },
-    });
+    const feeds: DigestEntry[] = [
+      { title: 'A post', description: 'From a context feed', classification: 'premium' },
+    ];
+    mockS3Send.mockImplementation(async (cmd: { input: { Key?: string } }) => ({
+      Body: { transformToString: async () => JSON.stringify(cmd.input.Key === 'context/premium/_digest.feeds.json' ? feeds : digest) },
+    }));
 
     const first = await loadContextDigest(BUCKET, 'premium');
-    expect(first).toEqual(digest);
+    // The classification's own digest, then the context feeds' part beside it.
+    expect(first).toEqual([...digest, ...feeds]);
+    expect(mockS3Send.mock.calls.map(([c]) => c.input.Key)).toEqual(['context/premium/_digest.json', 'context/premium/_digest.feeds.json']);
     // Second call is served from the warm cache — no extra S3 fetch.
     const second = await loadContextDigest(BUCKET, 'premium');
-    expect(second).toEqual(digest);
-    expect(mockS3Send).toHaveBeenCalledTimes(1);
+    expect(second).toEqual([...digest, ...feeds]);
+    expect(mockS3Send).toHaveBeenCalledTimes(2);
   });
 
   it('returns [] when the digest is missing', async () => {

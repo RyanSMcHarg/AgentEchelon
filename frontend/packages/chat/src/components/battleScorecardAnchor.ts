@@ -22,7 +22,7 @@
  * tree is one that does not get tested.
  */
 
-import { continuationParentId } from '../utils/continuationOrder';
+import { continuationParentId } from '@ae/shared/utils/continuationOrder.ts';
 
 /** The shape this rule needs, and nothing more: a message may belong to a battle. */
 export interface BattleAnchorable {

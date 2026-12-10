@@ -39,6 +39,13 @@ export interface DeclaredAssistantsSeedProps {
   fulfillmentArn: string;
 }
 
+/**
+ * How a bot is admitted to its fulfillment function: a permission for its own alias, written by the provisioner. A seed re-runs only
+ * on a property change, so this is also how every seed's reconcile is run again: a deploy that fails after some seeds ran and rolls
+ * back can leave a function without its bots' permissions, and bumping the suffix re-runs every seed once (`reconcileLexInvoke`).
+ */
+export const LEX_INVOKE_SCHEME = 'per-alias-2';
+
 export class DeclaredAssistantsSeed extends Construct {
   /** The declared primary's identity, from the seed's answer. Empty when the declaration names no primary. */
   public readonly primaryBotArn: string;
@@ -113,7 +120,9 @@ export class DeclaredAssistantsSeed extends Construct {
       // THE DECLARATION IS THE PROPERTY, so the seed runs exactly when what is declared changes, and an unchanged
       // deploy asks for nothing. The provisioner decides what a delete removes (the assistants this declaration
       // names), so CloudFormation's own policy is the default.
-      properties: { declaration: JSON.stringify(declaration) },
+      // `lexInvoke` names how a bot is admitted to its fulfillment function, so the one deploy that changes the scheme
+      // runs every seed once and its reconcile admits the bots built before it (`reconcileLexInvoke`); a constant after.
+      properties: { declaration: JSON.stringify(declaration), lexInvoke: LEX_INVOKE_SCHEME },
     });
   }
 }

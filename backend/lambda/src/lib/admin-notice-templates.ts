@@ -80,11 +80,103 @@ const ENTRIES: readonly ShippedMessageEntry[] = [
     chat: 'A per-person grant for the **{{connector}}** connector failed revocation at the vendor on every retry and has been deleted here. Revoke it at the vendor by hand for person `{{person}}`.',
     'email.subject': 'A {{connector}} grant could not be revoked at the vendor',
   }),
+  notice('surface-original-remains', 'Tells the operators a message deleted or redacted here still stands on the client surface it came from', { connector: id, conversation: id }, {
+    chat: 'A message deleted or redacted in conversation `{{conversation}}` came from the **{{connector}}** connector\'s surface, where its original still stands: only that workspace\'s administrators can remove it there.',
+    'email.subject': 'A removed message still stands on {{connector}}',
+  }),
+  // A MEMBER THE PLATFORM CANNOT NAME: a surface user in a bound channel who is no linked member of its conversation (`chat`), or a
+  // conversation member with no identity on the surface (`chat.member`). Ids alone, never a name or a message's words.
+  notice('surface-member-unidentified', 'Tells the operators a client surface channel held someone the platform cannot name, and what was done', {
+    connector: id, channel: id, account: id, action: id,
+  }, {
+    chat: 'Security: the **{{connector}}** channel `{{channel}}` held the account `{{account}}`, which is not the linked account of any member of its conversation. Action taken: `{{action}}` (`removed`: the account was removed from the channel; `removal-refused`: the surface refused the removal, so remove the account by hand and check the app\'s scopes).',
+    'chat.member': 'Security: member `{{account}}` of the conversation bound to the **{{connector}}** channel `{{channel}}` was addressed there and has no linked account on that surface, so the address was said as a name. Action taken: `{{action}}`.',
+    'email.subject': '[Security] {{connector}} channel {{channel}} held an account the platform cannot name',
+  }),
+  // EACH CONFLICT NAMES ITS OWN REMEDY: the provider's assignment wins over another person's link by an override (`chat`); a person's own
+  // link of another account is removed by unlinking that person at the issuer's provisioned connectors (`chat.personHasAnother`), never
+  // by an override, which only moves an account another person holds.
+  notice('idp-link-conflict', 'Tells the operators an identity provider assigns a vendor account that conflicts with an existing link, and nothing was changed', {
+    issuer: id, connector: id, account: text, reason: id, person: id,
+  }, {
+    chat: 'The identity provider **{{issuer}}** assigns the **{{connector}}** account `{{account}}` to a person, and that account is already linked to someone else (`{{reason}}`). Nothing was changed. To let the identity provider\'s assignment win, run `npm run idp-links -- reconcile --issuer {{issuer}} --prefer-idp {{connector}}:{{account}}`; otherwise correct the assignment at the identity provider.',
+    'chat.personHasAnother': 'The identity provider **{{issuer}}** assigns the **{{connector}}** account `{{account}}` to person `{{person}}`, who already linked another **{{connector}}** account themselves (`{{reason}}`). Nothing was changed. If the assignment is right, ask the person to unlink their other account from their account settings, or unlink them at the issuer\'s provisioned connectors with `npm run idp-links -- unlink --issuer {{issuer}} --person {{person}}`, then run `npm run idp-links -- reconcile --issuer {{issuer}}`; otherwise correct the assignment at the identity provider.',
+    'email.subject': '[Security] An identity provider assignment conflicts with a {{connector}} link',
+  }),
+  notice('idp-answer-unclear', 'Tells the operators an identity provider gave an answer that does not say whether an account is still assigned, and nothing was changed', {
+    issuer: id, connector: id, reason: id, person: id,
+  }, {
+    'chat.person': 'The identity provider **{{issuer}}** did not say clearly whether person `{{person}}` still holds their **{{connector}}** account (`{{reason}}`: `user-not-found`, their user is not visible to its API client and could not be confirmed deleted; `app-not-found`, the declared app is not visible to its API client; `app-inactive`, the app is deactivated; `forbidden`, the API client lacks a scope or a role). Their link was kept. If the person was removed at the identity provider, unlink them: `npm run idp-links -- unlink --issuer {{issuer}} --person {{person}}`. Otherwise correct the declaration or the API client\'s access, then run `npm run idp-links -- reconcile --issuer {{issuer}}`.',
+    chat: 'The identity provider **{{issuer}}** did not say clearly whether a **{{connector}}** account is still assigned (`{{reason}}`: `app-not-found`, the declared app is not visible to its API client, so check the connector\'s `provisionedBy.app` and that the app exists; `app-inactive`, the app is deactivated; `user-not-found`, the user is not visible to its API client, so check that the API client\'s admin role covers the user; `forbidden`, the API client lacks a scope or a role). Nothing was linked or unlinked. Correct the declaration or the API client\'s access, then run `npm run idp-links -- reconcile --issuer {{issuer}}`.',
+    'email.subject': '[Security] {{issuer}} did not say whether a {{connector}} account is assigned',
+  }),
+  notice('telephony-call-limit', 'Tells the operators a call was refused because the deployment reached a spend limit on calls', { connector: id, limit: id }, {
+    chat: 'A call on the **{{connector}}** connector was refused: its **{{limit}}** limit is reached (`breaker-open`: the call breaker is open; `minutes`: this hour\'s call minutes are used; `concurrent`: the most calls at once are in progress; `unreadable`: a limit could not be read). New calls are refused until it clears. Said once an hour per limit.',
+    'email.subject': 'Calls are refused on {{connector}}: a spend limit is reached',
+  }),
+  notice('required-fan-out-undeclared', 'Tells the operators an assistant version runs a workflow step that requires a fan-out the version declares no delegation for, so that step holds every task', {
+    assistant: id, version: text, workflow: id, step: id, classification: id,
+  }, {
+    chat: '**{{assistant}}** ({{classification}}) version {{version}} cannot finish the **{{step}}** step of the **{{workflow}}** workflow. The step requires a fan-out (`delegate_subtasks`), and this version declares no `delegation` for `{{workflow}}`, so every task in that step stays there and its answer says it is not done. Import or activate a version of {{assistant}} that declares `delegation` for `{{workflow}}`. Said once per version.',
+    'email.subject': '{{assistant}} version {{version}} holds the {{workflow}} workflow at {{step}}: no delegation declared',
+  }),
   notice('guest-unavailable', 'Tells the operators guest sessions are refused because a control could not answer', { flow: id, detail: long }, {
     chat: 'Guest {{flow}} refused a visitor because something it decides on could not be read: {{detail}}. Every guest control fails closed, so visitors are refused until it answers again.',
     'email.subject': 'Guest sessions are refused: a control could not answer',
   }),
-  notice('activated-past-golden-gate', 'Tells the operators an administrator activated an assistant version past the golden gate', {
+  // A REGISTRATION HELD FOR AN ADMINISTRATOR (DESIGN-EVENT-TARGETS 13.11): identifiers and a time, never what the visitor typed.
+  // `console` is the run's own link to the registration in the console's Registrations view, or the view's name where the
+  // deployment declares no console origin.
+  notice('registration-awaiting-approval', 'Tells the operators a registration waits for an administrator\'s approval', {
+    registrationId: id, issuer: id, into: id, expiresAt: text, console: long,
+  }, {
+    chat: 'A registration through **{{issuer}}** waits for an administrator\'s approval. Approving it emails the visitor a sign-in link that opens a **{{into}}** conversation.\n'
+      + '**Registration:** `{{registrationId}}`\n**Lapses:** {{expiresAt}}\n**Review it:** {{console}}',
+    'email.subject': 'A registration waits for approval',
+  }),
+  // THE HOUR'S LIMIT REACHED: one notice in place of every registration notice past it, pointing at the view that lists them all.
+  notice('registration-notices-coalesced', 'Tells the operators more registrations are waiting this hour than are posted one by one', {
+    limit: text, console: long,
+  }, {
+    chat: 'More than {{limit}} registrations entered the wait this hour. The rest are not posted one by one; every waiting registration is listed in the console: {{console}}',
+    'email.subject': 'More registrations are waiting than are posted one by one',
+  }),
+  // A MEETING REQUEST WAITING FOR ITS OWNER (DESIGN-MEETING-REQUESTS 2): when and how long, and the console link where it is read and
+  // answered. The purpose, in the customer's words, is read in the console, never posted here.
+  notice('meeting-requested', 'Tells the owner a customer asks for a meeting', {
+    requestId: id, start: text, length: text, console: long,
+  }, {
+    chat: 'A customer asks for a **{{length}}-minute** meeting at **{{start}}**.\n**Request:** `{{requestId}}`\n**Accept or decline it:** {{console}}',
+    'email.subject': 'A meeting request waits for your answer',
+  }),
+  // AN ACCEPTED MEETING IS ABOUT TO START (DESIGN-MEETING-REQUESTS 4): the owner's reminder, beside the customer's in their conversation.
+  notice('meeting-reminder', 'Reminds the owner an accepted meeting starts soon', {
+    requestId: id, start: text, length: text, minutes: text, console: long,
+  }, {
+    chat: 'Your **{{length}}-minute** meeting at **{{start}}** starts in {{minutes}} minutes. It opens in the customer\'s conversation.\n**Request:** `{{requestId}}`\n**Open it:** {{console}}',
+    'email.subject': 'Your meeting at {{start}} starts in {{minutes}} minutes',
+  }),
+  // THE CUSTOMER NEVER JOINED (DESIGN-MEETING-REQUESTS 4): reported once, a few minutes after the start, from the meeting's own record.
+  notice('meeting-no-show', 'Tells the owner the customer did not join an accepted meeting', {
+    requestId: id, start: text, console: long,
+  }, {
+    chat: 'The customer did not join the meeting at **{{start}}**.\n**Request:** `{{requestId}}`\n**Open it:** {{console}}',
+    'email.subject': 'The customer did not join the meeting at {{start}}',
+  }),
+  // THE CUSTOMER WITHDREW OR CANCELLED (DESIGN-MEETING-REQUESTS 4): when, and the console link; never their words.
+  notice('meeting-withdrawn-by-customer', 'Tells the owner a customer withdrew a meeting request', {
+    requestId: id, start: text, console: long,
+  }, {
+    chat: 'The customer withdrew the meeting request for **{{start}}**.\n**Request:** `{{requestId}}`\n**Open it:** {{console}}',
+    'email.subject': 'A meeting request for {{start}} was withdrawn',
+  }),
+  notice('meeting-cancelled-by-customer', 'Tells the owner a customer cancelled an accepted meeting', {
+    requestId: id, start: text, console: long,
+  }, {
+    chat: 'The customer cancelled the meeting at **{{start}}**.\n**Request:** `{{requestId}}`\n**Open it:** {{console}}',
+    'email.subject': 'The meeting at {{start}} was cancelled',
+  }),
+  notice('activated-past-golden-gate','Tells the operators an administrator activated an assistant version past the golden gate', {
     assistant: id, version: text, refusal: id, actor: long, reason: long,
   }, {
     chat: '**{{assistant}}** version {{version}} was activated past the golden gate, which refused it with `{{refusal}}`.\n**By:** {{actor}}\n**Reason:** {{reason}}',

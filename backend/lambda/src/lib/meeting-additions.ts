@@ -49,6 +49,11 @@ export interface MeetingAdditionDeps {
   /** The service admin's bearer, which holds the membership grant. */
   serviceAdmin: () => Promise<string>;
   addMember: (input: { channelArn: string; inviteeArn: string; bearerArn: string }) => Promise<void>;
+  /**
+   * Whether a person is one of the deployment's own people (their clearance is a member classification's). Given where the
+   * classification is shared, so a person from outside the deployment never confirms an addition.
+   */
+  ownPerson?: (personArn: string) => Promise<boolean>;
   /** Whether a person's clearance reaches the classification. */
   admits: (personArn: string) => Promise<boolean>;
   /** Whether a bot is a live assistant of this classification; a read that fails throws. */
@@ -89,7 +94,8 @@ export async function addPeopleToMeeting(req: MeetingAddRequest, deps: MeetingAd
   // THE SECOND LAYER BEHIND THE APPLY ENDPOINT (tenet D3): the person who confirmed hosts the meeting or holds a room role
   // that confers moderation, by the rule the offer applies, read here from the server-side rows.
   const confirmer = personIdFromArn(req.invitedBy) ?? '';
-  if (!(await mayAddPeople(meetingRow.activeMeeting, confirmer, async () => holdsModeratingRole(roomRow, confirmer)))) {
+  if (!(await mayAddPeople(meetingRow.activeMeeting, confirmer, async () => holdsModeratingRole(roomRow, confirmer),
+    deps.ownPerson ? () => deps.ownPerson!(req.invitedBy) : undefined))) {
     return { ok: false, code: 'NOT_HOST_OR_MODERATOR' };
   }
   // THE ASSISTANT THAT SAYS EACH BRIEF IS ONE OF THIS CLASSIFICATION'S, so no other classification's assistant is added here.

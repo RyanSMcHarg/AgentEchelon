@@ -27,6 +27,36 @@ describe('user-profile-client', () => {
     jest.resetModules();
     process.env.USER_PROFILE_TABLE = 'user-profile-table';
     delete process.env.USER_PROFILE_SERVICE_ARN;
+    delete process.env.USER_PROFILE_FIELDS;
+  });
+
+  describe("a function whose stack names its fields (a visitor classification's router)", () => {
+    it('reads those fields alone, naming them, so the read IAM allows it is the read it makes', async () => {
+      process.env.USER_PROFILE_FIELDS = 'onboardedAt,preferences';
+      send.mockResolvedValueOnce({ Item: { personId: 'v-1', onboardedAt: '2026-12-07T00:00:00Z' } });
+      const { onboardingStatus } = await load();
+      expect(await onboardingStatus('v-1')).toEqual({ onboarded: true, facts: null, preferences: null });
+      const get = send.mock.calls[0][0];
+      expect(get.ProjectionExpression).toBe('#f0, #f1, #f2');
+      expect(get.ExpressionAttributeNames).toEqual({ '#f0': 'personId', '#f1': 'onboardedAt', '#f2': 'preferences' });
+    });
+
+    it('DENY: marks the onboarding without writing facts, a field it does not hold', async () => {
+      process.env.USER_PROFILE_FIELDS = 'onboardedAt,preferences';
+      send.mockResolvedValue({});
+      const { markOnboarded } = await load();
+      await markOnboarded('v-1', { company: 'Acme' });
+      const update = send.mock.calls[0][0];
+      expect(update.UpdateExpression).toBe('SET onboardedAt = if_not_exists(onboardedAt, :now), updatedAt = :now');
+      expect(JSON.stringify(send.mock.calls)).not.toContain('Acme');
+    });
+
+    it('a function whose stack names none reads the whole record, as before', async () => {
+      send.mockResolvedValueOnce({ Item: { personId: 'sub-1' } });
+      const { onboardingStatus } = await load();
+      await onboardingStatus('sub-1');
+      expect(send.mock.calls[0][0]).not.toHaveProperty('ProjectionExpression');
+    });
   });
 
   describe('onboardingStatus', () => {

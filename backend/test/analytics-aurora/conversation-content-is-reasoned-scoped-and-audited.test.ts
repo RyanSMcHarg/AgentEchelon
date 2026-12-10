@@ -207,6 +207,22 @@ describe('content rows are narrowed to the caller\'s scope', () => {
   });
 });
 
+describe("a scoped caller's per-assistant figures are bounded in the query itself", () => {
+  it("DENY: a scoped admin's process runs are read only over the classifications its scope reaches; a full admin's over every one", async () => {
+    mockDbQuery.mockResolvedValue({ rows: [] });
+    await handler(post({ queryType: 'process_runs' }, { role: SCOPED_ROLE }));
+    const scopedSets = mockDbQuery.mock.calls.map((c) => (c[1] as unknown[])[4]);
+    expect(scopedSets.length).toBeGreaterThan(0);
+    for (const set of scopedSets) {
+      expect(set).toEqual(expect.arrayContaining(['basic']));
+      expect(set).not.toContain('premium');
+    }
+    mockDbQuery.mockClear();
+    await handler(post({ queryType: 'process_runs' }, { role: FULL_ROLE }));
+    for (const c of mockDbQuery.mock.calls) expect((c[1] as unknown[])[4]).toBeNull();
+  });
+});
+
 describe('the GET routes are scoped as the POST is', () => {
   it('narrows GET /analytics/conversations to the scope', async () => {
     mockDbQuery.mockResolvedValue({

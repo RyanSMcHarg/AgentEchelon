@@ -54,6 +54,8 @@ export function invitationRecordReadStatement(tokensTableArn: string, sid = 'Rea
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': leadingKeysFor(['invitation']) },
       'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...INVITATION_RECORD_ATTRIBUTES] },
       StringEqualsIfExists: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+      // A read that names no attribute carries none, which `ForAllValues` alone would admit: it is refused.
+      Null: { 'dynamodb:Attributes': 'false' },
     },
   });
 }

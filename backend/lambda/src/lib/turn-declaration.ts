@@ -40,6 +40,8 @@
  * (`message-markers.ts` removes all HTML comments).
  */
 
+import { relayViaOf, type RelayVia } from './relay-vias.js';
+import { stepUpMethodOf, type StepUpMethod } from './relayed-step-up.js';
 import { DeliveryOption } from './delivery-options.js';
 import { defaultProfileRegistry } from '../../../lib/profile-registry';
 import { isHumanWaiting, normaliseLegacyTrigger } from './interaction-kinds.js';
@@ -263,9 +265,21 @@ export interface TurnDeclaration {
    * messages refuses them all, each as its own `blocks=` pair.
    */
   blocks?: readonly string[];
+  /**
+   * HOW A RELAYED TURN'S MESSAGE ARRIVED (`relayVias`): a text, an email reply or a call's line its person sent elsewhere and the
+   * classification's relay posted (`relayed-message.ts`). Absent on every turn a message in the conversation itself started. Read
+   * back only as one of `relayVias`, so a crafted value lands in no column (`messages.relayed_via`, migration 108).
+   */
+  via?: RelayVia;
+  /**
+   * HOW A RELAYED TURN'S ROUTE WAS STEPPED UP when the relay posted its message (`code` or `link`, `relayed-step-up.ts`). Absent on
+   * a relayed turn that was not, and on every typed turn. Read back only as one of `STEP_UP_METHODS` and only beside a `via`, so a
+   * crafted value lands in no column (`messages.relayed_assurance`, `messages.relayed_step_up`, migration 110).
+   */
+  stepUp?: StepUpMethod;
 }
 
-const KEYS: Array<keyof TurnDeclaration> = ['answers', 'delivery', 'kind', 'phase', 'entry', 'assistant', 'moves', 'blocks'];
+const KEYS: Array<keyof TurnDeclaration> = ['answers', 'delivery', 'kind', 'phase', 'entry', 'assistant', 'moves', 'blocks', 'via', 'stepUp'];
 
 /**
  * Can this value survive the round trip? A writer asks BEFORE posting, and the answer is the
@@ -355,6 +369,10 @@ export function turnDeclarationOf(raw: string | null | undefined): TurnDeclarati
       declaration.kind = value as TurnKind;
     } else if (key === 'entry' && (TURN_ENTRIES as readonly string[]).includes(value)) {
       declaration.entry = value as TurnEntry;
+    } else if (key === 'via' && relayViaOf(value)) {
+      declaration.via = relayViaOf(value);
+    } else if (key === 'stepUp' && stepUpMethodOf(value)) {
+      declaration.stepUp = stepUpMethodOf(value);
     } else if (key === 'assistant') {
       // CHECKED AGAINST THE DECLARED ROSTER, for the reason `delivery` is checked rather than the
       // reason `answers` is not: this value lands in `messages.agent_type`, which readers group and

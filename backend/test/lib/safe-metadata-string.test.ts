@@ -15,6 +15,7 @@
  */
 
 import { safeMetadataString, CHIME_METADATA_MAX } from '../../lambda/src/lib/async-processor-core';
+import { processorSource } from '../helpers/processor-source';
 
 const encodedLen = (s: string) => encodeURIComponent(s).length;
 
@@ -112,10 +113,7 @@ describe('safeMetadataString budget', () => {
  * precisely the wrong place.
  */
 describe('the metadata shed order protects attribution before detail', () => {
-  const source = require('fs').readFileSync(
-    require('path').join(__dirname, '../../lambda/src/lib/async-processor-core.ts'),
-    'utf8',
-  ) as string;
+  const source = processorSource();
 
   /** The shed list, in order. First-listed is dropped first. */
   const shedOrder = (): string[] => {

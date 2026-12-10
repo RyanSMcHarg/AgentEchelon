@@ -32,6 +32,8 @@
  */
 import * as cdk from 'aws-cdk-lib';
 import { Template, Match } from 'aws-cdk-lib/assertions';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { classificationChannelScopedAllow } from '../lib/stacks/agent-classification-common';
 
 const APP_INSTANCE = 'arn:aws:chime:us-east-1:123456789012:app-instance/11111111-2222-3333-4444-555555555555';
@@ -91,6 +93,13 @@ describe('an assistant may bear only its own classification', () => {
     });
     const resource = bearerStatement(statements).Resource;
     expect(Array.isArray(resource) ? resource : [resource]).toContain(`${APP_INSTANCE}/bot/*`);
+  });
+
+  it('DENY: the helper has no default bearer, so no call site inherits one that names every person', () => {
+    const src = readFileSync(join(__dirname, '..', 'lib', 'stacks', 'agent-classification-common.ts'), 'utf8');
+    expect(src).toContain('    bearerResources: string[];');
+    expect(src).toContain('  const { bearerResources } = opts;');
+    expect(src).not.toMatch(/opts\.bearerResources\s*\?\?/);
   });
 
   it('leaves a PERSON\'s pinned bearer untouched', () => {

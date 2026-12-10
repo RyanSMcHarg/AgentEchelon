@@ -17,11 +17,12 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from '../helpers/processor-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (rel: string): string => fs.readFileSync(path.join(SRC, rel), 'utf8');
 
-const core = read('lib/async-processor-core.ts');
+const core = processorSource();
 const assistant = read('assistant-async-processor.ts');
 
 describe('nothing polls for a placeholder', () => {

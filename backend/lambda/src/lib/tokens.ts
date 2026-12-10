@@ -77,6 +77,13 @@ export const TOKEN_KINDS = {
   proposal: { writer: 'assistant', redemption: 'single-use', built: true },
   /** A host assertion's `jti`, remembered to refuse its replay (A9): recorded by the edge, consumed by the exchange. */
   'assertion-jti': { writer: 'edge-authorizer', redemption: 'single-use', built: true },
+  /**
+   * A PERSON-APPROVED RELEASE (DESIGN-PROCESSES section 13): the exact text a person cleared for both classifications approved,
+   * released by one classification's task service to a shared one. Not a token and not hashed: keyed
+   * `release#<to>#<from>#<watch kind>#<watch key>#<release id>` (`lib/release.ts`), so IAM pins the writer to its own releases
+   * and the reader to the releases addressed to it. Bounded, kept 30 days.
+   */
+  release: { writer: 'task-service', redemption: 'bounded', built: true },
 } as const;
 export type TokenKind = keyof typeof TOKEN_KINDS;
 
@@ -202,7 +209,7 @@ export async function redeemTokenKey(
 ): Promise<Redemption> {
   const extra = opts.extra ?? {};
   const match = opts.match ?? {};
-  const sets = ['consumedAt = :now', ...Object.keys(extra).map((k, i) => `#x${i} = :x${i}`)];
+  const sets = ['consumedAt = :now', ...Object.keys(extra).map((_k, i) => `#x${i} = :x${i}`)];
   const names: Record<string, string> = {
     ...Object.fromEntries(Object.keys(extra).map((k, i) => [`#x${i}`, k])),
     ...Object.fromEntries(Object.keys(match).map((k, i) => [`#m${i}`, k])),

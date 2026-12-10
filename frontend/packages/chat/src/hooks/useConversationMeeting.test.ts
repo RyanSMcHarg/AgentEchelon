@@ -5,8 +5,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Message } from '@ae/shared';
 import { lateRingEndsAt, latestMeetingCard, meetingRuns } from './useConversationMeeting';
-import { meetingCardFromMetadata } from '../services/meetingService';
-import { holdMeetingPresence, ringInOneTab, watchMeetingPresenceAs } from '../services/meetingPresence';
+import { meetingCardFromMetadata } from '@ae/shared/meeting/services/meetingService.ts';
+import { holdMeetingPresence, ringInOneTab, watchMeetingPresenceAs } from '@ae/shared/meeting/services/meetingPresence.ts';
 
 const msg = (id: string, at: number, meetingCard?: Message['meetingCard']): Message => ({
   id, content: 'x', sender: { arn: 'arn:aws:chime:us-east-1:1:app-instance/a/bot/b', name: '' }, timestamp: new Date(at), isBot: true, status: 'sent',

@@ -43,6 +43,7 @@ import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { CognitoIdentityProviderClient, ListUsersCommand, ListUsersInGroupCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { DynamoDBClient, QueryCommand, BatchWriteItemCommand, GetItemCommand, ScanCommand, UpdateItemCommand, DeleteItemCommand } from '@aws-sdk/client-dynamodb';
+import { SchedulerClient, ListScheduleGroupsCommand, ListSchedulesCommand, GetScheduleCommand, DeleteScheduleCommand } from '@aws-sdk/client-scheduler';
 import { unmarshall } from '@aws-sdk/util-dynamodb';
 import { createRequire } from 'node:module';
 
@@ -51,7 +52,7 @@ const REGION = process.env.AWS_REGION || 'us-east-1';
 // cleanup run by validate addresses the deployment under test and never the default one.
 const { resolveInstanceName } = createRequire(import.meta.url)('./lib/stack-lookup.cjs');
 const { appInstanceArnOf, personIdFromArn } = createRequire(import.meta.url)('./lib/person-arn.cjs');
-const { isTeamRoom, teamRoomClearing, seededAccountTeamEmails, ACCOUNT_TEAM_GROUP, recordsNamingDeleted } = createRequire(import.meta.url)('./lib/reset-demo.cjs');
+const { teamRoomRunsToClear, deadlineTimersToDelete, peopleAmong, isTeamRoom, teamRoomClearing, seededAccountTeamEmails, ACCOUNT_TEAM_GROUP, recordsNamingDeleted } = createRequire(import.meta.url)('./lib/reset-demo.cjs');
 const INSTANCE = resolveInstanceName(process.env);
 const SECRET_NAME = process.env.TEST_SECRET_NAME || 'agent-interface/test-credentials';
 const APPLY = process.argv.includes('--apply');
@@ -216,21 +217,19 @@ async function createdSinceWithTestUsers() {
 
 /**
  * KEEP A ROOM ANY REAL PERSON IS IN. With `--only-test-people`, a selected room is deleted only when every
- * HUMAN member is a test user (assistants and the service admin are not people). The admin notification
+ * HUMAN member is a test user (assistants, the service admin and a classification's transcriber are not people). The admin notification
  * channel and demo rooms have real people in them, so they are kept however old they are.
  */
 /** Whether every HUMAN member of a room is a test user, and it has at least one. */
 async function hasOnlyTestPeople(arn, tests) {
-  const humans = [];
+  const members = [];
   let NextToken;
   do {
     const r = await send(new ListChannelMembershipsCommand({ ChannelArn: arn, ChimeBearer: adminArn, MaxResults: 50, NextToken }));
-    for (const m of r.ChannelMemberships || []) {
-      const a = m.Member?.Arn || '';
-      if (a.includes('/user/') && a !== adminArn) humans.push(a);
-    }
+    for (const m of r.ChannelMemberships || []) members.push(m.Member?.Arn || '');
     NextToken = r.NextToken;
   } while (NextToken);
+  const humans = peopleAmong(members, adminArn);
   return humans.length > 0 && humans.every((h) => tests.has(h));
 }
 
@@ -254,9 +253,55 @@ const TASK_TABLES = [
   { name: await tableName('user-tasks'), index: 'channelArn-assistantId-index', keys: ['principalId', 'taskId'] },
 ].filter((t) => t.name);
 
-/** Delete every task row of one room, in both tables. Returns how many rows went. */
-async function deleteTasksOf(channelArn) {
+/** What this reset deleted, so the deadline timers that were for it go too (`deadlineTimersToDelete`). */
+const goneChannels = new Set();
+const goneRecords = new Set();
+
+/**
+ * EVERY WORKFLOW RUN'S OWN RECORDS (`eventRun`), by room: a run, its steps and its waits carry no `updatedAt`, so the channel index
+ * never lists them. Read once, by one scan, on first use.
+ */
+let runRowsRead;
+function runRowsOf(channelArn) {
+  runRowsRead ??= (async () => {
+    const byRoom = new Map();
+    const agentTasks = TASK_TABLES.find((t) => t.keys.includes('channelArn') && t.keys[0] === 'taskId');
+    if (!agentTasks) return byRoom;
+    let ExclusiveStartKey;
+    do {
+      const r = await dynamo.send(new ScanCommand({
+        TableName: agentTasks.name, ProjectionExpression: 'taskId, channelArn, createdAt',
+        FilterExpression: 'eventRun = :t', ExpressionAttributeValues: { ':t': { BOOL: true } }, ...(ExclusiveStartKey ? { ExclusiveStartKey } : {}),
+      }));
+      for (const i of r.Items || []) {
+        const room = i.channelArn?.S;
+        if (!room || !i.taskId?.S) continue;
+        if (!byRoom.has(room)) byRoom.set(room, []);
+        byRoom.get(room).push({ table: agentTasks.name, taskId: i.taskId.S, createdAt: i.createdAt?.S, key: { taskId: i.taskId, channelArn: i.channelArn } });
+      }
+      ExclusiveStartKey = r.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    return byRoom;
+  })();
+  return runRowsRead.then((m) => m.get(channelArn) ?? []);
+}
+
+/** Delete a room's run records named by taskId. Returns how many went. */
+async function deleteRunRows(channelArn, taskIds) {
+  const going = new Set(taskIds);
   let removed = 0;
+  for (const row of (await runRowsOf(channelArn)).filter((r) => going.has(r.taskId))) {
+    await dynamo.send(new DeleteItemCommand({ TableName: row.table, Key: row.key }));
+    goneRecords.add(`${channelArn}\u0000${row.taskId}`);
+    removed += 1;
+  }
+  return removed;
+}
+
+/** Delete every task row of one room, in both tables, and its workflow runs' own records. Returns how many rows went. */
+async function deleteTasksOf(channelArn) {
+  goneChannels.add(channelArn);
+  let removed = await deleteRunRows(channelArn, (await runRowsOf(channelArn)).map((r) => r.taskId));
   for (const t of TASK_TABLES) {
     const keys = [];
     let ExclusiveStartKey;
@@ -340,11 +385,12 @@ async function clearTeamRoom(channelArn) {
   const onlyCastInRoom = await hasOnlyTestPeople(channelArn, cast);
   const rows = await taskRowsOf(channelArn);
   const plan = teamRoomClearing(await messagesSince(channelArn), rows, since, { cast, onlyCastInRoom });
+  const runs = plan.clear ? teamRoomRunsToClear(await runRowsOf(channelArn), since, { onlyCastInRoom }) : [];
   if (!plan.clear) {
     console.log(`  ${id}: kept as it is; task(s) from the window still open: ${plan.open.join(', ')}. Settle them, then run again.`);
     return true;
   }
-  console.log(`  ${id}: ${plan.messageIds.length} message(s) and ${plan.taskIds.length} task(s) since ${since.toISOString()}${APPLY ? '' : ' would go'}${onlyCastInRoom ? '' : '; a person outside the test users is in the room, so its tasks and its assistants\x27 messages stay'}`);
+  console.log(`  ${id}: ${plan.messageIds.length} message(s), ${plan.taskIds.length} task(s) and ${runs.length} workflow run record(s) since ${since.toISOString()}${APPLY ? '' : ' would go'}${onlyCastInRoom ? '' : '; a person outside the test users is in the room, so its tasks and its assistants\x27 messages stay'}`);
   for (const a of plan.authors) {
     const who = a.kind === 'cast' ? `test user ${personIdFromArn(a.author) || a.author}` : a.kind === 'assistant' ? `assistant ${a.author.split('/').pop()}` : `${personIdFromArn(a.author) || a.author.split('/').pop() || 'unknown sender'} (not a test user)`;
     console.log(`    ${who}: ${a.included} message(s)${APPLY ? ' deleted' : ' would go'}, ${a.kept} kept`);
@@ -363,7 +409,10 @@ async function clearTeamRoom(channelArn) {
   for (const row of rows.filter((r) => going.has(r.taskId))) {
     const r = await dynamo.send(new BatchWriteItemCommand({ RequestItems: { [row.table]: [{ DeleteRequest: { Key: row.key } }] } }));
     if (r.UnprocessedItems?.[row.table]?.length) { failed = true; console.warn(`  could not delete task ${row.taskId} in ${row.table}`); }
+    else goneRecords.add(`${channelArn}\u0000${row.taskId}`);
   }
+  try { await deleteRunRows(channelArn, runs); }
+  catch (err) { failed = true; console.warn(`  could not delete the workflow run records of ${id}: ${err?.name}`); }
   return failed;
 }
 
@@ -459,5 +508,39 @@ if (contextTable && goneArns.length) {
   console.log(`Forgot ${stale.children.length} child entr(ies) and ${stale.watches.length} watch record(s) naming a deleted conversation.${staleFailures ? ` ${staleFailures} could not be changed.` : ''}`);
 }
 console.log(`Deleted ${tasksDeleted} task row(s) across ${TASK_TABLES.map((t) => t.name).join(', ') || 'no task tables'}.${taskFailures.length ? ` The tasks of ${taskFailures.length} room(s) could not be deleted.` : ''}`);
+// THE DEADLINE TIMERS LEFT WITH NOTHING TO FIRE FOR: a run's wait or a task's deadline in a conversation or record this reset
+// deleted would otherwise fire into a room later (a held triage's "timed out" notice in its team room). Each classification's
+// timers are in its own group (`<instance>-<classification>-event-deadlines`); every other timer is kept.
+let timerFailures = 0;
+if (goneChannels.size || goneRecords.size) {
+  const scheduler = new SchedulerClient({ region: REGION });
+  const groups = [];
+  let next;
+  do {
+    const r = await scheduler.send(new ListScheduleGroupsCommand({ NamePrefix: `${INSTANCE}-`, ...(next ? { NextToken: next } : {}) }));
+    groups.push(...(r.ScheduleGroups ?? []).map((g) => g.Name).filter((n) => n?.endsWith('-event-deadlines')));
+    next = r.NextToken;
+  } while (next);
+  const timers = [];
+  for (const group of groups) {
+    let token;
+    do {
+      const r = await scheduler.send(new ListSchedulesCommand({ GroupName: group, ...(token ? { NextToken: token } : {}) }));
+      for (const sch of r.Schedules ?? []) {
+        const d = await scheduler.send(new GetScheduleCommand({ GroupName: group, Name: sch.Name }));
+        let deadline = null;
+        try { deadline = JSON.parse(d.Target?.Input ?? '{}').aeDeadline ?? null; } catch { /* not a deadline timer */ }
+        if (deadline) timers.push({ group, name: sch.Name, kind: deadline.kind, channelArn: deadline.channelArn, taskId: deadline.taskId });
+      }
+      token = r.NextToken;
+    } while (token);
+  }
+  const going = deadlineTimersToDelete(timers, { goneChannels, goneRecords });
+  for (const t of going) {
+    try { await scheduler.send(new DeleteScheduleCommand({ GroupName: t.group, Name: t.name })); }
+    catch (err) { if (err?.name !== 'ResourceNotFoundException') { timerFailures += 1; console.warn(`  could not delete the timer ${t.name}: ${err?.name}`); } }
+  }
+  console.log(`Deleted ${going.length - timerFailures} deadline timer(s) of ${timers.length} for what this reset deleted.${timerFailures ? ` ${timerFailures} could not be deleted.` : ''}`);
+}
 if (teamRoomFailures) console.log(`${teamRoomFailures} team room(s) could not be cleared.`);
-process.exit(failed.length || taskFailures.length || teamRoomFailures || staleFailures ? 1 : 0);
+process.exit(failed.length || taskFailures.length || teamRoomFailures || staleFailures || timerFailures ? 1 : 0);

@@ -43,12 +43,21 @@ function asJsonString(value: string): string {
   return JSON.stringify(value).slice(1, -1);
 }
 
+/** The secret as a form field carries it (`application/x-www-form-urlencoded`), which is how a managed login page posts it. */
+function asFormValue(value: string): string {
+  // The form encoder itself, which encodes `!` as `%21` where encodeURIComponent leaves it.
+  return new URLSearchParams({ v: value }).toString().slice(2);
+}
+
 async function substitute(route: Route, swap: Swap): Promise<void> {
   const body = route.request().postData();
   if (!body) return route.fallback();
+  const form = /application\/x-www-form-urlencoded/i.test(route.request().headers()['content-type'] ?? '');
   let out = body;
   for (const [standIn, secret] of swap.byStandIn) {
-    if (out.includes(standIn)) out = out.split(standIn).join(asJsonString(secret));
+    // A FORM POST CARRIES THE STAND-IN ENCODED (its `!` as `%21`), so it is matched and replaced in that encoding.
+    const [seen, real] = form ? [asFormValue(standIn), asFormValue(secret)] : [standIn, asJsonString(secret)];
+    if (out.includes(seen)) out = out.split(seen).join(real);
   }
   return out === body ? route.fallback() : route.fallback({ postData: out });
 }

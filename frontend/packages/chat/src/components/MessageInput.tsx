@@ -4,6 +4,8 @@ import { useTranslation } from 'react-i18next';
 import { useConversations } from '../providers/ConversationProvider.chime';
 import { useAuth } from '@ae/shared';
 import { classificationAudience } from '@ae/shared/config/classifications.ts';
+/** The declared chat command that brings the conversation type's escalation role in (WT28), sent as the whole message. */
+const PERSON_COMMAND = '/person';
 import { memberNameResolver, readableAddressText } from '@ae/shared/utils/addressTokens.ts';
 import { useAwsClient } from '../providers/AwsClientProvider';
 import { uploadFile } from '../services/attachmentService';
@@ -19,9 +21,9 @@ import {
   mentionTokenFor,
   privatePrefixFor,
   stripPrivatePrefixFrom,
-} from '../utils/mentionParser';
+} from '@ae/shared/utils/mentionParser.ts';
 import { insideCode } from '@ae/shared/utils/addressTokens.ts';
-import { hasMarkdownPrefix, withoutMarkdownPrefix } from '../utils/markdownPrefix';
+import { hasMarkdownPrefix, withoutMarkdownPrefix } from '@ae/shared/utils/markdownPrefix.ts';
 import {
   EMPTY_DRAFT, addressPrivatelyInDraft, draftFromEncoded, editDraft, encodeDraft, mentionInDraft, withoutShadowedMentions,
   mentionStartsAt, pickIntoDraft, type ComposerDraft,
@@ -115,6 +117,8 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [mentionError, setMentionError] = useState<string | null>(null);
+  // "ALSO TEXT": this message, to the members it mentions, where the type relays texts. Per message, like privacy: it resets on send.
+  const [textThem, setTextThem] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [showMentionDropdown, setShowMentionDropdown] = useState(false);
   const [mentionFilter, setMentionFilter] = useState('');
@@ -133,12 +137,24 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
   const [mentionTrigger, setMentionTrigger] = useState<'@' | '.'>('@');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // A caret placed after a pick lands on the next frame, and only if nothing was typed since: an edit cancels it, so the
+  // caret always follows the person's latest edit and the next pick reads the caret where they left it.
+  const pendingCaretRef = useRef<number | null>(null);
+  const placeCaretNextFrame = useCallback((place: (textarea: HTMLTextAreaElement) => void) => {
+    if (pendingCaretRef.current !== null) cancelAnimationFrame(pendingCaretRef.current);
+    pendingCaretRef.current = requestAnimationFrame(() => {
+      pendingCaretRef.current = null;
+      const textarea = textareaRef.current;
+      if (textarea) place(textarea);
+    });
+  }, []);
   const mentionListId = useId();
   const {
     activeConversation, sendMessage, isSending, sendError, clearSendError, channelMembers, stickyTarget, setStickyTarget,
     replyingToSides = [], clearReplyingToSides, openWorkItems, refreshOpenWorkItems, answeringTaskId, clearAnswering,
-    queuedMessages = [], retryQueuedMessage, discardQueuedMessage,
+    queuedMessages = [], retryQueuedMessage, discardQueuedMessage, messages = [],
   } = useConversations();
+  const textsHere = !!activeConversation && !activeConversation.archived && !!activeConversation.relays?.includes('sms');
   // WHAT IS SENT: each picked member as its token, except one a longer member's name now stands over in the field.
   const sendDraft = useMemo(
     () => withoutShadowedMentions(draft, channelMembers.map((m) => m.name ?? '')),
@@ -149,6 +165,15 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
   // THE SENDER IS THE ARN THE MESSAGING CLIENT ACTS AS, the person's AppInstanceUser as the credential
   // exchange returned it. Excluding anything else from the mention list leaves the sender in it.
   const { userArn: senderArn } = useAwsClient();
+  // A PHOTO ASKED OF THIS PERSON (`asksPhoto`): the camera is offered while the ask is the latest, until they post after it.
+  const photoAsked = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].asksPhoto) return !activeConversation?.archived;
+      if (senderArn && messages[i].sender?.arn === senderArn) return false;
+    }
+    return false;
+  }, [messages, senderArn, activeConversation?.archived]);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
 
   // ────────────────────────────────────────────────────────────────────────────────────────────
   // THE DRAFT IS KEPT ON THIS DEVICE (`services/composerCache.ts`), per person and per conversation: its text with the
@@ -441,13 +466,13 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
     setMentionFilter('');
     setSelectedMentionIndex(0);
 
-    // Restore cursor position after React re-render
-    requestAnimationFrame(() => {
-      const newPos = atIndex + shown.length + 1;
-      textarea.setSelectionRange(newPos, newPos);
-      textarea.focus();
+    // The caret goes after the written name once React has rendered it.
+    const newPos = atIndex + shown.length + 1;
+    placeCaretNextFrame((t) => {
+      t.setSelectionRange(newPos, newPos);
+      t.focus();
     });
-  }, [input, mentionTrigger]);
+  }, [input, mentionTrigger, placeCaretNextFrame]);
 
   // A MEMBER ADDRESSED FROM ELSEWHERE IN THE WINDOW (the meeting's roster, `utils/composerRequests.ts`), written with the
   // picker's own tokens: `@Name` at the caret in public, or `.Name` at the front for that member alone.
@@ -472,14 +497,18 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
       caret = placed.caret;
       return placed.draft;
     });
-    requestAnimationFrame(() => {
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(caret, caret);
+    placeCaretNextFrame((t) => {
+      t.focus();
+      t.setSelectionRange(caret, caret);
     });
-  }), []);
+  }), [placeCaretNextFrame]);
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    // The person's edit owns the caret: a placement still waiting from an earlier pick is dropped.
+    if (pendingCaretRef.current !== null) {
+      cancelAnimationFrame(pendingCaretRef.current);
+      pendingCaretRef.current = null;
+    }
     const value = e.target.value;
     const cursorPos = e.target.selectionStart;
     const next = editDraft(draft, value, cursorPos);
@@ -534,7 +563,7 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
     // staged file is uploaded only after all of them pass and is let go only once the message is sent, so a refused
     // send keeps the draft and its file exactly as they were.
     const fileName = stagedFile?.name;
-    let sends: Array<{ content: string; options?: { targetArn?: string; mentionBotArn?: string; mentionArns?: string[]; taskId?: string } }>;
+    let sends: Array<{ content: string; options?: { targetArn?: string; mentionBotArn?: string; mentionArns?: string[]; taskId?: string; notifySms?: boolean } }>;
     let afterSent: (() => void) | undefined;
 
     if (selectedWaiting) {
@@ -684,7 +713,10 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
       // The command goes back on only for the SEND. Everything above - the mention parse, the
       // task-answer decision, the sticky prefix - reasoned about the message itself, which is what
       // those decisions are about; the renderer is the only thing that needs the instruction.
-      sends = [{ content: wantsMarkdown ? `/md ${fallbackContent}` : fallbackContent, options: sendOptions }];
+      // A TEXT GOES ONLY TO MEMBERS THE MESSAGE MENTIONS: with none mentioned there is nobody to text, and nothing is asked.
+      const textThis = textThem && textsHere && mentions.mentionedArns.length > 0;
+      sends = [{ content: wantsMarkdown ? `/md ${fallbackContent}` : fallbackContent, options: textThis ? { ...(sendOptions ?? {}), notifySms: true } : sendOptions }];
+      if (textThem) setTextThem(false);
 
       // Update sticky target from what the user just sent so the next
       // message carries the same mention forward.
@@ -1031,6 +1063,36 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
           }}
           tabIndex={-1}
         />
+        {photoAsked ? (
+          <>
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              ref={cameraInputRef}
+              className="file-input-hidden"
+              data-testid="composer-camera-input"
+              onChange={(e) => {
+                handleFileSelect(e.target.files);
+                e.target.value = '';
+              }}
+              tabIndex={-1}
+            />
+            <button
+              type="button"
+              className="attach-button attach-button--asked"
+              data-testid="composer-photo-asked"
+              onClick={() => cameraInputRef.current?.click()}
+              disabled={isDisabled}
+              title={t('conversation.takePhoto')}
+              aria-label={t('conversation.takePhoto')}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" width="18" height="18" aria-hidden="true">
+                <path fillRule="evenodd" d="M4 5a2 2 0 00-2 2v8a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-1.586a1 1 0 01-.707-.293l-1.121-1.121A2 2 0 0011.172 3H8.828a2 2 0 00-1.414.586L6.293 4.707A1 1 0 015.586 5H4zm6 9a3 3 0 100-6 3 3 0 000 6z" clipRule="evenodd" />
+              </svg>
+            </button>
+          </>
+        ) : null}
         <button
           type="button"
           className="attach-button"
@@ -1112,6 +1174,10 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
                     // is seen by the customer.
                     : classificationAudience(activeConversation.modelTier) === 'outside'
                       ? t('conversation.placeholderOutside')
+                      // A SHARED CONVERSATION says the same where the person types: people from outside the
+                      // deployment are members of it.
+                      : classificationAudience(activeConversation.modelTier) === 'shared'
+                      ? t('conversation.placeholderShared')
                       : inMeetingWindow
                         ? t('conversation.placeholderMeeting')
                         : isMultiUser && assistantHere
@@ -1125,6 +1191,56 @@ const MessageInput: React.FC<{ inMeetingWindow?: boolean }> = ({ inMeetingWindow
             rows={1}
           />
         </div>
+        {/* "ALSO TEXT" (DESIGN-TELEPHONY): where the conversation's type relays texts, the person may ask for this message to be texted
+            to the members it mentions. The bridge checks membership and each recipient's consent; a message that mentions nobody
+            asks for nothing. */}
+        {textsHere && (
+          <button
+            type="button"
+            className="person-button"
+            data-testid="composer-text-them"
+            aria-pressed={textThem}
+            disabled={isDisabled}
+            title={t('conversation.alsoTextHelp')}
+            onClick={() => setTextThem((v) => !v)}
+          >
+            {t('conversation.alsoText')}
+          </button>
+        )}
+        {/* "GET ME A PERSON" (WT28): where the conversation's type declares `escalation` (a display hint stamped at creation), the
+            button sends the declared `/person` command as the whole message, as typing it does, so the router acts on the type's
+            escalation and no version can remove it. */}
+        {activeConversation && !isArchived && activeConversation.escalation === true && (
+          <button
+            type="button"
+            className="person-button"
+            disabled={isDisabled}
+            title={t('conversation.getPersonHelp')}
+            onClick={() => { void sendMessage(PERSON_COMMAND, undefined, undefined, { id: activeConversation.id, conversationArn: activeConversation.conversationArn }); }}
+          >
+            {t('conversation.getPerson')}
+          </button>
+        )}
+        {/* THE TYPE'S MANUAL STAGES: one button per stage Metadata names, shown to the people it names as the stages' role holders (a
+            display hint); each sends `/<stage>` as the whole message, and the router sends the stage only where the type declares
+            it, for the holder its own record names. Its label is the declaration's own (`manualStageLabels`), and a stage with none
+            is labeled by its command, which is also its title. */}
+        {activeConversation && !isArchived && !!senderArn && !!activeConversation.manualStagesFor?.includes(senderArn.split('/').pop() || '') && (
+          <>
+            {(activeConversation.manualStages ?? []).map((stage) => (
+              <button
+                key={stage}
+                type="button"
+                className="person-button"
+                disabled={isDisabled}
+                title={`/${stage}`}
+                onClick={() => { void sendMessage(`/${stage}`, undefined, undefined, { id: activeConversation.id, conversationArn: activeConversation.conversationArn }); }}
+              >
+                {activeConversation.manualStageLabels?.[stage] ?? `/${stage}`}
+              </button>
+            ))}
+          </>
+        )}
         <button
           type="submit"
           className="send-button"

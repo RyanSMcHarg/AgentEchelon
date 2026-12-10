@@ -36,7 +36,7 @@ const MAX_REQUIREMENTS = 20;
 const MAX_REQUIREMENT_CHARS = 500;
 
 export interface DeliveredDocumentReference {
-  /** The attachment object key in the attachments bucket (`generated-docs/<conversationId>/<file>`). */
+  /** The attachment object key in the attachments bucket (`generated-docs/<classification>/<conversationId>/<file>`). */
   fileKey: string;
   /** Lowercase hex SHA-256 of the bytes uploaded. The archive's copy is verified against it. */
   sha256: string;

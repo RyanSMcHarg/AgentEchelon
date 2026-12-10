@@ -30,6 +30,7 @@ import {
   CreateResourcePolicyCommand,
   UpdateResourcePolicyCommand,
 } from '@aws-sdk/client-lex-models-v2';
+import { AddPermissionCommand, GetPolicyCommand, RemovePermissionCommand, type LambdaClient } from '@aws-sdk/client-lambda';
 import { botArnFor } from './person-arn.js';
 
 export const TEST_ALIAS_NAME = 'TestBotAlias';
@@ -221,4 +222,77 @@ export function lexBotAliasArn(region: string, accountId: string, botId: string,
 /** Delete a bot and everything under it. */
 export async function deleteBot(lex: LexModelsV2Client, botId: string): Promise<void> {
   await lex.send(new DeleteBotCommand({ botId, skipResourceInUseCheck: true }));
+}
+
+// ── WHICH BOT MAY INVOKE A FULFILLMENT FUNCTION ──────────────────────────────────────────────────────────────
+
+/** The service Amazon Lex invokes a fulfillment function as. */
+export const LEX_SERVICE_PRINCIPAL = 'lexv2.amazonaws.com';
+const LEX_STATEMENT_PREFIX = 'lex-';
+/** The statement that lets one bot invoke its fulfillment function: one per bot, named by the bot. */
+export const lexInvokeStatementId = (botId: string): string => `${LEX_STATEMENT_PREFIX}${botId}`;
+
+/**
+ * THE FUNCTION'S OWN RECORD OF WHICH BOTS MAY INVOKE IT: each `lex-<botId>` statement and the alias ARN it admits.
+ * A function with no policy yet admits none.
+ */
+export async function lexInvokeStatements(lambda: Pick<LambdaClient, 'send'>, fulfillmentArn: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  let policy: string | undefined;
+  try {
+    policy = (await lambda.send(new GetPolicyCommand({ FunctionName: fulfillmentArn }))).Policy;
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'ResourceNotFoundException') return out;
+    throw err;
+  }
+  const statements = (JSON.parse(policy || '{}') as { Statement?: Array<Record<string, unknown>> }).Statement ?? [];
+  for (const st of statements) {
+    const sid = String(st.Sid ?? '');
+    const principal = (st.Principal as { Service?: unknown } | undefined)?.Service;
+    if (!sid.startsWith(LEX_STATEMENT_PREFIX) || principal !== LEX_SERVICE_PRINCIPAL) continue;
+    const arnLike = (st.Condition as Record<string, Record<string, unknown>> | undefined)?.ArnLike?.['AWS:SourceArn'];
+    out.set(sid.slice(LEX_STATEMENT_PREFIX.length), typeof arnLike === 'string' ? arnLike : '');
+  }
+  return out;
+}
+
+/**
+ * LET THIS BOT'S ALIAS, AND NO OTHER BOT, INVOKE ITS FULFILLMENT FUNCTION. The permission names the alias's own ARN
+ * and the account, so a bot this provisioner did not build, in this account or any other, is refused by Lambda before
+ * the router runs. That matters because a Lex code hook chooses the request attributes it sends, and one of them
+ * decides whether the router posts a message itself (ADR-025): the router's own decline of a bot it has no record of
+ * (`assistantOfBot`) is the second layer, not the only one (tenet D3).
+ *
+ * Idempotent: a statement already present for this bot is checked to admit this alias, and replaced when it does not.
+ */
+export async function allowLexToFulfill(
+  lambda: Pick<LambdaClient, 'send'>,
+  args: { fulfillmentArn: string; region: string; accountId: string; botId: string; botAliasId: string },
+): Promise<void> {
+  const sourceArn = lexBotAliasArn(args.region, args.accountId, args.botId, args.botAliasId);
+  const add = () => lambda.send(new AddPermissionCommand({
+    FunctionName: args.fulfillmentArn,
+    StatementId: lexInvokeStatementId(args.botId),
+    Action: 'lambda:InvokeFunction',
+    Principal: LEX_SERVICE_PRINCIPAL,
+    SourceArn: sourceArn,
+    SourceAccount: args.accountId,
+  }));
+  try {
+    await add();
+  } catch (err) {
+    if ((err as { name?: string })?.name !== 'ResourceConflictException') throw err;
+    if ((await lexInvokeStatements(lambda, args.fulfillmentArn)).get(args.botId) === sourceArn) return;
+    await revokeLexFulfill(lambda, args.fulfillmentArn, args.botId);
+    await add();
+  }
+}
+
+/** Remove one bot's permission to invoke the function. A permission already gone is gone. */
+export async function revokeLexFulfill(lambda: Pick<LambdaClient, 'send'>, fulfillmentArn: string, botId: string): Promise<void> {
+  try {
+    await lambda.send(new RemovePermissionCommand({ FunctionName: fulfillmentArn, StatementId: lexInvokeStatementId(botId) }));
+  } catch (err) {
+    if ((err as { name?: string })?.name !== 'ResourceNotFoundException') throw err;
+  }
 }

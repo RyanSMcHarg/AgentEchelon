@@ -41,8 +41,13 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
 import type { EdgeAuthorizer } from './edge-authorizer';
 
-/** Which API a route is served on. */
-export type RouteApi = 'person' | 'admin';
+/**
+ * Which API a route is served on: `PersonApi`, `AdminApi`, `IngressApi` (ADR-056), which serves a vendor with no Amazon
+ * EventBridge integration, each of its routes authenticated by the vendor's own signature in the handler, or `pages`
+ * (`PersonPagesApi`, `lib/constructs/person-pages-api.ts`): a page a person's browser opens with no session, its single-use
+ * token its credential, behind AWS WAF's per-address limit. A page route is always `none`, and takes the pages' own throttle.
+ */
+export type RouteApi = 'person' | 'admin' | 'ingress' | 'pages';
 
 /**
  * How a route is authorized.
@@ -94,7 +99,7 @@ export function routesFor(api: RouteApi, stacks: readonly unknown[]): RouteSpec[
 }
 
 /** The default auth of a route on its API. */
-export const authOf = (r: RouteSpec): RouteAuth => r.auth ?? (r.api === 'admin' ? 'iam' : 'person');
+export const authOf = (r: RouteSpec): RouteAuth => r.auth ?? (r.api === 'admin' ? 'iam' : r.api === 'ingress' || r.api === 'pages' ? 'none' : 'person');
 
 export interface HttpApiProps {
   /** The API's name, as the console and the route reference show it. */

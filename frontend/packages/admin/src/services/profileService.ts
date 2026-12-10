@@ -382,7 +382,7 @@ export interface ProfileListing {
  */
 export interface ToolDescriptor {
   name: string;
-  category: 'context' | 'connector' | 'work-item' | 'task';
+  category: 'context' | 'connector' | 'work-item' | 'task' | 'egress';
   changesState: boolean;
   /** One-line "how it functions", authored on the registry entry. */
   description: string;
@@ -564,6 +564,9 @@ export async function validateProfileDraft(profileName: string): Promise<{ profi
 /** One regression entry the draft failed, on one attempt, and why (`lib/promotion-gate.ts`). */
 export interface GoldenFailure { entryId: string; attempt: number; reason: 'error' | 'empty' | 'blocked' | 'breach'; rules?: string[] }
 
+/** One side's answers against the entries' references: how many it beat, matched and fell short of (`lib/reference-judge.ts`). */
+export interface GoldenReferenceTally { better: number; same: number; worse: number; worseEntries: string[] }
+
 /** The gate's decision over a draft's run against the golden set (ADR-065). */
 export interface GoldenResult {
   refused: boolean;
@@ -571,6 +574,8 @@ export interface GoldenResult {
   readyToPromote: string[];
   pairedDifference: { mean: number; ci: [number | null, number | null]; entries: number } | null;
   minimumDetectable: number | null;
+  /** Each side against the entries' references (FR31): informs, never refuses; absent when no entry carries one. */
+  againstReference?: { draft: GoldenReferenceTally | null; active: GoldenReferenceTally | null };
   /** `tools`: a text entry whose answer used a tool; `step` or `tool`: a walk stopped at the step or tool named (ADR-066). */
   notExercised: Array<{ entryId: string; reason: 'tools' | 'step' | 'tool'; step?: string; tool?: string }>;
   /** The walks of multi-step entries (ADR-066 decision 7); absent when the run walked none. */

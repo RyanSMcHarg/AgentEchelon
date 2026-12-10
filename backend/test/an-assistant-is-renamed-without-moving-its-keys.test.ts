@@ -68,7 +68,7 @@ describe('an assistant is renamed without moving its keys', () => {
     const src = fs.readFileSync(path.join(__dirname, '../lib/stacks/assistant-profile-stack.ts'), 'utf8');
     expect(src).toContain('displayName: defaultProfileRegistry.displayNameFor(assistantId) || assistantId,');
     const seed = fs.readFileSync(path.join(__dirname, '../lib/constructs/declared-assistants-seed.ts'), 'utf8');
-    expect(seed).toContain('properties: { declaration: JSON.stringify(declaration) }');
+    expect(seed).toContain('properties: { declaration: JSON.stringify(declaration), lexInvoke: LEX_INVOKE_SCHEME }');
   });
 });
 

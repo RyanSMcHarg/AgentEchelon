@@ -1403,6 +1403,8 @@ export async function advancePlaceItemOnProposal(
   });
   if (result.ok) {
     ctx.task.taskState = result.to;
+    // The in-memory log learns the edge, so a claim later in this turn reads the entry the task is on.
+    ctx.task.stateHistory = [...(ctx.task.stateHistory ?? []), { from: result.from, to: result.to, at: new Date().toISOString(), by: 'tool' }];
     (ctx.transitions ??= []).push({ from: result.from, to: result.to });
   }
   return result;

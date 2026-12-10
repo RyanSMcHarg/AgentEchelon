@@ -56,6 +56,11 @@ function resolvedParameters(app: SynthesizedApp): string[] {
     .map((p) => p.Default as string));
 }
 
+/** A capability and everything it requires, transitively. */
+function withRequired(name: string): string[] {
+  return [name, ...capabilityDefinition(name)!.requires.flatMap(withRequired)];
+}
+
 /** A capability's own stacks plus those of everything it requires, transitively. */
 function stacksWith(name: string): string[] {
   const def = capabilityDefinition(name)!;
@@ -182,9 +187,9 @@ describe('each built capability adds its own stacks and nothing else (athena)', 
   const built = CAPABILITIES.filter((c) => !c.notBuilt);
 
   it.each(built.map((c) => [c.name]))('%s', (name) => {
-    const declared = [name, ...capabilityDefinition(name)!.requires];
+    const declared = [...new Set(withRequired(name))];
     const app = synth('athena', declared);
-    expect(stacksOf(app)).toEqual([...CORE, ...ASSISTANTS, ...stacksWith(name)].sort());
+    expect(stacksOf(app)).toEqual([...new Set([...CORE, ...ASSISTANTS, ...stacksWith(name)])].sort());
   }, SYNTH_TIMEOUT_MS);
 
   it('every built capability at once', () => {

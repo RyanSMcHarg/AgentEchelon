@@ -25,16 +25,16 @@
  *    a condition on one does not hold there.
  *  - A REFUSAL IS LOGGED BY VARIABLE NAME, NEVER BY VALUE.
  */
-import { REPLY_PREFERENCES, type ReplyPreference } from '../../../lib/config/reply-preferences.js';
-import { CONVERSATION_TYPES } from '../../../lib/config/conversation-types.js';
-import { declaredParticipantRoleNames, participantRolesOf } from '../../../lib/config/participant-roles.js';
+import { REPLY_PREFERENCES, type ReplyPreference } from '../../../lib/config/reply-preferences';
+import { CONVERSATION_TYPES } from '../../../lib/config/conversation-types';
+import { declaredParticipantRoleNames, participantRolesOf } from '../../../lib/config/participant-roles';
 import type { CallSiteCapabilities, PublishedContextSource } from './context-source-shapes.js';
-import { cleanMessageValue, fieldsIn } from './message-template.js';
+import { cleanMessageValue, fieldsIn, withoutDataDelimiters } from './message-template.js';
 import type { MessageValueType } from './document-template.js';
 import { inertMention } from './message-markers.js';
 import { VARIABLE_BINDING_KINDS, VARIABLE_NAME } from './step-bindings.js';
-import { fieldTrust } from '../../../lib/config/context-source-trust.js';
-import { deploymentLanguages, resolveLanguageTag } from '../../../lib/config/languages.js';
+import { fieldTrust } from '../../../lib/config/context-source-trust';
+import { deploymentLanguages, resolveLanguageTag } from '../../../lib/config/languages';
 
 // ── Decision 1: the source table ───────────────────────────────────────────────────────────────
 
@@ -147,10 +147,6 @@ export const FIXED_SOURCES: Readonly<Record<string, VariableSource>> = Object.fr
   'conversation:eventSummary': {
     source: 'conversation:eventSummary', type: 'string', trust: 'member', describesPerson: false,
     availability: 'always', insertAs: 'longText', origin: 'the channel-context row (the line the opening event wrote)',
-  },
-  'conversation:visitSummary': {
-    source: 'conversation:visitSummary', type: 'string', trust: 'member', describesPerson: false,
-    availability: 'always', insertAs: 'longText', origin: 'the channel-context row (the line a carried-over visit wrote)',
   },
   'host:userName': {
     source: 'host:userName', type: 'string', trust: 'member', describesPerson: true,
@@ -267,6 +263,19 @@ export const EVENT_FIELDS: readonly EventFieldDeclaration[] = Object.freeze([
   {
     event: 'meeting-started', field: 'meetingLink', type: 'string', computedByPlatform: true, describesPerson: false,
     origin: "the meeting window's link for the conversation, built by the router (handleMeetingLifecycle)",
+  },
+  // A WATCHED EVENT'S TYPE: the detail type the router compared with its rule's before anything runs (handleWatchEvent), so a
+  // workflow one rule set attaches to several event types branches on which one arrived.
+  {
+    event: 'event-received', field: 'detailType', type: 'string', computedByPlatform: true, describesPerson: false,
+    origin: "the event's detail type, checked equal to its watch rule's before anything runs (the router's handleWatchEvent)",
+  },
+  // WHETHER THE PERSON A CONNECTOR FACT PAGED HAS NO LINKED ACCOUNT, from the receiver's own record (ADR-069 decision 3), so a team
+  // conversation's run can tell the team the on-call leads instead.
+  {
+    event: 'event-received', field: 'personUnlinked', type: 'enum', computedByPlatform: true, describesPerson: false,
+    values: ['unlinked', 'linked'],
+    origin: "whether the receiver's record admitted nobody and counted a person the vendor named that no Identities row names (the router's handleRuleEvent)",
   },
   {
     event: 'meeting-ended', field: 'meetingDuration', type: 'string', computedByPlatform: true, describesPerson: false,
@@ -1184,8 +1193,6 @@ export function resolveTemplateFields(fields: Readonly<Record<string, string>>, 
   return out;
 }
 
-/** Text that closes a delimiter a value is placed inside: the prompt's data block and a context fence. */
-const DELIMITER = /<\s*\/?\s*(template-data|context)\b[^>]*>?/gi;
 
 /**
  * The text a value inserts, or undefined when it renders empty and the call site inserts its fallback (decision
@@ -1211,7 +1218,7 @@ export function insertValue(
   }
   if (src.describesPerson && site.audience === 'room') return held(name, 'person-fact-in-room');
   const text = Array.isArray(raw) ? raw.join(', ') : String(raw);
-  const checked = cleanMessageValue(src.insertAs, src.trust === 'member' ? text.replace(DELIMITER, '') : text, name);
+  const checked = cleanMessageValue(src.insertAs, src.trust === 'member' ? withoutDataDelimiters(text) : text, name);
   if ('refused' in checked) return held(name, 'refused-by-type');
   return checked.value || undefined;
 }

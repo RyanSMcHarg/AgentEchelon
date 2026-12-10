@@ -22,6 +22,7 @@ import { EventBridgeClient } from '@aws-sdk/client-eventbridge';
 import { LambdaClient } from '@aws-sdk/client-lambda';
 import { SSMClient } from '@aws-sdk/client-ssm';
 import { editRunRoot, triggerTargetInput, watchRuleTags, watchTargetInput } from '../../lambda/src/lib/event-triggers';
+import { routerSource } from '../helpers/router-source';
 
 const ebSend = jest.spyOn(EventBridgeClient.prototype, 'send') as unknown as jest.Mock;
 const lambdaSend = jest.spyOn(LambdaClient.prototype, 'send') as unknown as jest.Mock;
@@ -153,10 +154,14 @@ describe('one event both rules match during the swap starts one run', () => {
   });
 
   it('the router keys the run by the replaced rule, and checks the rule that delivered it', () => {
-    const router = readFileSync(join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/const runRule = \/\^\[a-f0-9\]\{12\}\$\/\.test\(str\(r\.supersedes\)\) \? str\(r\.supersedes\) : rule;/);
-    expect(router).toMatch(/ruleEvent: \{ rule: runRule, window,/);
-    expect(router).toMatch(/ruleEvent: \{\s+rule: TRIGGER_RULE_ID\.test\(str\(r\.supersedes\)\) \? str\(r\.supersedes\) : rule, window,[\s\S]{0,400}: byPattern \|\| named \? \{\} : \{ watch:/);
+    // A team run's key is built by teamRunRef, which keeps the rule it is given (runRule, the replaced rule) as the key's rule.
+    expect(router).toMatch(/ruleEvent: teamRunRef\(runRule, window,/);
+    expect(router).toMatch(/function teamRunRef\(rule: string, window: number[^)]*\)[^{]*\{\s+return \{\s+rule, window,/);
+    // The same run key, then the watch: a process's hand-off keyed by its process, a pattern's or a named one's by the rule
+    // alone, and a watched key's by that key. Bounded to the one `ruleEvent` literal (its closing brace and the next field).
+    expect(router).toMatch(/ruleEvent: \{\s+rule: TRIGGER_RULE_ID\.test\(str\(r\.supersedes\)\) \? str\(r\.supersedes\) : rule, window,[^}]{0,500}\{ watch:[\s\S]{0,200}: byPattern \|\| named \? \{\} : \{ watch:/);
   });
 });
 

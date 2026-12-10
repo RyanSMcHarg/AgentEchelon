@@ -9,6 +9,9 @@
     { "file": "competitive-intel.json", "tier": "premium", "title": "Competitive intelligence", "description": "Competitor positioning, pricing, and win/loss analysis" },
     { "file": "customer-accounts.json", "tier": "premium", "title": "Customer accounts", "description": "Top accounts by ARR, with each account's region, renewal, health and account team (its CSM, and the CSM's person id)" },
     { "file": "financial-data.json", "tier": "premium", "title": "Financial data", "description": "Quarterly ARR, revenue by plan, churn, and key SaaS metrics" },
-    { "file": "team-metrics.json", "tier": "premium", "title": "Team metrics", "description": "Team OKR progress and internal performance metrics" }
+    { "file": "team-metrics.json", "tier": "premium", "title": "Team metrics", "description": "Team OKR progress and internal performance metrics" },
+    { "file": "edge-gateway-manual.json", "tier": "field", "title": "Edge Gateway service manual", "description": "Edge Gateway models, nameplates, and numbered service sections, with the hazardous ones marked" },
+    { "file": "edge-gateway-error-codes.json", "tier": "field", "title": "Edge Gateway error codes", "description": "Each display error code, what it means, and the manual section to try first" },
+    { "file": "edge-gateway-customer-guide.json", "tier": "shared", "title": "Edge Gateway customer guide", "description": "The display and its codes in plain terms, the checks a customer may make, what only a technician does, and what a service visit involves" }
   ]
 }

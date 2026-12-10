@@ -33,7 +33,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { CloudFormationClient, DescribeStacksCommand, DescribeStackResourcesCommand } from '@aws-sdk/client-cloudformation';
+import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import { IAMClient, SimulatePrincipalPolicyCommand } from '@aws-sdk/client-iam';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
@@ -41,6 +41,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
 
 const require = createRequire(import.meta.url);
+const { listStackResources } = require('./lib/stack-resources.cjs');
 const { resolveStackPrefix, resolveInstanceName } = require('./lib/stack-lookup.cjs');
 
 const REGION = process.env.AWS_REGION || 'us-east-1';
@@ -70,7 +71,7 @@ async function outputsOf(stackName) {
 
 async function rolesOf(stackName, logicalPrefix) {
   try {
-    const r = await cfn.send(new DescribeStackResourcesCommand({ StackName: stackName }));
+    const r = ({ StackResources: await listStackResources(cfn, stackName) });
     return (r.StackResources || [])
       .filter((x) => x.ResourceType === 'AWS::IAM::Role' && (!logicalPrefix || x.LogicalResourceId?.startsWith(logicalPrefix)))
       .map((x) => x.PhysicalResourceId);

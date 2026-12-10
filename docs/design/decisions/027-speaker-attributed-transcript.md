@@ -42,7 +42,7 @@ This is the shared-conversation promise the platform is built on: assistants are
 
 This section records the state at decision time; parts 1 to 4 have since replaced it (see Status).
 
-`loadChannelHistory` reads the channel and resolves the SENDER of every message. It computes both whether the sender is a bot (`async-processor-core.ts:678`) and whether the sender is this assistant itself, then keeps neither: the push at `:703` stores `role`, `content` and `images` only, with `role: isSelfBot ? 'assistant' : 'user'` at `:704`.
+`loadChannelHistory` reads the channel and resolves the SENDER of every message. It computes both whether the sender is a bot (`turn-contract.ts:232`) and whether the sender is this assistant itself, then keeps neither: the push at `:703` stores `role`, `content` and `images` only, with `role: isSelfBot ? 'assistant' : 'user'` at `:704`.
 
 `consolidateConsecutiveMessages` (`:922`) then merges consecutive same-role messages with a blank line between them. Because every non-self participant is `user`, one merged turn can hold a message from one colleague, a message from another, and a message from a peer assistant, with nothing marking where one ends and the next begins.
 

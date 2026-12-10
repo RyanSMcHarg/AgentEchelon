@@ -1,3 +1,5 @@
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 /**
  * THE NOTICE AND THE FOLD NOTE LIVE IN THE RUNNING ANSWER'S PLACEHOLDER, AND THE ANSWER POSTS AT THE
  * END.
@@ -150,8 +152,8 @@ describe('the fold note survives the notice machinery', () => {
 });
 
 describe('where it is wired', () => {
-  const core = read('lambda/src/lib/async-processor-core.ts');
-  const router = read('lambda/src/router-agent-handler.ts');
+  const core = processorSource();
+  const router = routerSource();
   const lock = read('lambda/src/lib/turn-lock.ts');
 
   it('the router resolves the holder\'s placeholder for the first notice only', () => {
@@ -186,7 +188,7 @@ describe('where it is wired', () => {
 });
 
 describe('a private answer leaves the notice for the settle', () => {
-  const core = read('lambda/src/lib/async-processor-core.ts');
+  const core = processorSource();
 
   it('does not close out a placeholder that became the notice as a receipt', () => {
     // Closed out, the receipt overwrote the note as `final`; the settle then refused it as an answer

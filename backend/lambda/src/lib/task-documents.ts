@@ -5,11 +5,12 @@
  *
  *  - The first is the file the run's drafting step delivered, which rides the run as `draftFile` (the processor records it
  *    when the step delivers as a file) and so reaches the approval task the run opens next.
- *  - Each later one is the approver's own upload (`attachments/<conversation>/<their person id>/...`), recorded on the task by
- *    the task service once it has checked the key is theirs, in this conversation, and Markdown.
+ *  - Each later one is the approver's own upload (`attachments/<classification>/<conversation>/<their person id>/...`),
+ *    recorded on the task by the task service once it has checked the key is theirs, in this conversation, and Markdown.
  *  - Approving names the version the card showed, and is refused unless it is still the latest.
  */
 import type { Task } from './task-tracking.js';
+import { isConversationDeliverable, isPersonUpload } from './conversation-files.js';
 
 export interface TaskDocument {
   fileKey: string;
@@ -47,10 +48,10 @@ export function revisionNumberOfStep(step: string): number | undefined {
 /** The longest instructions a revision carries. */
 export const MAX_REVISION_INSTRUCTIONS = 2000;
 
-/** Whether a key is a file an assistant delivered in this conversation (`generated-docs/<conversation id>/`). */
-export function isAssistantDocumentKey(fileKey: string, conversationId: string): boolean {
-  return typeof fileKey === 'string' && fileKey.length <= MAX_KEY && !fileKey.includes('..') && !!conversationId
-    && fileKey.startsWith(`generated-docs/${conversationId}/`) && /\.(md|markdown)$/i.test(fileKey);
+/** Whether a key is a Markdown file an assistant delivered in this conversation (`generated-docs/<classification>/<conversation id>/`). */
+export function isAssistantDocumentKey(fileKey: string, classification: string, conversationId: string): boolean {
+  return typeof fileKey === 'string' && fileKey.length <= MAX_KEY && isConversationDeliverable(fileKey, classification, conversationId)
+    && /\.(md|markdown)$/i.test(fileKey);
 }
 
 /** The run value a drafting step's delivered file rides as. */
@@ -99,11 +100,11 @@ export function latestDocument(task: Parameters<typeof documentsOf>[0]): TaskDoc
 }
 
 /**
- * WHETHER A KEY IS THE APPROVER'S OWN MARKDOWN UPLOAD IN THIS CONVERSATION: under `attachments/<conversation id>/<person id>/`
- * (the prefix the upload grant and the presigner write, so nobody can name another person's file as theirs), with no path
- * tricks, and a Markdown file.
+ * WHETHER A KEY IS THE APPROVER'S OWN MARKDOWN UPLOAD IN THIS CONVERSATION: under
+ * `attachments/<classification>/<conversation id>/<person id>/` (the prefix the presigner writes, so nobody can name another
+ * person's file as theirs), with no path tricks, and a Markdown file.
  */
-export function isOwnMarkdownUpload(fileKey: string, conversationId: string, personId: string): boolean {
-  if (typeof fileKey !== 'string' || fileKey.length > MAX_KEY || fileKey.includes('..') || !conversationId || !personId) return false;
-  return fileKey.startsWith(`attachments/${conversationId}/${personId}/`) && /\.(md|markdown)$/i.test(fileKey);
+export function isOwnMarkdownUpload(fileKey: string, classification: string, conversationId: string, personId: string): boolean {
+  if (typeof fileKey !== 'string' || fileKey.length > MAX_KEY) return false;
+  return isPersonUpload(fileKey, classification, conversationId, personId) && /\.(md|markdown)$/i.test(fileKey);
 }

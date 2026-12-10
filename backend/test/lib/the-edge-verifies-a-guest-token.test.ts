@@ -140,11 +140,11 @@ describe('a verified guest is admitted at the exchange and the registration alon
   const verify = (t: string) => verifyToken(t, issuers);
   const PERSON = 'arn:aws:chime:us-east-1:111122223333:app-instance/test/user/0190a000-0000-7000-8000-000000000001';
 
-  it('names the exchange and path B\'s registration as its routes, with its conversation and no other claim in the context', async () => {
-    expect([...GUEST_ROUTES]).toEqual(['POST /exchange-credentials', 'POST /guest/register']);
+  it('names the exchange, path B\'s registration and a rating as its routes, with its conversation and no other claim in the context', async () => {
+    expect([...GUEST_ROUTES]).toEqual(['POST /exchange-credentials', 'POST /guest/register', 'POST /feedback']);
     const token = forge(head(), claims({ name: 'Visitor', 'custom:anything': 'dropped' }));
     const d = await decide(token, { verify, routes: ROUTES, lookup: async () => ({ state: 'active', personArn: PERSON }) });
-    expect(d).toMatchObject({ effect: 'allow', routes: ['POST /exchange-credentials', 'POST /guest/register'], reason: 'guest' });
+    expect(d).toMatchObject({ effect: 'allow', routes: ['POST /exchange-credentials', 'POST /guest/register', 'POST /feedback'], reason: 'guest' });
     const ctx = JSON.parse((d as { context: { tokenClaims: string } }).context.tokenClaims);
     expect(ctx).toEqual({ sub: 'guest-subject', name: 'Visitor', token_use: 'guest', ch: 'guest-visitor-abc' });
   });

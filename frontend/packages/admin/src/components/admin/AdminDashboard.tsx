@@ -1,8 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import AdminNoticesPanel from './AdminNoticesPanel';
 import EventPolicyPanel from './EventPolicyPanel';
 import { useTranslation } from 'react-i18next';
-import { queryAnalytics, writeAnalytics } from '../../services/analyticsService';
+import { channelCarried, queryAnalytics, writeAnalytics } from '../../services/analyticsService';
 import OverviewTab from './OverviewTab';
 import ModelsTab from './ModelsTab';
 import EvaluationsTab from './EvaluationsTab';
@@ -38,6 +37,8 @@ import MembershipAuditTab from './MembershipAuditTab';
 import AccessLogTab from './AccessLogTab';
 import MeetingsTab from './MeetingsTab';
 import { meetingAnalyticsAvailable } from '../../services/meetingAnalyticsService';
+import MeetingRequests, { meetingRequestsAvailable } from './MeetingRequests';
+import ChannelsTab from './ChannelsTab';
 import TurnKinds from './TurnKinds';
 import { UnservedSubjects } from './UnservedSubjects';
 import Handovers from './Handovers';
@@ -49,7 +50,7 @@ import {
 import { effectivenessDrillFromUrl, effectivenessDrillParams, holdsViewOf, useUrlViews, withOnlyViewsOf } from './consoleViewUrl';
 import { WorkflowEditorNavigation } from './WorkflowEditorLink';
 
-type TabId = 'overview' | 'alerts' | 'models' | 'strategy' | 'profiles' | 'experiments' | 'classifier_gate' | 'evaluations' | 'latency' | 'flagged' | 'ground_truth' | 'effectiveness' | 'conversations' | 'users' | 'user_management' | 'security' | 'access_log' | 'client' | 'queue' | 'answer_types' | 'processes' | 'meetings';
+type TabId = 'overview' | 'alerts' | 'models' | 'strategy' | 'profiles' | 'experiments' | 'classifier_gate' | 'evaluations' | 'latency' | 'flagged' | 'ground_truth' | 'effectiveness' | 'conversations' | 'users' | 'user_management' | 'security' | 'access_log' | 'client' | 'queue' | 'answer_types' | 'processes' | 'meetings' | 'meeting_requests' | 'email' | 'sms';
 
 /**
  * The capability a tab reads with, so a role that does not hold it is never shown the tab
@@ -93,6 +94,9 @@ export const TAB_CAPABILITY: Record<TabId, string> = {
   security: 'view-security',
   access_log: 'view-access-log',
   meetings: 'view-meeting-analytics',
+  meeting_requests: 'answer-meeting-requests',
+  email: 'view-analytics',
+  sms: 'view-analytics',
   profiles: 'view-profiles',
   experiments: 'view-experiments',
   classifier_gate: 'view-experiments',
@@ -262,7 +266,10 @@ export const SECTIONS: AdminSection[] = [
   // was labeled something else, which teaches nobody where to look.
   { id: 'oversight', label: 'Oversight', tabs: ['conversations', 'security', 'access_log'] },
   // MEETINGS: a conversation's meetings, read from their own events. Present only where the deployment serves them.
-  { id: 'meetings', label: 'Meetings', tabs: ['meetings'] },
+  // A customer's request for time with the deployment's owner sits beside them, where `meeting-requests` is served.
+  { id: 'meetings', label: 'Meetings', tabs: ['meetings', 'meeting_requests'] },
+  // CHANNELS: each optional channel the deployment carries, what it sent and what came back (FR61). Present only where one is.
+  { id: 'channels', label: 'Channels', tabs: ['email', 'sms'] },
   { id: 'models', label: 'Models', tabs: ['models', 'strategy'] },
   // Assistant profiles as versioned, portable artifacts (SPEC-PORTABLE-PROFILES): version /
   // activate / rollback / import / export the assistant definition, no redeploy. The retiring global
@@ -334,9 +341,12 @@ export const TABS_THAT_FETCH_NOTHING_HERE: Partial<Record<TabId, string>> = {
   security: 'Membership Audit reads findings and the enforce flag through membershipAuditService.',
   access_log: 'accessLogService (admin/access-log)',
   meetings: 'meetingAnalyticsService (admin/meetings)',
+  meeting_requests: 'MeetingRequests (admin/meeting-requests)',
   user_management: 'Reads the roster through its own user-management API, and not at all under an external IdP.',
   profiles: 'Reads the profile registry through profileService.',
   queue: 'Reads GET /analytics/queue-health through analyticsService, outside this fan-out.',
+  email: 'ChannelsTab (analytics/channels/email)',
+  sms: 'ChannelsTab (analytics/channels/sms)',
   answer_types: 'TurnKinds issues its own turn_kinds query when it mounts.',
   processes: 'ProcessesPanel (process_runs)',
   classifier_gate: 'Its component issues its own reads when it mounts.',
@@ -494,6 +504,10 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBack, analyticsMode =
     && (!EXPERIMENT_TAB_IDS.includes(id) || experimentsAvailable())
     // Meetings exist only where AdminApi serves the `meetings` capability.
     && (id !== 'meetings' || meetingAnalyticsAvailable())
+    && (id !== 'meeting_requests' || meetingRequestsAvailable())
+    // An optional channel's view exists only where the deployment carries the channel (FR61).
+    && (id !== 'email' || channelCarried('email'))
+    && (id !== 'sms' || channelCarried('sms'))
     && (!isTeam || isTabAvailableToTeam(id, analyticsMode, teamOwnsNone));
   // The assistant a team member's console is scoped to; changing it remounts every view on the new one.
   const [scopedTo, setScopedTo] = useState<string | null>(() => teamAssistant());
@@ -662,7 +676,12 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBack, analyticsMode =
   // mount effect cannot fire a request for a tab the redirect below is about to leave.
   const activeTabAvailable = isTabAvailable(activeTab);
 
+  // ONLY THE NEWEST READ IS KEPT. The bar sends a tab's reads again on every change, and an earlier read can finish after a later
+  // one; its answers describe filters that are no longer on screen, so they are dropped rather than laid over the newer ones.
+  const latestLoad = useRef(0);
   const loadData = useCallback(async () => {
+    const load = ++latestLoad.current;
+    const superseded = () => load !== latestLoad.current;
     if (!activeTabAvailable) {
       // Nothing is asked for and nothing stale is left on screen; other tabs keep their results.
       setError(null);
@@ -693,6 +712,7 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBack, analyticsMode =
           }
         })
       );
+      if (superseded()) return;
 
       const newResults: Record<string, AnalyticsResult | null> = {};
       for (const { key, result } of queryResults) {
@@ -708,9 +728,9 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBack, analyticsMode =
         return next;
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('admin.dashboard.failedToLoadAnalytics'));
+      if (!superseded()) setError(err instanceof Error ? err.message : t('admin.dashboard.failedToLoadAnalytics'));
     } finally {
-      setIsLoading(false);
+      if (!superseded()) setIsLoading(false);
     }
   }, [activeTab, activeTabAvailable, dateRange, perfFilters]);
 
@@ -899,7 +919,7 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBack, analyticsMode =
       )}
 
       <div key={scopedTo ?? 'all'} className="admin-content" role="tabpanel" id={`admin-tabpanel-${activeTab}`} aria-labelledby={`admin-tab-${activeTab}`}>
-        {!isLoading && activeTab !== 'user_management' && activeTab !== 'strategy' && activeTab !== 'conversations' && activeTab !== 'experiments' && activeTab !== 'classifier_gate' && activeTab !== 'security' && activeTab !== 'access_log' && activeTab !== 'meetings' && (() => {
+        {!isLoading && activeTab !== 'user_management' && activeTab !== 'strategy' && activeTab !== 'conversations' && activeTab !== 'experiments' && activeTab !== 'classifier_gate' && activeTab !== 'security' && activeTab !== 'access_log' && activeTab !== 'meetings' && activeTab !== 'meeting_requests' && (() => {
           // Only inspect results for queries the *current* tab actually requested,
           // not the union of every previously-viewed tab's results. Otherwise a
           // stale Aurora-only result from a prior tab would mis-banner the
@@ -971,9 +991,8 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBack, analyticsMode =
             isLoading={isLoading}
           />
         )}
-        {/* WHAT THE PLATFORM POSTS TO ADMIN NOTIFICATIONS (DESIGN-EVENT-TARGETS section 12): deployment-wide, beside the alerts. */}
-        {shownTab === 'alerts' && can('manage-event-triggers') && <AdminNoticesPanel />}
-        {/* WHAT AN AWS EVENT MAY DO IN THIS DEPLOYMENT (WT122): one policy for every workflow's triggers, beside the notices. */}
+        {/* WHAT AN AWS EVENT MAY DO IN THIS DEPLOYMENT (WT122): one policy for every workflow's triggers, beside the alerts. The
+            platform's notices are the admin assistant's workflows, switched from their trigger lines (DESIGN-EVENT-TARGETS 13.6). */}
         {shownTab === 'alerts' && can('manage-event-policy') && <EventPolicyPanel />}
         {shownTab === 'alerts' && (
           <AlertsTab
@@ -1164,6 +1183,9 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBack, analyticsMode =
         {shownTab === 'security' && <MembershipAuditTab />}
         {shownTab === 'access_log' && <AccessLogTab />}
         {shownTab === 'meetings' && <MeetingsTab onOpenConversation={openConversation} registerBack={registerDrillBack} />}
+        {shownTab === 'meeting_requests' && <MeetingRequests />}
+        {shownTab === 'email' && <ChannelsTab channel="email" dateRange={dateRange} />}
+        {shownTab === 'sms' && <ChannelsTab channel="sms" dateRange={dateRange} />}
       </div>
     </div>
     </WorkflowEditorNavigation.Provider>

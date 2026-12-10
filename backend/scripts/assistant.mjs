@@ -12,6 +12,8 @@
  * classification: the profile API answers `400 unknown or missing profileName` for a classification name.
  */
 import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { SignatureV4 } from '@smithy/signature-v4';
 import { Sha256 } from '@aws-crypto/sha256-js';
@@ -44,8 +46,12 @@ const { exitCode, output } = await run({
   fetchImpl: fetch,
   resolveApi,
   readFile: (p) => fs.readFileSync(p, 'utf8'),
+  loadModule: (p) => import(pathToFileURL(path.resolve(p)).href),
   SignatureV4,
   Sha256,
 });
 (exitCode === 0 ? console.log : console.error)(output);
-process.exit(exitCode);
+// The exit code is set and the process ends when its sockets close. process.exit() here, while fetch's
+// keep-alive sockets are still closing, aborts Node on Windows (libuv `UV_HANDLE_CLOSING` assertion) and
+// replaces the command's own exit code with the crash's.
+process.exitCode = exitCode;

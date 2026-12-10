@@ -47,6 +47,7 @@ import {
   resolveHistoryImageBlocks,
   type ConversationMessage,
 } from '../../lambda/src/lib/async-processor-core';
+import { processorSource } from '../helpers/processor-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (rel: string) => fs.readFileSync(path.join(SRC, rel), 'utf8');
@@ -118,7 +119,7 @@ describe('the budget is one number, stated once', () => {
     // byte limit while quietly skipping the pixel one.
     for (const rel of [
       'assistant-async-processor.ts',
-      'lib/async-processor-core.ts',
+      'lib/turn-history.ts',
       'analytics-aurora/evaluation-runner.ts',
     ]) {
       const body = read(rel);
@@ -135,7 +136,7 @@ describe('the budget is one number, stated once', () => {
     // assert, not a limit to enforce dynamically: the code attaches one current-turn attachment plus
     // the history cap, which is nowhere near it.
     expect(MAX_ATTACHMENT_BLOCKS_PER_REQUEST).toBe(20);
-    const core = read('lib/async-processor-core.ts');
+    const core = processorSource();
     const historyCap = /const maxImages = args\.maxImages \?\? (\d+);/.exec(core);
     expect(historyCap).not.toBeNull();
     // +1 for the current turn's own attachment, which rides the same request.

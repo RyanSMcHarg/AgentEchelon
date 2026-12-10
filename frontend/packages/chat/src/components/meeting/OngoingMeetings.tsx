@@ -3,8 +3,8 @@
  * join, as `POST /meetings/mine` answers (`useOngoingMeetings`), with its name, a live mark, how long it has run, and one action.
  *
  * ALREADY IN IT IN ANOTHER WINDOW OR TAB of this browser (`meetingPresence.ts`): the row says so ("In this meeting") and
- * its action is Return, which brings that window forward and never opens a second one, as the sibling project's widget
- * offers "Return to meeting" while its pop-out meeting window is open. A window the browser will not raise is named
+ * its action is Return, which brings that window forward and never opens a second one, because a person is
+ * connected to a meeting once. A window the browser will not raise is named
  * instead, so the person is never offered a second join of a meeting they are connected to. Otherwise Join opens its
  * meeting window, where they join. A meeting leaves the list when its ended card arrives (`useOngoingMeetings`).
  * Nothing shows while none runs.
@@ -13,9 +13,9 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConversations } from '../../providers/ConversationProvider.chime';
 import { channelArnOf, useOngoingMeetings } from '../../hooks/useOngoingMeetings';
-import type { MyMeeting } from '../../services/meetingService';
+import type { MyMeeting } from '@ae/shared/meeting/services/meetingService.ts';
 import { bringMeetingWindowForward, openMeetingWindow } from '../../utils/meetingWindow';
-import { askMeetingWindowForward, watchMeetingPresenceAs } from '../../services/meetingPresence';
+import { askMeetingWindowForward, watchMeetingPresenceAs } from '@ae/shared/meeting/services/meetingPresence.ts';
 import './OngoingMeetings.css';
 
 /** How long a meeting has run, in the reader's words: under a minute, minutes, or hours and minutes. */

@@ -16,6 +16,7 @@ import {
 } from '../../lambda/src/lib/intent-workflow';
 import { continueAfter, runEventWorkflow, reachesBeyondRequester, INTENT_TRIGGER, type EventRunContext, type EventRunDeps } from '../../lambda/src/lib/event-workflow';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const MULTI = ['report_generation', 'image_generation'];
 const opts = { multiStepIntents: MULTI, machines: DEFAULT_TASK_STATE_MACHINES };
@@ -143,11 +144,14 @@ describe('a private request reaches no one but its requester (decision 8)', () =
 });
 
 describe('the router starts and continues the run', () => {
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
 
   it('starts it on the classifying turn only where the version declares one, through the router\'s own door, and opens the task as today otherwise', () => {
     expect(router).toMatch(/const declared = args\.version\?\.intentWorkflows\?\.\[args\.intent\] \?\? \(args\.askedBy \? canonicalIntentWorkflow\(args\.intent\) : undefined\);\s*if \(!declared \|\| !args\.correlationId/);
-    expect(router).toMatch(/\? await startIntentRun\(\{[\s\S]{0,400}open: openRequestTask,[\s\S]{0,140}\}\)\s*: undefined\)[\s\S]{0,400}\?\? await openRequestTask\(\);/);
+    // The turn hands the run to the workflows function with the task's opening (DESIGN-ROUTER-DECOMPOSITION section 5), and opens
+    // the task itself wherever no run started; the workflows function starts the run, whose task step opens the same task.
+    expect(router).toMatch(/\? await handOffSync\('aeTurnIntent', \{[\s\S]{0,700}task: \{ event, deliveryOption, taskType, correlationId, opts: requestTaskBase \},\s*\}\)\s*: null;\s*const task = handedOff\?\.task[\s\S]{0,200}\?\? await openRequestTask\(\);/);
+    expect(router).toMatch(/const task = await startIntentRun\(\{[\s\S]{0,400}open: opening\s*\n/);
     expect(router).toMatch(/\.\.\.\(run \? \{ workflowRun: run \} : \{\}\),/);
   });
 

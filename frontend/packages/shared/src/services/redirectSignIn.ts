@@ -1,13 +1,15 @@
 /**
  * REDIRECT SIGN-IN: the authorization code flow with PKCE, beside the password flow.
  *
- * It serves the two redirect kinds the trusted-issuer registry declares (`backend/lib/config/issuers.ts`):
+ * It serves the redirect kinds the trusted-issuer registry declares (`backend/lib/config/issuers.ts`):
  *
  *  - `cognito-federated`: a SAML or OIDC provider configured on this deployment's own pool, reached
  *    through Cognito managed login with `identity_provider` naming it. The app client is this build's own.
  *  - `oidc` and `oidc-entra`: a foreign OpenID Connect issuer, reached at its own authorization endpoint.
+ *  - `cognito-pool`, another pool than the deployment's own (a customer pool): its managed login, under its own app client,
+ *    handled exactly as an OIDC issuer.
  *
- * Both read their endpoints from the issuer's discovery document, so the client carries no URL beyond
+ * All read their endpoints from the issuer's discovery document, so the client carries no URL beyond
  * the one the registry declares. The ID token that comes back goes to the credential exchange exactly as
  * the password flow's does: the exchange, not the token, says who the person is.
  *
@@ -32,7 +34,8 @@ import { idTokenProtocolClaims } from './idTokenClaims';
 // ── THE ISSUERS ─────────────────────────────────────────────────────────────────────────────────────
 
 /** The registry kinds a person signs in through by redirect. */
-export const REDIRECT_KINDS = ['cognito-federated', 'oidc', 'oidc-entra'] as const;
+/** A `cognito-pool` here is another pool than the deployment's own (a customer pool): its managed login, under its own client, as an OIDC issuer. */
+export const REDIRECT_KINDS = ['cognito-federated', 'oidc', 'oidc-entra', 'cognito-pool'] as const;
 export type RedirectKind = (typeof REDIRECT_KINDS)[number];
 
 /** One redirect issuer, as `VITE_ISSUERS` carries it. Public fields only. */
@@ -52,7 +55,23 @@ export interface SignInIssuer {
   providerName?: string;
   /** May this issuer's people hold an admin role. The admin console offers only these. */
   admin?: boolean;
+  /**
+   * `cognito-pool`: the providers configured on that pool, each its own button reaching the provider straight through the pool's
+   * managed login, offered in place of one button for the pool (`signIn.providers` in the registry).
+   */
+  providers?: SignInProvider[];
+  /** `cognito-pool`: the email form also signs in this pool's people, under its client id (`signIn.password`). */
+  password?: boolean;
 }
+
+/** A provider configured on another pool, offered by name: the person picks the way they signed up, never the pool. */
+export interface SignInProvider {
+  /** The provider's name on the pool (`LinkedIn`), sent as `identity_provider`. */
+  name: string;
+  displayName: Record<string, string>;
+}
+
+const PROVIDER_NAME = /^[A-Za-z0-9_.-]{1,32}$/;
 
 const HTTPS = /^https:\/\/[^\s]+$/;
 const ID = /^[a-z][a-z0-9-]{0,31}$/;
@@ -92,9 +111,36 @@ export function parseSignInIssuers(raw: string | undefined | null): SignInIssuer
       ...(i.clientId ? { clientId: i.clientId } : {}),
       ...(i.providerName ? { providerName: i.providerName } : {}),
       admin: i.admin === true,
+      ...(i.kind === 'cognito-pool' ? signInOf(i) : {}),
     });
   }
   return out;
+}
+
+/** Another pool's providers and password sign-in, each kept only when it is what it says. */
+function signInOf(i: Partial<SignInIssuer>): Pick<SignInIssuer, 'providers' | 'password'> {
+  const providers = (Array.isArray(i.providers) ? i.providers : [])
+    .filter((p): p is SignInProvider => !!p && typeof p.name === 'string' && PROVIDER_NAME.test(p.name))
+    .map((p) => ({
+      name: p.name,
+      displayName: Object.fromEntries(Object.entries(p.displayName && typeof p.displayName === 'object' ? p.displayName : {}).filter(([, v]) => typeof v === 'string' && v)),
+    }));
+  return { ...(providers.length ? { providers } : {}), ...(i.password === true ? { password: true } : {}) };
+}
+
+/** A provider's name in a locale, falling back as an issuer's does, then to its name on the pool. */
+export function providerDisplayName(provider: SignInProvider, language: string | undefined): string {
+  const lang = language || 'en';
+  const names = provider.displayName;
+  return names[lang] || names[lang.split('-')[0]] || names.en || provider.name;
+}
+
+/**
+ * THE POOLS THE EMAIL FORM SIGNS IN, after the deployment's own: every other pool that declares `password`, by its issuer and client
+ * id. A person types their email and password and is signed in wherever that account is, so nobody chooses a pool.
+ */
+export function passwordPools(issuers: readonly SignInIssuer[]): { issuerId: string; clientId: string }[] {
+  return issuers.filter((i) => i.kind === 'cognito-pool' && i.password && i.clientId).map((i) => ({ issuerId: i.id, clientId: i.clientId! }));
 }
 
 /**
@@ -152,6 +198,19 @@ interface PendingSignIn {
   verifier: string;
   redirectUri: string;
   createdAt: number;
+  /** Where in the app the sign-in started (a path, its query and its hash), which the tab returns to once it is signed in. */
+  returnTo?: string;
+}
+
+/**
+ * WHERE THE TAB RETURNS AFTER A SIGN-IN: the app address it started from, so a link into the app (a conversation, its dashboard, a
+ * message) still opens what it names once a person signed in through an issuer. Only a path of this origin (one leading `/`, never
+ * `//` or a backslash, never the callback route itself), of a bounded length; anything else returns to the app's home.
+ */
+export function safeReturnTo(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 1000 || !value.startsWith('/') || value.startsWith('//') || /[\\\s]/.test(value)) return undefined;
+  if (value === '/' || value.split(/[?#]/)[0] === CALLBACK_PATH) return undefined;
+  return value;
 }
 
 /** This origin's callback URI. Fixed: never read from a URL the issuer sent back. */
@@ -260,7 +319,9 @@ const clientIdOf = (issuer: SignInIssuer, deps: RedirectDeps): string => {
 };
 
 /** Start a sign-in: record what the callback must match, then send the tab to the issuer. */
-export async function beginRedirectSignIn(issuer: SignInIssuer, deps: RedirectDeps = {}): Promise<void> {
+export async function beginRedirectSignIn(issuer: SignInIssuer, deps: RedirectDeps = {}, provider?: string): Promise<void> {
+  // A PROVIDER IS ONE THE ISSUER DECLARES: never a name the caller made up, which the pool would answer with its own choice screen.
+  if (provider !== undefined && !issuer.providers?.some((p) => p.name === provider)) throw new RedirectSignInError('undeclared-issuer', 'the issuer declares no such provider');
   const fetchImpl = deps.fetchImpl ?? fetch.bind(globalThis);
   const clientId = clientIdOf(issuer, deps);
   const doc = await discover(issuer, fetchImpl);
@@ -271,6 +332,7 @@ export async function beginRedirectSignIn(issuer: SignInIssuer, deps: RedirectDe
     verifier: randomToken(),
     redirectUri: redirectUri(),
     createdAt: Date.now(),
+    ...((returnTo) => (returnTo ? { returnTo } : {}))(safeReturnTo(`${window.location.pathname}${window.location.search}${window.location.hash}`)),
   };
   // One sign-in per tab: a second start replaces the first, whose callback then fails its state check.
   sessionStorage.setItem(PENDING_KEY, JSON.stringify(pending));
@@ -284,6 +346,7 @@ export async function beginRedirectSignIn(issuer: SignInIssuer, deps: RedirectDe
   url.searchParams.set('code_challenge', await codeChallengeFor(pending.verifier));
   url.searchParams.set('code_challenge_method', 'S256');
   if (issuer.kind === 'cognito-federated' && issuer.providerName) url.searchParams.set('identity_provider', issuer.providerName);
+  if (issuer.kind === 'cognito-pool' && provider) url.searchParams.set('identity_provider', provider);
   (deps.assign ?? navigation.assign)(url.toString());
 }
 
@@ -331,6 +394,8 @@ export interface RedirectTokens {
   idToken: string;
   accessToken: string;
   refreshToken: string;
+  /** The app address the sign-in started from (`safeReturnTo`), where it named one. */
+  returnTo?: string;
 }
 
 interface TokenResponse {
@@ -410,6 +475,7 @@ export async function completeRedirectSignIn(
     idToken: body.id_token,
     accessToken: body.access_token,
     refreshToken: body.refresh_token || '',
+    ...(safeReturnTo(pending.returnTo) ? { returnTo: safeReturnTo(pending.returnTo) } : {}),
   };
 }
 

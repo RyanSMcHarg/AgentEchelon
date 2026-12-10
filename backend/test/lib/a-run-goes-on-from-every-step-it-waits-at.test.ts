@@ -19,8 +19,10 @@ import { eventWorkflowsListedOf } from '../../lambda/src/lib/profile-lifecycle';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
 import type { ProfileDefinition } from '../../lambda/src/lib/active-profile';
 import { AGENT_STEP_OPS_ROOM } from '../helpers/agent-step-ops-room';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
-const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 
 describe('the router takes every continuation', () => {
   it('a wait that came due goes on, at an event\'s door and at an intent\'s', () => {
@@ -52,8 +54,9 @@ describe('the router takes every continuation', () => {
     const at = router.indexOf('async function answerSubjectOffer(');
     const body = router.slice(at, router.indexOf('\n}\n', at));
     expect(body).toMatch(/\.\.\.\(answer === 'move' \? \{ continuedByCaller: true \} : \{\}\)/);
-    expect(body).toMatch(/if \(answer === 'keep'\) return 'kept';\s*const went = await keepingTheTurnsSession\(/);
-    expect(body).toMatch(/return went\.ran && !went\.moveFailed \? 'moved' : 'not-moved';/);
+    // A yes is the workflows function's move (\`moveOfferedSubject\`), asked by the turn through its hand-off.
+    expect(body).toMatch(/if \(answer === 'keep'\) return 'kept';\s*return move\(\{ channelArn: offer\.channelArn, taskId: offer\.taskId \}\);/);
+    expect(router).toMatch(/return went\.ran && !went\.moveFailed \? 'moved' : 'not-moved';/);
     expect(body).toMatch(/relayed\.error === 'REFUSED' && answer === 'move' \? 'not-moved' : 'gone'/);
   });
 
@@ -90,7 +93,8 @@ describe('the router takes every continuation', () => {
   });
 
   it('a single-turn intent\'s run is joined with the answer\'s dispatch, not awaited in front of it', () => {
-    expect(router).toMatch(/sideRun = inboundTaskFields\(\)\.then\(\(fields\) => startIntentRun\(\{/);
+    // Handed to the workflows function, which starts it (DESIGN-ROUTER-DECOMPOSITION section 5).
+    expect(router).toMatch(/sideRun = correlationId \? inboundTaskFields\(\)\.then\(\(fields\) => handOffAsync\('aeTurnIntent', \{/);
     expect(router).toMatch(/askRoomToBeNamed\(asyncProcessorArn\), sideRun\]\);/);
     expect(router).not.toMatch(/await startIntentRun\(\{\s+intent: classification\.intent/);
   });
@@ -170,11 +174,12 @@ describe('the second review\'s findings hold fixed', () => {
   });
 
   it('a single-turn intent\'s run reads the request\'s visibility inside itself, off the answer\'s path', () => {
-    expect(router).toMatch(/sideRun = inboundTaskFields\(\)\.then\(\(fields\) => startIntentRun\(\{/);
+    // Handed to the workflows function, which starts it (DESIGN-ROUTER-DECOMPOSITION section 5).
+    expect(router).toMatch(/sideRun = correlationId \? inboundTaskFields\(\)\.then\(\(fields\) => handOffAsync\('aeTurnIntent', \{/);
   });
 
   it('a requester\'s turn on a task another person holds runs none of its step actions and hands over no document', () => {
-    const core = readFileSync(resolve(__dirname, '../../lambda/src/lib/async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     expect(core).toMatch(/if \(taskContext && !taskContext\.requesterMoves\?\.length\) \{\s+const runs = await runStepActions/);
     expect(core).toMatch(/toolUse\.name === DELIVER_DOCUMENT_TOOL_NAME && taskContext\.requesterMoves\?\.length\) \{/);
     expect(core).toMatch(/!\(taskContext\.requesterMoves\?\.length && toolSpecName\(spec as never\) === DELIVER_DOCUMENT_TOOL_NAME\)/);
@@ -240,7 +245,7 @@ describe('the third review\'s findings hold fixed', () => {
   });
 
   it('the request\'s own task step keeps its deadline and declares nothing else', () => {
-    const r = read('router-agent-handler.ts');
+    const r = routerSource();
     expect(r).toMatch(/\.\.\.\(deadline\.deadlineAt !== undefined \? \{ deadlineAt: deadline\.deadlineAt \} : \{\}\),/);
     expect(r).toMatch(/if \(deadline\.deadlineAt !== undefined\) await scheduleTaskDeadline\(args\.channelArn, opened\.taskId, deadline\.deadlineAt\);/);
     const errs = intentWorkflowErrors('report_generation', {
@@ -252,7 +257,7 @@ describe('the third review\'s findings hold fixed', () => {
   });
 
   it('the requester\'s other questions are answered as ever, and a run\'s tasks are read together to cancel', () => {
-    expect(read('lib/async-processor-core.ts')).toMatch(/Answer anything else they ask as you normally would\./);
+    expect(processorSource()).toMatch(/Answer anything else they ask as you normally would\./);
     expect(read('task-service.ts')).toMatch(/for \(let i = 0; i < ids\.length; i \+= 25\) \{\s+const batch = await Promise\.all/);
   });
 });

@@ -29,9 +29,7 @@ import {
 } from '../session/invitationApi';
 import { linkSession, type WidgetSession } from '../session/widgetSession';
 import { turnstileSolver, type CaptchaSolver } from '../session/captcha';
-import { useChannel } from '../messaging/useChannel';
-import { Transcript } from './Transcript';
-import { Composer } from './Composer';
+import { ConversationView } from './ConversationView';
 
 export interface InvitationLandingDeps {
   peek?: typeof defaultPeek;
@@ -42,8 +40,8 @@ export interface InvitationLandingDeps {
   /** The fragment to read and then clear. Default: the page's own. */
   readFragment?: () => string;
   clearFragment?: () => void;
-  /** Render the conversation for a session. Default: the live channel. */
-  Conversation?: (props: { session: WidgetSession }) => ReactNode;
+  /** Render the conversation for a session. Default: the live conversation. */
+  Conversation?: (props: { session: WidgetSession; conversationArn: string }) => ReactNode;
   now?: () => number;
 }
 
@@ -52,16 +50,6 @@ type State =
   | { kind: 'invited'; invitation: InvitationPeek; joining: boolean }
   | { kind: 'joined'; session: WidgetSession; redemption: LinkRedemption }
   | { kind: 'refused'; code: InvitationRefusalCode; inviterName?: string; retryAfterSeconds?: number };
-
-function LiveConversation({ session }: { session: WidgetSession }) {
-  const { messages, status, send } = useChannel(session);
-  return (
-    <>
-      <Transcript messages={messages} status={status} />
-      <Composer onSend={(text) => void send(text)} />
-    </>
-  );
-}
 
 const STATUS_REFUSAL: Record<Exclude<InvitationPeek['status'], 'pending'>, InvitationRefusalCode> = {
   redeemed: 'redeemed',
@@ -74,7 +62,7 @@ export function InvitationLanding({ deps = {} }: { deps?: InvitationLandingDeps 
   const [state, setState] = useState<State>({ kind: 'loading' });
   const tokenRef = useRef<string>('');
   const captchaRef = useRef<HTMLDivElement | null>(null);
-  const Conversation = deps.Conversation ?? LiveConversation;
+  const Conversation = deps.Conversation ?? ConversationView;
 
   // ── READ THE TOKEN ONCE, CLEAR IT FROM THE ADDRESS BAR, AND ASK WHAT IT MAY KNOW ───────────────
   useEffect(() => {
@@ -177,7 +165,7 @@ export function InvitationLanding({ deps = {} }: { deps?: InvitationLandingDeps 
           {/* THE STANDING BANNER (D-4): a guest in this one conversation, for a while. */}
           <p className="aeinv__banner" role="note">{t('invitation.banner')}</p>
           <div className="aeaw__body">
-            <Conversation session={state.session} />
+            <Conversation session={state.session} conversationArn={state.session.channelArn ?? ''} />
           </div>
         </section>
       )}

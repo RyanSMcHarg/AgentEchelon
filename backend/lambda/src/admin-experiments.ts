@@ -69,7 +69,7 @@ import {
   type ExperimentDecision,
 } from './lib/experiment-manager.js';
 import { parseJsonBody, callerIsAdmin, callerCanManageProfiles, callerPersonId } from './lib/auth.js';
-import { modelCatalogKeys } from '../../lib/config/model-strategy.js';
+import { modelCatalogKeys } from '../../lib/config/model-strategy';
 import { defaultProfileRegistry as profilesRegistry } from '../../lib/profile-registry';
 import { isBattleOn, __clearBattleEnablementCache } from './lib/battle-enablement.js';
 import { requireOwnedAssistant, isRefusal, scopedAssistant } from './lib/assistant-scope.js';

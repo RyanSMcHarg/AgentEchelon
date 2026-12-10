@@ -25,6 +25,7 @@ import {
   anyToolChangedState,
 } from '../../lambda/src/lib/tool-registry';
 import { DEFAULT_NOTICE_COPY } from '../../lambda/src/lib/assistant-notice';
+import { processorSource } from '../helpers/processor-source';
 
 describe('which tools actually change something', () => {
   it('advance_task_state changes state; it is the only one that persists in-loop', () => {
@@ -74,10 +75,7 @@ describe('which tools actually change something', () => {
 describe('what the no-text turn says', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const core: string = fs.readFileSync(
-    path.resolve(__dirname, '../..', 'lambda/src/lib/async-processor-core.ts'),
-    'utf8',
-  );
+  const core: string = processorSource();
   const branch = core.slice(
     core.indexOf('WHAT IT SAYS DEPENDS ON WHETHER ANYTHING CHANGED'),
     core.indexOf('// Guardrail parity (ADR-011)'),

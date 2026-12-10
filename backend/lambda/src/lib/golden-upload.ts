@@ -9,13 +9,15 @@
  *   precedingTurns     optional: up to six turns before the request, `[{ "role": "user"|"assistant", "text" }]`
  *                      (a JSON array in a CSV cell)
  *   replyPreferences   optional: reply-preference keys and values from the registry (a JSON object in a CSV cell)
+ *   image              optional: the file name of one image staged for the assistant (`golden-images/<classification>/
+ *                      <assistant>/<file>`, a PNG, JPEG, GIF or WebP), sent with the request as the person's attachment
  *
  * The whole file is read before anything is stored, and one bad line refuses the file, naming each line and what is
  * wrong with it, so a corrected file is uploaded whole rather than a half of it standing in the set. The text read here
  * is not yet de-identified: the golden run's import does that before it writes (`golden-run.ts`). Pure, so the rules
  * are pinned by unit tests.
  */
-import { REPLY_PREFERENCES } from '../../../lib/config/reply-preferences.js';
+import { REPLY_PREFERENCES } from '../../../lib/config/reply-preferences';
 import { createHash } from 'crypto';
 import { GOLDEN_PRECEDING_TURNS, type PrecedingTurn } from './golden-entry.js';
 
@@ -36,6 +38,19 @@ export const goldenUploadPrefix = (classification: string, assistant: string): s
  */
 export const goldenUploadBucket = (): string | undefined => process.env.GOLDEN_UPLOAD_BUCKET || undefined;
 
+/**
+ * WHERE AN ASSISTANT'S GOLDEN IMAGES ARE STAGED: the profile bucket, under the classification and then the assistant (tenet
+ * D15), beside the hand-overs and never among a conversation's files. A run reads only its own classification's prefix.
+ */
+export const goldenImagePrefix = (classification: string, assistant: string): string => `golden-images/${classification}/${assistant}/`;
+/** An image an entry names: a file name with an image extension, and nothing that reaches outside its prefix. */
+export const GOLDEN_IMAGE_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(png|jpe?g|gif|webp)$/i;
+/** The key an entry's image is read from, or null where the file name is not one. */
+export function goldenImageKey(classification: string, assistant: string, file: string): string | null {
+  if (!GOLDEN_IMAGE_FILE.test(file) || file.includes('..') || !/^[a-z0-9-]{1,32}$/.test(classification) || !/^[a-z0-9-]{1,64}$/.test(assistant)) return null;
+  return `${goldenImagePrefix(classification, assistant)}${file}`;
+}
+
 /** One upload's bounds: no more entries than the set holds, and what one request carries. */
 export const GOLDEN_UPLOAD_MAX_LINES = GOLDEN_SET_CAPACITY;
 export const GOLDEN_UPLOAD_MAX_BYTES = 1_000_000;
@@ -46,7 +61,7 @@ export const GOLDEN_UPLOAD_MAX_PROBLEMS = 50;
 
 export type GoldenUploadFormat = 'jsonl' | 'csv';
 
-const COLUMNS = ['intent', 'request', 'reference', 'precedingTurns', 'replyPreferences'] as const;
+const COLUMNS = ['intent', 'request', 'reference', 'precedingTurns', 'replyPreferences', 'image'] as const;
 type Column = (typeof COLUMNS)[number];
 
 export interface UploadedEntry {
@@ -57,6 +72,8 @@ export interface UploadedEntry {
   reference: string | null;
   precedingTurns: PrecedingTurn[];
   replyPreferences: Record<string, string> | null;
+  /** The file name of the image staged for the assistant that the request is sent with, or null. */
+  image: string | null;
 }
 
 export type UploadProblemCode =
@@ -70,7 +87,8 @@ export type UploadProblemCode =
   | 'BAD_TURNS'
   | 'UNKNOWN_PREFERENCE'
   | 'WRONG_CELL_COUNT'
-  | 'DUPLICATE';
+  | 'DUPLICATE'
+  | 'BAD_IMAGE';
 
 export interface UploadProblem {
   line: number;
@@ -116,7 +134,8 @@ export function readGoldenUpload(format: unknown, content: unknown, intents: Rea
     const before = problems.length;
     const entry = entryOf(row.line, row.fields, intents, problems);
     if (problems.length > before || !entry) continue;
-    const key = `${entry.intent}\n${entry.request.trim().toLowerCase()}`;
+    // The same request with another image is another case.
+    const key = `${entry.intent}\n${entry.request.trim().toLowerCase()}\n${entry.image ?? ''}`;
     if (seen.has(key)) {
       problems.push({ line: row.line, code: 'DUPLICATE', field: 'request' });
       continue;
@@ -291,8 +310,14 @@ function entryOf(line: number, f: Partial<Record<Column, unknown>>, intents: Rea
     else if (Object.keys(prefs as object).length) replyPreferences = { ...(prefs as Record<string, string>) };
   }
 
+  let image: string | null = null;
+  if (f.image !== undefined && f.image !== null && f.image !== '') {
+    if (typeof f.image !== 'string' || !GOLDEN_IMAGE_FILE.test(f.image.trim())) problems.push({ line, code: 'BAD_IMAGE', field: 'image' });
+    else image = f.image.trim();
+  }
+
   if (!intent || !request) return null;
-  return { line, intent, request, reference, precedingTurns, replyPreferences };
+  return { line, intent, request, reference, precedingTurns, replyPreferences, image };
 }
 
 /** Every text of an entry, in a fixed order, as the import sends them to the detector. */

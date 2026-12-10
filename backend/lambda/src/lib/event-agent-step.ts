@@ -9,14 +9,15 @@
  * one message for the step.
  *
  * The fallback is posted past the deadline, on a model error, on a guardrail intervention, on an empty reply, on a
- * draft that may not reach the person it is for (`vet`, outcome `fallback:bounds`), on a template that cannot be read,
+ * draft that may not reach the person it is for (`vet`, outcome `fallback:bounds`), on an output that does not carry the
+ * outline its prompt declares (outcome `fallback:bounds` too), on a template that cannot be read,
  * and on a refused meter (`machineWritten`, against the global budget only). Each
  * outcome rides the posted message's Metadata (`eventStep.outcome`), which is how it reaches the archive: no metric
  * is emitted beside it (tenet D7).
  *
  * The model call, the claim, the posts and the meter are injected, so each outcome is a unit test.
  */
-import type { ParsedTemplate } from './document-template.js';
+import { checkAgainstTemplate, type ParsedTemplate } from './document-template.js';
 import { renderPromptTemplate } from './message-template.js';
 import { stripMessageMarkers } from './message-markers.js';
 
@@ -54,6 +55,33 @@ export interface AgentStepDeps {
    * rule 6): false posts the fallback, outcome `fallback:bounds`.
    */
   vet?: (text: string) => boolean;
+}
+
+/**
+ * WHETHER AN OUTPUT IS THE DELIVERABLE ITS PROMPT ASKED FOR: every heading the prompt's outline declares, in order and at its
+ * level, read by position and level and never by the heading's words (tenet D11), so a draft written in any language passes
+ * and a reply that declines the step or answers something else carries no outline and is never delivered as the draft. A
+ * prompt with no outline declares nothing to carry.
+ */
+export function carriesDeclaredOutline(text: string, template: Pick<ParsedTemplate, 'sections'>): boolean {
+  return !template.sections?.length || checkAgainstTemplate(text, template as ParsedTemplate).passed;
+}
+
+/**
+ * WHETHER A MODEL REPLY MAY BE POSTED OR FILED AS THE STEP'S OUTPUT, the one check every path that delivers it applies, a reply
+ * that outlived the deadline included: no guardrail intervened, it is not empty, it carries its prompt's declared outline
+ * (`carriesDeclaredOutline`), and the call site's own vet passes. Answers the output's text, or the fallback reason that refuses it.
+ */
+export function agentStepOutput(
+  result: AgentStepModelResult | undefined, template: Pick<ParsedTemplate, 'sections'>, deps: Pick<AgentStepDeps, 'emptyReplies' | 'vet'>,
+): { text: string } | { refused: AgentStepFallback; outlineMissing?: true } {
+  if (result?.inputGuardBlocked || (result?.guardrailFindings ?? []).some((f) => f.startsWith('guardrail.output.'))) return { refused: 'guardrail' };
+  const text = stripMessageMarkers(result?.response ?? '').trim();
+  if (!text || (deps.emptyReplies ?? []).includes(text)) return { refused: 'empty' };
+  // THE DECLARED OUTLINE FIRST, then the call site's own vet: either one refusing posts the fallback, never the output.
+  const carries = carriesDeclaredOutline(text, template);
+  if (!carries || (deps.vet && !deps.vet(text))) return { refused: 'bounds', ...(carries ? {} : { outlineMissing: true as const }) };
+  return { text };
 }
 
 class Deadline extends Error {}
@@ -98,7 +126,8 @@ export async function runAgentStep(
     return { outcome: 'skipped', posted: false, won, settled: done };
   }
   if (!args.template || args.template.kind !== 'prompt') return { ...(await fallback('template')), settled: done };
-  const rendered = renderPromptTemplate(args.template, args.values);
+  const template = args.template;
+  const rendered = renderPromptTemplate(template, args.values);
   if (!rendered.ok) return { ...(await fallback('template')), settled: done };
   if (!(await deps.meter().catch(() => false))) return { ...(await fallback('meter')), settled: done };
 
@@ -113,15 +142,21 @@ export async function runAgentStep(
   } catch (err) {
     if (err instanceof Deadline) {
       const won = await fallback('deadline');
-      // THE LATE REPLY LOSES THE CLAIM. It is still awaited, so it is discarded and logged rather than abandoned
-      // mid-flight, and it never posts.
+      // THE LATE REPLY IS STILL AWAITED, so it is discarded and logged rather than abandoned mid-flight. It is held to the same
+      // check as a reply in time (`agentStepOutput`), and posts only where it passes and wins the step's one claim. ONE THAT FAILS
+      // POSTS NOTHING: the deadline's fallback has already contended for that claim, so a second fallback would only repeat one
+      // the step already said, or be said where another invocation's outcome already stands.
       const settled = call.then(async (late) => {
-        const text = stripMessageMarkers(late?.response ?? '').trim();
-        if (!text || !(await deps.claim('posted').catch(() => false))) {
+        const output = agentStepOutput(late, template, deps);
+        if ('refused' in output) {
+          log({ outcome: `fallback:${output.refused}`, suppressed: true, late: true, ...(output.outlineMissing ? { outlineMissing: true } : {}) });
+          return;
+        }
+        if (!(await deps.claim('posted').catch(() => false))) {
           log({ outcome: 'posted', suppressed: true, late: true });
           return;
         }
-        await deps.postOutput(text).catch((err) => warn({ outcome: 'post_failed', posted: false, late: true, ...failure(err) }));
+        await deps.postOutput(output.text).catch((err) => warn({ outcome: 'post_failed', posted: false, late: true, ...failure(err) }));
       }, () => undefined);
       return { ...won, settled };
     }
@@ -129,12 +164,12 @@ export async function runAgentStep(
   } finally {
     if (timer) clearTimeout(timer);
   }
-  if (result.inputGuardBlocked || (result.guardrailFindings ?? []).some((f) => f.startsWith('guardrail.output.'))) {
-    return { ...(await fallback('guardrail')), settled: done };
+  const output = agentStepOutput(result, template, deps);
+  if ('refused' in output) {
+    if (output.refused === 'bounds') log({ outcome: 'fallback:bounds', ...(output.outlineMissing ? { outlineMissing: true } : {}) });
+    return { ...(await fallback(output.refused)), settled: done };
   }
-  const text = stripMessageMarkers(result.response ?? '').trim();
-  if (!text || (deps.emptyReplies ?? []).includes(text)) return { ...(await fallback('empty')), settled: done };
-  if (deps.vet && !deps.vet(text)) return { ...(await fallback('bounds')), settled: done };
+  const text = output.text;
   if (!(await deps.claim('posted').catch(() => false))) {
     log({ outcome: 'posted', suppressed: true });
     return { outcome: 'posted', posted: false, won: false, settled: done };

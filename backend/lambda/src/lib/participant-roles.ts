@@ -17,7 +17,7 @@ import {
   participantRoleOf,
   participantRolesOf,
   type ParticipantRoleSourceKind,
-} from '../../../lib/config/participant-roles.js';
+} from '../../../lib/config/participant-roles';
 import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { personIdFromArn } from './person-arn.js';
 
@@ -27,7 +27,15 @@ export interface ParticipantRoleHolding {
   origin: ParticipantRoleSourceKind;
   /** Present when the holding made them a moderator: `participantRole:<name>`. Only a moderation of this origin is removed with the holding. */
   moderation?: string;
+  /**
+   * A HOLDING FOR ONE CALL (`call-holdings.ts`): the meeting it was given for, the meeting's own conversation, and the instant
+   * it ends whatever happens (`until`). It is read as held only before `until`, so a missed end never extends it.
+   */
+  call?: CallHolding;
 }
+
+/** The call a time-bound holding is for. */
+export interface CallHolding { meeting: string; meetingConversation?: string; until: string }
 
 /** The `participantRoles` field of the channel-context row: role name to person id to holding. */
 export type ParticipantRoleHoldings = Record<string, Record<string, ParticipantRoleHolding>>;
@@ -35,16 +43,22 @@ export type ParticipantRoleHoldings = Record<string, Record<string, ParticipantR
 /** The moderation origin a role's conferral records. */
 export const moderationOrigin = (role: string): string => `participantRole:${role}`;
 
-const ORIGINS: readonly ParticipantRoleSourceKind[] = ['event', 'group', 'resolveVia', 'invitation', 'creator', 'host'];
+const ORIGINS: readonly ParticipantRoleSourceKind[] = ['event', 'group', 'resolveVia', 'invitation', 'creator', 'host', 'fact'];
 const PERSON_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** A stored call holding, or undefined where it is not one. */
+export function callHoldingOf(raw: unknown): CallHolding | undefined {
+  if (!isObj(raw) || typeof raw.meeting !== 'string' || typeof raw.until !== 'string') return undefined;
+  return { meeting: raw.meeting, until: raw.until, ...(typeof raw.meetingConversation === 'string' ? { meetingConversation: raw.meetingConversation } : {}) };
+}
 
 /**
  * The holdings as stored, kept to what the conversation's type declares: a role the type does not declare, a person id
  * that is not one, and a holding with no known origin are dropped. A `host` holding is never read here: a host's
- * assertion is member trust and decides nothing.
+ * assertion is member trust and decides nothing. A holding for one call is read only before its `until`.
  */
-export function parseHoldings(raw: unknown, typeKey: string | null | undefined): ParticipantRoleHoldings {
+export function parseHoldings(raw: unknown, typeKey: string | null | undefined, now = Date.now()): ParticipantRoleHoldings {
   const out: ParticipantRoleHoldings = {};
   if (!isObj(raw)) return out;
   for (const [role, people] of Object.entries(raw)) {
@@ -53,7 +67,10 @@ export function parseHoldings(raw: unknown, typeKey: string | null | undefined):
       if (!PERSON_ID.test(personId) || !isObj(h)) continue;
       const origin = h.origin as ParticipantRoleSourceKind;
       if (!ORIGINS.includes(origin) || origin === 'host') continue;
-      (out[role] ??= {})[personId] = { origin, ...(typeof h.moderation === 'string' ? { moderation: h.moderation } : {}) };
+      // A CALL'S HOLDING ENDS AT ITS `until`, whether or not its revocation has run yet.
+      const call = callHoldingOf(h.call);
+      if (h.call !== undefined && (!call || !(Date.parse(call.until) > now))) continue;
+      (out[role] ??= {})[personId] = { origin, ...(typeof h.moderation === 'string' ? { moderation: h.moderation } : {}), ...(call ? { call } : {}) };
     }
   }
   return out;
@@ -61,7 +78,8 @@ export function parseHoldings(raw: unknown, typeKey: string | null | undefined):
 
 /**
  * THE HOLDINGS A CREATION RECORDS, from the sources resolved at creation: the opening event's person
- * (`{ event: 'forPerson' }`) and a declared group's admitted people (`{ group }`), of whom only those the room admits
+ * (`{ event: 'forPerson' }`), its named person fields (`{ event: 'person', field }`, each already admitted against the
+ * classification) and a declared group's admitted people (`{ group }`), of whom only those the room admits
  * hold the role unless it `adds` them. Each role tries its own sources in order, and the first that names anyone decides.
  */
 export function holdingsAtCreation(
@@ -70,6 +88,8 @@ export function holdingsAtCreation(
     forPerson?: string; groups?: Readonly<Record<string, readonly string[]>>; members?: readonly string[];
     /** The person whose confirmation of an `open_conversation` proposal opened it, who holds each `{ creator: true }` role. */
     creator?: string;
+    /** The admitted people the opening event names by field (`openerPeople`), as AppInstanceUser ARNs. A refused one is absent. */
+    people?: Readonly<Record<string, string>>;
   },
 ): ParticipantRoleHoldings {
   const out: ParticipantRoleHoldings = {};
@@ -78,6 +98,12 @@ export function holdingsAtCreation(
     for (const source of decl.from) {
       if ('event' in source && source.event === 'forPerson') {
         const id = personIdFromArn(named.forPerson);
+        if (!id) continue;
+        out[role] = { [id]: { origin: 'event' } };
+        break;
+      }
+      if ('event' in source && source.event === 'person') {
+        const id = personIdFromArn(named.people?.[source.field]);
         if (!id) continue;
         out[role] = { [id]: { origin: 'event' } };
         break;
@@ -269,6 +295,25 @@ export async function recordHolding(
   }));
 }
 
+/**
+ * DROP ONE CALL'S HOLDING (`call-holdings.ts`), only while the row still holds it for that meeting: a holding given since
+ * for a later call is left as it is. Answers whether it was dropped; a store failure throws.
+ */
+export async function dropCallHolding(doc: Sender, table: string, channelArn: string, role: string, personId: string, meetingId: string): Promise<boolean> {
+  try {
+    await doc.send(new UpdateCommand({
+      TableName: table, Key: { channelArn }, UpdateExpression: 'REMOVE #pr.#r.#p',
+      ConditionExpression: '#pr.#r.#p.#c.#m = :m',
+      ExpressionAttributeNames: { '#pr': 'participantRoles', '#r': role, '#p': personId, '#c': 'call', '#m': 'meeting' },
+      ExpressionAttributeValues: { ':m': meetingId },
+    }));
+    return true;
+  } catch (err) {
+    if (isRoleHeldElsewhere(err)) return false;
+    throw err;
+  }
+}
+
 /** Whether a holding's write was refused because a one-holder role is held by somebody else. */
 export function isRoleHeldElsewhere(err: unknown): boolean {
   return (err as { name?: string })?.name === 'ConditionalCheckFailedException';
@@ -286,6 +331,45 @@ export async function setRoleHoldings(
     TableName: table, Key: { channelArn }, UpdateExpression: 'SET #pr.#r = :h',
     ExpressionAttributeNames: { '#pr': 'participantRoles', '#r': role }, ExpressionAttributeValues: { ':h': holdings },
   }));
+}
+
+/**
+ * REPLACE A ONE-HOLDER ROLE'S HOLDER in one conditional write (ADR-069 decision 10): the role's holding of `fromId` is removed and
+ * `toId`'s written together, only while the role holds exactly `fromId`, or, with no `fromId`, only while it holds nobody. So the
+ * role never holds two people and never none between the two, and a concurrent change refuses this one
+ * (`ConditionalCheckFailedException`, `isRoleHeldElsewhere`) rather than overwriting it. Throws on a store failure.
+ */
+export async function replaceHolding(
+  doc: Sender,
+  table: string,
+  channelArn: string,
+  role: string,
+  fromId: string | undefined,
+  toId: string,
+  holding: ParticipantRoleHolding & { fact?: { connector: string; eventId: string; at: string } },
+): Promise<void> {
+  const Key = { channelArn };
+  await doc.send(new UpdateCommand({
+    TableName: table, Key, UpdateExpression: 'SET #pr = if_not_exists(#pr, :empty)',
+    ExpressionAttributeNames: { '#pr': 'participantRoles' }, ExpressionAttributeValues: { ':empty': {} },
+  }));
+  await doc.send(new UpdateCommand({
+    TableName: table, Key, UpdateExpression: 'SET #pr.#r = if_not_exists(#pr.#r, :empty)',
+    ExpressionAttributeNames: { '#pr': 'participantRoles', '#r': role }, ExpressionAttributeValues: { ':empty': {} },
+  }));
+  await doc.send(new UpdateCommand(fromId && fromId !== toId
+    ? {
+      TableName: table, Key, UpdateExpression: 'REMOVE #pr.#r.#from SET #pr.#r.#to = :h',
+      ConditionExpression: 'attribute_exists(#pr.#r.#from) AND size(#pr.#r) = :one',
+      ExpressionAttributeNames: { '#pr': 'participantRoles', '#r': role, '#from': fromId, '#to': toId },
+      ExpressionAttributeValues: { ':h': holding, ':one': 1 },
+    }
+    : {
+      TableName: table, Key, UpdateExpression: 'SET #pr.#r.#to = :h',
+      ConditionExpression: fromId ? 'attribute_exists(#pr.#r.#to) AND size(#pr.#r) = :one' : 'size(#pr.#r) = :none',
+      ExpressionAttributeNames: { '#pr': 'participantRoles', '#r': role, '#to': toId },
+      ExpressionAttributeValues: { ':h': holding, ...(fromId ? { ':one': 1 } : { ':none': 0 }) },
+    }));
 }
 
 /** Remove one holding from the row. A holding that is not there is nothing to remove. */

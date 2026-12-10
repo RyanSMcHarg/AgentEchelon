@@ -170,6 +170,46 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
     },
   },
   {
+    name: 'context-feeds',
+    summary: "A table the deployment already keeps, such as a site's blog posts, kept as company context by its stream (contextFeeds)",
+    requires: [],
+    stacks: ['ContextFeeds'],
+    // NO ATTACH POINT: the context loader always reads the feeds' digest part beside the classification's digest, absent where none is declared.
+    attaches: [],
+    stage: 'surface',
+    build: (ctx) => {
+      const { ContextFeedsStack } = require('../stacks/context-feeds-stack') as typeof import('../stacks/context-feeds-stack');
+      const { parseContextFeeds } = require('./context-feeds') as typeof import('./context-feeds');
+      const feeds = parseContextFeeds(ctx.app.node.tryGetContext('contextFeeds'), ctx.classifications);
+      if (feeds.length === 0) throw new Error('context-feeds: declare at least one feed in contextFeeds');
+      const stack = new ContextFeedsStack(ctx.app, `${ctx.prefix}ContextFeeds`, {
+        env: ctx.env,
+        feeds,
+        companyBucketName: ctx.core.conversations.companyBucket.bucketName,
+        description: 'Context feeds: each declared table, kept as company context by its stream',
+      });
+      stack.addDependency(ctx.core.conversations);
+      return [stack];
+    },
+  },
+  {
+    name: 'url-fetch',
+    summary: 'Reading a web page a person linked in their own message (read_link), through a fetcher outside any VPC that holds no grant (DESIGN-URL-FETCH-TOOL)',
+    requires: [],
+    stacks: ['UrlFetch'],
+    attaches: [
+      { stack: 'Assistants-*', change: "READS_LINKS in the processor's environment, which derives the fetcher's name from its function prefix (`urlFetcherName`, `CAPABILITY_RESOURCES.urlFetcher`), and the invoke of that function alone on the processor's role (`ProcessorReadsLinks`), so read_link is offered where a profile allows it" },
+    ],
+    stage: 'surface',
+    build: (ctx) => {
+      const { UrlFetchStack } = require('../stacks/url-fetch-stack') as typeof import('../stacks/url-fetch-stack');
+      return [new UrlFetchStack(ctx.app, `${ctx.prefix}UrlFetch`, {
+        env: ctx.env,
+        description: 'The link fetcher for read_link: outside any VPC, holding only its own log group',
+      })];
+    },
+  },
+  {
     name: 'dashboard-pages',
     summary: 'A conversation dashboard as a page opened outside the chat app, on a short-lived link signed for members (publish_dashboard_page)',
     requires: [],
@@ -207,11 +247,17 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
     build: (ctx) => {
       const { FrontendStack } = require('../stacks/frontend-stack') as typeof import('../stacks/frontend-stack');
       const { INVITATION_LANDING_DOCUMENT, invitationLandingPolicy } = require('../stacks/widget-stack') as typeof import('../stacks/widget-stack');
+      const { connectorsOf } = require('../constructs/connectors') as typeof import('../constructs/connectors');
+      const { chatAppFrameAncestors } = require('./connectors') as typeof import('./connectors');
+      // THE DECLARED CONNECT INSTANCES' AGENT WORKSPACES, AND NO OTHER ORIGIN, MAY FRAME THE CHAT APP (DESIGN-AMAZON-CONNECT section 7).
+      // None declared, the app denies every frame.
+      const frameAncestors = chatAppFrameAncestors(connectorsOf(ctx.app));
       return [new FrontendStack(ctx.app, `${ctx.prefix}ChatApp`, {
         env: ctx.env,
         enableManagedWaf: ctx.settings.enableManagedWaf,
         wafRateLimit: ctx.settings.wafRateLimit,
         wafAllowedIps: ctx.settings.wafAllowedIps,
+        ...(frameAncestors.length ? { appFrameAncestors: frameAncestors } : {}),
         // EVERY INVITATION LANDS IN THE CHAT APP (`invitationLandingFor`): it serves the landing page, never framed.
         tokenDocuments: [{ path: INVITATION_LANDING_DOCUMENT, contentSecurityPolicy: invitationLandingPolicy() }],
         description: 'CloudFront + S3 hosting for the AgentEchelon chat app',
@@ -251,6 +297,7 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
         conversationManagementFunction: core.conversations.conversationManagementFunction,
         invitationsFunction: core.conversations.invitationsFunction,
         guestUpgradeFunction: core.conversations.guestUpgradeFunction,
+        registrationsTable: core.conversations.tokensTable,
         identitiesTable: core.identity.identitiesTable,
         accessLogTable: core.identity.accessLogTable,
         offboardingFunction: core.identity.offboardingFunction,
@@ -264,6 +311,9 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
         experimentsTable: experiments?.experimentsTable,
         battle: Boolean(battle),
         meetings: ctx.declared.has('meetings'),
+        meetingRequests: ctx.declared.has('meeting-requests'),
+        ownBuses: (require('./event-openers') as typeof import('./event-openers')).ownBusesInUse(
+          (require('./conversation-types') as typeof import('./conversation-types')).CONVERSATION_TYPES, ctx.classifications),
         adminGroupName: ctx.settings.adminGroupName,
         description: 'AgentEchelon admin backend: every admin handler, the admin credential exchange and the admin notification channel',
       });
@@ -319,7 +369,11 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
       { stack: 'Conversations', change: 'TRANSACTIONAL_MAIL_FUNCTION in the environment of the invitation and guest-upgrade functions; the invoke grant on their roles is this stack\'s' },
       { stack: 'PersonApi', change: 'the share route, and the email preference page' },
       { stack: 'Assistants-*', change: 'the read of its stacks\' alarms, its own policy on the acting role of a classification with an observability role (`capabilityAlarmNamePrefixes`)' },
-      { stack: 'Identity', change: 'the email reply poster role on the restricted role, when replyDomain is set' },
+      { stack: 'Identity', change: 'the email reply poster role, which assumes no role, when replyDomain is set' },
+      { stack: 'Identity', change: 'the identity provider account linker\'s invoke of the transactional mail function by its fixed name, on its own role, where provisioning is declared (`grantMailHandOff`)' },
+      { stack: 'Identity', change: 'the vendor-account link routes\' invoke of the transactional mail function by its fixed name, on their own role, where a connector declares link (`grantMailHandOff`)' },
+      { stack: 'ChannelFlow', change: 'the read of a relayed turn\'s membership as a classification\'s relay, a policy attached from this stack (`attachRelayedTurnReads`), when replyDomain is set; the relay identities are built in this stack (`RelayIdentities`)' },
+      { stack: '*', change: 'RELAYED_TRANSPORTS (`email:turn`) in every function\'s environment, when replyDomain is set (`RelayedTransportsEnv`)' },
     ],
     stage: 'surface',
     build: (ctx) => {
@@ -337,11 +391,21 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
         notifyBridge: ctx.settings.notifyBridge,
         notifyAdditionalUserPoolIds: ctx.settings.notifyAdditionalUserPoolIds,
         tokens: core.conversations.tokensTable,
-        mailSenders: [core.conversations.invitationsFunction, core.conversations.guestUpgradeFunction].filter((fn): fn is NonNullable<typeof fn> => Boolean(fn)),
+        mailSenders: [
+          ...(core.conversations.invitationsFunction ? [{ fn: core.conversations.invitationsFunction, alias: 'invitation' as const }] : []),
+          ...(core.conversations.guestUpgradeFunction ? [{ fn: core.conversations.guestUpgradeFunction, alias: 'claim' as const }] : []),
+        ],
         replyPoster: core.identity.replyPoster,
+        channelFlowRole: ctx.channelFlow.processorRole,
         templateBucket: { bucketName: core.conversations.profileBucket.bucketName, bucketArn: core.conversations.profileBucket.bucketArn },
         description: 'Email: conversation sharing, the proactive briefing and the email bridge on the message stream',
       });
+      // THE IDENTITY PROVIDER'S LINKER TELLS EACH NEW LINK by the mail function's fixed name, granted on its own role in Identity, so
+      // no export ties Identity to this stack and provisioning can be removed with one deploy.
+      const { CAPABILITY_RESOURCES } = require('../stacks/agent-classification-common') as typeof import('../stacks/agent-classification-common');
+      core.identity.idpAccountLinker?.grantMailHandOff(CAPABILITY_RESOURCES.transactionalMail);
+      // The link routes too: every new link of a client surface account is told to its person, granted the same way.
+      core.identity.vendorAccountLink?.grantMailHandOff(CAPABILITY_RESOURCES.transactionalMail);
       stack.addDependency(core.messaging);
       stack.addDependency(core.identity);
       // The shared channel-context table parameters, read at deploy for the share's membership check.
@@ -360,16 +424,22 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
     stage: 'surface',
     build: (ctx) => {
       const { WidgetStack } = require('../stacks/widget-stack') as typeof import('../stacks/widget-stack');
-      // The frame calls the person API and the Amazon Chime SDK from the browser; the stack itself holds
-      // only the hosting, so it depends on nothing in the core.
-      return [new WidgetStack(ctx.app, `${ctx.prefix}Widget`, {
+      // The frame calls the person API and the Amazon Chime SDK from the browser; the stack itself holds only the
+      // hosting. Its one value from the core is the attachments bucket's origin, which its `img-src` names so an image
+      // attachment previews from its presigned link: the same origin the chat app's policy names.
+      const stack = new WidgetStack(ctx.app, `${ctx.prefix}Widget`, {
         env: ctx.env,
         enableManagedWaf: ctx.settings.enableManagedWaf,
         wafRateLimit: ctx.settings.wafRateLimit,
         wafAllowedIps: ctx.settings.wafAllowedIps,
         widgetHostOrigin: ctx.settings.widgetHostOrigin,
+        attachmentImageOrigin: ctx.core.conversations.attachmentImageOrigin,
+        // A person's meeting in the widget needs the camera, the microphone, screen capture and full screen in the frame.
+        meetings: ctx.declared.has('meetings'),
         description: 'CloudFront + S3 hosting for the AgentEchelon embeddable widget, framed only by the declared hosts',
-      })];
+      });
+      stack.addDependency(ctx.core.conversations);
+      return [stack];
     },
   },
   {
@@ -381,7 +451,16 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
       { stack: 'Identity', change: 'the connector grant revoker\'s name on offboarding, when a connector takes per-person grants' },
       { stack: 'Identity', change: 'the connector subject provisioner, when a subscribing connector names a provisioned-only personIssuer' },
       { stack: 'PersonApi', change: 'a person\'s own grant routes, when a connector takes per-person grants' },
+      { stack: 'Identity', change: "CONNECTORS in the vendor-account link routes' environment, and their policy on each linking connector's own Identities rows and OAuth client secret (`LinkingConnectors`), when a connector declares link" },
+      { stack: 'Identity', change: "the identity provider's account linker (`IdpAccountLinker`): its function, bounded role, rule on the issuer's partner event bus, dead-letter queue and alarm, when a connector declares provisionedBy naming an issuer's accountProvisioning" },
       { stack: 'Assistants-*', change: 'the read of its stacks\' alarms, its own policy on the acting role of a classification with an observability role (`capabilityAlarmNamePrefixes`)' },
+      { stack: 'Notifications', change: 'the SMS and call fan-out on the notification bridge (TWILIO_SMS, TWILIO_CALLS) and SMS consent on the notice preferences (SMS_CONSENT), each with the read of that connector\'s secrets and telephony keys, when a twilio connector is declared' },
+      { stack: 'Conversations', change: 'TWILIO_HANGUP in the conversation management function\'s environment, and its release of a twilio connector\'s telephony keys and hang-up with that connector\'s token, a policy attached from this stack (`attachTelephonyKeyReleases`), when a twilio connector is declared' },
+      { stack: 'Assistants-*', change: 'the router\'s integrations, granted from this stack (`routerIntegrations`): one parameter the router reads (`<SSM root>/router/<classification>/integrations`, holding CONNECTOR_SENDERS, CONTACT_CENTER, TWILIO_SMS and TWILIO_CALLS) and one managed policy on its router role by the role\'s fixed name (each sender\'s `router` alias, the contact center task start, the call carrier\'s telephony grants), where a connector sends for the classification or routes its escalations' },
+      { stack: 'Assistants-*', change: 'the router\'s `call-record` alias (`CALL_RECORD_ALIAS`), where a twilio connector carries the classification' },
+      { stack: 'ChatApp', change: 'the frame-ancestors of each declared amazon-connect connector\'s agent workspace (`chatAppFrameAncestors`)' },
+      { stack: 'ChannelFlow', change: 'the read of a relayed turn\'s membership as a classification\'s relay, a policy attached from this stack (`attachRelayedTurnReads`), when a connector\'s vendor relays a transport' },
+      { stack: '*', change: 'RELAYED_TRANSPORTS in every function\'s environment, the transports its vendors relay (`RelayedTransportsEnv`); the relay identities are built in this stack (`RelayIdentities`)' },
     ],
     stage: 'surface',
     build: (ctx) => {
@@ -394,11 +473,56 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
         identities: { tableName: core.identity.identitiesTable.tableName, tableArn: core.identity.identitiesTable.tableArn },
         offboardingRoleArn: core.identity.offboardingRoleArn,
         subjectProvisioner: core.identity.subjectProvisioners.connectors,
+        appsProvisioner: core.identity.subjectProvisioners.apps,
+        classifications: ctx.classifications,
+        channelFlowRole: ctx.channelFlow.processorRole,
+        conversationManagementRole: core.conversations.conversationManagementFunction.role,
+        templateBucket: { bucketName: core.conversations.profileBucket.bucketName, bucketArn: core.conversations.profileBucket.bucketArn },
         description: 'AgentEchelon connectors: the vendor event rules and receiver, the per-person grants and their revoker',
       });
       connectors.addDependency(core.messaging);
       connectors.addDependency(core.identity);
+      // EACH ROUTER'S INTEGRATION GRANTS ARE ATTACHED FROM HERE to its role by the role's fixed name, so each role exists first.
+      for (const a of ctx.assistants) connectors.addDependency(a);
       return [connectors];
+    },
+  },
+  {
+    name: 'meeting-requests',
+    summary: "A customer's assistant offers the declared owner's free starts and asks for one, which the owner answers in the console (meetingRequests, DESIGN-MEETING-REQUESTS)",
+    // `meetings` opens an accepted request's meeting at its time, in the conversation it was asked in.
+    requires: ['connectors', 'meetings'],
+    stacks: ['MeetingRequests'],
+    attaches: [
+      { stack: 'Notifications', change: "the meeting-invitation mail its TransactionalMail function sends, invoked by the scheduler by the function's fixed name when notifications is declared: an accepted meeting's confirmation with its calendar invitation, to both sides" },
+      { stack: 'AdminServices', change: "the console's meeting requests handler (`AdminMeetingRequestsFunction`), whose one grant is the invoke of the scheduler's `console` alias by its fixed name, when admin is declared" },
+      { stack: 'AdminApi', change: 'GET /admin/meeting-requests and POST /admin/meeting-requests/{requestId}/accept and /decline, under answer-meeting-requests, when admin is declared' },
+      { stack: 'Assistants-*', change: "MEETING_REQUESTS_TABLE in the router's environment and its read of one request by the table's fixed name (`ReadsAMeetingRequestBack`, in the router's meetings policy), so the owner's answer is said, the person's task moved and the meeting opened at its time from the request's own record" },
+      { stack: 'Assistants-*', change: "the invoke of the meeting scheduler, unqualified and by its fixed name (`meetingSchedulerName`), on the processor's role (`ProcessorAsksTheScheduler`), so read_owner_availability and request_meeting answer where a version lists them" },
+    ],
+    stage: 'surface',
+    build: (ctx) => {
+      const { MeetingRequestsStack } = require('../stacks/meeting-requests-stack') as typeof import('../stacks/meeting-requests-stack');
+      const { meetingRequestsErrors, parseMeetingRequests } = require('./meeting-requests') as typeof import('./meeting-requests');
+      const { connectorsOf } = require('../constructs/connectors') as typeof import('../constructs/connectors');
+      const connectors = builtStack<import('../stacks/connectors-stack').ConnectorsStack>(ctx, 'Connectors');
+      const registry = connectorsOf(ctx.app);
+      const config = parseMeetingRequests(ctx.app.node.tryGetContext('meetingRequests'));
+      const errors = config ? meetingRequestsErrors(config, registry.entries) : ['declare meetingRequests: the owner, their google-calendar connector, the time zone and the hours'];
+      if (errors.length) throw new Error(`meeting-requests cannot be synthesized:\n  ${errors.join('\n  ')}`);
+      if (!connectors.grants) throw new Error('meeting-requests: the connector runtime holds no grants table; declare the google-calendar connector');
+      const stack = new MeetingRequestsStack(ctx.app, `${ctx.prefix}MeetingRequests`, {
+        env: ctx.env,
+        config: config!,
+        connectorsJson: JSON.stringify(registry.runtime()),
+        grants: connectors.grants,
+        consoleOrigin: (ctx.app.node.tryGetContext('adminAppUrl') as string | undefined) ?? '',
+        transactionalMail: ctx.declared.has('notifications'),
+        appInstanceArn: ctx.core.messaging.appInstanceArn,
+        description: "Meeting requests: the owner's free starts from their own free/busy grant, and the requests customers make",
+      });
+      stack.addDependency(connectors);
+      return [stack];
     },
   },
   {
@@ -427,10 +551,11 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
     stacks: ['Meetings'],
     attaches: [
       { stack: 'Conversations', change: 'the attachments bucket\'s policy statements that let the Amazon Chime SDK media pipelines service write a meeting\'s capture and recording under `recordings/` (`meetingRecordingsSinkStatements`)' },
-      { stack: 'Conversations', change: 'the attachments bucket\'s object events to the default bus, and its transcript and recording expiry (`DeleteOldTranscripts`, `DeleteOldRecordings`)' },
+      { stack: 'Conversations', change: 'the attachments bucket\'s object events to the default bus, and its recording expiry (`DeleteOldRecordings`)' },
       { stack: 'Conversations', change: 'the presigner\'s read of the transcript and recording families and its moderator read, the proposals function\'s moderator read, and the conversation management function\'s read of a meeting conversation\'s record (`ReadAMeetingConversationsRecord`)' },
-      { stack: 'Assistants-*', change: 'CONVERSATION_MANAGEMENT_FUNCTION, MEETING_RING_SECONDS, MEETING_MAX_MINUTES and MEETING_MEDIA_RECORDING in the router\'s environment, and the invoke of the conversation management function on the router\'s role, so an ended meeting\'s conversation is archived' },
-      { stack: 'Assistants-*', change: 'TRANSCRIPT_BUCKET in the processor\'s environment and the acting role\'s read and prefix-conditioned listing of its own classification\'s transcript family (`AssistantTranscriptRead`), so a summary turn reads the meeting\'s transcript' },
+      { stack: 'Conversations', change: 'one `meeting-archive-<classification>` alias of the conversation management function per conversational classification (`ConversationManagementMeetingArchive-<classification>`), the one qualified ARN each router is granted to archive its own ended meeting\'s conversation' },
+      { stack: 'Assistants-*', change: 'CONVERSATION_MANAGEMENT_FUNCTION, MEETING_RING_SECONDS, MEETING_MAX_MINUTES and MEETING_MEDIA_RECORDING in the router\'s environment, and the invoke of its own classification\'s `meeting-archive-<classification>` alias of the conversation management function alone on the router\'s role, so an ended meeting\'s conversation is archived' },
+      { stack: 'Assistants-*', change: 'MEETINGS_DECLARED in the processor\'s environment, the attach point that says meetings are declared; a summary turn reads the meeting\'s transcript conversation as the assistant, so no S3 grant comes with it' },
       { stack: 'Assistants-*', change: 'the processor\'s read of an invitee\'s AppInstanceUser name (`ProcessorMeetingInviteeNames`); a turn\'s meeting place is read by its own router (`handleMeetingPlaceRead`), so the acting role holds no context-table read' },
       { stack: 'Assistants-*', change: 'the typed creator\'s read of a conversation\'s membership (`TypedCreatorReadsRoomMembership`), so a meeting\'s conversation adds only the members of the conversation it was started from' },
       { stack: 'PersonApi', change: 'the /meetings, /meetings/join, /meetings/status, /meetings/end, /meetings/events, /meetings/mine, /meetings/transcription, /meetings/transcript, /meetings/speaking, /meetings/remove and /meetings/unmute-request routes' },
@@ -439,7 +564,7 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
       { stack: 'Assistants-*', change: 'the rule that hands the router its conversations\' meeting starts and ends (`meeting-started`, `meeting-ended`), and `chime:GetMeeting` on the router\'s role, so an end is believed only once Amazon Chime SDK no longer holds the meeting' },
       { stack: 'Assistants-*', change: 'the `meeting` conversation type\'s creator (`TypedConversationFromEvent`), its role and the router\'s invoke of it, so a meeting is held in its own conversation' },
       { stack: 'Archive', change: 'exports of the conversation archive bucket and its key, which the meeting events stream files into under `meeting_events/`' },
-      { stack: 'AdminServices', change: 'the meeting figures handler of the console, reading the meeting events, the record of each meeting and `chime:GetMeeting` for whether it runs now, and ending one for everyone through the run entry of the meeting\'s recorded classification (MEETING_RUN_FUNCTION_PATTERN, with the invoke of every classification\'s run entry, since an admin spans every classification) with an access-log record, and reading a meeting\'s transcript from the conversation store\'s transcript family with an access-log record, when admin is declared' },
+      { stack: 'AdminServices', change: 'the meeting figures handler of the console, reading the meeting events, the record of each meeting and `chime:GetMeeting` for whether it runs now, and ending one for everyone through the run entry of the meeting\'s recorded classification (MEETING_RUN_FUNCTION_PATTERN, with the invoke of every classification\'s run entry, since an admin spans every classification) with an access-log record, and reading a meeting\'s transcript from the archive of its transcript conversation with an access-log record, when admin is declared' },
       { stack: 'AdminApi', change: 'the /admin/meetings routes, POST /admin/meetings/{meetingId}/end and GET /admin/meetings/{meetingId}/transcript, when admin is declared' },
       { stack: 'Assistants-*', change: 'the read of its stacks\' alarms, its own policy on the acting role of a classification with an observability role (`capabilityAlarmNamePrefixes`)' },
     ],

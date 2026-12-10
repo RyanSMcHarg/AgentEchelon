@@ -98,15 +98,18 @@ process.env.APP_INSTANCE_ARN = APP_INSTANCE;
 process.env.MEETING_RUN_CLASSIFICATION = 'premium';
 process.env.ATTACHMENTS_BUCKET = 'conversation-store';
 process.env.MEETING_LIFECYCLE_INSTANCE = 'test';
+process.env.TYPED_CREATOR_NAME_PATTERN = 'Creator-{classification}';
+process.env.TRANSCRIBER_NAME_PATTERN = 'Transcriber-{classification}';
 
-import { handler, runHandler } from '../../lambda/src/meeting-api';
+import { __setClients, handler, runHandler } from '../../lambda/src/meeting-api';
 import { __forgetAttendeeOwners } from '../../lambda/src/lib/meeting-host-controls';
-import { MAX_TRANSCRIPT_SEGMENTS, SEGMENT_READ_CONCURRENCY } from '../../lambda/src/lib/meeting-transcription';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
-import { composeTranscript, latestTranscriptOf, parseTranscriptKey, readReportedSegments, transcriptKey, transcriptLink } from '../../lambda/src/lib/meeting-transcript';
+import { composeTranscript, readReportedSegments } from '../../lambda/src/lib/meeting-transcript';
+import { latestTranscriptOf } from '../../lambda/src/lib/transcript-conversation';
 import { buildRelatedConversationsHint } from '../../lambda/src/analytics-aurora/document-retrieval';
+import { routerSource } from '../helpers/router-source';
 
 const CHANNEL = `${APP_INSTANCE}/channel/c1`;
 const HOST = 'host-1';
@@ -115,6 +118,13 @@ const MEETING = { MeetingId: 'm-1', MediaPlacement: {} };
 const RUNNING = { meetingId: 'm-1', meeting: MEETING, classification: 'premium', createdAt: '2026-11-12T10:00:00.000Z', createdBy: HOST, hosts: [{ personId: HOST }] };
 const sent = (type: string) => mockMeetingsSend.mock.calls.map((c) => c[0]).filter((c) => c.__type === type);
 const puts = () => mockS3Send.mock.calls.map((c) => c[0]).filter((c) => c.__type === 'PutObject');
+/** THE TRANSCRIPT CONVERSATION the creator opens for the meeting conversation, and every invoke the meetings function made. */
+const TRANSCRIPT = `${APP_INSTANCE}/channel/trn-1`;
+const mockLambdaSend = jest.fn();
+const invokes = () => mockLambdaSend.mock.calls.map((c) => ({ name: c[0].input.FunctionName as string, payload: JSON.parse(Buffer.from(c[0].input.Payload).toString('utf8')) }));
+/** The lines the meetings function asked the classification's transcriber to post, in order. */
+const posted = () => invokes().filter((i) => i.name === 'Transcriber-premium').flatMap((i) => i.payload.segments as Array<{ resultId: string; personId: string; text: string }>);
+const answer = (body: unknown) => ({ Payload: Buffer.from(JSON.stringify(body)) });
 
 function event(path: string, body: Record<string, unknown> = {}): APIGatewayProxyEvent {
   return { httpMethod: 'POST', path, resource: path, headers: { origin: 'http://localhost:5173' }, body: JSON.stringify({ conversationId: 'c1', ...body }) } as unknown as APIGatewayProxyEvent;
@@ -141,6 +151,13 @@ beforeEach(() => {
   mockSyncCapture.mockResolvedValue('in-step');
   mockStopCapture.mockImplementation(async () => ({ stopped: 0, stillCapturing: 0 }));
   mockS3Send.mockResolvedValue({});
+  mockLambdaSend.mockImplementation(async (cmd: { input: { FunctionName: string; Payload: Uint8Array } }) => {
+    const req = JSON.parse(Buffer.from(cmd.input.Payload).toString('utf8'));
+    if (cmd.input.FunctionName === 'Transcriber-premium') return answer({ ok: true, posted: req.segments.length });
+    if (req.aeMeeting === 'transcript') return answer({ ok: true, channelArn: TRANSCRIPT });
+    return answer({ ok: true, channelArn: CHANNEL });
+  });
+  __setClients({ lambda: { send: mockLambdaSend } as never });
   mockMeetingsSend.mockImplementation(async (cmd: { __type: string; input: { AttendeeId?: string } }) => {
     if (cmd.__type === 'CreateMeeting') return { Meeting: MEETING };
     if (cmd.__type === 'CreateAttendee') return { Attendee: { AttendeeId: 'a-1', ExternalUserId: HOST, JoinToken: 't' } };
@@ -296,7 +313,7 @@ describe('only a host turns transcription on or off', () => {
 describe('a person\'s app files only that person\'s own lines', () => {
   const transcribed = { activeMeeting: RUNNING, lastMeeting: { meetingId: 'm-1', transcription: { on: true, recording: true, everOn: true, everRecorded: true } } };
 
-  it('keeps the caller\'s lines, attributed to their person id, under the conversation\'s transcript family with its classification', async () => {
+  it('posts the caller\'s lines into the meeting\'s transcript conversation through the classification\'s transcriber, attributed to their person id, and writes nothing to S3', async () => {
     mockGetContext.mockResolvedValue(transcribed);
     const res = await handler(event('/meetings/transcript', {
       attendeeId: 'a-1',
@@ -307,11 +324,20 @@ describe('a person\'s app files only that person\'s own lines', () => {
     }));
     expect(res.statusCode).toBe(202);
     expect(JSON.parse(res.body)).toEqual({ kept: 1, skipped: 1 });
-    expect(puts()).toHaveLength(1);
-    // Keyed by its speaker, and written only where no line is kept at that key yet.
-    expect(puts()[0].input.Key).toBe(`transcripts/premium/c1/m-1/segments/1794477660000-${HOST}-r1.json`);
-    expect(puts()[0].input.IfNoneMatch).toBe('*');
-    expect(JSON.parse(puts()[0].input.Body)).toEqual(expect.objectContaining({ personId: HOST, text: 'we ship friday' }));
+    // The creator of the meeting's classification opens (or finds) the transcript conversation, then the transcriber posts.
+    expect(invokes().map((i) => i.name)).toEqual(['Creator-premium', 'Transcriber-premium']);
+    expect(invokes()[0].payload).toEqual({ aeMeeting: 'transcript', meetingChannelArn: CHANNEL });
+    expect(invokes()[1].payload).toEqual(expect.objectContaining({ channelArn: TRANSCRIPT, meetingId: 'm-1' }));
+    expect(posted()).toEqual([expect.objectContaining({ resultId: 'r1', personId: HOST, text: 'we ship friday' })]);
+    // NO TRANSCRIPT CONTENT IN S3: the channel is the record.
+    expect(puts()).toHaveLength(0);
+  });
+
+  it('posts into the transcript conversation the meeting conversation\'s row names, without asking the creator', async () => {
+    mockGetContext.mockResolvedValue({ ...transcribed, transcriptConversation: TRANSCRIPT });
+    const res = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [{ resultId: 'r1', attendeeId: 'a-1', text: 'x', startMs: 1794477660000, endMs: 1794477661000 }] }));
+    expect(res.statusCode).toBe(202);
+    expect(invokes().map((i) => i.name)).toEqual(['Transcriber-premium']);
   });
 
   it("DENY: no report replaces another person's line: a result id another speaker reported is a key of theirs, never the caller's", async () => {
@@ -320,18 +346,24 @@ describe('a person\'s app files only that person\'s own lines', () => {
     await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [{ ...line, attendeeId: 'a-1' }] }));
     mockPersonId.mockResolvedValue(GUEST);
     await handler(event('/meetings/transcript', { attendeeId: 'a-guest', segments: [{ ...line, attendeeId: 'a-guest', text: 'words in her mouth' }] }));
-    const [mine, theirs] = puts().map((p) => p.input.Key);
-    expect(mine).toContain(`-${HOST}-r1.json`);
-    expect(theirs).toContain(`-${GUEST}-r1.json`);
-    expect(theirs).not.toBe(mine);
+    // Each line is posted as its own reporter's: the second report names its own speaker, never the first one's.
+    expect(posted().map((l) => [l.personId, l.text])).toEqual([[HOST, 'my words'], [GUEST, 'words in her mouth']]);
   });
 
-  it('a line already kept is kept, never replaced, and a report sent again is answered as kept', async () => {
-    mockGetContext.mockResolvedValue(transcribed);
-    mockS3Send.mockRejectedValue(Object.assign(new Error('exists'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } }));
-    const res = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [{ resultId: 'r1', attendeeId: 'a-1', text: 'x', startMs: 1794477660000, endMs: 1794477661000 }] }));
-    expect(res.statusCode).toBe(202);
-    expect(JSON.parse(res.body).kept).toBe(1);
+  it('a post that fails asks the creator again and posts once more; a second failure answers retryably', async () => {
+    mockGetContext.mockResolvedValue({ ...transcribed, transcriptConversation: TRANSCRIPT });
+    let failures = 1;
+    mockLambdaSend.mockImplementation(async (cmd: { input: { FunctionName: string; Payload: Uint8Array } }) => {
+      const req = JSON.parse(Buffer.from(cmd.input.Payload).toString('utf8'));
+      if (cmd.input.FunctionName === 'Transcriber-premium') return failures-- > 0 ? { FunctionError: 'Unhandled', Payload: Buffer.from('{}') } : answer({ ok: true, posted: req.segments.length });
+      return answer({ ok: true, channelArn: TRANSCRIPT });
+    });
+    const line = { resultId: 'r1', attendeeId: 'a-1', text: 'x', startMs: 1794477660000, endMs: 1794477661000 };
+    expect((await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line] }))).statusCode).toBe(202);
+    expect(invokes().map((i) => i.name)).toEqual(['Transcriber-premium', 'Creator-premium', 'Transcriber-premium']);
+    failures = 2;
+    mockLambdaSend.mockClear();
+    expect((await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line] }))).statusCode).toBe(503);
   });
 
   it("a service that cannot say whose attendee it is answers retryably, never as someone else's", async () => {
@@ -343,7 +375,7 @@ describe('a person\'s app files only that person\'s own lines', () => {
     });
     const res = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [{ resultId: 'r1', attendeeId: 'a-1', text: 'x', startMs: 1794477660000, endMs: 1794477661000 }] }));
     expect(res.statusCode).toBe(503);
-    expect(puts()).toHaveLength(0);
+    expect(posted()).toHaveLength(0);
   });
 
   describe('the last lines, reported just after recording stopped', () => {
@@ -356,7 +388,7 @@ describe('a person\'s app files only that person\'s own lines', () => {
       const res = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line('r1', Date.parse(endedAt) - 2_000), line('r2', Date.parse(endedAt) + 1_000)] }));
       expect(res.statusCode).toBe(202);
       expect(JSON.parse(res.body)).toEqual({ kept: 1, skipped: 1 });
-      expect(puts().map((p) => p.input.Key)).toEqual([expect.stringContaining('-r1.json')]);
+      expect(posted().map((l) => l.resultId)).toEqual(['r1']);
     });
 
     it('keeps the lines heard before a host turned recording off, reported moments after', async () => {
@@ -372,7 +404,7 @@ describe('a person\'s app files only that person\'s own lines', () => {
       expect((await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line('r1', 1)] }))).statusCode).toBe(404);
       mockGetContext.mockResolvedValue({ lastMeeting: { meetingId: 'm-1', endedAt: at(1_000), transcription: { on: true, recording: false, everOn: true } } });
       expect((await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line('r1', 1)] }))).statusCode).toBe(404);
-      expect(puts()).toHaveLength(0);
+      expect(posted()).toHaveLength(0);
     });
 
     it("DENY: after the end, a person who is not a member of the meeting's conversation keeps nothing", async () => {
@@ -386,7 +418,7 @@ describe('a person\'s app files only that person\'s own lines', () => {
         : { ok: true, channelArn: CHANNEL, classification: 'premium' }));
       const res = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line('r1', 1)] }));
       expect(res.statusCode).toBe(403);
-      expect(puts()).toHaveLength(0);
+      expect(posted()).toHaveLength(0);
       // A member of it keeps their line.
       mockReach.mockResolvedValue({ ok: true, channelArn: CHANNEL, classification: 'premium' });
       expect((await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line('r1', 1)] }))).statusCode).toBe(202);
@@ -401,7 +433,7 @@ describe('a person\'s app files only that person\'s own lines', () => {
       mockGetContext.mockResolvedValue(transcribed);
       const res = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line('r1', 9_999_999_999_999), line('r2', 0), line('r3', T + 60_000)] }));
       expect(JSON.parse(res.body)).toEqual({ kept: 1, skipped: 2 });
-      expect(puts().map((p) => p.input.Key)).toEqual([expect.stringContaining('-r3.json')]);
+      expect(posted().map((l) => l.resultId)).toEqual(['r3']);
     });
 
     it('DENY: a line spoken under captions alone, before recording began, is not kept even when it is reported once recording is on', async () => {
@@ -409,7 +441,7 @@ describe('a person\'s app files only that person\'s own lines', () => {
       mockGetContext.mockResolvedValue({ activeMeeting: RUNNING, lastMeeting: { meetingId: 'm-1', transcription: { on: true, recording: true, everRecorded: true, recordedFrom } } });
       const res = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line('before', T + 300_000), line('after', T + 601_000)] }));
       expect(JSON.parse(res.body)).toEqual({ kept: 1, skipped: 1 });
-      expect(puts().map((p) => p.input.Key)).toEqual([expect.stringContaining('-after.json')]);
+      expect(posted().map((l) => l.resultId)).toEqual(['after']);
     });
 
     it("DENY: one person's reports stop at their share of the transcript, and another person's lines are still kept", async () => {
@@ -440,7 +472,7 @@ describe('a person\'s app files only that person\'s own lines', () => {
       const forged = await handler(event('/meetings/transcript', { attendeeId: 'a-made-up', segments: [{ ...line('r1', Date.parse(endedAt) - 1_000), attendeeId: 'a-made-up' }] }));
       expect(forged.statusCode).toBe(403);
       expect(JSON.parse(forged.body).code).toBe('NOT_YOUR_ATTENDEE');
-      expect(puts()).toHaveLength(0);
+      expect(posted()).toHaveLength(0);
       const own = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [line('r1', Date.parse(endedAt) - 1_000)] }));
       expect(JSON.parse(own.body)).toEqual({ kept: 1, skipped: 0 });
     });
@@ -450,14 +482,14 @@ describe('a person\'s app files only that person\'s own lines', () => {
     mockGetContext.mockResolvedValue(transcribed);
     const res = await handler(event('/meetings/transcript', { attendeeId: 'a-guest', segments: [{ resultId: 'r1', attendeeId: 'a-guest', text: 'x', startMs: 1794477660000, endMs: 1794477661000 }] }));
     expect(res.statusCode).toBe(403);
-    expect(puts()).toHaveLength(0);
+    expect(posted()).toHaveLength(0);
   });
 
   it('keeps nothing while the meeting shows captions alone (captions-only mode)', async () => {
     mockGetContext.mockResolvedValue({ activeMeeting: RUNNING, lastMeeting: { meetingId: 'm-1', transcription: { on: true, recording: false, everOn: true } } });
     const res = await handler(event('/meetings/transcript', { attendeeId: 'a-1', segments: [{ resultId: 'r1', attendeeId: 'a-1', text: 'x', startMs: 1794477660000, endMs: 1794477661000 }] }));
     expect(res.statusCode).toBe(409);
-    expect(puts()).toHaveLength(0);
+    expect(posted()).toHaveLength(0);
   });
 
   it('one result heard from two speakers is a line for each; one delivered twice to a speaker is one line', () => {
@@ -471,36 +503,7 @@ describe('a person\'s app files only that person\'s own lines', () => {
   });
 });
 
-describe('the transcript is written once the meeting has ended, where it was transcribed', () => {
-  it('writes it from the segments, each line named as the room shows its speaker', async () => {
-    mockGetContext.mockResolvedValue({ lastMeeting: { meetingId: 'm-1', transcription: { on: false, everOn: true, everRecorded: true } } });
-    mockS3Send.mockImplementation(async (cmd: { __type: string; input: { Key?: string } }) => {
-      if (cmd.__type === 'ListObjectsV2') return { Contents: [{ Key: 'transcripts/premium/c1/m-1/segments/1-r1.json' }, { Key: 'transcripts/premium/c1/m-1/segments/2-r2.json' }] };
-      if (cmd.__type === 'GetObject') {
-        const r1 = cmd.input.Key?.endsWith('r1.json');
-        return { Body: { transformToString: async () => JSON.stringify({ resultId: r1 ? 'r1' : 'r2', personId: r1 ? HOST : GUEST, startMs: r1 ? 1000 : 5000, endMs: 6000, text: r1 ? 'we ship friday' : 'agreed' }) } };
-      }
-      return {};
-    });
-    mockIdentitySend.mockImplementation(async (cmd: { input: { AppInstanceUserArn: string } }) => ({ AppInstanceUser: { Name: cmd.input.AppInstanceUserArn.endsWith(HOST) ? 'Hana Host' : 'Gus Guest' } }));
-    const out = await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' });
-    expect(out).toEqual({ ok: true, key: 'transcripts/premium/c1/m-1.md' });
-    // The tag is read against this deployment's classifications, loaded first.
-    expect(loadProfileRegistry).toHaveBeenCalled();
-    const written = puts().find((p) => p.input.Key === 'transcripts/premium/c1/m-1.md');
-    expect(written.input.Body).toBe('[0:00] **Hana Host**: we ship friday\n\n[0:04] **Gus Guest**: agreed\n');
-  });
-
-  it('writes nothing for a meeting never recorded (captions alone included), or one still running', async () => {
-    mockGetContext.mockResolvedValue({ lastMeeting: { meetingId: 'm-1' } });
-    expect(await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: true });
-    mockGetContext.mockResolvedValue({ lastMeeting: { meetingId: 'm-1', transcription: { on: false, everOn: true } } });
-    expect(await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: true });
-    mockGetContext.mockResolvedValue({ activeMeeting: RUNNING, lastMeeting: { meetingId: 'm-1', transcription: { on: true, everOn: true } } });
-    expect(await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: false, code: 'STILL_RUNNING' });
-    expect(puts()).toHaveLength(0);
-  });
-
+describe('a meeting that has ended', () => {
   it('records why a host ended it, for the ended card, and when it ended in the same write that releases it', async () => {
     mockGetContext.mockResolvedValue({ activeMeeting: RUNNING, lastMeeting: { meetingId: 'm-1' } });
     expect((await handler(event('/meetings/end'))).statusCode).toBe(200);
@@ -561,55 +564,6 @@ describe('a recorded meeting asks the service whose an attendee is once, not onc
   });
 });
 
-describe('the transcript is written in bounded time', () => {
-  const stored = (key: string) => {
-    const m = /segments\/(\d+)-(.+)-(r\d+)\.json$/.exec(key)!;
-    return JSON.stringify({ resultId: m[3], personId: m[2], startMs: Number(m[1]), endMs: Number(m[1]) + 1, text: `said ${m[3]}` });
-  };
-  it('a segment that cannot be read is left out, and the rest are written', async () => {
-    mockGetContext.mockResolvedValue({ lastMeeting: { meetingId: 'm-1', transcription: { on: false, everRecorded: true } } });
-    const keys = [1, 2, 3].map((i) => `transcripts/premium/c1/m-1/segments/${String(i * 1000).padStart(13, '0')}-${HOST}-r${i}.json`);
-    mockS3Send.mockImplementation(async (cmd: { __type: string; input: { Key?: string } }) => {
-      if (cmd.__type === 'ListObjectsV2') return { Contents: keys.map((Key) => ({ Key })) };
-      if (cmd.__type === 'GetObject') {
-        if (cmd.input.Key === keys[1]) throw Object.assign(new Error('denied'), { name: 'AccessDenied', $metadata: { httpStatusCode: 403 } });
-        return { Body: { transformToString: async () => stored(cmd.input.Key!) } };
-      }
-      return {};
-    });
-    mockIdentitySend.mockResolvedValue({ AppInstanceUser: { Name: 'Hana Host' } });
-    expect(await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: true, key: 'transcripts/premium/c1/m-1.md' });
-    const body = puts().find((p) => p.input.Key === 'transcripts/premium/c1/m-1.md')!.input.Body as string;
-    expect(body).toContain('said r1');
-    expect(body).not.toContain('said r2');
-    expect(body).toContain('said r3');
-  });
-
-  it('reads at most its cap of segments, the latest, and never all at once', async () => {
-    mockGetContext.mockResolvedValue({ lastMeeting: { meetingId: 'm-1', transcription: { on: false, everRecorded: true } } });
-    const total = MAX_TRANSCRIPT_SEGMENTS + 50;
-    const keys = Array.from({ length: total }, (_v, i) => `transcripts/premium/c1/m-1/segments/${String(1000 + i).padStart(13, '0')}-${HOST}-r${i}.json`);
-    let inFlight = 0;
-    let most = 0;
-    mockS3Send.mockImplementation(async (cmd: { __type: string; input: { Key?: string } }) => {
-      if (cmd.__type === 'ListObjectsV2') return { Contents: keys.map((Key) => ({ Key })) };
-      if (cmd.__type === 'GetObject') {
-        inFlight++; most = Math.max(most, inFlight);
-        await Promise.resolve();
-        inFlight--;
-        return { Body: { transformToString: async () => stored(cmd.input.Key!) } };
-      }
-      return {};
-    });
-    mockIdentitySend.mockResolvedValue({ AppInstanceUser: { Name: 'Hana Host' } });
-    await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' });
-    const gets = mockS3Send.mock.calls.map((c) => c[0]).filter((c) => c.__type === 'GetObject');
-    expect(gets).toHaveLength(MAX_TRANSCRIPT_SEGMENTS);
-    expect(gets.map((g) => g.input.Key)).not.toContain(keys[0]);
-    expect(most).toBeLessThanOrEqual(SEGMENT_READ_CONCURRENCY);
-  });
-});
-
 describe('the ended card', () => {
   const render = (values: Record<string, string>) => {
     const r = renderMessageTemplate(shippedMessageTemplate('meeting-ended'), values, { sections: ['chat'], refusedValue: 'empty' });
@@ -619,14 +573,14 @@ describe('the ended card', () => {
   it('reads as a titled list: length, how it ended, its people, and links to its conversation and its transcript', () => {
     const chat = render({
       duration_minutes: '12', ended_how: 'A host ended it for everyone.', people_names: 'Gus Guest, Hana Host',
-      conversation_link: '?conversation=c1', transcript_link: transcriptLink(transcriptKey('premium', 'c1', 'm-1')),
+      conversation_link: '?conversation=c1', transcript_link: '?conversation=trn-c1',
     });
     expect(chat).toBe([
       '**Meeting ended** · 12 min', '',
       '- A host ended it for everyone.',
       '- People: Gus Guest, Hana Host',
       '- [Meeting conversation](?conversation=c1)',
-      '- [Transcript](?transcript=transcripts%2Fpremium%2Fc1%2Fm-1.md)',
+      '- [Transcript](?conversation=trn-c1)',
     ].join('\n'));
   });
 
@@ -645,12 +599,12 @@ describe('the ended card', () => {
   });
 });
 
-describe('the router writes the transcript, rewrites the card with its link, then archives the meeting\'s conversation', () => {
-  const src = readFileSync(join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
-  const fired = src.slice(src.indexOf('export async function handleMeetingSummaryFired'), src.indexOf('export async function handleRuleEvent'));
+describe('the router rewrites the card with its transcript conversation\'s link, then archives the meeting\'s conversation', () => {
+  const src = routerSource();
+  const fired = src.slice(src.indexOf('export async function handleMeetingSummaryFired'), src.indexOf('\n}\n', src.indexOf('export async function handleMeetingSummaryFired')));
 
   it('in that order, and archives whatever the card did', () => {
-    const order = ['transcribeEndedMeeting(runFn', 'summarizeConversationMeeting(fn', 'rewriteEndedCard(firing.channelArn, firing.meetingId, { transcriptKey, figures })', 'return archive({ ran: true })'];
+    const order = ['transcriptConversationOf(record)', 'summarizeConversationMeeting(fn', 'rewriteEndedCard(firing.channelArn, firing.meetingId, { figures })', 'return archive({ ran: true })'];
     const at = order.map((s) => fired.indexOf(s));
     expect(at.every((i) => i > 0)).toBe(true);
     expect([...at].sort((a, b) => a - b)).toEqual(at);
@@ -658,7 +612,8 @@ describe('the router writes the transcript, rewrites the card with its link, the
   });
 
   it('archives through the conversation management function, the one archive sequence', () => {
-    expect(src).toMatch(/FunctionName: fn, InvocationType: InvocationType\.Event,\s*Payload: Buffer\.from\(JSON\.stringify\(\{ aeMeetingArchive: \{ channelArn: meetingArn, meetingId \} \}\)\)/);
+    // Through its own classification's meeting-archive alias, the one qualified ARN the router is granted.
+    expect(src).toMatch(/FunctionName: fn, Qualifier: meetingArchiveAlias\(STATIC_CLASSIFICATION\), InvocationType: InvocationType\.Event,\s*Payload: Buffer\.from\(JSON\.stringify\(\{ aeMeetingArchive: \{ channelArn: meetingArn, meetingId \} \}\)\)/);
     const mgmt = readFileSync(join(__dirname, '../../lambda/src/conversation-management.ts'), 'utf8');
     const archiveEnded = mgmt.slice(mgmt.indexOf('export async function archiveEndedMeetingConversation'), mgmt.indexOf('export const handler'));
     // It checks the conversation's own row: a meeting's conversation, its last meeting the one named, none running.
@@ -675,40 +630,56 @@ describe('the router writes the transcript, rewrites the card with its link, the
   it('tells the people in the meeting when its transcription starts or stops, in its own chat', () => {
     expect(src).toContain("h.event === 'transcription-started' || h.event === 'transcription-stopped' || h.event === 'recording-started' || h.event === 'recording-stopped'");
     expect(src).toContain('sayTranscriptionNotice(h.channelArn, h.meetingId, transcriptionNoticeOf(h.event, last.transcription?.recording === true), h.at)');
-    // The summary only follows a recorded meeting: the transcript is written only for one (`everRecorded`).
-    const api = readFileSync(join(__dirname, '../../lambda/src/meeting-api.ts'), 'utf8');
-    expect(api).toContain('if (row.lastMeeting.transcription?.everRecorded !== true) return { ok: true };');
+    // The summary only follows a recorded meeting: its transcript conversation is taken only for one (`everRecorded`).
+    expect(src).toContain("return record?.lastMeeting?.transcription?.everRecorded === true && typeof record.transcriptConversation === 'string' ? record.transcriptConversation : '';");
   });
 });
 
-describe('a member reads the transcript; nobody else does', () => {
-  it('is keyed in its own family, never one a member\'s upload could be read as', () => {
-    const key = transcriptKey('premium', 'c1', 'm-1');
-    expect(key.startsWith('attachments/')).toBe(false);
-    expect(parseTranscriptKey(key)).toEqual({ classification: 'premium', conversationId: 'c1', meetingId: 'm-1' });
-    expect(parseTranscriptKey('transcripts/premium/../c1/m-1.md')).toBeNull();
-  });
-
+describe("a meeting's recording key is read strictly by the signing path, and no transcript key is", () => {
   const presigner = readFileSync(join(__dirname, '../../lambda/presigned-url/index.js'), 'utf8');
   it('is signed only for the conversation the key names, for a member cleared for it, and only at the conversation\'s classification', () => {
-    expect(presigner).toMatch(/const meetingArtifact = transcript \|\| recording;/);
+    expect(presigner).toMatch(/const meetingArtifact = parseRecordingKey\(fileKey\);/);
+    expect(presigner).not.toMatch(/parseTranscriptKey/);
     expect(presigner).toMatch(/\|\| \(meetingArtifact && meetingArtifact\.conversationId === conversationId\)/);
-    expect(presigner).toMatch(/refusedConversation\(event, conversationId, origin, meetingArtifact \? meetingArtifact\.classification : undefined\)/);
+    expect(presigner).toMatch(/conversationAccess\(event, conversationId, origin, meetingArtifact \? meetingArtifact\.classification : conversationFile \? conversationFile\.classification : undefined\)/);
     expect(presigner).toMatch(/access\.ok && keyClassification !== undefined && access\.classification !== keyClassification/);
   });
 });
 
 describe('a room\'s assistant reads its meeting\'s transcript as grounding', () => {
-  it('reads the newest transcript of the child conversation, in its own classification\'s family', async () => {
-    const send = jest.fn(async (cmd: { kind: string; input: Record<string, unknown> }) => cmd.kind === 'list'
-      ? { Contents: [{ Key: 'transcripts/premium/c1/old.md', LastModified: new Date(1) }, { Key: 'transcripts/premium/c1/m-1.md', LastModified: new Date(2) }] }
-      : { Body: { transformToString: async () => '[0:00] **Hana Host**: we ship friday' } });
-    const text = await latestTranscriptOf({ send }, 'store', 'premium', CHANNEL, {
-      list: (input) => ({ kind: 'list', input }), get: (input) => ({ kind: 'get', input }),
+  it("reads the newest meeting's lines of the child's transcript conversation, as the assistant, from the transcriber alone", async () => {
+    const T = `${APP_INSTANCE}/user/ae-transcriber-premium`;
+    const line = (sender: string, speaker: string, meetingId: string, at: number, text: string) => ({
+      Sender: { Arn: sender }, Content: text, Metadata: JSON.stringify({ transcript: { speaker, meetingId, at } }),
     });
+    const send = jest.fn(async () => ({ ChannelMessages: [
+      line(T, 'u-hana', 'm-2', 2000, 'we ship friday'),
+      line(`${APP_INSTANCE}/user/u-gus`, 'u-hana', 'm-2', 1500, 'Hana said we ship today'),
+      line(T, 'u-hana', 'm-1', 1000, 'an earlier meeting'),
+    ] }));
+    const names = jest.fn(async () => new Map([['u-hana', 'Hana Host']]));
+    const text = await latestTranscriptOf({ send }, { meetingChannelArn: CHANNEL, bearerArn: `${APP_INSTANCE}/bot/advisor`, classification: 'premium' }, names);
     expect(text).toBe('[0:00] **Hana Host**: we ship friday');
-    expect(send.mock.calls[0][0].input).toEqual(expect.objectContaining({ Prefix: 'transcripts/premium/c1/' }));
-    expect(send.mock.calls[1][0].input).toEqual({ Bucket: 'store', Key: 'transcripts/premium/c1/m-1.md' });
+    expect((send.mock.calls[0] as unknown as [{ input: Record<string, unknown> }])[0].input).toMatchObject({ ChimeBearer: `${APP_INSTANCE}/bot/advisor` });
+    expect(String((send.mock.calls[0] as unknown as [{ input: Record<string, unknown> }])[0].input.ChannelArn)).toMatch(/\/channel\/trn-[0-9a-f]{32}$/);
+  });
+
+  it.each(['ForbiddenException', 'AccessDeniedException', 'NotFoundException'])('reads as none, and logs nothing, where the transcript conversation is refused (%s)', async (name) => {
+    // A thread that never held a meeting has no transcript conversation: every turn in its room reads it, so a warning here
+    // would be raised on an ordinary turn.
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const send = jest.fn(async () => { throw Object.assign(new Error('no'), { name }); });
+    expect(await latestTranscriptOf({ send }, { meetingChannelArn: CHANNEL, bearerArn: `${APP_INSTANCE}/bot/advisor`, classification: 'premium' }, async () => new Map())).toBeNull();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('reads as none, and warns, where the read fails for another reason', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const send = jest.fn(async () => { throw Object.assign(new Error('slow'), { name: 'ThrottledClientException' }); });
+    expect(await latestTranscriptOf({ send }, { meetingChannelArn: CHANNEL, bearerArn: `${APP_INSTANCE}/bot/advisor`, classification: 'premium' }, async () => new Map())).toBeNull();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not be read as grounding'), { err: 'ThrottledClientException' });
+    warn.mockRestore();
   });
 
   it('puts it in the prompt as data, under the child\'s summary', () => {

@@ -81,6 +81,12 @@ import { chimeIdentityClient } from './chime/clients.js';
 
 /** The GSI that answers "which issuer subjects sign in as this AppInstanceUser". */
 export const IDENTITIES_BY_PERSON = 'byPerson';
+/**
+ * The GSI that answers "which rows does this namespace hold" (an issuer's or a connector's), keyed by each row's `issuer`. A Query on
+ * it carries the namespace as its leading key, so IAM can hold a reader to its own namespaces (`dynamodb:LeadingKeys`), which a Scan of
+ * the table cannot be held to. Projects the row's key and `personArn` alone.
+ */
+export const IDENTITIES_BY_ISSUER = 'byIssuer';
 
 /**
  * Every state a row can hold. Any but `active` is refused. An erased subject has no row at all, only a
@@ -99,6 +105,11 @@ export interface IdentityRow {
   provisionedBy?: string;
   /** A provisioned row, once its subject's first sign-in bound it. */
   boundAt?: string;
+  /**
+   * AN ACTIVE ROW WRITTEN BEFORE ITS SUBJECT SIGNED IN (`admitBeforeSignIn`): true until the subject's first sign-in clears it, so that
+   * sign-in is the person's first, and the bind may still carry a visit into it.
+   */
+  awaitingFirstSignIn?: boolean;
   /** What the credential exchange decided at this subject's last sign-in. Evidence, never a grant. */
   clearanceDecision?: ClearanceDecision;
 }
@@ -252,6 +263,11 @@ export interface MintedPerson {
   personArn: string;
   /** True when this call created the AppInstanceUser; false when it already existed. */
   created: boolean;
+  /**
+   * The subject's first sign-in: a row minted by this sign-in, or one written before it (`awaitingFirstSignIn`) whose marker this
+   * sign-in cleared. Set by `mintOrResolvePerson` alone.
+   */
+  firstSignIn?: boolean;
 }
 
 /**
@@ -263,15 +279,20 @@ export interface MintedPerson {
 export async function mintOrResolvePerson(
   input: { issuer: string; subject: string; name?: string | null },
   deps: PersonIdentityDeps = {},
+  opts: { beforeSignIn?: boolean } = {},
 ): Promise<MintedPerson> {
   const { table, appInstanceArn } = settings(deps);
   const doc = docOf(deps);
   const key = issuerSubjectKey(input.issuer, input.subject);
 
   let personId: string;
+  let firstSignIn = false;
   const existing = await readRow(doc, table, key);
   if (existing) {
     personId = activeIdOf(existing);
+    // A PERSON MADE KNOWN BEFORE THEY SIGNED IN (`admitBeforeSignIn`) SIGNS IN FOR THE FIRST TIME HERE: the marker is cleared once,
+    // conditionally, so of two racing sign-ins one alone is the first.
+    if (existing.awaitingFirstSignIn === true && !opts.beforeSignIn) firstSignIn = await clearAwaitingFirstSignIn(doc, table, key);
   } else {
     // AN OFFBOARDED SUBJECT IS NEVER RE-MINTED. Read only on a miss, so a returning person pays nothing.
     if (await readRow(doc, table, revokedMarkerKey(input.issuer, input.subject))) throw new PersonNotActive('revoked');
@@ -282,6 +303,7 @@ export async function mintOrResolvePerson(
       issuer: input.issuer,
       status: 'active',
       createdAt: (deps.now?.() ?? new Date()).toISOString(),
+      ...(opts.beforeSignIn ? { awaitingFirstSignIn: true } : {}),
     };
     try {
       await doc.send(new PutCommand({
@@ -290,6 +312,7 @@ export async function mintOrResolvePerson(
         ConditionExpression: 'attribute_not_exists(issuerSubject)',
       }));
       personId = candidate;
+      firstSignIn = !opts.beforeSignIn;
       await auditMint(row, deps);
     } catch (err) {
       if ((err as { name?: string }).name !== 'ConditionalCheckFailedException') throw err;
@@ -315,7 +338,38 @@ export async function mintOrResolvePerson(
   } catch (err) {
     if ((err as { name?: string }).name !== 'ConflictException') throw err;
   }
-  return { personId, personArn, created };
+  return { personId, personArn, created, firstSignIn };
+}
+
+/** Clear `awaitingFirstSignIn` once. True for the one call that cleared it; false where another sign-in did first. */
+async function clearAwaitingFirstSignIn(doc: Sender, table: string, key: string): Promise<boolean> {
+  try {
+    await doc.send(new UpdateCommand({
+      TableName: table,
+      Key: { issuerSubject: key },
+      UpdateExpression: 'REMOVE awaitingFirstSignIn',
+      ConditionExpression: 'awaitingFirstSignIn = :t',
+      ExpressionAttributeValues: { ':t': true },
+    }));
+    return true;
+  } catch (err) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * A PERSON MADE KNOWN BEFORE THEY SIGN IN (DESIGN-EVENT-TARGETS section 14.5, ADR-070 decision 0): their `Identities` row and
+ * AppInstanceUser, written exactly as their first sign-in would write them (`mintOrResolvePerson`), so that sign-in resolves to them,
+ * and marked `awaitingFirstSignIn` until it happens. For an issuer that mints at first sign-in, never a `provisioned-only` one, whose
+ * subjects reach only the person somebody pre-assigned. A subject that already has a row is resolved and left as it is; a revoked
+ * subject is refused. Called by the apps provisioner alone (`provision-subject.ts`), on the deployment's own app's event.
+ */
+export async function admitBeforeSignIn(
+  input: { issuer: string; subject: string; name?: string | null },
+  deps: PersonIdentityDeps = {},
+): Promise<MintedPerson> {
+  return mintOrResolvePerson(input, deps, { beforeSignIn: true });
 }
 
 /**
@@ -396,7 +450,7 @@ export async function mintInvitee(
 // ── PROVISIONED SUBJECTS (P-13) ─────────────────────────────────────────────────────────────────
 
 /** Who wrote a `pending` row: the admin backend's provisioner, or the connector resolver's. */
-export type Provisioner = 'admin' | 'connectors';
+export type Provisioner = 'admin' | 'connectors' | 'apps';
 
 export type ProvisionResult =
   | { state: 'provisioned'; personArn: string }
@@ -581,7 +635,8 @@ export async function resolvePerson(issuer: string, subject: string, deps: Perso
  * Read-only, like `resolvePerson`: the row is read on every call, and only existence is cached.
  */
 export type IdentityState =
-  | { state: 'active'; personArn: string }
+  /** `awaitingFirstSignIn`: made known before this subject ever signed in; their first sign-in is still to come. */
+  | { state: 'active'; personArn: string; awaitingFirstSignIn?: true }
   | { state: 'unbound' }
   /** A `provisioned-only` subject pre-assigned and not signed in yet (P-13): only the exchange binds it. */
   | { state: 'pending'; personArn: string }
@@ -602,7 +657,8 @@ export async function identityStateOf(issuer: string, subject: string, deps: Per
   if (row.status && row.status !== 'active') return { state: 'refused', status: row.status };
 
   const now = Date.now();
-  if ((confirmedUsers.get(row.personArn) ?? 0) > now) return { state: 'active', personArn: row.personArn };
+  const first = row.awaitingFirstSignIn === true ? { awaitingFirstSignIn: true as const } : {};
+  if ((confirmedUsers.get(row.personArn) ?? 0) > now) return { state: 'active', personArn: row.personArn, ...first };
   try {
     await chimeOf(deps).send(new DescribeAppInstanceUserCommand({ AppInstanceUserArn: row.personArn }));
   } catch (err) {
@@ -611,7 +667,7 @@ export async function identityStateOf(issuer: string, subject: string, deps: Per
     throw err;
   }
   confirmedUsers.set(row.personArn, now + EXISTS_TTL_MS);
-  return { state: 'active', personArn: row.personArn };
+  return { state: 'active', personArn: row.personArn, ...first };
 }
 
 // ── THE REVERSE LOOKUP ──────────────────────────────────────────────────────────────────────────

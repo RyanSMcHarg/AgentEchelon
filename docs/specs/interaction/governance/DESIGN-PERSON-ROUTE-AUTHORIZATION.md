@@ -10,6 +10,10 @@
 
 ---
 
+## Problem
+
+On person-facing API routes, the edge authorizer proves who the caller is, while the Lambda handler behind it holds a broader execution role capable of signing S3 URLs, writing tables, or acting on channel resources. When the second check proving the caller actually belongs to and is cleared for the named conversation is written ad hoc per handler, gaps go unnoticed and cannot be audited from the API contract. This design makes every person route's second authorization layer a declared, tested, and deny-verified property of the route itself.
+
 A person route passes the edge authorizer and then runs a handler whose function role is broader than the caller's own vended session: it can sign an S3 URL, write a table, or act as the app-instance-admin or a classification's assistant identity. The edge proves who the caller is. It does not prove the caller may act on the conversation the request names. That second proof is the handler's, written by hand per route, so nothing holds it uniform, nothing shows it in the contract, and nothing refuses a route that omits it.
 
 Tenet P4 asks that every sensitive operation carry two layers and that isolation be proven by a refusal. This design makes the second layer a declared property of the route (D9: one way to authorize a surface), shows it in the generated contract, refuses a route that declares none, and proves each declaration against the deployment.
@@ -65,7 +69,7 @@ sequenceDiagram
 | Route | Handler (file, symbol) | Acts through | Second layer required | What it rules out |
 |---|---|---|---|---|
 | `POST /presigned-url` | `presigned-url/index.js` `refusedConversation` | function role, S3 presign | membership + clearance | Reference implementation |
-| `POST /invitations` | `invitations.ts` `createInvitation` | service admin adds the invitee; invitee minted by the exchange | membership + clearance against the tag | An invitation into a conversation the inviter no longer reaches |
+| `POST /invitations` | `invitations.ts` `createInvitation` | service admin adds the invitee; invitee minted by the exchange | membership + clearance against the tag, read live before any fact of the conversation (its archived state, its type's invitation policy) is answered | An invitation into a conversation the inviter no longer reaches, or its facts told to them |
 | `GET /invitations`, `POST /invitations/revoke` | `invitations.ts` `listForMember`, `revokeForMember`, `memberScope` | function role on `Tokens`; revoke removes the invitee as the service admin | membership + clearance; moderator or issuer for revoke | Listing or revoking a conversation's invitations after a downgrade |
 | `GET /channels/battle` | `channel-battle.ts` `handleGet` | function role reads the battle config table | membership + clearance | A caller the handler resolves to nobody being answered. The edge admits only an ordinary person here, so this is the layer behind the first |
 | `POST /channels/battle/enable`, `/disable` | `channel-battle.ts` `handleEnable`, `handleDisable` | the classification's assistant identity (`resolvePrimaryBotArn`) adds or removes the challenger | membership + moderator (`callerIsModerator`) + clearance | A downgraded moderator acting through the assistant identity |
@@ -88,6 +92,7 @@ sequenceDiagram
 | `POST /exchange-credentials` (AdminApi) | `admin-credential-exchange.ts` `consoleSession` | issuer declares `admin: true`; `consoleRoleFor`; `refuseInactiveAccount` | `bearer` |
 | `POST /create-conversation` | `create-conversation.ts` `handler` | clearance: the token's grants include the requested classification (`TIER_FORBIDDEN`); acts through that classification's creator | `bearer` |
 | `POST /upgrade/claim` | `guest-upgrade.ts` `claim` | single-use claim + clearance reaches the target classification | `bearer` |
+| `POST /upgrade/phone/call`, `/upgrade/phone/text`, `/upgrade/phone/confirm` | `guest-upgrade.ts` `callToVerifyPhone`, `textToVerifyPhone`, `confirmPhone` | the caller claimed the registration (`claimedBy`) + a Cognito pool issuer; the code is a salted, attempt-limited one-time code | `bearer` |
 | `POST /guest/register` | `guest-upgrade.ts` `register` | bearer: the conversation is the signed token's `ch` claim, never the body | `bearer` |
 | `POST`/`DELETE /connectors/{connectorId}/grant` | `connector-grant-routes.ts` `handleGrantRoute` | bearer: keyed by `callerPersonId` | `bearer` |
 | `GET`/`POST /email/preferences/mine` | `notice-preferences-api.ts` `handlePreferencesMine` | bearer: `callerPersonArn`; role writes `<personId>#notices` attributes only | `bearer` |
@@ -97,7 +102,7 @@ sequenceDiagram
 
 ### 2.3 Unauthenticated routes
 
-`POST /guest/start`, `POST /guest/refresh`, `POST /invitations/peek`, `POST /invitations/redeem` (`credential-exchange.ts`), `GET`/`POST /email/preferences` (`email-preferences.ts`, the unsubscribe token is the credential) and `GET /deployment/state` (`deployment-sleep.ts`) carry `auth: 'none'`. Each authenticates by the value it is handed and its own abuse controls. They declare `none` with that reason; the deny script does not probe them as a person.
+`POST /guest/start`, `POST /guest/refresh`, `POST /guest/warm`, `POST /invitations/peek`, `POST /invitations/redeem` (`credential-exchange.ts`), `GET`/`POST /email/preferences` (`email-preferences.ts`, the unsubscribe token is the credential) and `GET /deployment/state` (`deployment-sleep.ts`) carry `auth: 'none'`. Each authenticates by the value it is handed and its own abuse controls. They declare `none` with that reason; the deny script does not probe them as a person.
 
 ### 2.4 The shapes the requirement rules out
 

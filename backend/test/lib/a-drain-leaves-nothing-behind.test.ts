@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * WHAT A FINISHED DRAIN MUST NOT LEAVE ON THE RECORD.
  *
@@ -99,17 +100,16 @@ describe('an answered offer is cleared however it turned out', () => {
  * lie the interface tells on its own, and fixing the reading would not have fixed this.
  */
 describe('a settled notice means the queue was handled', () => {
-  const CORE = path.resolve(ROOT, 'lambda/src/lib/async-processor-core.ts');
 
   it('does not settle while something is still queued', () => {
-    const src: string = fs.readFileSync(CORE, 'utf8');
+    const src: string = processorSource();
     expect(src).toContain('if (noticeBeforeClear && !stillWaiting && !answerStillComing) {');
   });
 
   it('reads what is left AFTER the clear, not what it set out to read', () => {
     // `event.triage.ids` is what this turn was given; the remainder is whatever the clear could not
     // take. Only the record knows the second one.
-    const src: string = fs.readFileSync(CORE, 'utf8');
+    const src: string = processorSource();
     expect(src).toContain('await readTurnState({ channelArn: event.channelArn, responderId })');
   });
 
@@ -118,12 +118,12 @@ describe('a settled notice means the queue was handled', () => {
     // to a length with a catch to zero made a throttle settle the notice and close the drain over a
     // queue that still had messages in it - and closing the drain removes the thing that would have
     // come back for them.
-    const src: string = fs.readFileSync(CORE, 'utf8');
+    const src: string = processorSource();
     expect(src).toContain('queueNow.unreadable ? 1 : queueNow.queued.length');
   });
 
   it('says so, because a queue left behind was untraceable', () => {
-    const src: string = fs.readFileSync(CORE, 'utf8');
+    const src: string = processorSource();
     expect(src).toContain('part of the queue was not read; the notice is NOT settled');
   });
 

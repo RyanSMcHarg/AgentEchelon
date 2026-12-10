@@ -7,6 +7,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ledgerRowsFor } from '../../lambda/src/analytics-aurora/turn-events-live';
 import { buildAnalyticsMetadata } from '../../lambda/src/lib/analytics-metadata';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const src = (rel: string) => fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', rel), 'utf8');
 
@@ -69,18 +71,19 @@ describe('the instant rides the turn from the flow to the archive', () => {
 
   it('the flow stamps it per invocation and puts it on the turn it hands to the router (source)', () => {
     const flow = src('channel-flow-processor.ts');
-    expect(flow).toMatch(/flowReceipt\.run\(Date\.now\(\), \(\) => handleFlowEvent\(event\)\)/);
+    // The receipt store wraps the whole invocation; the relayed store inside it is per invocation too.
+    expect(flow).toMatch(/flowReceipt\.run\(Date\.now\(\), \(\) => flowRelayed\.run\(\{\}, \(\) => handleFlowEvent\(event\)\)\)/);
     expect(flow).toMatch(/const aeTurn: TurnRequest = \{[\s\S]{0,200}flowReceivedAt/);
   });
 
   it('the router carries it with its own timing on every dispatch, outside its step log (source)', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/\[BYPASS_FLOW_RECEIVED_ATTR\]: String\(req\.flowReceivedAt\)/);
     expect(router).toMatch(/return \{ routerMs: at - routerStart, routerSteps, \.\.\.\(flowReceivedAt && \{ flowReceivedAt \}\) \}/);
   });
 
   it('the worker forwards it and the archive hands it to the ledger (source)', () => {
-    expect(src('lib/async-processor-core.ts')).toMatch(/flowReceivedAt: event\.flowReceivedAt/);
+    expect(processorSource()).toMatch(/flowReceivedAt: event\.flowReceivedAt/);
     expect(src('analytics-aurora/kinesis-archival.ts')).toMatch(/flow_received_at: r\.flow_received_at/);
   });
 

@@ -14,6 +14,8 @@ const mockDdbSend = jest.fn();
 jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
   ChimeSDKMessagingClient: jest.fn().mockImplementation(() => ({ send: mockMessagingSend })),
   CreateChannelCommand: jest.fn().mockImplementation((a) => ({ __type: 'CreateChannel', input: a })),
+  PutChannelExpirationSettingsCommand: jest.fn().mockImplementation((a) => ({ __type: 'PutChannelExpiration', input: a })),
+  TagResourceCommand: jest.fn().mockImplementation((a) => ({ __type: 'TagResource', input: a })),
   CreateChannelMembershipCommand: jest.fn().mockImplementation((a) => ({ __type: 'CreateMembership', input: a })),
   CreateChannelModeratorCommand: jest.fn().mockImplementation((a) => ({ __type: 'CreateModerator', input: a })),
   DeleteChannelMembershipCommand: jest.fn().mockImplementation((a) => ({ __type: 'DeleteMembership', input: a })),
@@ -62,6 +64,19 @@ function answerSsm(admin = ADMIN): void {
   });
 }
 
+/**
+ * THE PERSON IS CLEARED FOR THE CONTEXT CLASSIFICATION, on the directory the handler just loaded reads (test/setup/account-state.ts): an
+ * add admits only a person whose clearance reaches it now. A suite about a refused clearance sets its own answer after this.
+ */
+const HELD_BASIC = { state: 'held' as const, token: 'basic', held: ['basic'], groups: [], admin: false };
+function clearanceMock(): jest.Mock {
+  return (jest.requireMock('../lambda/src/lib/membership-source') as { __accountStateForTests: { clearanceOf: jest.Mock } }).__accountStateForTests.clearanceOf;
+}
+function cleared<T>(mod: T): T {
+  clearanceMock().mockResolvedValue(HELD_BASIC);
+  return mod;
+}
+
 beforeAll(async () => {
   process.env.APP_INSTANCE_ARN = APP;
   process.env.CONTEXT_CLASSIFICATION = 'basic';
@@ -72,7 +87,7 @@ beforeAll(async () => {
   process.env.CHANNEL_CONTEXT_TABLE = 'ChannelContextTest';
   process.env.CREATOR_BEARER_ARN_PARAM = ADMIN_PARAM;
   delete process.env.CHANNEL_FLOW_ARN_PARAM;
-  ({ membershipHandler: handler } = (await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler });
+  ({ membershipHandler: handler } = cleared(await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler });
 });
 
 beforeEach(() => {
@@ -191,7 +206,7 @@ describe('creation through the shared creator', () => {
     if (withFlow) process.env.CHANNEL_FLOW_ARN_PARAM = FLOW_PARAM;
     else delete process.env.CHANNEL_FLOW_ARN_PARAM;
     answerSsm(admin);
-    return ((await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler }).membershipHandler;
+    return (cleared(await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler }).membershipHandler;
   }
   afterEach(() => { delete process.env.CHANNEL_FLOW_ARN_PARAM; });
 
@@ -208,8 +223,8 @@ describe('creation through the shared creator', () => {
     // Every create, flow and membership change bears the service admin, never an assistant.
     const writes = calls.filter((c) => ['CreateChannel', 'AssociateFlow', 'CreateMembership', 'CreateModerator', 'DeleteMembership', 'DeleteModerator'].includes(c.__type));
     expect([...new Set(writes.map((c) => c.input.ChimeBearer))]).toEqual([ADMIN]);
-    // The classification, the room's type and the context binding are tagged at creation.
-    const create = calls.find((c) => c.__type === 'CreateChannel')!.input as unknown as { Tags: Array<{ Key: string; Value: string }> };
+    // The classification, the room's type and the context binding are tagged on the new channel in one call, right after it is created.
+    const create = calls.find((c) => c.__type === 'TagResource')!.input as unknown as { Tags: Array<{ Key: string; Value: string }> };
     expect(create.Tags).toEqual(expect.arrayContaining([
       { Key: 'classification', Value: 'basic' },
       { Key: 'conversationType', Value: 'general' },
@@ -510,7 +525,7 @@ describe('add-member preserves what it was not asked to change', () => {
 describe('add-member preserves channel metadata it did not set', () => {
   it('merges its own keys over the existing ones instead of replacing them', async () => {
     jest.resetModules();
-    const mod = (await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler };
+    const mod = cleared(await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler };
 
     mockMessagingSend.mockReset().mockImplementation(async (cmd: unknown) => {
       const c = cmd as { __type: string };
@@ -554,7 +569,7 @@ describe('add-member preserves channel metadata it did not set', () => {
     // The fallback sent our four keys ALONE when the merge was too big: the destructive overwrite the
     // merge exists to prevent, on exactly the channels carrying the most metadata of their own.
     jest.resetModules();
-    const mod = (await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler };
+    const mod = cleared(await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler };
 
     mockMessagingSend.mockReset().mockImplementation(async (cmd: unknown) => {
       const c = cmd as { __type: string };
@@ -617,7 +632,7 @@ describe('the host adds only a person who may still sign in (SPEC-CREDENTIAL-EXC
   async function fresh(): Promise<{ run: Handler; accountState: jest.Mock }> {
     jest.resetModules();
     answerSsm();
-    const run = ((await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler }).membershipHandler;
+    const run = (cleared(await import('../lambda/src/conversation-management')) as unknown as { membershipHandler: Handler }).membershipHandler;
     const { accountState } = (jest.requireMock('../lambda/src/lib/membership-source') as { __accountStateForTests: { accountState: jest.Mock } }).__accountStateForTests;
     return { run, accountState };
   }
@@ -637,6 +652,25 @@ describe('the host adds only a person who may still sign in (SPEC-CREDENTIAL-EXC
     const { run, accountState } = await fresh();
     accountState.mockRejectedValue(Object.assign(new Error('throttled'), { name: 'TooManyRequestsException' }));
     expect(await run(event())).toMatchObject({ ok: false });
+    expect(mockMessagingSend).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['cleared for another classification', { ...HELD_BASIC, token: 'premium-only', held: ['premium-only'] }],
+    ['holding no clearance', { state: 'none' }],
+    ['whose clearance is undetermined', { state: 'undetermined' }],
+  ])('DENY: refuses an add for a person %s, and creates or adds nothing', async (_label, clearance) => {
+    const { run } = await fresh();
+    clearanceMock().mockResolvedValue(clearance);
+    expect(await run(event())).toMatchObject({ ok: false, error: 'The person is not cleared for this conversation' });
+    expect(mockMessagingSend).not.toHaveBeenCalled();
+    expect(mockDdbSend).not.toHaveBeenCalled();
+  });
+
+  it('DENY: refuses an add when the clearance cannot be read (fail closed)', async () => {
+    const { run } = await fresh();
+    clearanceMock().mockRejectedValue(Object.assign(new Error('throttled'), { name: 'TooManyRequestsException' }));
+    expect(await run(event())).toMatchObject({ ok: false, error: "The person's clearance could not be checked; retry" });
     expect(mockMessagingSend).not.toHaveBeenCalled();
   });
 

@@ -59,10 +59,9 @@ process.env.ADMIN_GROUP_NAMES = 'admins';
 // rather than the env: `admins` may read the conversation, and `privacy-officers` may additionally be
 // told whose words it holds.
 process.env.USER_IDENTITY_VIEW_GROUP_NAMES = 'privacy-officers';
-// Deliberately NOT set: ADMIN_IAM_ENFORCEMENT. With it set, `isTrustedIamAdminCall` short-circuits the
-// gate for any IAM-signed caller and the withholding branch is unreachable - which is the open defect,
-// not the behavior under test. These cases arrive with Cognito claims and no IAM identity.
-delete process.env.ADMIN_IAM_ENFORCEMENT;
+// A CONVERSATION READ IS A SIGNED ADMINISTRATOR'S CALL ALONE (`callerCanReadArchive`): a group is never enough. So the readers
+// below are a signed console session, the fullest grant there is, and a group-only caller is refused the read outright.
+process.env.ADMIN_IAM_ENFORCEMENT = 'true';
 
 import { handler } from '../lambda/src/admin-conversations';
 import { edgeContext } from './helpers/edge-context';
@@ -71,14 +70,17 @@ const CHANNEL_ID = 'conv-1';
 const CHANNEL_ARN = `${APP}/channel/${CHANNEL_ID}`;
 const SENDER_ARN = `${APP}/user/sub-of-a-real-person`;
 
-/** A caller whose groups decide the identity field. No IAM identity, so nothing short-circuits. */
+/** `SIGNED`: a console session, signed, the shape every admin call arrives in. Otherwise a caller with those groups and no signature. */
+const SIGNED = 'signed';
 const evt = (groups: string, over: Partial<APIGatewayProxyEvent> = {}): APIGatewayProxyEvent => ({
   httpMethod: 'GET',
   path: `/admin/conversations/${CHANNEL_ID}/messages`,
   headers: { origin: 'http://localhost:5173' },
   pathParameters: { channelId: CHANNEL_ID },
   queryStringParameters: null,
-  requestContext: { authorizer: edgeContext({ claims: { sub: 'admin-sub', 'cognito:groups': groups } }) },
+  requestContext: groups === SIGNED
+    ? { identity: { userArn: 'arn:aws:sts::1:assumed-role/agent-echelon-admin-console/console-sub' } }
+    : { authorizer: edgeContext({ claims: { sub: 'admin-sub', 'cognito:groups': groups } }) },
   ...over,
 } as unknown as APIGatewayProxyEvent);
 
@@ -129,17 +131,20 @@ const withPath = (groups: string, path: string) => evt(groups, {
 const identitiesEvt = (groups: string) => withPath(groups, '/admin/conversations/identities');
 const historyEvt = (groups: string) => withPath(groups, '/admin/conversations/membership-history');
 
-/** Both callers below hold `view-conversations`; only GRANTED also holds the identity capability. */
-const EITHER_CALLER: Array<[string, string]> = [
-  ['the fullest grant there is', GRANTED],
-  ['a caller without the identity grant', 'admins'],
+/**
+ * THE ONE CALLER A CONVERSATION READ ANSWERS: a signed console session, which reaches every resource its capabilities name. A
+ * session without `see-user-identity` is refused `GET admin/conversations/identities` at the gateway, before this handler, so
+ * the handler sees the fullest grant there is, and the read still names nobody.
+ */
+const READERS: Array<[string, string]> = [
+  ['the fullest grant there is', SIGNED],
 ];
 
 describe('a conversation read names nobody, whoever is asking', () => {
   // The strongest case in this file. The first implementation returned names to an entitled caller on
   // these routes, which is what made the withholding a per-caller branch and gave the leak somewhere
   // to hide. Nobody gets a name here now, so there is no branch left to miss.
-  it.each(EITHER_CALLER)('returns no name on the message list to %s', async (_label, groups) => {
+  it.each(READERS)('returns no name on the message list to %s', async (_label, groups) => {
     const res = await handler(evt(groups));
     expect(res.statusCode).toBe(200);
     const m = body(res).messages[0];
@@ -153,7 +158,7 @@ describe('a conversation read names nobody, whoever is asking', () => {
     expect(JSON.stringify(m)).not.toContain('@example.com');
   });
 
-  it.each(EITHER_CALLER)('returns no name on the membership timeline to %s', async (_label, groups) => {
+  it.each(READERS)('returns no name on the membership timeline to %s', async (_label, groups) => {
     const res = await handler(historyEvt(groups));
     expect(res.statusCode).toBe(200);
     const h = body(res).history[0];
@@ -163,7 +168,7 @@ describe('a conversation read names nobody, whoever is asking', () => {
     expect(JSON.stringify(h)).not.toContain('@example.com');
   });
 
-  it.each(EITHER_CALLER)('still identifies every participant by ARN for %s', async (_label, groups) => {
+  it.each(READERS)('still identifies every participant by ARN for %s', async (_label, groups) => {
     // Withholding the name only works if something else identifies the person. The ARN's last segment
     // is the Cognito sub every analytics table joins on, so an operator can follow it everywhere else.
     const m = body(await handler(evt(groups))).messages[0];
@@ -173,8 +178,15 @@ describe('a conversation read names nobody, whoever is asking', () => {
     expect(h.memberArn).toBe(SENDER_ARN);
   });
 
+  it('DENY: a group alone is refused the read, and told no name', async () => {
+    const res = await handler(evt(GRANTED));
+    expect(res.statusCode).toBe(403);
+    expect(JSON.stringify(body(res))).not.toContain('@example.com');
+    expect(mockAuroraListMessages).not.toHaveBeenCalled();
+  });
+
   it('still returns what was said, because refusing the read would stop the investigation', async () => {
-    const res = await handler(evt('admins'));
+    const res = await handler(evt(SIGNED));
     expect(res.statusCode).toBe(200);
     expect(body(res).messages[0].content).toBe('what is our refund policy');
   });
@@ -182,7 +194,7 @@ describe('a conversation read names nobody, whoever is asking', () => {
 
 describe('resolving an ARN to a name is the separate, refusable call', () => {
   it('answers a caller holding the identity capability', async () => {
-    const res = await handler(identitiesEvt(GRANTED));
+    const res = await handler(identitiesEvt(SIGNED));
     expect(res.statusCode).toBe(200);
     expect(body(res).identities[SENDER_ARN]).toBe('a.person@example.com');
   });
@@ -194,7 +206,7 @@ describe('resolving an ARN to a name is the separate, refusable call', () => {
   });
 
   it('refuses a channel ARN it cannot validate, before naming anyone', async () => {
-    const res = await handler(evt(GRANTED, {
+    const res = await handler(evt(SIGNED, {
       path: '/admin/conversations/identities',
       pathParameters: null,
       queryStringParameters: { channelArn: 'not-a-channel-arn' },
@@ -209,7 +221,7 @@ describe('and it holds on the archive path as well as the Aurora one', () => {
     // one of them was ever gated. With no data plane the handler falls through to Athena, whose client
     // is mocked to fail - what matters is that no name rides the response either way.
     mockHasDataPlane.mockReturnValue(false);
-    const res = await handler(evt(GRANTED));
+    const res = await handler(evt(SIGNED));
     expect(res.statusCode).toBe(200);
     expect(JSON.stringify(body(res))).not.toContain('@example.com');
   });

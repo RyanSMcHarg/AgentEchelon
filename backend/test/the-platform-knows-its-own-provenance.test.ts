@@ -20,6 +20,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from './helpers/processor-source';
 
 const ROOT = path.resolve(__dirname, '..');
 const REPO = path.resolve(ROOT, '..');
@@ -30,7 +31,7 @@ const PUBLIC_ABOUT = path.join(REPO, 'demo', 'stratum-company', 'platform-knowle
 describe('the public overview carries no internal documentation', () => {
   const pub = JSON.parse(fs.readFileSync(PUBLIC_ABOUT, 'utf8'));
   it('has the overview and provenance, and no document index', () => {
-    expect(Object.keys(pub).sort()).toEqual(['answering_guidance', 'author', 'license', 'overview', 'project', 'purpose', 'repository', 'since']);
+    expect(Object.keys(pub).sort()).toEqual(['answering_guidance', 'author', 'built_on', 'license', 'overview', 'project', 'purpose', 'repository', 'since']);
     expect(JSON.stringify(pub)).not.toContain('.md');
     expect(JSON.stringify(pub)).not.toContain('docs/');
   });
@@ -84,10 +85,21 @@ describe('the tool that serves it says it holds provenance', () => {
   const src = (f: string) => fs.readFileSync(path.join(ROOT, 'lambda', 'src', f), 'utf8');
 
   it('names authorship in the description the model actually chooses from', () => {
-    expect(src('lib/async-processor-core.ts')).toMatch(/who made it, when, under what licence/);
+    expect(processorSource()).toMatch(/who made it, when, under what licence/);
   });
 
   it('names it in the registry too, so the two cannot describe different tools', () => {
     expect(src('lib/tool-registry.ts')).toMatch(/authorship, licence and source repository/);
+  });
+});
+
+describe('what the platform is built on is stated, so no model describes itself as the platform', () => {
+  it('every overview says the platform is AWS services in the deployer\'s account and not any one model, and says how to answer', () => {
+    for (const level of ['basic', 'standard']) {
+      const about = JSON.parse(fs.readFileSync(path.join(REPO, 'demo', 'stratum-company', 'platform-knowledge', level, 'agentechelon-about.json'), 'utf8'));
+      expect(about.built_on).toMatch(/AWS/);
+      expect(about.built_on).toMatch(/not built on any one AI model/);
+      expect(about.answering_guidance).toMatch(/never name the model answering as what the platform is built on/);
+    }
   });
 });

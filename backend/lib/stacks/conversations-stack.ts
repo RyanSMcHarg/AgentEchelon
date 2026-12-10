@@ -18,30 +18,42 @@ import { defaultProfileRegistry as profiles } from '../profile-registry';
 import { dataRemovalPolicy as dataRemovalPolicyOf } from '../config/environment';
 import {
   SSM_ROOT, SHARED_SSM, CHANNEL_FLOW_ARN_SSM_KEY, INSTANCE_SSM, turnQueueWiring,
-  driftChannelCreateStatements, classificationChannelScopedAllow, speakAsAssistantStatements, speakAsAssistantEnv, roomPrimaryReadStatements,
+  driftChannelCreateStatements, channelTypeIsSetOnlyAtCreation, classificationChannelScopedAllow, speakAsAssistantStatements, speakAsAssistantEnv, roomPrimaryReadStatements,
   RES_PREFIX, sayThroughRouterWiring, membershipAsAssistantStatements, conversationalClassifications,
   adminPlaneMembershipStatements, ownInstanceFunctions, STACK_PREFIX, CAPABILITY_RESOURCES, INSTANCE_NAME, membershipAsServiceAdminStatements,
   modelArnsForClassification,
   EVERY_CLASSIFICATION, neverAnOutsideConversation, memberRoutersByNameStatements, routerByNameEnvironment,
-  ownInstanceMemberConversationFunctions, anyClassificationTagged, meetingRowReadConditions,
+  ownInstanceMemberConversationFunctions, PEOPLES_OWN_AND_SHARED_AUDIENCES, anyClassificationTagged, meetingRowReadConditions, serviceAdminArnOf,
+  invokeByPattern, surfaceRowDenies, alertEmitterWiring, alertRaiserRole, adminNoticeBusName, adminNoticeBusArn,
 } from './agent-classification-common';
+import { REGISTRATION_NOTICE } from '../../lambda/src/lib/registration-notice';
 import { getModelCatalog, type Classification } from '../config/model-strategy';
-import { guestSettingsOf } from '../config/issuers';
-import { bindTargetCreatorsOnly, conversationCreatorInvoke, memberCreatorsOnly, CONVERSATION_CREATOR_PARAM_ROOT, typedCreatorName } from '../constructs/conversation-creator';
+import { directoryOf, guestSettingsOf } from '../config/issuers';
+import { conversationCreatorInvoke, memberCreatorsOnly, CONVERSATION_CREATOR_PARAM_ROOT, typedCreatorName } from '../constructs/conversation-creator';
 import { APPROVAL_QUEUE_ATTRIBUTE, REGISTRATIONS_AWAITING_APPROVAL } from '../../lambda/src/lib/upgrade';
 import { grantIssuerRegistry, issuersOf } from '../constructs/trusted-issuers';
 import { grantServerEventAppend } from '../constructs/server-event-writer';
 import { grantAccountStateRead, grantDirectoryRead, grantLiveClearance } from '../constructs/directory-access';
 import type { RouteSource, RouteSpec, RouteThrottle } from '../constructs/http-api';
 import { grantTokenKinds } from '../constructs/token-store';
+import { importedRoleGrantedByManagedPolicy } from '../constructs/imported-role';
+import { connectorsOf } from '../constructs/connectors';
+import { ROOM_LIST_ATTRIBUTES, SURFACE_PRESS_PATH, TOKEN_LINK_VENDORS, twilioSenderArn } from '../config/connectors';
+
+export { ROOM_LIST_ATTRIBUTES };
 import { dashboardPagesReadStatement } from '../constructs/dashboard-distribution';
 import { DASHBOARDS_FAMILY } from '../../lambda/src/lib/dashboard-keys';
-import { TRANSCRIPTS_FAMILY } from '../../lambda/src/lib/meeting-transcript';
 import { RECORDINGS_FAMILY } from '../../lambda/src/lib/meeting-recording';
+import { STEP_UP_ROW_PREFIXES } from '../../lambda/src/lib/relayed-step-up';
+import { twilioSenderAliasArn } from '../../lambda/src/lib/telephony/twilio-sender-callers';
+import { meetingArchiveAlias } from '../../lambda/src/lib/meeting-archive-callers';
 import { meetingRecordingsSinkStatements } from '../constructs/meeting-recordings';
-import { claimTargetOf, GUEST_VISITOR_TYPE, MAX_CONVERSATION_TTL_DAYS, upgradePathsOf } from '../config/conversation-types';
+import { claimTargetOf, CONVERSATION_TYPES, GUEST_VISITOR_TYPE, isPersonsOwnType, MAX_CONVERSATION_TTL_DAYS, upgradePathsOf } from '../config/conversation-types';
 import { INVITATIONS_BY_CHANNEL, INVITATION_CHANNEL_ATTRIBUTE } from '../../lambda/src/lib/invitations';
 import { CLASSIFICATION_PACK_PREFIX } from '../../lambda/src/lib/profile-bodies';
+import { SLACK_WATCH_FAMILY } from '../../lambda/src/lib/connectors/slack-keys';
+import { TASK_SERVICE_ALIASES } from '../../lambda/src/lib/task-service-callers';
+import { contextJson } from '../config/context-json';
 
 /** The conversation routes' throttle, which their one REST API carried as a whole. */
 const CONVERSATION_THROTTLE: RouteThrottle = { rate: 50, burst: 100 };
@@ -111,6 +123,11 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
    * (`attachments/`), an assistant's deliverable (`generated-docs/`) and a generated image (`battle-images/`).
    */
   public readonly attachmentsBucket: s3.Bucket;
+  /**
+   * The attachments bucket's own origin, as the presigner's URLs name it (virtual-hosted, regional): the one remote host
+   * the chat app's and the widget's `img-src` name, so an image attachment previews from its presigned link.
+   */
+  public readonly attachmentImageOrigin: string;
   /** The company bucket: the company corpus (`context/`) and the platform's self-knowledge (`platform-knowledge/`). */
   public readonly companyBucket: s3.Bucket;
   /**
@@ -307,7 +324,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     // carries — participant profile, domain context, extra context blobs, resolved display name —
     // keyed by channelArn. These must NOT sit in Amazon Chime SDK channel Metadata, which any member
     // can read via DescribeChannel; only the conversation-create Lambdas write here and only the
-    // assistant handler reads. Durable (no TTL), PITR on, like UserProfileTable.
+    // assistant handler reads. A conversation's own row is durable (it carries no `ttl`), PITR on, like UserProfileTable.
     //
     // THE ROUTING SIGNALS MOVED HERE AND THIS COMMENT USED TO DENY IT. It read that "the member-readable
     // routing bits (topic, language, segment, contextId) ... deliberately stay in channel Metadata".
@@ -325,6 +342,11 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     // ONE OTHER KIND OF ITEM LIVES HERE: an alarm's watch record, keyed `watch#alarm#<alarm name>`, naming the
     // conversation that watches the alarm (ADR-061, the incident watch). The canonical creator writes it beside the
     // room's row, and the router reads it by key; it carries no `conversationType`, so the type index never lists it.
+    //
+    // A ROW THAT CARRIES `ttl` EXPIRES ON IT, and only such a row: a surface message's index row (`surface-ref#`, `surface-group#`,
+    // `surface-wait#`) and a member's private-thread watch (`watch#slack#...#<D channel>:<thread>`), each a day past the live message window
+    // (`SURFACE_INDEX_DAYS`), a pattern type's daily creation count, and the
+    // once-only claim of a surface-original notice. Nothing else here is written with one.
     const channelContextTable = new dynamodb.Table(this, 'ChannelContextTable', {
       partitionKey: { name: 'channelArn', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
@@ -332,6 +354,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       pointInTimeRecoverySpecification: {
         pointInTimeRecoveryEnabled: true,
       },
+      timeToLiveAttribute: 'ttl',
     });
     // EVERY CONVERSATION OF ONE TYPE, for the group-membership reconcile (DESIGN-CONVERSATION-TYPES §6).
     // Sparse - only rows a creator stamped with a type are indexed - and KEYS_ONLY, so the index holds
@@ -378,6 +401,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     // sparse index on the attribute a registration carries while it waits, and loses when it is approved.
     const guestForTokens = issuersOf(this).guest();
     const registrationApproval = guestForTokens ? guestSettingsOf(guestForTokens).registrationApproval : 'none';
+    const registrationPhoneCountry = guestForTokens ? guestSettingsOf(guestForTokens).registrationPhoneCountry : undefined;
     if (registrationApproval === 'admin') {
       tokensTable.addGlobalSecondaryIndex({
         indexName: REGISTRATIONS_AWAITING_APPROVAL,
@@ -525,9 +549,10 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     // THE CONTACT COPIES' KEY (C5): the user-profile table's customer managed key for the claims a
     // `claims`-directory issuer's people signed in with. Only the exchange encrypts and only the
     // directory's contact lookup decrypts (lib/constructs/contact-copy.ts).
-    // One import of the exchange's role, shared by every grant this stack places on it.
+    // One import of the exchange's role, shared by every grant this stack places on it, each in one managed policy of this stack's
+    // (`importedRoleGrantedByManagedPolicy`): the role is Identity's, and its inline policies are near IAM's cap.
     let importedExchange: iam.IRole | undefined;
-    const exchangeRole = (arn: string) => (importedExchange ??= iam.Role.fromRoleArn(this, 'ImportedCredentialExchangeRole', arn, { mutable: true }));
+    const exchangeRole = (arn: string) => (importedExchange ??= importedRoleGrantedByManagedPolicy(this, 'ImportedCredentialExchangeRole', arn));
     if (contactCopies) {
       const contactKey = new kms.Key(this, 'ContactCopyKey', {
         description: 'Encrypts the contact claims kept for issuers with no directory of their own',
@@ -565,15 +590,12 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         // A CONVERSATION'S DASHBOARD (DESIGN-CONVERSATION-DASHBOARDS section 3): thirty days after its last write, as an ops
         // conversation expires thirty days after its last message, and a superseded version after one.
         { id: 'DeleteOldDashboards', prefix: DASHBOARDS_FAMILY, expiration: cdk.Duration.days(30), noncurrentVersionExpiration: cdk.Duration.days(1) },
-        // THE `meetings` CAPABILITY'S ATTACH POINT: its families' expiry, where it is declared.
-        // A MEETING'S TRANSCRIPT (SPEC-ASSISTANT-MEETINGS FR28) LIVES AS LONG AS ITS CONVERSATION: the conversation expires
-        // the platform's longest after its last message, which is at the meeting's end, so the transcript expires that long
-        // after it is written. No setting of its own.
-        // A MEETING'S AUDIO AND VIDEO RECORDING (SPEC-ASSISTANT-MEETINGS FR70) LIVES AS LONG AS ITS CONVERSATION, as its
-        // transcript does. The capture chunks beneath it are deleted once their recording is written
-        // (`meeting-recording-events.ts`), and this expiry removes any a delete missed.
+        // THE `meetings` CAPABILITY'S ATTACH POINT: its family's expiry, where it is declared. A meeting's transcript is its
+        // transcript conversation (DESIGN-ASSISTANT-MEETINGS C.9.1), so it has no family here.
+        // A MEETING'S AUDIO AND VIDEO RECORDING (SPEC-ASSISTANT-MEETINGS FR70) LIVES AS LONG AS ITS CONVERSATION: the
+        // conversation expires the platform's longest after its last message. The capture chunks beneath it are deleted once
+        // their recording is written (`meeting-recording-events.ts`), and this expiry removes any a delete missed.
         ...(props.meetings ? [
-          { id: 'DeleteOldTranscripts', prefix: TRANSCRIPTS_FAMILY, expiration: cdk.Duration.days(MAX_CONVERSATION_TTL_DAYS) },
           { id: 'DeleteOldRecordings', prefix: RECORDINGS_FAMILY, expiration: cdk.Duration.days(MAX_CONVERSATION_TTL_DAYS) },
         ] : []),
       ],
@@ -652,7 +674,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     }));
 
     // THE PRESIGNER SIGNS ONLY THE KEY FAMILIES IT SERVES: a person's upload under `attachments/`, and a
-    // download from `attachments/`, `generated-docs/`, `battle-images/` or a meeting's transcript (`transcripts/`). A URL carries the signer's
+    // download from `attachments/`, `generated-docs/`, `battle-images/` or a meeting's recording (`recordings/`). A URL carries the signer's
     // permissions, so the role holds these and nothing else in the bucket.
     this.presignedUrlFunction.addToRolePolicy(new iam.PolicyStatement({
       actions: ['s3:PutObject'],
@@ -662,35 +684,37 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       actions: ['s3:GetObject'],
       resources: ['attachments/*', 'generated-docs/*', 'battle-images/*'].map((p) => this.attachmentsBucket.arnForObjects(p)),
     }));
-    // A meeting's transcript and recording are signed only where the `meetings` capability is declared.
+    // A meeting's recording is signed only where the `meetings` capability is declared. Its transcript is a conversation, never a file.
     if (props.meetings) {
       this.presignedUrlFunction.addToRolePolicy(new iam.PolicyStatement({
         sid: 'MeetingFilesSignedForMembers',
         actions: ['s3:GetObject'],
-        resources: [`${TRANSCRIPTS_FAMILY}*/*.md`, `${RECORDINGS_FAMILY}*/media/composited-video/*.mp4`].map((p) => this.attachmentsBucket.arnForObjects(p)),
+        resources: [this.attachmentsBucket.arnForObjects(`${RECORDINGS_FAMILY}*/media/composited-video/*.mp4`)],
       }));
     }
     // ITS OWN CHECK BEFORE IT SIGNS (`lib/conversation-access.ts`): the caller's membership, looked up
-    // with the caller as bearer, and the conversation's classification tag. Reads only.
+    // bearing the service admin by its exact ARN, never the caller (tenet D1), and the conversation's
+    // classification tag. Reads only.
     this.presignedUrlFunction.addToRolePolicy(new iam.PolicyStatement({
       actions: ['chime:DescribeChannelMembership'],
-      resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+      resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
     }));
+    this.presignedUrlFunction.addEnvironment('SERVICE_ADMIN_ARN', serviceAdminArnOf(props.appInstanceArn));
     this.presignedUrlFunction.addToRolePolicy(new iam.PolicyStatement({
       actions: ['chime:ListTagsForResource'],
       resources: [`${props.appInstanceArn}/channel/*`],
     }));
     // A MEETING WHOSE RECORD NAMES NO HOST is hosted by the parent conversation's moderators (`meeting-host.ts` `hostedMeetingLive`): whether
-    // the caller moderates it, asked with the caller as bearer. Reads only, where the `meetings` capability is declared.
+    // the caller moderates it, asked bearing the service admin. Reads only, where the `meetings` capability is declared.
     if (props.meetings) {
       this.presignedUrlFunction.addToRolePolicy(new iam.PolicyStatement({
         sid: 'MeetingHostModeratorRead',
         actions: ['chime:DescribeChannelModerator'],
-        resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+        resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
       }));
     }
     // Who called is the edge authorizer's context, read through the registry (callerPersonId).
-    grantIssuerRegistry(this.presignedUrlFunction, props.selfPoolId);
+    grantIssuerRegistry(this.presignedUrlFunction);
     // The live clearance recheck of the shared conversation check (DESIGN-REVOCATION-WINDOWS R4).
     grantLiveClearance(this.presignedUrlFunction, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
     this.presignedUrlFunction.addEnvironment('APP_INSTANCE_ARN', props.appInstanceArn);
@@ -720,16 +744,27 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       description: 'S3 bucket for file attachments',
       exportName: `${this.stackName}-BucketName`,
     });
+    // THE ONE ORIGIN THE CHAT APP LOADS IMAGES FROM: this bucket's, as the presigner's URLs name it (virtual-hosted, regional).
+    // `gen-frontend-env.mjs` writes it as `VITE_ATTACHMENT_IMAGE_ORIGINS`, and the chat build puts it in the
+    // Content-Security-Policy's `img-src` in place of any wildcard host (`frontend/packages/chat/src/security/imageOrigins.ts`).
+    // The Widget stack names the same origin in its own policy (`attachmentImageOrigin`, `lib/stacks/widget-stack.ts`).
+    this.attachmentImageOrigin = `https://${this.attachmentsBucket.bucketName}.s3.${this.region}.${this.urlSuffix}`;
+    new cdk.CfnOutput(this, 'AttachmentImageOrigins', {
+      value: this.attachmentImageOrigin,
+      description: 'The attachments bucket origin the chat app loads presigned images from',
+    });
 
     // OFFBOARDING ERASES A PERSON'S RECORDS HERE (ADR-058, lib/offboarding.ts). The profile row by key; the
     // task partition by a query on its key; the stop records and the budget rows have no index by person,
     // so a scan of those two small, short-lived tables finds them. Delete and read only, nothing that writes;
     // the profile and budget rows are also read by key, for an export of the person (below).
-    // And a person's uploads, `attachments/<conversation>/<personId>/`, every version, since the bucket is
+    // And a person's uploads, `attachments/<classification>/<conversation>/<personId>/`, every version, since the bucket is
     // versioned and a delete marker alone would keep the bytes: the listing is held to the `attachments/`
     // prefix and the deletes to its objects, with no read of an object.
     if (props.offboardingRoleArn) {
-      const offboarding = iam.Role.fromRoleArn(this, 'ImportedOffboardingRole', props.offboardingRoleArn, { mutable: true });
+      // Every erase below in one managed policy of this stack's (`importedRoleGrantedByManagedPolicy`): offboarding's role gains an
+      // erase from each stack that holds a person's records, and these took its inline policies past IAM's cap (2026-12-05).
+      const offboarding = importedRoleGrantedByManagedPolicy(this, 'ImportedOffboardingRole', props.offboardingRoleArn);
       offboarding.addToPrincipalPolicy(new iam.PolicyStatement({
         actions: ['s3:ListBucket', 's3:ListBucketVersions'],
         resources: [this.attachmentsBucket.bucketArn],
@@ -765,6 +800,24 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         resources: [channelContextTable.tableArn],
         conditions: { 'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['channelArn', 'memberIdentities', 'onboardingIntake'] } },
       }));
+      // THE PERSON'S SLACK ACCOUNT ID IN THE SURFACE INDEX: a private thread's index row deleted, and a Slack watch's `user` removed
+      // with the watch marked ended, by those attributes alone (deployed proof: `scripts/deny-test-person-vend.mjs`, section 5).
+      // `dynamodb:Attributes` cannot tell a REMOVE from a SET, so this grant could also write a `user` or clear `ended`; the surface
+      // sender therefore holds a direct channel's watch to the channel's own user as Slack answers it, and a stored `user` alone
+      // re-points nothing.
+      offboarding.addToPrincipalPolicy(new iam.PolicyStatement({
+        actions: ['dynamodb:DeleteItem'],
+        resources: [channelContextTable.tableArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['surface-dm#*'] } },
+      }));
+      offboarding.addToPrincipalPolicy(new iam.PolicyStatement({
+        actions: ['dynamodb:UpdateItem'],
+        resources: [channelContextTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [`${SLACK_WATCH_FAMILY}*`] },
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['channelArn', 'user', 'ended'] },
+        },
+      }));
       // AN EXPORT READS WHAT AN ERASURE REMOVES (B13, `lib/person-export.ts`): the profile row, the contact
       // copies and the preferences by key, and the budget rows by key. Reads only, on the same two tables.
       offboarding.addToPrincipalPolicy(new iam.PolicyStatement({
@@ -780,8 +833,9 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       // (`PERSON_TOKEN_KINDS`, lib/offboarding.ts). A deleted invitation is unredeemable.
       offboarding.addToPrincipalPolicy(new iam.PolicyStatement({ actions: ['dynamodb:Scan'], resources: [tokensTable.tableArn] }));
       grantTokenKinds(tokensTable, offboarding, ['reply', 'unsubscribe', 'claim', 'invitation'], ['dynamodb:DeleteItem']);
-      // PATH B'S REGISTRATION RECORD, found by following a customer conversation's `upgradedFrom` tag
-      // (P-12): deleted by its key, and no other kind in `Tokens`.
+      // PATH B'S REGISTRATION RECORD, found by following the visitor's conversation the person's `visit` record names,
+      // or a conversation's `upgradedFrom` tag where a claim made before the record opened it (P-12): deleted by its key,
+      // and no other kind in `Tokens`.
       if (issuersOf(this).guest() && claimTargetOf(GUEST_VISITOR_TYPE)) {
         grantTokenKinds(tokensTable, offboarding, ['registration'], ['dynamodb:DeleteItem']);
       }
@@ -829,17 +883,15 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     userTasksTable.grantReadData(userTasksApiFn);
     userTasksApiFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['dynamodb:GetItem'], resources: [channelContextTable.tableArn] }));
     // Who called is the edge authorizer's context, read through the registry (callerPersonId).
-    grantIssuerRegistry(userTasksApiFn, props.selfPoolId);
+    grantIssuerRegistry(userTasksApiFn);
     // The live clearance recheck of the shared conversation check (DESIGN-REVOCATION-WINDOWS R4).
     grantLiveClearance(userTasksApiFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
 
     // ── WHAT THE WRITE HALF NEEDS, AND NOTHING MORE ─────────────────────────────────────────────
     //
-    // `DescribeChannel` is the membership proof and is called with the CALLER as `ChimeBearer`, so the
-    // grant covers `/user/*` as well as `/channel/*` for the same reason `turnStateApiFn`'s does: a
-    // bearer this role may not act as cannot be used, so a channel the caller is not on cannot be
-    // described. `DescribeChannelMembership`, bearing the caller, and `ListTagsForResource` are the shared
-    // check (`lib/conversation-access.ts`): membership and clearance against the `classification` tag.
+    // `DescribeChannelMembership` and `ListTagsForResource` are the shared check (`lib/conversation-access.ts`):
+    // membership and clearance against the `classification` tag. `DescribeChannel` reads the expiration. Every
+    // read bears the service admin by its exact ARN, never the caller, so this role bears no person (tenet D1).
     // `ListTagsForResource` also reads the authoritative `archived` tag; the Metadata mirror of
     // it is explicitly non-authoritative and a live refusal may not rest on an archived copy.
     //
@@ -848,15 +900,16 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     // that boundary a suggestion.
     userTasksApiFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['chime:DescribeChannel', 'chime:DescribeChannelMembership', 'chime:ListTagsForResource'],
-      resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+      resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
     }));
     // THE LIST'S MEMBERSHIP IS ONE READ (`listReach`): `/tasks/mine` lists the caller's own memberships, bearing the
-    // caller, rather than one membership lookup per conversation that holds their work. The bearer and the user read
-    // are the caller, so the read returns only the caller's memberships.
+    // service admin, rather than one membership lookup per conversation that holds their work. The user read is the
+    // caller the edge verified, so the read returns only the caller's memberships.
     userTasksApiFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['chime:ListChannelMembershipsForAppInstanceUser'],
-      resources: [props.appInstanceArn, `${props.appInstanceArn}/user/*`],
+      resources: [props.appInstanceArn, serviceAdminArnOf(props.appInstanceArn)],
     }));
+    userTasksApiFn.addEnvironment('SERVICE_ADMIN_ARN', serviceAdminArnOf(props.appInstanceArn));
 
     // ── THE PER-CLASSIFICATION TASK SERVICE, READ BY NAME AT RUNTIME ────────────────────────────
     //
@@ -876,12 +929,11 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     // classification stacks give their service, and to this instance's conversational classifications
     // by their tags (`ownInstanceFunctions`), so another instance's services in the account are out of
     // reach. A write targets ONE service - the conversation's - so the breadth of the grant is not the
-    // breadth of any single call.
-    userTasksApiFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['lambda:InvokeFunction'],
-      resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${STACK_PREFIX}*TaskService*`],
-      conditions: ownInstanceFunctions(EVERY_CLASSIFICATION),
-    }));
+    // breadth of any single call. The unqualified function alone: the service's `router` and `operator` aliases are denied on
+    // the pattern, so a person route never asks for a run's state or an operator's cancel (`task-service-callers.ts`).
+    for (const st of invokeByPattern('InvokeATaskService', `arn:aws:lambda:${this.region}:${this.account}:function:${STACK_PREFIX}*TaskService*`, ownInstanceFunctions(EVERY_CLASSIFICATION), TASK_SERVICE_ALIASES)) {
+      userTasksApiFn.addToRolePolicy(st);
+    }
     // WHAT A STEP NEEDS FROM THE PERSON is declared by each classification's intent pack, so the item
     // list reads every pack, keyed by the assistant that publishes it. Read-only, and only these two
     // parameter names under each classification.
@@ -928,14 +980,13 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     // client could clear somebody else's queue.
     turnStateTable.grantReadData(turnStateApiFn);
     // Who called is the edge authorizer's context, read through the registry (callerPersonId).
-    grantIssuerRegistry(turnStateApiFn, props.selfPoolId);
+    grantIssuerRegistry(turnStateApiFn);
     // The live clearance recheck of the shared conversation check (DESIGN-REVOCATION-WINDOWS R4).
     grantLiveClearance(turnStateApiFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
-    // Membership and per-message visibility are decided by Amazon Chime SDK, AS THE CALLER: the
-    // handler passes the caller's own bearer, so a non-member's membership lookup fails and a targeted
-    // message they are not on cannot be fetched. That is why this grant is on `/user/*` rather than a bot.
-    // Two legs of one action (tenet D12): the conversation must carry a classification, and the bearer leg
-    // names the people, whose AppInstanceUsers carry no classification tag to condition on.
+    // Membership is read bearing the service admin by its exact ARN, and a queued message bearing the assistant the
+    // queue waits on, never the caller (tenet D1); the caller sees a targeted message only as its sender or a target
+    // (`callerSees`). Two legs of each action (tenet D12): the conversation must carry a classification, and the
+    // bearer leg names the identity read as.
     turnStateApiFn.addToRolePolicy(new iam.PolicyStatement({
       sid: 'ReadInAClassifiedConversation',
       actions: ['chime:DescribeChannelMembership', 'chime:GetChannelMessage'],
@@ -943,10 +994,16 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       conditions: anyClassificationTagged(),
     }));
     turnStateApiFn.addToRolePolicy(new iam.PolicyStatement({
-      sid: 'ReadAsTheCaller',
-      actions: ['chime:DescribeChannelMembership', 'chime:GetChannelMessage'],
-      resources: [`${props.appInstanceArn}/user/*`],
+      sid: 'MembershipAsTheServiceAdmin',
+      actions: ['chime:DescribeChannelMembership'],
+      resources: [serviceAdminArnOf(props.appInstanceArn)],
     }));
+    turnStateApiFn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'AQueuedMessageAsItsResponder',
+      actions: ['chime:GetChannelMessage'],
+      resources: [`${props.appInstanceArn}/bot/*`],
+    }));
+    turnStateApiFn.addEnvironment('SERVICE_ADMIN_ARN', serviceAdminArnOf(props.appInstanceArn));
     // The conversation's `classification` tag, which the caller's clearance must reach (`lib/conversation-access.ts`).
     turnStateApiFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['chime:ListTagsForResource'],
@@ -969,6 +1026,13 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       { api: 'person', method: 'POST', path: '/tasks/documents/revise', handler: userTasksApiFn, capability: 'core', throttle: CONVERSATION_THROTTLE },
       { api: 'person', method: 'GET', path: '/turn-state', handler: turnStateApiFn, capability: 'core', throttle: CONVERSATION_THROTTLE },
     );
+    // A CARD PRESSED ON A CLIENT SURFACE, only where a surface connector is declared: IAM-authorized, so only a session of a
+    // classification's card-press role reaches it, and only with the person and the conversation its tags name in the path.
+    const surfacePress = connectorsOf(this).entries.some((c) => (TOKEN_LINK_VENDORS as readonly string[]).includes(c.vendor));
+    if (surfacePress) {
+      userTasksApiFn.addEnvironment('RES_PREFIX', RES_PREFIX);
+      this.routes.push({ api: 'person', method: 'POST', path: SURFACE_PRESS_PATH, handler: userTasksApiFn, capability: 'core', auth: 'iam', throttle: CONVERSATION_THROTTLE });
+    }
 
     // GET /classifications - the deployment's classifications as its clients render them, read from the runtime
     // registry, so the chat app and the admin console render a classification added later with no frontend build.
@@ -1050,16 +1114,10 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         exchange.addToPrincipalPolicy(st);
       }
 
-      // PATH A'S CONTINUATION (P-11): a bind opens the visit's next conversation at the account's own
-      // classification, through that classification's creator, so the exchange may invoke a creator a visit can
-      // continue at, the one its classification's own stack tags `bindTarget` (`bindTargetOf`), and read its key.
-      // The tag is set by that stack, so adding a classification changes nothing here; the creator still checks
-      // `bindTargetOf` itself. It reads the visit's registration record, when there is one, for the seed: `GetItem`
-      // on that kind alone, and no write.
-      if (upgradePathsOf(GUEST_VISITOR_TYPE).includes('bind')) {
-        for (const st of conversationCreatorInvoke(this, 'BindContinuesTheVisit', bindTargetCreatorsOnly())) exchange.addToPrincipalPolicy(st);
-        grantTokenKinds(tokensTable, exchange, ['registration'], ['dynamodb:GetItem']);
-      }
+      // PATH A'S CONTINUATION (P-11, DESIGN-PROCESSES section 14.2): a bind records the visit on the new person's record before
+      // the visitor classification's creator names `visit-became-person` (the invoke above). The record's visit and its time,
+      // and nothing else on the profile.
+      if (upgradePathsOf(GUEST_VISITOR_TYPE).includes('bind')) exchange.addToPrincipalPolicy(recordsTheVisitOnly(userProfileTable.tableArn, 'BindRecordsTheVisit'));
     }
 
     // ── PATH B: REGISTRATION AND CLAIM (P-12, B6), WHEN A GUEST ISSUER IS DECLARED ─────────────────
@@ -1070,49 +1128,194 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     const claimTarget = claimTargetOf(GUEST_VISITOR_TYPE);
     if (guestEntry && claimTarget) {
       const guestClassification = (guestEntry.clearance as { fixed: string[] }).fixed[0];
+      // ON THE RAISER PATH (DESIGN-EVENT-TARGETS 13.2): it raises the registration notice where registrations wait for an
+      // administrator, and the admin notice bus admits a put only from a role on that path.
+      const upgradeRole = alertRaiserRole(this, 'GuestUpgradeRole', { description: 'The registration writer (guest-upgrade)' });
+      const alerts = alertEmitterWiring(this);
       const upgradeFn = new lambdaNodeJs.NodejsFunction(this, 'GuestUpgradeFunction', {
+        role: upgradeRole,
         entry: './lambda/src/guest-upgrade.ts',
         handler: 'handler',
         runtime: lambda.Runtime.NODEJS_20_X,
-        // A claim assesses the visit (a model call, bounded at 8 s) before it opens the conversation, inside
-        // the HTTP API's 30-second integration limit.
+        // A claim names `visit-became-person`, whose run and hand-off finish before it answers, inside the HTTP API's
+        // 30-second integration limit.
         timeout: cdk.Duration.seconds(28),
         memorySize: 256,
         bundling: { minify: false, forceDockerBundling: false },
         environment: {
           APP_INSTANCE_ARN: props.appInstanceArn,
           TOKENS_TABLE: tokensTable.tableName,
-          // The claim target's creator opens the conversation, and the visitor's own assesses and retires the
-          // visit; each is found by its classification's key at call time.
+          // The visitor classification's creator names the visit's events and retires the visit; it is found by its
+          // classification's key at call time.
           CONVERSATION_CREATOR_PARAM_ROOT,
           GUEST_CLASSIFICATION: guestClassification,
           // Where the claim email's sign-in link lands, and whether a registration waits for an operator.
           APP_URL: appUrl,
           REGISTRATION_APPROVAL: registrationApproval,
+          // The one country a registered number may be in (`guest.registration.phoneCountry`).
+          ...(registrationPhoneCountry ? { REGISTRATION_PHONE_COUNTRY: registrationPhoneCountry } : {}),
+          ...(registrationApproval === 'admin' ? alerts.env : {}),
         },
       });
       grantTokenKinds(tokensTable, upgradeFn.role!, ['registration', 'claim'], ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem']);
-      for (const st of [
-        ...conversationCreatorInvoke(this, 'OpenTheClaimedConversation', { StringEquals: { 'aws:ResourceTag/classification': claimTarget.classification } }, claimTarget.classification),
-        ...conversationCreatorInvoke(this, 'AssessAndRetireTheVisit', { StringEquals: { 'aws:ResourceTag/classification': guestClassification } }, guestClassification),
-      ]) upgradeFn.addToRolePolicy(st);
+      for (const st of conversationCreatorInvoke(this, 'NameAndRetireTheVisit', { StringEquals: { 'aws:ResourceTag/classification': guestClassification } }, guestClassification)) {
+        upgradeFn.addToRolePolicy(st);
+      }
+      // A NEW PERSON'S VISIT (DESIGN-PROCESSES section 14.2): the record's visit, written before `visit-became-person` is named, and
+      // what they registered as their profile's facts, where it holds none. Those attributes and their time, and nothing else.
+      upgradeFn.addEnvironment('USER_PROFILE_TABLE', userProfileTable.tableName);
+      upgradeFn.addToRolePolicy(recordsTheVisitOnly(userProfileTable.tableArn, 'ClaimRecordsTheVisit'));
+      upgradeFn.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'ClaimWritesTheRegisteredFacts',
+        actions: ['dynamodb:UpdateItem'],
+        resources: [userProfileTable.tableArn],
+        conditions: {
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['personId', 'facts', 'updatedAt'] },
+          StringEqualsIfExists: { 'dynamodb:ReturnValues': ['NONE'] },
+          // A request that carries no `dynamodb:Attributes`, which `ForAllValues` alone would admit, is refused.
+          Null: { 'dynamodb:Attributes': 'false' },
+        },
+      }));
       if (registrationApproval === 'admin') {
+        // THE REGISTRATION NOTICE (13.11), raised on entering the wait: its one type, and no other notice.
+        alerts.grant(upgradeRole, [REGISTRATION_NOTICE]);
+        // ONLY THE WRITER RAISES IT (13.4, layer one): the bus refuses the type from any principal but this role, whatever IAM
+        // grants. The bus is Identity's, which this stack deploys after.
+        new events.CfnEventBusPolicy(this, 'AdminNoticeBusOnlyTheWriterRaisesARegistration', {
+          eventBusName: adminNoticeBusName(),
+          statementId: 'OnlyTheWriterRaisesARegistration',
+          statement: {
+            Sid: 'OnlyTheWriterRaisesARegistration', Effect: 'Deny', Principal: '*', Action: 'events:PutEvents',
+            Resource: adminNoticeBusArn(this),
+            Condition: { StringEquals: { 'events:detail-type': REGISTRATION_NOTICE }, ArnNotEquals: { 'aws:PrincipalArn': upgradeRole.roleArn } },
+          },
+        });
         upgradeFn.addToRolePolicy(new iam.PolicyStatement({
           sid: 'ListTheRegistrationsAwaitingApproval',
           actions: ['dynamodb:Query'],
           resources: [`${tokensTable.tableArn}/index/${REGISTRATIONS_AWAITING_APPROVAL}`],
         }));
       }
+      // THE CONSENT THE WIDGET OFFERS BESIDE A NUMBER (`widgetPhoneConsent`): its version and channels, so a registration's consent
+      // names words the deployment declared. None declared: a registration carries no consent.
+      const consentDeclared = widgetConsentOf(this.node.tryGetContext('widgetPhoneConsent'));
+      if (consentDeclared) upgradeFn.addEnvironment('REGISTRATION_CONSENT', JSON.stringify(consentDeclared));
       // THE ONE EMAIL, the account's sign-in link, as the transactional `claim` kind, sent by `Notifications`.
       nameTransactionalMail(upgradeFn, props.transactionalMail);
+      // THE REGISTERED NUMBER, VERIFIED ON THE ACCOUNT (`guest.registration.phoneVerification`), where the deployment declares it:
+      // either an AWS End User Messaging voice number, which this function asks to say the code (`SendVoiceMessage` from that one
+      // number) after counting the number's calls today, or the declared twilio connector's sender, invoked through its `verify`
+      // alias alone, which reads the number itself and rings it from the connector's verification number. Then the code's own rows
+      // of the abuse-controls table (`step-up-code#`, `step-up-issued#`, and the daily count `verify-calls#` where this function
+      // counts), and the verified number written to the claiming account's own pool record, on the deployment's cognito pools alone.
+      const guestSettings = guestSettingsOf(guestEntry);
+      const verifyingConnector = guestSettings.phoneVerificationConnector;
+      const twilioVerifier = verifyingConnector
+        ? connectorsOf(this).entries.find((c) => c.id === verifyingConnector && c.vendor === 'twilio' && c.telephony?.verificationNumber)
+        : undefined;
+      const eumFrom = guestSettings.phoneVerificationFrom;
+      const verifier = !!(twilioVerifier || eumFrom);
+      // THE PHONE ROUTES' OWN FUNCTION (`phone-verification.ts`): the registration writer above is reached by anonymous visitors
+      // (`/guest/register`), so it holds none of what follows. This function is reached by a signed-in account alone, and its
+      // account, pool and subject come from the verified token; its pool write is the only one, and it writes the number alone.
+      let phoneFn: lambdaNodeJs.NodejsFunction | undefined;
+      if (verifier) {
+        phoneFn = new lambdaNodeJs.NodejsFunction(this, 'PhoneVerificationFunction', {
+          entry: './lambda/src/phone-verification.ts',
+          handler: 'handler',
+          runtime: lambda.Runtime.NODEJS_20_X,
+          timeout: cdk.Duration.seconds(20),
+          memorySize: 256,
+          bundling: { minify: false, forceDockerBundling: false },
+          environment: { APP_INSTANCE_ARN: props.appInstanceArn, TOKENS_TABLE: tokensTable.tableName },
+        });
+        // THE CLAIMED REGISTRATION, read and its number taken off once verified: the `registration` kind alone.
+        grantTokenKinds(tokensTable, phoneFn.role!, ['registration'], ['dynamodb:GetItem', 'dynamodb:UpdateItem']);
+        grantIssuerRegistry(phoneFn);
+        if (twilioVerifier) {
+          const verifyAlias = twilioSenderAliasArn(twilioSenderArn(this, RES_PREFIX, twilioVerifier.id), 'verify');
+          phoneFn.addEnvironment('PHONE_VERIFICATION', JSON.stringify({ via: 'twilio', accountSid: twilioVerifier.telephony!.accountSid, sender: verifyAlias, ...guestSettings.phoneVerificationReach }));
+          phoneFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'RingsARegisteredNumberThroughTheVerifyAlias', actions: ['lambda:InvokeFunction'], resources: [verifyAlias] }));
+        } else {
+          const texts = guestSettings.phoneVerificationText === true;
+          phoneFn.addEnvironment('PHONE_VERIFICATION', JSON.stringify({ via: 'end-user-messaging', from: eumFrom, ...(texts ? { text: true } : {}), ...guestSettings.phoneVerificationReach }));
+          phoneFn.addToRolePolicy(new iam.PolicyStatement({
+            sid: 'SaysTheCodeFromItsOwnVoiceNumberAlone',
+            actions: texts ? ['sms-voice:SendVoiceMessage', 'sms-voice:SendTextMessage'] : ['sms-voice:SendVoiceMessage'],
+            resources: [`arn:aws:sms-voice:${this.region}:${this.account}:phone-number/${eumFrom}`],
+          }));
+        }
+        phoneFn.addEnvironment('ABUSE_CONTROLS_TABLE', abuseControlsTable.tableName);
+        phoneFn.addToRolePolicy(new iam.PolicyStatement({
+          sid: 'ThePhoneVerificationCodeRowsAlone',
+          actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
+          resources: [abuseControlsTable.tableArn],
+          conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [
+            `${STEP_UP_ROW_PREFIXES.code}*`, `${STEP_UP_ROW_PREFIXES.issued}*`, 'verify-calls#phone-verify#*',
+          ] } },
+        }));
+        // THE CONSENT A VISITOR GAVE BESIDE THEIR NUMBER, recorded on the account once the number is verified, keyed as every consent is
+        // by the twilio connector's salt: that salt alone, and the `*#notices` items of the preferences table alone. No twilio
+        // connector, no salt: a consent is not recorded, and the number is still verified.
+        const consentConnector = connectorsOf(this).entries.find((c) => c.vendor === 'twilio' && c.telephony);
+        if (consentConnector) {
+          const saltName = `${RES_PREFIX}/connector/${consentConnector.id}/ingress-salt`;
+          phoneFn.addEnvironment('SMS_CONSENT', JSON.stringify({ saltSecret: saltName }));
+          phoneFn.addEnvironment('NOTICE_PREFERENCES_TABLE', userProfileTable.tableName);
+          phoneFn.addToRolePolicy(new iam.PolicyStatement({
+            sid: 'TheTwilioConnectorsSaltAlone', actions: ['secretsmanager:GetSecretValue'],
+            resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:${saltName}-??????`],
+          }));
+          phoneFn.addToRolePolicy(new iam.PolicyStatement({
+            sid: 'RecordsARegisteredConsentOnTheNoticesItemAlone', actions: ['dynamodb:UpdateItem'], resources: [userProfileTable.tableArn],
+            conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['*#notices'] } },
+          }));
+        }
+        // A COGNITO ISSUER'S POOL, the deployment's own (`pool: 'self'`) resolved to its id; an issuer of any other kind has no pool.
+        const pools = [...new Set(issuersOf(this).entries
+          .map((e) => (directoryOf(e) === 'cognito' ? (e.pool === 'self' ? props.selfPoolId : e.pool) : undefined))
+          .filter((x): x is string => !!x))];
+        if (pools.length) {
+          phoneFn.addToRolePolicy(new iam.PolicyStatement({
+            sid: 'WritesAVerifiedNumberToTheAccountsOwnPool',
+            actions: ['cognito-idp:AdminUpdateUserAttributes', 'cognito-idp:ListUsers'],
+            resources: pools.map((pool) => `arn:aws:cognito-idp:${this.region}:${this.account}:userpool/${pool}`),
+          }));
+        }
+        // THE CLAIM'S ANSWER OFFERS THE VERIFICATION, by the ways this deployment sends a code: the ways alone, never a number or a
+        // sender, so the claim function holds nothing that sends one.
+        upgradeFn.addEnvironment('PHONE_VERIFICATION_OFFER', JSON.stringify(eumFrom && !twilioVerifier && guestSettings.phoneVerificationText === true ? ['text', 'call'] : ['call']));
+      }
+      // A CLAIM LINK MAKES AN ACCOUNT for a person who has none (`claimAccount`), in another pool whose issuer declares password
+      // sign-in (`signIn.password`): that pool alone, and creating a person in it alone. None declared: the route answers that it makes none.
+      const accountPools = issuersOf(this).entries
+        .filter((e) => e.kind === 'cognito-pool' && e.pool && e.pool !== 'self' && e.signIn?.password === true)
+        .map((e) => ({ issuerId: e.id, pool: e.pool as string }));
+      if (accountPools.length) {
+        upgradeFn.addEnvironment('PASSWORD_ACCOUNT_POOLS', JSON.stringify(accountPools));
+        upgradeFn.addToRolePolicy(new iam.PolicyStatement({
+          sid: 'MakesAnAccountFromAClaimInAPasswordPoolAlone',
+          // ListUsers finds a person already there by address, however they signed up, so no claim makes a second account.
+          actions: ['cognito-idp:AdminCreateUser', 'cognito-idp:ListUsers'],
+          resources: accountPools.map((a) => `arn:aws:cognito-idp:${this.region}:${this.account}:userpool/${a.pool}`),
+        }));
+      }
       this.guestUpgradeFunction = upgradeFn;
       grantLiveClearance(upgradeFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
-      grantIssuerRegistry(upgradeFn, props.selfPoolId);
+      grantIssuerRegistry(upgradeFn);
       // THE FUNNEL'S PATH B STAGES (B12): a claim issued, and a claim redeemed.
       grantServerEventAppend(upgradeFn, 'UpgradeFunnel');
       this.routes.push(
         { api: 'person', method: 'POST', path: '/guest/register', handler: upgradeFn, capability: 'core', throttle: CONVERSATION_THROTTLE },
         { api: 'person', method: 'POST', path: '/upgrade/claim', handler: upgradeFn, capability: 'core', throttle: CONVERSATION_THROTTLE },
+        // UNAUTHENTICATED: the claim link is the credential, for a person who has no account to sign in with yet.
+        { api: 'person', method: 'POST', path: '/upgrade/claim/account', handler: upgradeFn, capability: 'core', auth: 'none', throttle: { rate: 5, burst: 10 } },
+        ...(phoneFn ? [
+          { api: 'person' as const, method: 'POST' as const, path: '/upgrade/phone/call', handler: phoneFn, capability: 'core' as const, throttle: CONVERSATION_THROTTLE },
+          ...(eumFrom && !twilioVerifier && guestSettings.phoneVerificationText === true
+            ? [{ api: 'person' as const, method: 'POST' as const, path: '/upgrade/phone/text', handler: phoneFn, capability: 'core' as const, throttle: CONVERSATION_THROTTLE }] : []),
+          { api: 'person' as const, method: 'POST' as const, path: '/upgrade/phone/confirm', handler: phoneFn, capability: 'core' as const, throttle: CONVERSATION_THROTTLE },
+        ] : []),
       );
     }
 
@@ -1177,13 +1380,15 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         actions: ['lambda:InvokeFunction'],
         resources: [minter],
       }));
-      // MEMBERSHIP AS THE CALLER, and the conversation's tags: `DescribeChannel` for an inviter, and the shared check
-      // (`lib/conversation-access.ts`, `DescribeChannelMembership` bearing the caller) for a member listing or revoking.
+      // THE CALLER'S MEMBERSHIP, and the conversation and its tags, read bearing the service admin by its exact ARN and
+      // never the caller (tenet D1): for an inviter, and in the shared check (`lib/conversation-access.ts`) for a member
+      // listing or revoking.
       invitationsFn.addToRolePolicy(new iam.PolicyStatement({
         sid: 'TheInvitersMembership',
         actions: ['chime:DescribeChannel', 'chime:DescribeChannelMembership', 'chime:ListTagsForResource'],
-        resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+        resources: [`${props.appInstanceArn}/channel/*`, conversationServiceAdminArn],
       }));
+      invitationsFn.addEnvironment('SERVICE_ADMIN_ARN', conversationServiceAdminArn);
       for (const st of membershipAsServiceAdminStatements('InviteeMembership', props.appInstanceArn, EVERY_CLASSIFICATION, conversationServiceAdminArn,
         // A participant role that confers `moderator` makes its invitee a moderator, and revoking takes that back.
         ['chime:CreateChannelMembership', 'chime:DeleteChannelMembership', 'chime:DescribeChannelModerator', 'chime:CreateChannelModerator', 'chime:DeleteChannelModerator'])) {
@@ -1193,7 +1398,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         actions: ['ssm:GetParameter'],
         resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${INSTANCE_SSM.appInstanceAdminArn}`],
       }));
-      grantIssuerRegistry(invitationsFn, props.selfPoolId);
+      grantIssuerRegistry(invitationsFn);
       // The live clearance recheck of the shared conversation check (DESIGN-REVOCATION-WINDOWS R4).
       grantLiveClearance(invitationsFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
       // THE ONE EMAIL, as the transactional `invitation` kind, sent by `Notifications`.
@@ -1202,7 +1407,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       // name at call time: only the routers of the classifications a person may be invited into, by their `audience`
       // tag rather than a list, so adding a classification changes no grant here. Nothing about a router lets this
       // function speak, because the router verifies the invitation's record before anything runs.
-      for (const st of memberRoutersByNameStatements(this, 'NameANoticeToTheRouter')) invitationsFn.addToRolePolicy(st);
+      for (const st of memberRoutersByNameStatements(this, ['notices'], 'NameANoticeToTheRouter')) invitationsFn.addToRolePolicy(st);
       for (const [k, v] of Object.entries(routerByNameEnvironment())) invitationsFn.addEnvironment(k, v);
       this.invitationsFunction = invitationsFn;
       this.routes.push(
@@ -1237,6 +1442,15 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         },
       });
       grantTokenKinds(tokensTable, proposalsFn.role!, ['proposal'], ['dynamodb:GetItem', 'dynamodb:UpdateItem']);
+      // A SIGN-IN LINK SPENT BY ITS PERSON (`spendStepUp`, DESIGN-CONNECTOR-PERSON-MESSAGES section 7): the link's own row read and
+      // spent once. It releases nothing on the route, so no other row of the table is read or written.
+      proposalsFn.addEnvironment('STEP_UP_TABLE', abuseControlsTable.tableName);
+      proposalsFn.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'SpendASignInLinkAlone',
+        actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
+        resources: [abuseControlsTable.tableArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [`${STEP_UP_ROW_PREFIXES.link}*`] } },
+      }));
       // The live clearance recheck of the shared conversation check (DESIGN-REVOCATION-WINDOWS R4).
       grantLiveClearance(proposalsFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
       proposalsFn.addToRolePolicy(new iam.PolicyStatement({
@@ -1250,15 +1464,16 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       proposalsFn.addToRolePolicy(new iam.PolicyStatement({
         sid: 'TheDecidersMembership',
         actions: ['chime:DescribeChannelMembership', 'chime:ListTagsForResource'],
-        resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+        resources: [`${props.appInstanceArn}/channel/*`, conversationServiceAdminArn],
       }));
-      // A moderator of the meeting's room or its own conversation may add people to it, asked bearing them, where the
-      // `meetings` capability is declared.
+      proposalsFn.addEnvironment('SERVICE_ADMIN_ARN', conversationServiceAdminArn);
+      // A moderator of the meeting's room or its own conversation may add people to it, asked bearing the service admin,
+      // where the `meetings` capability is declared.
       if (props.meetings) {
         proposalsFn.addToRolePolicy(new iam.PolicyStatement({
           sid: 'MeetingDecidersModeration',
           actions: ['chime:DescribeChannelModerator'],
-          resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+          resources: [`${props.appInstanceArn}/channel/*`, conversationServiceAdminArn],
         }));
       }
       if (this.invitationsFunction) {
@@ -1272,10 +1487,11 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         sid: 'OpenAConfirmedConversation',
         actions: ['lambda:InvokeFunction'],
         resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${typedCreatorName('*')}`],
-        conditions: ownInstanceMemberConversationFunctions(),
+        conditions: ownInstanceMemberConversationFunctions(PEOPLES_OWN_AND_SHARED_AUDIENCES),
       }));
       this.routes.push(
         { api: 'person', method: 'POST', path: '/proposals/apply', handler: proposalsFn, capability: 'core', throttle: CONVERSATION_THROTTLE },
+        { api: 'person', method: 'POST', path: '/step-up/spend', handler: proposalsFn, capability: 'core', throttle: CONVERSATION_THROTTLE },
       );
     }
 
@@ -1332,7 +1548,24 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     });
 
     // Who called is the edge authorizer's context, read through the registry (callerPersonId).
-    grantIssuerRegistry(createConversationFunction, props.selfPoolId);
+    grantIssuerRegistry(createConversationFunction);
+    // A PERSON'S OWN CONVERSATION (DESIGN-EVENT-TARGETS 14.5), where the deployment declares a type whose pattern names `{person}`:
+    // the caller's own, opened or found by its classification's typed creator, bounded to member and shared classifications' creators
+    // as the proposals apply is, and the event policy's daily cap read. A deployment with no such type grants neither.
+    if (Object.keys(CONVERSATION_TYPES).some(isPersonsOwnType)) {
+      createConversationFunction.addEnvironment('TYPED_CREATOR_NAME_PATTERN', typedCreatorName('{classification}'));
+      createConversationFunction.addEnvironment('EVENT_POLICY_PARAM', `${SSM_ROOT}/event-triggers/policy`);
+      createConversationFunction.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'OpenTheCallersOwnConversation',
+        actions: ['lambda:InvokeFunction'],
+        resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${typedCreatorName('*')}`],
+        conditions: ownInstanceMemberConversationFunctions(PEOPLES_OWN_AND_SHARED_AUDIENCES),
+      }));
+      createConversationFunction.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'ReadTheEventPolicy', actions: ['ssm:GetParameter'],
+        resources: [cdk.Arn.format({ service: 'ssm', resource: 'parameter', resourceName: `${SSM_ROOT}/event-triggers/policy`.replace(/^\//, '') }, this)],
+      }));
+    }
     grantLiveClearance(createConversationFunction, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
     this.routes.push({
       api: 'person', method: 'POST', path: '/create-conversation', handler: createConversationFunction, capability: 'core',
@@ -1360,7 +1593,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
 
     // The archive notice is named to the router of the conversation's classification, read by name at
     // call time because the classification stacks that publish the router ARNs deploy after this one.
-    const managementNotices = sayThroughRouterWiring(this, EVERY_CLASSIFICATION);
+    const managementNotices = sayThroughRouterWiring(this, EVERY_CLASSIFICATION, ['workflows', 'notices']);
     const conversationMgmtRole = new iam.Role(this, 'ConversationManagementRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       inlinePolicies: {
@@ -1393,11 +1626,11 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
             // is `outside` or absent, so an add granted here later is still refused there by IAM, under the
             // handler, while the removals and the archive keep working on every conversation.
             ...neverAnOutsideConversation('ConversationManagementAdds', props.appInstanceArn, [...CONVERSATION_MANAGEMENT_ADDS]),
-            // THE CALLER'S OWN MEMBERSHIP, bearing the caller, before archive or remove acts for them as the
-            // service admin (`lib/conversation-access.ts`). A read, and only of a membership.
+            // THE CALLER'S OWN MEMBERSHIP, bearing the service admin by its exact ARN and never the caller (tenet D1),
+            // before archive or remove acts for them (`lib/conversation-access.ts`). A read, and only of a membership.
             new iam.PolicyStatement({
               actions: ['chime:DescribeChannelMembership'],
-              resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/user/*`],
+              resources: [`${props.appInstanceArn}/channel/*`, conversationServiceAdminArn],
               effect: iam.Effect.ALLOW,
             }),
             // Read the classification tag before anything is decided: a read of the channel's tags,
@@ -1457,6 +1690,16 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
     if (props.meetings) {
       conversationMgmtRole.addToPolicy(new iam.PolicyStatement({ sid: 'ReadAMeetingConversationsRecord', actions: ['dynamodb:GetItem'], resources: [channelContextTable.tableArn] }));
     }
+    // A LIVE LEG IS HUNG UP BEFORE ITS KEY IS RELEASED (`releaseTelephonyKeys`, `legHangUpFromEnv`): each twilio connector's
+    // account and sender by the classification it carries, named here. The sender holds the token, so this function holds none. The
+    // grants that release a key, invoke the sender and read the salt are the `connectors` capability's, attached to this role from
+    // its own stack (`attachTelephonyKeyReleases`).
+    const callCarriers = connectorsOf(this).entries.filter((c) => c.vendor === 'twilio' && c.telephony);
+    const twilioHangUp: Record<string, { accountSid: string; sender: string; saltSecret: string }> = {};
+    for (const c of callCarriers) {
+      // The salt names the conversation's conference, where a host mutes or unmutes a phone participant (`call-host-controls.ts`).
+      twilioHangUp[c.telephony!.classification] = { accountSid: c.telephony!.accountSid, sender: twilioSenderAliasArn(twilioSenderArn(this, RES_PREFIX, c.id), 'conversation'), saltSecret: `${RES_PREFIX}/connector/${c.id}/ingress-salt` };
+    }
 
     const conversationMgmtFn = new lambdaNodeJs.NodejsFunction(this, 'ConversationManagementFunction', {
       entry: './lambda/src/conversation-management.ts',
@@ -1468,8 +1711,10 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       environment: {
         APP_INSTANCE_ARN: props.appInstanceArn,
         ADMIN_ARN_PARAM: INSTANCE_SSM.appInstanceAdminArn,
+        SERVICE_ADMIN_ARN: conversationServiceAdminArn,
         AUDIT_TABLE: conversationActionsTable.tableName,
         CHANNEL_CONTEXT_TABLE: channelContextTable.tableName,
+        ...(callCarriers.length ? { TWILIO_HANGUP: JSON.stringify(twilioHangUp) } : {}),
         ...managementNotices.env,
         // The admin console calls this function too, to archive from the console (admin API, IAM), and only
         // this instance's admin console session is admitted there (`isAdminConsoleSession`).
@@ -1484,13 +1729,24 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       parameterName: `${SSM_ROOT}/admin/conversation-management-function-arn`,
       stringValue: conversationMgmtFn.functionArn,
     });
+    // AN ENDED MEETING'S CONVERSATION IS ARCHIVED ON ITS ROUTER'S WORD, through one alias per classification
+    // (`meeting-archive-<classification>`), each granted to that classification's router alone. The handler serves the meeting
+    // archive through these aliases alone, for a conversation tagged the alias's classification, and serves the unqualified
+    // function to API Gateway alone (`meeting-archive-callers.ts`). Where the `meetings` capability is declared.
+    if (props.meetings) {
+      const archiveVersion = conversationMgmtFn.currentVersion;
+      for (const c of conversationalClassifications()) {
+        new lambda.Alias(this, `ConversationManagementMeetingArchive-${c}`, { aliasName: meetingArchiveAlias(c), version: archiveVersion });
+      }
+    }
 
     // Who called is the edge authorizer's context, read through the registry (callerPersonId).
-    grantIssuerRegistry(conversationMgmtFn, props.selfPoolId);
+    grantIssuerRegistry(conversationMgmtFn);
     // The live clearance recheck of the shared conversation check (DESIGN-REVOCATION-WINDOWS R4).
     grantLiveClearance(conversationMgmtFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
     this.conversationManagementFunction = conversationMgmtFn;
-    for (const action of ['archive', 'remove-member', 'leave']) {
+    // A HOST'S CONTROL OF A PHONE PARTICIPANT (`call-legs`, `call-leg-mute`) is served where a twilio connector carries calls.
+    for (const action of ['archive', 'remove-member', 'leave', ...(callCarriers.length ? ['call-legs', 'call-leg-mute'] : [])]) {
       this.routes.push({
         api: 'person', method: 'POST', path: `/conversations/${action}`, handler: conversationMgmtFn, capability: 'core',
         throttle: CONVERSATION_THROTTLE,
@@ -1529,23 +1785,6 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
               ...contextChannelReads('ContextRefresh', ['chime:UpdateChannel', 'chime:DescribeChannel']),
             ],
           }),
-          // The join line and the welcome are named to the router (`sayThroughRouter`); this role speaks as nobody.
-          NameANotice: new iam.PolicyDocument({
-            statements: sayThroughRouterWiring(this, [contextClassification]).statements,
-          }),
-          SSMPolicy: new iam.PolicyDocument({
-            statements: [
-              new iam.PolicyStatement({
-                actions: ['ssm:GetParameter'],
-                resources: [
-                  channelFlowArnParamArn,
-                  `arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant/*/bot-arn`,
-                  // THE SERVICE ADMIN add creates and adds as. Named: it is an identity.
-                  `arn:aws:ssm:${this.region}:${this.account}:parameter${INSTANCE_SSM.appInstanceAdminArn}`,
-                ],
-              }),
-            ],
-          }),
         },
         managedPolicies: [
           iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole'),
@@ -1553,7 +1792,31 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       });
       // Add writes the private host grounding to the server-only store, never channel Metadata, and reads the
       // row's member list so a re-add replaces a person's entry.
+      // ITS PARAMETER READS, as a managed policy attached to this role alone: the role's inline policy sits near IAM's per-role bound
+      // where a deployment declares an outside classification (enforceInlinePolicyBudget), and these reads carry no condition that
+      // needs to sit beside the Chime statements.
+      new iam.ManagedPolicy(this, 'ConversationMembershipParameterReads', {
+        roles: [membershipRole],
+        statements: [
+          // The join line and the welcome are named to the router (`sayThroughRouter`), the person's join to its workflows function and
+          // the line to its notices function; this role speaks as nobody. Here beside the reads, off the role's inline budget.
+          ...sayThroughRouterWiring(this, [contextClassification], ['workflows', 'notices']).statements,
+          new iam.PolicyStatement({
+            actions: ['ssm:GetParameter'],
+            resources: [
+              channelFlowArnParamArn,
+              `arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant/*/bot-arn`,
+              // THE SERVICE ADMIN add creates and adds as. Named: it is an identity.
+              `arn:aws:ssm:${this.region}:${this.account}:parameter${INSTANCE_SSM.appInstanceAdminArn}`,
+            ],
+          }),
+        ],
+      });
+      channelTypeIsSetOnlyAtCreation(this, membershipRole);
       channelContextTable.grant(membershipRole, 'dynamodb:UpdateItem', 'dynamodb:GetItem');
+      // NO SURFACE ROW AND NO STATUS MESSAGE INDEX (`surfaceRowDenies`): the pair above reaches conversation rows, never a client
+      // surface's, as on every role of a turn. The classification is unused where no status message is its own.
+      for (const st of surfaceRowDenies(channelContextTable.tableArn, '', { ownStatusMessage: false })) membershipRole.addToPrincipalPolicy(st);
       const membershipFn = new lambdaNodeJs.NodejsFunction(this, 'ConversationMembershipFunction', {
         entry: './lambda/src/conversation-management.ts',
         handler: 'membershipHandler',
@@ -1562,7 +1825,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         memorySize: 256,
         role: membershipRole,
         environment: {
-          ...sayThroughRouterWiring(this, [contextClassification]).env,
+          ...sayThroughRouterWiring(this, [contextClassification], ['workflows', 'notices']).env,
           SSM_ROOT,
           APP_INSTANCE_ARN: props.appInstanceArn,
           CHANNEL_FLOW_ARN_PARAM: CHANNEL_FLOW_ARN_SSM_KEY,
@@ -1649,14 +1912,27 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
             }),
           ],
         }),
-        // Caller-membership check uses the caller's own AppInstanceUser ARN as
-        // ChimeBearer (allowed for self-membership-lookup by Chime); no bot SSM
-        // lookup needed.
         FeedbackChime: new iam.PolicyDocument({
           statements: [
+            // The caller's membership (`lib/conversation-access.ts`), bearing the service admin by its exact ARN, never
+            // the caller (tenet D1).
             new iam.PolicyStatement({
               actions: ['chime:DescribeChannelMembership'],
-              resources: [`${props.appInstanceArn}/*`],
+              resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
+            }),
+            // The voted message, read in a classified conversation bearing the service admin by its exact ARN, so the
+            // vote's attribution is the one the assistant's message records (`lib/vote-attribution.ts`). Two legs: the
+            // conversation must carry a classification, and the bearer leg names the one identity read as.
+            new iam.PolicyStatement({
+              sid: 'TheVotedMessageInAClassifiedConversation',
+              actions: ['chime:GetChannelMessage'],
+              resources: [`${props.appInstanceArn}/channel/*`],
+              conditions: anyClassificationTagged(),
+            }),
+            new iam.PolicyStatement({
+              sid: 'TheVotedMessageAsTheServiceAdmin',
+              actions: ['chime:GetChannelMessage'],
+              resources: [serviceAdminArnOf(props.appInstanceArn)],
             }),
             // The conversation's `classification` tag, which the voter's clearance must reach (`lib/conversation-access.ts`).
             new iam.PolicyStatement({
@@ -1681,14 +1957,15 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       environment: {
         FEEDBACK_TABLE: feedbackTable.tableName,
         ALLOWED_ORIGIN: feedbackOrigins.join(','),
-        // M4: needed for the channel-membership check before recording feedback.
+        // The channel-membership check before recording feedback, read bearing the service admin.
         APP_INSTANCE_ARN: props.appInstanceArn,
+        SERVICE_ADMIN_ARN: serviceAdminArnOf(props.appInstanceArn),
       },
       bundling: { minify: false, forceDockerBundling: false },
     });
 
     // Who called is the edge authorizer's context, read through the registry (callerPersonId).
-    grantIssuerRegistry(feedbackFn, props.selfPoolId);
+    grantIssuerRegistry(feedbackFn);
     // The live clearance recheck of the shared conversation check (DESIGN-REVOCATION-WINDOWS R4).
     grantLiveClearance(feedbackFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
     // POST is person-level: any signed-in person submits feedback. The summary an administrator reads is
@@ -1720,7 +1997,7 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       },
       bundling: { minify: false, forceDockerBundling: false },
     });
-    grantIssuerRegistry(languagePreferenceFn, props.selfPoolId);
+    grantIssuerRegistry(languagePreferenceFn);
     languagePreferenceFn.addToRolePolicy(new iam.PolicyStatement({
       sid: 'ReadOwnLanguagePreference',
       actions: ['dynamodb:GetItem'],
@@ -1728,6 +2005,8 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
       conditions: {
         'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['personId', 'preferences'] },
         StringEqualsIfExists: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+        // A read that names no attribute carries none, which `ForAllValues` alone would admit: it is refused.
+        Null: { 'dynamodb:Attributes': 'false' },
       },
     }));
     languagePreferenceFn.addToRolePolicy(new iam.PolicyStatement({
@@ -1763,4 +2042,35 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
  */
 function nameTransactionalMail(fn: lambda.Function, declared: boolean | undefined): void {
   if (declared) fn.addEnvironment('TRANSACTIONAL_MAIL_FUNCTION', CAPABILITY_RESOURCES.transactionalMail);
+}
+
+/** The widget's declared phone consent as the registration writer checks it: the version, and the channels. Malformed or absent: null. */
+export function widgetConsentOf(raw: unknown): { routes: string[]; version: string } | null {
+  let v: unknown = raw;
+  // AS THE GUARDED DEPLOY FORWARDS IT (`json64:`), as plain JSON, or as the object itself (`contextJson`).
+  if (typeof raw === 'string') { if (!raw) return null; try { v = contextJson(raw); } catch { return null; } }
+  if (!v || typeof v !== 'object') return null;
+  const c = v as { version?: unknown; channels?: unknown };
+  if (typeof c.version !== 'string' || !Array.isArray(c.channels)) return null;
+  const routes = c.channels.map((x) => (x && typeof x === 'object' ? (x as { route?: unknown }).route : undefined)).filter((r): r is string => r === 'sms' || r === 'call');
+  return routes.length ? { routes, version: c.version } : null;
+}
+
+/**
+ * THE VISIT ON A PERSON'S RECORD (DESIGN-PROCESSES section 14.2, `recordVisit`): an update of the record's `visit` and `updatedAt`
+ * alone, returning nothing (`dynamodb:ReturnValues` NONE), so a writer of the visit neither reaches nor reads back anything else a
+ * profile holds.
+ */
+function recordsTheVisitOnly(tableArn: string, sid: string): iam.PolicyStatement {
+  return new iam.PolicyStatement({
+    sid,
+    actions: ['dynamodb:UpdateItem'],
+    resources: [tableArn],
+    conditions: {
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['personId', 'visit', 'updatedAt'] },
+      StringEqualsIfExists: { 'dynamodb:ReturnValues': ['NONE'] },
+      // A request that carries no `dynamodb:Attributes`, which `ForAllValues` alone would admit, is refused.
+      Null: { 'dynamodb:Attributes': 'false' },
+    },
+  });
 }

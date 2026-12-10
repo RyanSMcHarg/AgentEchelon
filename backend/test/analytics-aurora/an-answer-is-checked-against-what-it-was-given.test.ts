@@ -22,6 +22,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from '../helpers/processor-source';
 
 const AURORA = path.join(__dirname, '..', '..', 'lambda', 'src', 'analytics-aurora');
 const runner = fs.readFileSync(path.join(AURORA, 'evaluation-runner.ts'), 'utf8');
@@ -29,10 +30,7 @@ const migration = fs.readFileSync(
   path.join(AURORA, 'schema', '062-an-answer-is-checked-against-what-it-was-given.sql'),
   'utf8',
 );
-const core = fs.readFileSync(
-  path.join(__dirname, '..', '..', 'lambda', 'src', 'lib', 'async-processor-core.ts'),
-  'utf8',
-);
+const core = processorSource();
 const processor = fs.readFileSync(
   path.join(__dirname, '..', '..', 'lambda', 'src', 'assistant-async-processor.ts'),
   'utf8',

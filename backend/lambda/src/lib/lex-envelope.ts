@@ -29,6 +29,8 @@
  * CONTENT MAY BE PERCENT-ENCODED. The channel flow sees Content in either form (see the `@all` /
  * `/battle` detection, which tests both for the same reason), so both are tested here.
  */
+import type { BotMessageAttribution } from './bot-message-attribution.js';
+import { personIdFromArn } from './person-arn.js';
 
 function decodeIfPossible(value: string): string {
   try {
@@ -196,4 +198,122 @@ function carriedText(envelope: { Messages: unknown[] }): string | null {
   if (envelope.Messages.length === 0) return null; // empty: dropped, never rewritten
   const first = envelope.Messages[0] as { Content?: unknown } | null;
   return typeof first?.Content === 'string' ? first.Content : null;
+}
+
+// ============================================================
+// The Lex fulfillment request the router receives, and the responses it returns
+// ============================================================
+
+export interface LexEvent {
+  inputTranscript?: string;
+  /** Lex session identifier. Stable across a retried fulfillment of the same turn (ADR-022). */
+  sessionId?: string;
+  sessionState: {
+    intent: { name: string; state?: string };
+    sessionAttributes?: Record<string, string>;
+  };
+  requestAttributes?: Record<string, string>;
+  /**
+   * THE AMAZON LEX BOT THIS TURN ARRIVED ON, which is the only thing that says which assistant was
+   * addressed: Amazon Chime SDK supplies no addressed-bot attribute (see section 10a of
+   * DESIGN-ADDING-AN-ASSISTANT-ROLE). Each additional role owns a Lex bot and its assignment record
+   * names the id, so the invocation identifies the assistant because the Lex bot does.
+   */
+  bot?: { id?: string; name?: string; aliasId?: string };
+}
+
+export interface LexResponse {
+  sessionState: {
+    dialogAction: { type: string };
+    intent: { name: string; state: string };
+    sessionAttributes?: Record<string, string>;
+  };
+  messages: Array<{ contentType: string; content: string }>;
+  /**
+   * WHO THIS TURN IS, for a caller that has to post the message on its behalf.
+   *
+   * BYPASS-ONLY, AND IT NEVER REACHES AMAZON LEX. The entry wrapper returns before `postAsAssistant`
+   * for anything that is not a flow entry (`if (!isFlowEntry(event)) return response`), so this field
+   * is set only on the path whose response goes back to the channel flow through our own
+   * `lambda:InvokeFunction`. Amazon Chime SDK never materializes a response carrying it.
+   *
+   * Set only when this handler could NOT post the message itself - an unresolved identity, or a send
+   * that threw. The flow then posts it as the fallback, and without this it would post the turn's own
+   * acknowledgment with no attribution, which is the defect this whole change removes. The assistant
+   * saying who it is must survive the assistant failing to speak.
+   */
+  aeAttribution?: BotMessageAttribution;
+}
+
+/**
+ * Fulfil the intent and show the user nothing.
+ *
+ * NO LONGER THE DUPLICATE-FULFILLMENT PATH. A duplicate now replays the SAME placeholder rather than
+ * going silent, because silencing it drops the turn: Chime materializes one message per turn from the
+ * LAST fulfillment response, so the attempt this used to silence is frequently the only one the user
+ * would have seen. See the claim check in `handleAgentRequest` for the traced failure.
+ *
+ * Retained because the client and the e2e capture must both keep tolerating an empty envelope:
+ * envelopes already written to channel history do not disappear.
+ *
+ * An EMPTY ARRAY, not an absent field. Chime posts the Lex envelope either way, so something lands in
+ * the channel regardless; the question is only whether the client recognizes it. `chimeService`
+ * suppresses a Lex message whose `Messages` is present AND empty, so omitting the field would leave
+ * `parsed.Messages` undefined, fall through that guard, and render the raw envelope to the user.
+ */
+export function formatLexSilentResponse(event: LexEvent): LexResponse {
+  // A JOIN NEVER CLOSES SILENT: a `WelcomeIntent` with no transcript that closes with no message makes Amazon Chime SDK post
+  // `{"Code":500}` as the assistant, past the channel flow, where a person reads it (seen in a customer messaging conversation on
+  // dev, 2026-12-09, when the joining assistant's first read was refused). Every path that has nothing to say at a join, a refusal
+  // included, posts the one message the flow denies instead.
+  if (isJoin(event)) return formatLexNothingToPost(event);
+  return {
+    sessionState: {
+      dialogAction: { type: 'Close' },
+      intent: { name: event.sessionState.intent.name, state: 'Fulfilled' },
+      sessionAttributes: { ...event.sessionState.sessionAttributes },
+    },
+    messages: [],
+  };
+}
+
+/**
+ * A `WelcomeIntent` that posts nothing, where a run greets the room (ADR-061 decision 5). Not `formatLexSilentResponse`:
+ * a join that closes with no message makes Amazon Chime SDK post `{"Code":500}` as the assistant, past the channel flow.
+ * This returns the one message the flow denies (`NOTHING_TO_POST`, `lex-envelope.ts`), so the room holds nothing.
+ */
+/** A `WelcomeIntent` with no transcript: the assistant was just added to the conversation, and nobody said anything. */
+function isJoin(event: LexEvent): boolean {
+  return event.sessionState?.intent?.name === 'WelcomeIntent' && !(event.inputTranscript && event.inputTranscript.trim());
+}
+
+export function formatLexNothingToPost(event: LexEvent): LexResponse {
+  return formatLexResponse(event, [{ contentType: 'PlainText', content: NOTHING_TO_POST }]);
+}
+
+/**
+ * The reply to Lex. The session attributes are ECHOED, never written: no turn state lives in the Amazon
+ * Lex session, because a turn the channel flow answers has none and Lex drops it after five idle minutes.
+ * Echoing rather than clearing leaves Lex's own session untouched.
+ */
+export function formatLexResponse(
+  event: LexEvent,
+  messages: Array<{ contentType: string; content: string }>,
+): LexResponse {
+  return {
+    sessionState: {
+      dialogAction: { type: 'Close' },
+      intent: {
+        name: event.sessionState.intent.name,
+        state: 'Fulfilled',
+      },
+      sessionAttributes: { ...event.sessionState.sessionAttributes },
+    },
+    messages,
+  };
+}
+
+export function extractUserSub(event: LexEvent): string {
+  const senderArn = event.requestAttributes?.['CHIME.sender.arn'] || '';
+  return personIdFromArn(senderArn) || '';
 }

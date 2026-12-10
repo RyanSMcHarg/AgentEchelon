@@ -42,7 +42,7 @@ import { join } from 'path';
 import { loadChannelHistory } from '../../lambda/src/lib/async-processor-core';
 import { DEFAULT_JOIN_RECAP_REQUEST } from '../../lambda/src/lib/join-recap';
 import { composeTranscript, readReportedSegments, readStoredSegment, SEGMENT_FIELDS, type TranscriptSegment } from '../../lambda/src/lib/meeting-transcript';
-import type { writeTranscript } from '../../lambda/src/lib/meeting-transcription';
+import type { PostTranscriptRequest } from '../../lambda/src/meeting-transcriber-function';
 import type { meetingSummaryPrompt } from '../../lambda/src/lib/meeting-summary-turn';
 
 const APP = 'arn:aws:chime:us-east-1:111:app-instance/i';
@@ -104,18 +104,22 @@ describe("a meeting's transcript and its summary are its speech only", () => {
     expect(composeTranscript([stored!], (id) => id)).toBe('[0:00] **alice**: hello\n');
   });
 
-  it('the transcript writer and the summary prompt take segments and the meeting, never a message', () => {
+  it('the transcriber and the summary prompt take segments and the meeting, never a message', () => {
     // Type-level: what each is given. A message parameter would fail to compile here.
-    type WriterInput = Parameters<typeof writeTranscript>;
+    type PostedSegments = PostTranscriptRequest['segments'];
     type PromptSegments = Parameters<typeof meetingSummaryPrompt>[1];
-    const writer: WriterInput = ['arn', { classification: 'c', conversationId: 'id', meetingId: 'm' }];
+    const posted: PostedSegments = [] as TranscriptSegment[];
     const segments: PromptSegments = [] as TranscriptSegment[];
-    expect(writer).toHaveLength(2);
+    expect(posted).toEqual([]);
     expect(segments).toEqual([]);
-    // And the modules that build them read no channel message.
+    // And the modules that build them read no meeting conversation's chat: the summary reads only the transcript
+    // conversation's lines, each through `readTranscriptLine` (`transcript-conversation.ts`).
     for (const file of ['meeting-transcription.ts', 'meeting-transcript.ts', 'meeting-summary-turn.ts']) {
       const source = readFileSync(join(__dirname, '..', '..', 'lambda', 'src', 'lib', file), 'utf8');
       expect(source).not.toMatch(/ListChannelMessages|GetChannelMessage|loadChannelHistory/);
     }
+    const reader = readFileSync(join(__dirname, '..', '..', 'lambda', 'src', 'lib', 'transcript-conversation.ts'), 'utf8');
+    expect(reader).toContain('const line = readTranscriptLine(m, classification);');
+    expect(reader).not.toMatch(/loadChannelHistory|GetChannelMessage/);
   });
 });

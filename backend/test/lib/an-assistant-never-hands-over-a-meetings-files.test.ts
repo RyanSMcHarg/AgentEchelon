@@ -12,10 +12,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { holdMeetingFileLinks, MEETING_FILES_PROMPT, withoutMeetingFileLinks } from '../../lambda/src/lib/meeting-file-links';
-import { transcriptLink } from '../../lambda/src/lib/meeting-transcript';
+/** A transcript file link as the card once carried it, held out of what the model reads as any meeting file link is. */
+const transcriptLink = (key: string): string => `?transcript=${encodeURIComponent(key)}`;
 import { recordingLink } from '../../lambda/src/lib/meeting-recording';
 import { shippedMessageTemplates } from '../../lambda/src/lib/shipped-message-templates';
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '../../lambda/src');
 const TRANSCRIPT = 'transcripts/premium/conv-1/m-1.md';
@@ -88,50 +90,53 @@ describe("no tool of the assistant's processor answers a meeting file", () => {
     expect(modules.some((f) => f.endsWith(path.join('lib', 'async-processor-core.ts')))).toBe(true);
   });
 
-  it("DENY: builds no link to a meeting's transcript or recording, outside the ended card the router posts", () => {
+  it("DENY: builds no link to a meeting's transcript or recording: the ended card the router posts holds them", () => {
     // The router writes the ended card, a platform post whose links the model never reads (above); no tool answers one.
     const building = modules.filter((f) => /\b(transcriptLink|recordingLink)\s*\(/.test(fs.readFileSync(f, 'utf8'))
       && !/meeting-(transcript|recording)\.ts$/.test(f));
-    expect(building.map((f) => path.relative(SRC, f))).toEqual(['router-agent-handler.ts']);
-    const router = fs.readFileSync(path.join(SRC, 'router-agent-handler.ts'), 'utf8');
-    for (const m of router.matchAll(/\b(transcriptLink|recordingLink)\s*\(/g)) {
+    expect(building.map((f) => path.relative(SRC, f))).toEqual([]);
+    const router = routerSource();
+    for (const m of router.matchAll(/\b(transcriptConversationLink|transcriptLink|recordingLink)\s*\(/g)) {
       // Each one is a value of a card template the router renders.
       expect(router.slice(Math.max(0, m.index! - 40), m.index!)).toMatch(/(transcript_link|recording_link|recording_parts)/);
     }
   });
 
-  it("DENY: signs no URL for a meeting's file: the one signer it runs signs generated images under their own family", () => {
+  it("DENY: signs no URL for a meeting's file: its signers sign generated images, and a card's own deliverable or upload, under their own families", () => {
     const signers = modules.filter((f) => /\bgetSignedUrl\b/.test(fs.readFileSync(f, 'utf8')));
-    expect(signers.map((f) => path.relative(SRC, f).replace(/\\/g, '/'))).toEqual(['lib/image-gen-output.ts']);
-    const signer = fs.readFileSync(path.join(SRC, 'lib/image-gen-output.ts'), 'utf8');
-    expect(signer).not.toMatch(/TRANSCRIPTS_FAMILY|RECORDINGS_FAMILY|transcripts\/|recordings\//);
+    expect(signers.map((f) => path.relative(SRC, f).replace(/\\/g, '/')).sort()).toEqual(['lib/document-download-link.ts', 'lib/image-gen-output.ts']);
+    for (const file of ['lib/image-gen-output.ts', 'lib/document-download-link.ts']) {
+      expect(fs.readFileSync(path.join(SRC, file), 'utf8')).not.toMatch(/TRANSCRIPTS_FAMILY|RECORDINGS_FAMILY|transcripts\/|recordings\//);
+    }
+    // A DOCUMENT LINK names a deliverable or an upload of its own conversation alone.
+    expect(fs.readFileSync(path.join(SRC, 'lib/document-download-link.ts'), 'utf8')).toContain("parsed.family !== 'deliverable' && parsed.family !== 'upload'");
   });
 
-  it("DENY: reads a meeting's transcript as text only, never its key", () => {
+  it("DENY: reads a meeting's transcript as its lines' text only, never a key or a link", async () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { latestTranscriptOf } = require('../../lambda/src/lib/meeting-transcript');
-    return latestTranscriptOf({
-      send: async (cmd: { list?: boolean }) => (cmd.list
-        ? { Contents: [{ Key: TRANSCRIPT, LastModified: new Date() }] }
-        : { Body: { transformToString: async () => 'Ana: we ship Friday.' } }),
-    }, 'bucket', 'premium', 'arn:aws:chime:us-east-1:111:app-instance/i/channel/conv-1', {
-      list: () => ({ list: true }), get: () => ({ get: true }),
-    }).then((text: string | null) => {
-      expect(text).toBe('Ana: we ship Friday.');
-      expect(text).not.toContain('transcripts/');
-    });
+    const { latestTranscriptOf } = require('../../lambda/src/lib/transcript-conversation');
+    const APP = 'arn:aws:chime:us-east-1:111:app-instance/i';
+    const text: string | null = await latestTranscriptOf({
+      send: async () => ({ ChannelMessages: [{
+        Sender: { Arn: `${APP}/user/ae-transcriber-premium` }, Content: 'we ship Friday.',
+        Metadata: JSON.stringify({ transcript: { speaker: 'u-ana', meetingId: 'm-1', at: 1 } }),
+      }] }),
+    }, { meetingChannelArn: `${APP}/channel/conv-1`, bearerArn: `${APP}/bot/advisor`, classification: 'premium' }, async () => new Map([['u-ana', 'Ana']]));
+    expect(text).toBe('[0:00] **Ana**: we ship Friday.');
+    expect(text).not.toMatch(/transcripts\/|\?(transcript|conversation)=/);
   });
 });
 
 describe('what an assistant and the people in a meeting are told', () => {
   const catalog = shippedMessageTemplates();
 
-  it('the guidance is a prompt template, telling a host to download from the ended card and anyone else to ask a host', () => {
+  it('the guidance is a prompt template: every member reads the transcript from the ended card; a host downloads the recording, and anyone else asks a host', () => {
     const entry = catalog.get(MEETING_FILES_PROMPT);
     expect(entry?.entry.kind).toBe('prompt');
     const said = renderMessageTemplate(entry!.template, {}, { sections: ['prompt'], refusedValue: 'empty' });
     expect(said.ok).toBe(true);
     const text = said.ok ? said.sections.prompt ?? '' : '';
+    expect(text).toMatch(/every member of the meeting reads it from the Transcript link on the meeting's ended card/);
     expect(text).toMatch(/hosts download it from the meeting's ended card/);
     expect(text).toMatch(/not a host can ask a host/);
     expect(text).toMatch(/never hand over/);

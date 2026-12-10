@@ -45,7 +45,7 @@ Offboarding is not administration. Administration changes a person's record in t
 - the AppInstanceUser and its admin-plane twin, found by the twin's owner tag, never by parsing a suffix;
 - the person's channel memberships;
 - their user profile, user tasks and turn state;
-- the attachments under `attachments/<conversationId>/<personId>/`;
+- the attachments under `attachments/<classification>/<conversationId>/<personId>/`;
 - their rows in the `Identities` index;
 - the pending invitations they issued;
 - their per-person connector grants;

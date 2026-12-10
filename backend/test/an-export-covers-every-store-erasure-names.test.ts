@@ -106,7 +106,21 @@ describe('POST /users/export', () => {
     expect(JSON.stringify(mockArchived[0])).not.toContain('jane@example.com');
   });
 
-  it('follows the upgrade tag to the visitor messages a claimed conversation names', async () => {
+  it('follows the person\'s visit record to the visitor messages of the visit that became them', async () => {
+    const w = offboardingWorld();
+    const arn = w.seedPerson(PERSON, [{ issuer: ISS, subject: SUB }]);
+    const visitor = `${APP}/user/visitor-2`;
+    w.profiles.set(PERSON, { personId: PERSON, onboarded: true, visit: { conversation: `${APP}/channel/guest-2`, visitor, at: '2026-12-06T00:00:00.000Z', process: 'a1b2c3d4e5f6' } });
+    w.channelMessages.set(`${APP}/channel/guest-2`, [
+      { MessageId: 'v1', Sender: { Arn: visitor } },
+      { MessageId: 'v2', Sender: { Arn: `${APP}/bot/greeter` } },
+    ]);
+    const archive = JSON.parse((await loadHandler(w)(post({ personArn: arn }))).body);
+    const upgrade = archive.sections.find((s: { store: string }) => s.store === 'upgradeSources');
+    expect(upgrade.rows).toEqual([{ visitorConversation: `${APP}/channel/guest-2`, messages: [expect.objectContaining({ messageId: 'v1', sender: visitor })] }]);
+  });
+
+  it('follows the upgrade tag of a conversation a claim opened before the record existed', async () => {
     const w = offboardingWorld();
     const arn = w.seedPerson(PERSON, [{ issuer: ISS, subject: SUB }]);
     const visitor = `${APP}/user/visitor-1`;

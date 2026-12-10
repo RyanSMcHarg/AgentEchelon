@@ -31,7 +31,7 @@ import {
 import { parseStopCommand } from '../lambda/src/lib/stop-target';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/app-1';
-const client = fs.readFileSync(path.join(__dirname, '../../frontend/packages/chat/src/utils/mentionParser.ts'), 'utf8');
+const client = fs.readFileSync(path.join(__dirname, '../../frontend/packages/shared/src/utils/mentionParser.ts'), 'utf8');
 
 const stack = fs.readFileSync(
   path.join(__dirname, '../lib/stacks/assistant-profile-stack.ts'),

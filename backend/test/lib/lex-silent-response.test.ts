@@ -13,7 +13,7 @@
  * perfectly and puts a blank bubble in the conversation for every suppressed retry. That is the
  * reachable regression, and it is the one these assert against.
  */
-import { formatLexSilentResponse } from '../../lambda/src/router-agent-handler';
+import { formatLexSilentResponse } from '../../lambda/src/lib/lex-envelope';
 
 const EVENT = {
   sessionState: {

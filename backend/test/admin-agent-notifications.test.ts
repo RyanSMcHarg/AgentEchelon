@@ -353,12 +353,12 @@ describe('the membership audit role sends no message at all', () => {
       .flatMap((p) => p.Properties.PolicyDocument.Statement);
   }
 
-  it('holds no SendChannelMessage, and raises its alert on the default bus for ae.alert only', () => {
+  it('holds no SendChannelMessage, and raises its alert on the admin notice bus for ae.alert only', () => {
     const all = statements();
     expect(all.filter((s) => ([] as string[]).concat(s.Action as string[]).includes('chime:SendChannelMessage'))).toEqual([]);
     const puts = all.filter((s) => ([] as string[]).concat(s.Action as string[]).includes('events:PutEvents'));
     expect(puts).toHaveLength(1);
-    expect(JSON.stringify(puts[0].Resource)).toContain(':event-bus/default');
+    expect(JSON.stringify(puts[0].Resource)).toContain(':event-bus/agent-echelon-admin-notices');
     expect(puts[0].Condition?.StringEquals?.['events:source']).toEqual(['ae.alert']);
   });
 });

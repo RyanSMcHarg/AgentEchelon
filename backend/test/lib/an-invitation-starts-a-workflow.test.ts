@@ -36,6 +36,7 @@ import { DIRECTIVE_NOTICE_KINDS } from '../../lambda/src/lib/notify-directive';
 import { NOTICE_KINDS } from '../../lambda/src/lib/notice-preferences';
 import { assistantsOf } from '../helpers/assistants';
 import { CLASSIFICATION_TEST_PROPS } from '../helpers/synth';
+import { routerSource } from '../helpers/router-source';
 
 const mockLambdaSend = jest.fn();
 jest.mock('@aws-sdk/client-lambda', () => ({
@@ -291,19 +292,19 @@ describe('the router verifies the invitation against its record (ADR-061 decisio
     expect((await everyInvitation(pagedDoc(pages), 'Tokens', CHANNEL)).length).toBe(1003);
   });
 
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('invitation-sent is verified by the key its writer names, and the cancel path lists every invitation', () => {
-    const fn = router.slice(router.indexOf('export async function handleInvitationSent('), router.indexOf('export async function handleDeadlineFired('));
+    const fn = router.slice(router.indexOf('export async function handleInvitationSent('), router.indexOf('\n}\n', router.indexOf('export async function handleInvitationSent(')));
     expect(fn).toMatch(/const invitationKey = typeof req\?\.invitationKey === 'string' \? req\.invitationKey : undefined;/);
     expect(fn).toMatch(/verifyInvitationEvent\(channelArn, invitationId, invitationKey\)/);
-    expect(router).toMatch(/return everyInvitation\(invitationsDoc, INVITATIONS_TABLE, channelArn\);/);
+    expect(router).toMatch(/return everyInvitation\(invitationsDocOf\(\), INVITATIONS_TABLE, channelArn\);/);
     expect(router).not.toMatch(/listInvitations\([^)]*500\)/);
     expect(read('invitations.ts')).toMatch(/invitationSentThroughRouter\)\(facts\.classification, channelArn, record\.invitationId, record\.pk\)/);
   });
 
   it('verifies before anything runs: the classification, the record, the owning assistant, then its declared workflow', () => {
-    const fn = router.slice(router.indexOf('export async function handleInvitationSent('), router.indexOf('export async function handlePersonJoined('));
+    const fn = router.slice(router.indexOf('export async function handleInvitationSent('), router.indexOf('\n}\n', router.indexOf('export async function handleInvitationSent(')));
     const order = ['resolveChannelClassificationTag(channelArn)', 'verifyInvitationEvent(channelArn, invitationId, invitationKey)', 'eventWorkflowOwner(', 'servedWelcomeVersion(', "declaredWorkflowOn(served?.version.eventWorkflows, 'invitation-sent')", 'runWorkflowFor('].map((t) => fn.indexOf(t));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -315,7 +316,7 @@ describe('the router verifies the invitation against its record (ADR-061 decisio
   });
 
   it('a hand-back after an agent step reads the invitation again, and continues nothing for one that no longer matters', () => {
-    const fn = router.slice(router.indexOf('export async function handleEventContinuation('), router.indexOf('async function sayWorkflowSend('));
+    const fn = router.slice(router.indexOf('export async function handleEventContinuation('), router.indexOf('\n}\n', router.indexOf('export async function handleEventContinuation(')));
     expect(fn).toContain('eventPerson: person(req.eventPerson), invitationId: str(req.invitationId), alarm,');
     expect(fn).toMatch(/isInvitationEvent\(wf\.on\) \? await verifyInvitationEvent\(channelArn, str\(req\.invitationId\)\)/);
     expect(fn).toMatch(/eventPerson: invitation\.record\.personArn, invitationId: invitation\.record\.invitationId, inviter: invitation\.record\.inviterArn/);
@@ -324,7 +325,7 @@ describe('the router verifies the invitation against its record (ADR-061 decisio
   it('the reason is a value the resolver says only where its readers allow, never a run value a room send inserts as is', () => {
     const values = router.slice(router.indexOf('function eventSourceValues('), router.indexOf('async function routerGate('));
     expect(values).toMatch(/'invitation:reason': invitationReason/);
-    const handler = router.slice(router.indexOf('export async function handleInvitationSent('), router.indexOf('export async function handlePersonJoined('));
+    const handler = router.slice(router.indexOf('export async function handleInvitationSent('), router.indexOf('\n}\n', router.indexOf('export async function handleInvitationSent(')));
     expect(handler).toMatch(/values: \{\},/);
   });
 
@@ -338,7 +339,7 @@ describe('naming invitation-sent through the router (ADR-061 decision 1)', () =>
   beforeEach(async () => {
     mockLambdaSend.mockReset();
     const { routerArnEnvName } = await import('../../lambda/src/lib/router-arn');
-    process.env[routerArnEnvName('standard')] = ROUTER;
+    process.env[routerArnEnvName('standard', 'workflows')] = ROUTER;
   });
 
   it('invokes the classification\'s router asynchronously with the conversation and the invitation id alone', async () => {
@@ -384,24 +385,26 @@ describe('IAM: the router reads an invitation and nothing else of the token stor
   it('the router queries the sparse invitation index, reads an invitation by its key and only its verifying attributes, and writes nothing', () => {
     const verify = statements.filter((s: any) => s.Sid === 'VerifyAnInvitationEvent');
     expect(verify).toHaveLength(1);
-    expect(verify[0].roles).toMatch(/AgentHandlerRole/);
+    expect(verify[0].roles).toMatch(/RouterWorkflowsRole/);
     expect(verify[0].Action).toBe('dynamodb:Query');
     expect(JSON.stringify(verify[0].Resource)).toContain(`/index/${INVITATIONS_BY_CHANNEL}`);
     const byKey = statements.filter((s: any) => s.Sid === 'VerifyAJustWrittenInvitation');
     expect(byKey).toHaveLength(1);
-    expect(byKey[0].roles).toMatch(/AgentHandlerRole/);
+    expect(byKey[0].roles).toMatch(/RouterWorkflowsRole/);
     expect(byKey[0].Action).toBe('dynamodb:GetItem');
     expect(byKey[0].Condition).toEqual({
       'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['invitation#*'] },
       'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...INVITATION_RECORD_ATTRIBUTES] },
       StringEqualsIfExists: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+      // A read that names no attribute carries none, which `ForAllValues` alone would admit: it is refused.
+      Null: { 'dynamodb:Attributes': 'false' },
     });
     // DENY: every statement of the router's on the store, found by the store's own ARN reference, is the index query or
     // that one keyed read; nothing writes, scans or reads another kind, and the keyed read names no attribute but the
     // ones verifying needs.
     const tokensRef = JSON.stringify(byKey[0].Resource).match(/"Ref":"([^"]+)"/)?.[1];
     expect(tokensRef).toBeTruthy();
-    const onTokens = statements.filter((s: any) => JSON.stringify(s.Resource ?? '').includes(tokensRef!) && /AgentHandlerRole/.test(s.roles));
+    const onTokens = statements.filter((s: any) => JSON.stringify(s.Resource ?? '').includes(tokensRef!) && /RouterWorkflowsRole/.test(s.roles));
     expect(onTokens).toHaveLength(2);
     for (const s of onTokens) {
       for (const a of [s.Action].flat()) expect(['dynamodb:Query', 'dynamodb:GetItem']).toContain(a);
@@ -417,8 +420,8 @@ describe('IAM: the router reads an invitation and nothing else of the token stor
 
 describe('a voice send at an invitation\'s events (ADR-062 decision 4)', () => {
   it('carries the event\'s own values resolved, an invitation\'s reason among them, where its readers may read them', () => {
-    const router = read('router-agent-handler.ts');
-    const fn = router.slice(router.indexOf('async function sayWorkflowSend('), router.indexOf('async function sendLanguages('));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('async function sayWorkflowSend('), router.indexOf('async function dispatchVoiceSend('));
     expect(fn).toMatch(/const eventResolved = resolveTemplateFields\(choice\.written\.fields \?\? \{\}, \{ \.\.\.resolver, site: \{ callSite: turnCallSite\(undefined, args\.channelArn\), audience, section: 'chat' \} \}\);/);
     expect(fn).toMatch(/dispatchVoiceSend\(\{ \.\.\.args, values: \{ \.\.\.eventResolved, \.\.\.args\.values \},/);
     // The resolver it reads holds the event's values, the reason included, as the written send's does.

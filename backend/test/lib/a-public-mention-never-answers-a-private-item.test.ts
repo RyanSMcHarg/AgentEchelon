@@ -13,8 +13,9 @@
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { routerSource } from '../helpers/router-source';
 
-const router = readFileSync(join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 
 describe('a public mention never answers a private item it did not name', () => {
   it('reads an open mention as a flow turn established as public, in a room with someone else in it', () => {

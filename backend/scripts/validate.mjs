@@ -359,6 +359,11 @@ const PHASES = [
     cmd: PW('e2e/a-workflow-step-opens-a-task-for-a-person.spec.ts e2e/a-task-deadline-ends-the-task-and-continues-the-run.spec.ts '
       + 'e2e/an-idle-assistant-takes-up-its-own-work.spec.ts e2e/a-participant-role-holder-completes-a-task-on-the-card.spec.ts'),
     env: { E2E_WORKFLOW_TASKS: '1', E2E_WORKFLOW_TASK_DEADLINE: '1', E2E_WORKFLOW_TASK_PICKUP: '1' }, optional: true },
+  // The router split's latency bound (DESIGN-ROUTER-DECOMPOSITION section 7.1): reads the deployment's own turn records and writes
+  // them under the label given in E2E_LATENCY_LABEL, comparing once a before-split and an after-split record both exist. Sends
+  // no turn and changes nothing.
+  { id: 'router-latency', label: 'Router latency: time to first feedback per interaction kind, before and after the split', cwd: TESTS,
+    cmd: PW('e2e/the-router-split-holds-its-latency-bound.spec.ts'), optional: true },
   // A turn takes its model from its intent and, where the step overrides it or delivers, from the step (ADR-064): routes
   // keyed by the intent, per-step models and their rows, text and image in one intent, a required tool, the console and
   // Effectiveness, experiments and battles. The specs that change the premium primary's active version return it.
@@ -370,6 +375,12 @@ const PHASES = [
     // E2E_INSTANCE_NAME resolves the agent-tasks table: the step spec drives its report task by its state and reads the
     // intent that opened it, and the image experiment spec reads the arm its task recorded.
     env: { E2E_MODEL_ROUTES: '1', E2E_IMAGE_STEPS: '1', E2E_INSTANCE_NAME: INSTANCE_NAME }, optional: true },
+  // A delegated fan-out (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 10): the premium primary answers once in place of its
+  // placeholder, records every leaf on the reply's analytics, finishes the `FanOut` record and releases the turn lock, and a
+  // forced partial says so in the assistant's own `fanOutPartial` line. It changes the primary's active version for its run
+  // and returns it.
+  { id: 'fan-out', label: 'Fan-out e2e: a delegated turn answers once, records every leaf and releases the turn', cwd: TESTS,
+    cmd: PW('e2e/delegated-fan-out.spec.ts'), env: { E2E_FAN_OUT: '1', E2E_INSTANCE_NAME: INSTANCE_NAME }, optional: true },
   // Score the exchanges/flows the e2e just produced BEFORE the admin phase reads the dashboard, so the
   // Effectiveness views verify against real relevance/completion instead of an unscored backlog.
   { id: 'evaluate', label: 'Evaluate: run the scorer on the e2e-produced exchanges/flows', fn: triggerEvaluation, optional: true },
@@ -458,6 +469,66 @@ const PHASES = [
   { id: 'incident-triage', label: 'Incident triage e2e: an alarm attached in the console opens an incident conversation from the team\'s room, owned by the on-call', cwd: TESTS,
     cmd: PW('e2e/an-aws-event-opens-an-incident-from-the-team-room.spec.ts e2e/an-event-reaches-the-conversation-that-watches-its-key.spec.ts'),
     env: { INCIDENT_TRIAGE_E2E: '1' }, optional: true },
+  // A SERVICE VISIT (demo/field-service, PLAN Phase 1): a visit event opens a shared conversation for a technician and a
+  // customer, and each later event reaches it. It needs the field-service configuration deployed and the two people named by
+  // AppInstanceUser ARN, so it runs only when named.
+  // The rest of the demo's specs run here too, each skipping until what it needs is provisioned: the customer's and the technician's
+  // sign-in through their own issuers, the customer bringing support in, a low rating's callback, and the technician's photo and still.
+  { id: 'field-service', label: 'Field-service e2e: a visit tells the customer each stage, in one shared conversation, and the other demo flows', cwd: TESTS,
+    cmd: PW('e2e/a-visit-tells-the-customer-each-stage.spec.ts e2e/a-technician-and-a-customer-each-sign-in-through-their-own-issuer.spec.ts e2e/a-customer-brings-support-into-their-conversation.spec.ts e2e/a-low-rating-opens-a-callback.spec.ts e2e/a-nameplate-photo-gets-a-cited-next-step.spec.ts e2e/a-still-posted-in-a-meeting-is-read-during-the-call.spec.ts'),
+    env: { FIELD_SERVICE_E2E: '1' }, optional: true },
+  // A PAGERDUTY PAGE (demo/portable-assistants/integrated, PLAN Phase 1): a page on the owner's PagerDuty service opens the incident
+  // conversation with the paged responder, and its acknowledge and resolve reach it. It needs the integrated edition deployed and
+  // switched to, a linked responder and the owner's PagerDuty keys, so it runs only when named.
+  { id: 'pagerduty', label: 'PagerDuty e2e: a page opens the incident with the paged responder, and its acknowledge and resolve reach it', cwd: TESTS,
+    cmd: PW('e2e/a-pagerduty-page-opens-the-incident-with-the-paged-responder.spec.ts'),
+    env: { PAGERDUTY_E2E: '1' }, optional: true },
+  // A RESOLVE IN EITHER PLACE (demo/portable-assistants/integrated, PLAN Phase 2): the lead's resolve reaches PagerDuty as the integration, a
+  // resolve in PagerDuty reaches the incident, and neither's echo moves anything. It needs the integrated edition sending to the owner's
+  // PagerDuty account, a linked ops lead and the owner's PagerDuty keys, so it runs only when named.
+  { id: 'pagerduty-out', label: 'PagerDuty out e2e: a resolve in either place leaves both resolved, and no echo moves anything', cwd: TESTS,
+    cmd: PW('e2e/a-resolve-in-either-place-leaves-both-resolved.spec.ts'),
+    env: { PAGERDUTY_OUT_E2E: '1' }, optional: true },
+  // AN OKTA SIGN-IN (demo/portable-assistants/integrated, PLAN Phase 0): a cast member signs in on Okta's hosted page and lands at the
+  // classification their Okta group maps to, in the team's conversation; an unmapped Okta user is vended nothing. It needs the owner's
+  // Okta org and two Okta users' passwords, so it runs only when named.
+  { id: 'okta', label: 'Okta e2e: a cast member signs in on Okta\'s page into their ops conversations, and an unmapped group is vended nothing', cwd: TESTS,
+    cmd: PW('e2e/a-cast-member-signs-in-with-okta-into-their-ops-conversations.spec.ts'),
+    env: { OKTA_E2E: '1' }, optional: true },
+  // SLACK (demo/portable-assistants/integrated, PLAN Phases 4a and 4b): a message posted in the team's bound channel reaches the assistant
+  // as the member's own, the answer is mirrored back, and a de-cleared member is removed from the channel. It needs the owner's Slack
+  // workspace and two linked members' user tokens, and changes a test user's clearance for its duration, so it runs only when named.
+  { id: 'slack', label: 'Slack e2e: a Slack message reaches the assistant, its reply comes back to Slack, and a de-cleared member gets no copy', cwd: TESTS,
+    cmd: PW('e2e/a-slack-message-reaches-the-assistant-and-its-reply-comes-back-to-slack.spec.ts'),
+    env: { SLACK_E2E: '1' }, optional: true },
+  // ZOOM (demo/portable-assistants/integrated, PLAN Phase 5): an incident's meeting is created through the zoom connector, and a recorded
+  // transcript delivered through the deployed Zoom route is kept with the conversation. It needs the owner's Zoom, PagerDuty and Okta
+  // accounts and a recorded meeting, so it runs only when named.
+  { id: 'zoom', label: 'Zoom e2e: an incident\'s Zoom meeting is created through the platform, and its transcript kept with the conversation', cwd: TESTS,
+    cmd: PW('e2e/an-incidents-zoom-meeting-is-created-and-its-transcript-kept-with-it.spec.ts'),
+    env: { ZOOM_E2E: '1' }, optional: true },
+  // THE INTEGRATED OUTAGE, END TO END (demo/portable-assistants/integrated, WALKTHROUGH scenes 1 to 4): the outage alarm pages PagerDuty,
+  // Ops fans out its first look, the cast is told in Slack, and the review is drafted from the Zoom transcript. It drives the demo's
+  // outage alarm and every vendor account, so it runs only when named.
+  { id: 'integrated-outage', label: 'Integrated outage e2e: a PagerDuty page runs to its review across Slack and Zoom, with Ops\'s fan-out first look', cwd: TESTS,
+    cmd: PW('e2e/an-outage-paged-in-pagerduty-is-run-to-its-review-across-slack-and-zoom.spec.ts'),
+    env: { INTEGRATED_OUTAGE_E2E: '1', E2E_INSTANCE_NAME: INSTANCE_NAME }, optional: true },
+  // CONTACT-CENTER ROUTING (DESIGN-AMAZON-CONNECT, PLAN Phase 7): an escalation becomes a Connect task and the routed agent joins the
+  // conversation. It needs the owner's Connect instance and an agent who accepts the task, so it runs only when named.
+  { id: 'contact-center', label: 'Contact-center e2e: an escalation routed by Amazon Connect adds the agent to the conversation', cwd: TESTS,
+    cmd: PW('e2e/an-escalation-routed-by-connect-adds-the-agent-to-the-conversation.spec.ts'),
+    env: { CONNECT_E2E: '1' }, optional: true },
+  // A VISIT'S TEXTS AND CALLS (SPEC-TELEPHONY, PLAN step 6): a text and a call from the visit reach the customer through the
+  // Twilio connector, and the reply and the call's lines come back into the visit. It needs the owner's Twilio account and the
+  // visit's people named by AppInstanceUser ARN, so it runs only when named.
+  { id: 'telephony', label: 'Telephony e2e: a text and a call from the visit reach the customer, and the reply and the call\'s lines come back', cwd: TESTS,
+    cmd: PW('e2e/a-text-from-the-visit-reaches-the-customer-and-the-reply-comes-back.spec.ts e2e/a-call-from-the-visit-rings-both-members-and-is-transcribed-into-it.spec.ts'),
+    env: { TWILIO_E2E: '1' }, optional: true },
+  // A CALL INTO SUPPORT (DESIGN-AMAZON-CONNECT CC11, CC12): the customer calls support from a known number and the agent Amazon
+  // Connect routes joins the visit. It needs the owner's Connect instance and an agent who answers, so it runs only when named.
+  { id: 'contact-center-call', label: 'Contact-center call e2e: a customer calls support and the agent joins the visit', cwd: TESTS,
+    cmd: PW('e2e/a-customer-calls-support-and-the-agent-joins-the-visit.spec.ts'),
+    env: { CONNECT_CALL_E2E: '1' }, optional: true },
   { id: 'incident-watch', label: 'Incident-watch e2e: an ops room watches its alarm, takes a first look, and answers its alarm changing state', cwd: TESTS,
     cmd: PW('e2e/an-alarm-a-room-watches-starts-its-workflow.spec.ts'),
     env: { INCIDENT_WATCH_E2E: '1', E2E_INSTANCE_NAME: INSTANCE_NAME }, optional: true },

@@ -31,8 +31,10 @@ import {
   DEADLINE_EXPIRY_MARGIN_SECONDS,
 } from '../../lambda/src/lib/event-deadlines';
 import { EVENT_FIELDS, FIXED_SOURCES } from '../../lambda/src/lib/variables';
-import { DEADLINE_CREATE_ATTEMPTS, DEADLINE_CREATE_BACKOFF_MS, handleDeadlineCancel, handleDeadlineFired, scheduleInvitationDeadline } from '../../lambda/src/router-agent-handler';
+import { handleDeadlineCancel, handleDeadlineFired } from '../../lambda/src/lib/router/deadlines';
+import { DEADLINE_CREATE_ATTEMPTS, DEADLINE_CREATE_BACKOFF_MS, scheduleInvitationDeadline } from '../../lambda/src/lib/router/deadlines';
 import { DEADLINE_METRIC_NAMESPACE, DEADLINE_SCHEDULE_FAILED_METRIC } from '../../lambda/src/lib/event-workflow';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -193,7 +195,7 @@ describe('the router schedules it once, only where a workflow declares the deadl
   });
 
   it('the raised failure is an EMF line on the metric the alarm watches, by classification', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('function deadlineScheduleFailed('), router.indexOf('export async function scheduleInvitationDeadline('));
     expect(fn).toMatch(/namespace: DEADLINE_METRIC_NAMESPACE/);
     expect(fn).toMatch(/dimensionSets: \[\['Classification'\]\]/);
@@ -202,8 +204,8 @@ describe('the router schedules it once, only where a workflow declares the deadl
   });
 
   it('handling invitation-sent schedules the deadline after the invitation is verified, whether or not an invitation-sent workflow runs', () => {
-    const router = read('router-agent-handler.ts');
-    const fn = router.slice(router.indexOf('export async function handleInvitationSent('), router.indexOf('export async function handleDeadlineFired('));
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('export async function handleInvitationSent('), router.indexOf('\n}\n', router.indexOf('export async function handleInvitationSent(')));
     const order = ['verifyInvitationEvent(channelArn, invitationId, invitationKey)', 'eventWorkflowOwner(', 'servedWelcomeVersion(', 'scheduleInvitationDeadline(record', "declaredWorkflowOn(served?.version.eventWorkflows, 'invitation-sent')"].map((t) => fn.indexOf(t));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -217,7 +219,7 @@ describe('on fire, the record decides, before any model call', () => {
   });
 
   it('checks the classification, the archive, the invitation, the owning assistant, its workflow and the members, in that order, before the run', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('export async function handleDeadlineFired('), router.indexOf('export async function handleDeadlineCancel('));
     const order = [
       'deadlineFiringOf(raw)', 'roomRefusal(await readChannelTags(chimeClient, channelArn)',
@@ -254,7 +256,7 @@ describe('resolving the thing it times deletes the schedule (ADR-061 decision 1,
     const prev = process.env.CLASSIFICATION;
     process.env.CLASSIFICATION = 'standard';
     let cancel!: typeof handleDeadlineCancel;
-    jest.isolateModules(() => { cancel = require('../../lambda/src/router-agent-handler').handleDeadlineCancel; });
+    jest.isolateModules(() => { cancel = require('../../lambda/src/lib/router/deadlines').handleDeadlineCancel; });
     try {
       const out = await cancel({ channelArn: CHANNEL }, { wiring: WIRING, del, list });
       expect(list).toHaveBeenCalledWith(CHANNEL);
@@ -301,7 +303,7 @@ describe('resolving the thing it times deletes the schedule (ADR-061 decision 1,
   });
 
   it('that refusal is the expected end of a schedule, logged at info; an unreadable invitation is still a warning', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('export async function handleDeadlineFired('), router.indexOf('export async function handleDeadlineCancel('));
     expect(fn).toMatch(/\(expected \? console\.info : console\.warn\)\('\[Router\]\[deadline\] the deadline names nothing that still matters; nothing runs'/);
     expect(fn).toMatch(/return refuse\(`the invitation is \$\{invitation\.refused\}`, !invitation\.refused\.startsWith\('unreadable'\)\);/);
@@ -321,8 +323,12 @@ describe('resolving the thing it times deletes the schedule (ADR-061 decision 1,
   });
 
   it('the router routes a firing and a cancel to their handlers, and nothing else reaches them', () => {
-    const router = read('router-agent-handler.ts');
-    expect(router).toMatch(/aeDeadline\?: unknown \}\)\.aeDeadline\) \{\n\s*try \{\n\s*return \(await handleDeadlineFired\(/);
-    expect(router).toMatch(/aeDeadlineCancel\?: unknown \}\)\.aeDeadlineCancel\) \{\n\s*return \(await handleDeadlineCancel\(/);
+    const router = routerSource();
+    // The workflows function's kinds (DESIGN-ROUTER-DECOMPOSITION section 4): a firing to its handler, a cancel to its own.
+    const workflows = read('router-workflows.ts');
+    expect(workflows).toMatch(/aeDeadline: \(b: unknown\) => handleDeadlineFired\(b\),/);
+    expect(workflows).toMatch(/if \(key === 'aeDeadlineCancel'\) return handleDeadlineCancel\(rawEvent\.aeDeadlineCancel\);/);
+    expect(router.match(/handleDeadlineFired\(b\)/g)).toHaveLength(1);
+    expect(router.match(/handleDeadlineCancel\(rawEvent/g)).toHaveLength(1);
   });
 });

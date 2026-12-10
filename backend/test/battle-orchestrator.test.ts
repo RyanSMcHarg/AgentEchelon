@@ -86,6 +86,9 @@ const notices = () => mockLambdaSend.mock.calls.filter((c) => bodyOf(c[0]).aeNot
 }));
 const routerFor = (c: string) => `arn:aws:lambda:us-east-1:111:function:router-${c}`;
 const ROUTER_ENV = ['BASIC_ROUTER_ARN', 'STANDARD_ROUTER_ARN', 'PREMIUM_ROUTER_ARN'];
+/** A notice is said by the router's notices function, a round by its turn function (DESIGN-ROUTER-DECOMPOSITION Figure 1). */
+const noticesFor = (c: string) => `${routerFor(c)}-notices`;
+const NOTICES_ENV = ['BASIC_ROUTER_NOTICES_ARN', 'STANDARD_ROUTER_NOTICES_ARN', 'PREMIUM_ROUTER_NOTICES_ARN'];
 /** The router answers a round with a dispatch, and a notice with a post. */
 const routerAnswers = async (cmd: { input: { Payload: Uint8Array } }) => ({
   Payload: Buffer.from(JSON.stringify(bodyOf(cmd).aeRebuttal ? { dispatched: true, placeholderMessageId: 'ph-1' } : { posted: true })),
@@ -112,9 +115,10 @@ beforeEach(() => {
   mockLambdaSend.mockReset().mockImplementation(routerAnswers);
   mockMessagingSend.mockReset().mockResolvedValue({ Tags: [] });
   for (const name of ROUTER_ENV) process.env[name] = routerFor(name.split('_')[0].toLowerCase());
+  for (const name of NOTICES_ENV) process.env[name] = noticesFor(name.split('_')[0].toLowerCase());
 });
 afterAll(() => {
-  for (const name of ROUTER_ENV) delete process.env[name];
+  for (const name of [...ROUTER_ENV, ...NOTICES_ENV]) delete process.env[name];
 });
 
 /** No Amazon Chime SDK send leaves the orchestrator: the only Chime call it may make is a tag read. */
@@ -264,7 +268,7 @@ describe('battle-orchestrator handler', () => {
 
       // Fail loud: a notice, said by the failed side, to the room, through the duel's router.
       expect(notices()).toEqual([{
-        router: routerFor('premium'), kind: 'battleSideDidNotFinishUnnamed', channelArn: CHANNEL_ARN, botArn: BOT_B, to: [],
+        router: noticesFor('premium'), kind: 'battleSideDidNotFinishUnnamed', channelArn: CHANNEL_ARN, botArn: BOT_B, to: [],
       }]);
       sentNothing();
     });

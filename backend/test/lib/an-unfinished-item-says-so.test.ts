@@ -3,7 +3,7 @@
  *
  * ── WHY THIS IS NOT A PROMPT RULE ───────────────────────────────────────────────────────────────
  *
- * Measured live on `conv-1790010890868-807ae3b58087`: a `data_extraction` task was reported to the
+ * Measured live on `conv-1800000000105-0000000000a5`: a `data_extraction` task was reported to the
  * person as closed twice while its row sat at `formatting`, one step short of `completed`. Its own
  * `stateHistory` shows `advance_task_state` called three times, every call succeeding and every call
  * moving ONE step. Nothing failed, and the tool answered truthfully every time.

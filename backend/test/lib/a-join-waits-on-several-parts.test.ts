@@ -13,6 +13,7 @@
  *    part another join already names, and a join on an opened conversation the workflow also waits on with `wait: { child }`;
  *  - the shipped workflows declare no join, so the shipped incident response runs as it did.
  */
+import { EVERY_EDITION_CONVERSATION_TYPES } from '../../../demo/portable-assistants/service-team';
 import {
   SHIPPED_EVENT_WORKFLOWS, JOIN_PART, OPEN_STEP_OPENED, WAIT_CAME, childEndedOutcome, continueAfter, continuationClaim, eventWorkflowErrors, joinDecision,
   joinOutcome, joinOutcomeOf, joinPartClaim, runEventWorkflow,
@@ -23,6 +24,9 @@ import { versionProcessesErrors } from '../../lambda/src/lib/event-workflow';
 import { JOIN_E2E_PARTS, JOIN_E2E_STEP, JOIN_E2E_WORKFLOW, joinE2eProcess, joinE2eWorkflow } from '../../../tests/e2e/helpers/join-workflow';
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
+import { SERVICE_TEAM_CONVERSATION_TYPES } from '../../../demo/portable-assistants/service-team';
+import { installDeploymentConversationTypes } from '../../lib/config/conversation-types';
 
 const TEAM = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst/channel/team-ops-team-premium';
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
@@ -149,6 +153,10 @@ describe('the example workflows validate, and the shipped ones declare no join',
 });
 
 describe('the workflow the join e2e installs (two checks beside each other, joined with all)', () => {
+  // IT RUNS IN THE SERVICE TEAM'S CONVERSATION, a type the e2e's deployment declares, as its registry rows install it.
+  beforeAll(() => installDeploymentConversationTypes(EVERY_EDITION_CONVERSATION_TYPES));
+  afterAll(() => installDeploymentConversationTypes({}));
+
   it('is a valid workflow, and its process links it', () => {
     expect(eventWorkflowErrors(JOIN_E2E_WORKFLOW, joinE2eWorkflow())).toEqual([]);
     expect(versionProcessesErrors(joinE2eProcess(), { [JOIN_E2E_WORKFLOW]: joinE2eWorkflow() })).toEqual([]);
@@ -309,7 +317,7 @@ describe('the join\'s outcome and decision', () => {
 });
 
 describe('the router holds each part where its ending meets it', () => {
-  const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
 
   it('an opened conversation on the record its run\'s end meets, a task on its own join record, each continuation marked with the part', () => {
     const hold = router.slice(router.indexOf('holdJoinPart: async'), router.indexOf('joinDeadline: async'));

@@ -47,7 +47,7 @@ import {
 } from './lib/assistant-ownership.js';
 import { requireOwnedAssistant, isRefusal, scopedAssistant } from './lib/assistant-scope.js';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
-import { TEAM_NAME_PATTERN } from '../../lib/config/profiles.js';
+import { TEAM_NAME_PATTERN } from '../../lib/config/profiles';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { runtimeAssignmentParamName } from './lib/runtime-directory.js';
 import type { AssignmentRecord } from './lib/runtime-assistant.js';

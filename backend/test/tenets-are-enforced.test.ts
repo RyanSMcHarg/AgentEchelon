@@ -144,8 +144,25 @@ describe('tenet D11 - no decision depends on recognising a phrase', () => {
 
   it.each([
     'router-agent-handler.ts',
+    'lib/router/run-turn.ts',
+    'lib/router/turn-replies.ts',
+    'lib/router/subject-offers.ts',
+    'lib/router/relayed-decisions.ts',
+    'lib/router/watch-events.ts',
+    'lib/router/person-events.ts',
     'assistant-async-processor.ts',
     'lib/async-processor-core.ts',
+    'lib/turn-contract.ts',
+    'lib/turn-identity.ts',
+    'lib/turn-history.ts',
+    'lib/turn-tools.ts',
+    'lib/turn-delivery.ts',
+    'lib/turn-task-transitions.ts',
+    'lib/turn-record.ts',
+    'lib/turn-documents.ts',
+    'lib/turn-guardrails.ts',
+    'lib/turn-prompt.ts',
+    'lib/turn-duel.ts',
   ])('%s posts no fixed line: what a person reads is a message template (ADR-062)', (file) => {
     // A literal as the content of a post or of a Lex reply is English in every conversation, in no
     // assistant's voice. Each is a message template instead, said with `templateLine` or `noticeLine`.

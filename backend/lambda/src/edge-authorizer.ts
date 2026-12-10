@@ -64,8 +64,8 @@ import { identityStateOf, type IdentityState } from './lib/person-identity.js';
 import { personIdFromArn } from './lib/person-arn.js';
 import { TokenRefused, verifyToken, type VerifiedToken } from './lib/token-verification.js';
 import { recordAssertionJti } from './lib/tokens.js';
-import { MAX_CLOCK_SKEW_SECONDS } from '../../lib/config/edge-verification.js';
-import { isGuestIssuer, isProvisionedOnly, subjectOf } from '../../lib/config/issuers.js';
+import { MAX_CLOCK_SKEW_SECONDS } from '../../lib/config/edge-verification';
+import { isGuestIssuer, isProvisionedOnly, subjectOf } from '../../lib/config/issuers';
 import { countAssertionRefused } from './lib/host-assertion-metric.js';
 // The deployment's set, read at runtime from the rows its stacks publish, before the handler runs.
 import { withProfileRegistry } from '../../lib/profile-registry';
@@ -239,7 +239,10 @@ export async function decide(token: string | null, deps: EdgeDeps = {}, routeKey
     if (!first) return refuseAssertion('replayed');
   }
 
-  const state = await (deps.lookup ?? ((i: string, s: string) => identityStateOf(i, s)))(issuer.id, subject);
+  const looked = await (deps.lookup ?? ((i: string, s: string) => identityStateOf(i, s)))(issuer.id, subject);
+  // A PERSON MADE KNOWN BEFORE THEY SIGNED IN HAS NOT SIGNED IN: their first token reaches the exchange alone, as a subject with no row
+  // does, so no route acts as them before the exchange has decided who this sign-in is (a bind may still take the row over).
+  const state = looked.state === 'active' && looked.awaitingFirstSignIn ? { state: 'unbound' as const } : looked;
   const provisionedOnly = isProvisionedOnly(issuer);
   const deny = (reason: string): EdgeDecision => {
     if (assertion) count(issuer.id, reason);

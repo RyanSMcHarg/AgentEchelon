@@ -14,7 +14,11 @@
 
 **Governed by:** [`DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION.md`](./DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION.md) sections 3.0, 3.6 and 3.7, which settle the structure, the provisioning mechanism and the alt. This document does not restate them; it walks one concrete case end to end and names what each step needs that does not exist yet.
 
-**Problem and who it's for:** An engineer who wants to add an assistant that reaches a system the platform does not read today, for some but not all classifications, has no path that keeps the access boundary provable. With the classification boundary as the only place a grant can go, giving one assistant a new reach gives it to every assistant of that classification. This is for the engineer adding the role, and for the product manager who owns the assistant afterward and has to see how it performs without waiting on a deploy.
+---
+
+## Problem
+
+An engineer who wants to add an assistant that reaches a system the platform does not read today, for some but not all classifications, has no path that keeps the access boundary provable. With the classification boundary as the only place a grant can go, giving one assistant a new reach gives it to every assistant of that classification. This is for the engineer adding the role, and for the product manager who owns the assistant afterward and has to see how it performs without waiting on a deploy.
 
 **Model:** The one cut the whole design hangs on is [`SPEC-PORTABLE-PROFILES.md`](./SPEC-PORTABLE-PROFILES.md)'s: **behavior is data, and a boundary is infrastructure.**
 
@@ -49,7 +53,7 @@ The shape of the change is narrow and it stayed narrow: no new store, no new API
 | Mechanism | Where |
 |---|---|
 | One acting role per classification, trusted only by the vend, with its permissions boundary | `agent-classification-common.ts` (`assistantActingRole`), `assistant-profile-stack.ts` |
-| `assistant`, `classification`, `role` and `bot` stamped as session tags on every assume, from the routing record and the assignment records | `assistant-vend.ts`, `lib/turn-routing.ts` |
+| `assistant`, `classification`, `role` and `bot` stamped as session tags on every assume, from the routing record and the assignment records, and `requester` where a person started the turn (a per-person source is read at that key alone) | `assistant-vend.ts`, `lib/turn-routing.ts` |
 | The assignment record as the authority for which assistant a bot is and which assistant role it holds, for the live and the alt assistant | written by `assistant-profile-stack.ts` for `live` and `alt` (the alt's assistant name by `admin-experiments.ts` while an experiment holds it), read by the vend |
 | A per-role contribution to the acting role, conditioned on `aws:PrincipalTag/role`: company context and observability reads | `roleContextStatements` and `observabilityRoles` in `agent-classification-common.ts` |
 | Runtime assignment writing the assignment record and nothing in IAM, first used by the alt | `admin-experiments.ts` |

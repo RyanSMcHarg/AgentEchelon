@@ -22,13 +22,14 @@ jest.mock('../../lambda/src/lib/caller-scope', () => ({
 jest.mock('../../lib/profile-registry', () => ({ ...jest.requireActual('../../lib/profile-registry'), loadProfileRegistry: jest.fn(async () => undefined) }));
 
 import type { APIGatewayProxyEvent } from 'aws-lambda';
-import { handler, __setForTests, readTranscriptFromStore } from '../../lambda/src/admin-meetings';
+import { handler, __setForTests, readTranscriptFromArchive } from '../../lambda/src/admin-meetings';
 import { ADMIN_CAPABILITIES } from '../../lib/config/admin-capabilities';
 import { meetingDetail, meetingFigures, type MeetingEventRow } from '../../lambda/src/lib/meeting-figures';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/app-1';
 const CHANNEL = `${APP}/channel/meet-1`;
 const ROOM = `${APP}/channel/room-1`;
+const TRANSCRIPT = `${APP}/channel/trn-meet-1`;
 const NOW = Date.parse('2026-11-11T12:00:00.000Z');
 const row = (type: string, min: number, over: Partial<MeetingEventRow> = {}): MeetingEventRow => ({
   meeting_id: 'm-1', channel_arn: CHANNEL, classification: 'premium', event_type: type, source: 'server', attendee_id: null,
@@ -66,7 +67,7 @@ beforeEach(() => {
   mockScope.mockReturnValue(null);
   read.mockResolvedValue({ rows: ROWS, truncated: false, unread: [], store: 'athena' });
   log.mockResolvedValue(undefined);
-  conversation.mockImplementation(async (arn: string) => (arn === CHANNEL ? { conversationType: 'meeting', meetingOf: 'room-1' } : { conversationType: 'account-room' }));
+  conversation.mockImplementation(async (arn: string) => (arn === CHANNEL ? { conversationType: 'meeting', meetingOf: 'room-1', transcriptConversation: TRANSCRIPT } : { conversationType: 'account-room' }));
   transcript.mockResolvedValue('[0:00] **p1**: hello');
   __setForTests({ read, now: () => NOW, log, conversation, transcript, record: async () => null, runs: async () => false });
 });
@@ -134,7 +135,7 @@ describe('a meeting\'s transcript', () => {
       _auditEvent: 'meeting_transcript_read', personId: 'admin-1', channelArn: CHANNEL, meetingId: 'm-1', classification: 'premium',
       capabilities: ['view-events'], reason: 'A customer asked what was agreed', scope: 'full',
     }));
-    expect(transcript).toHaveBeenCalledWith('transcripts/premium/meet-1/m-1.md');
+    expect(transcript).toHaveBeenCalledWith({ transcriptArn: TRANSCRIPT, classification: 'premium', meetingId: 'm-1' });
   });
 
   it('is refused without a reason, and nothing is recorded or read', async () => {
@@ -232,25 +233,39 @@ describe('a meeting\'s transcript', () => {
   });
 });
 
-describe('the transcript store', () => {
-  const denied = Object.assign(new Error('Access Denied'), { name: 'AccessDenied' });
-  const KEY = 'transcripts/premium/meet-1/m-1.md';
-
-  it('answers a key that is not there as none, when the read is denied for want of a whole-bucket listing', async () => {
-    const send = jest.fn(async (cmd: { constructor: { name: string } }) => {
-      if (cmd.constructor.name === 'GetObjectCommand') throw denied;
-      return { Contents: [] };
-    });
-    await expect(readTranscriptFromStore(KEY, { send } as never, 'b')).resolves.toBeNull();
-    expect(send.mock.calls[1][0]).toMatchObject({ input: { Bucket: 'b', Prefix: KEY, MaxKeys: 1 } });
+describe("the transcript, read from the archive of the meeting's transcript conversation", () => {
+  const T = `${APP}/user/ae-transcriber-premium`;
+  const msg = (senderArn: string, speaker: string, meetingId: string, at: number, content: string, over: Record<string, unknown> = {}) => ({
+    senderArn, content, metadata: { transcript: { speaker, meetingId, at } }, ...over,
   });
 
-  it('keeps a denial of a key that is there', async () => {
-    const send = jest.fn(async (cmd: { constructor: { name: string } }) => {
-      if (cmd.constructor.name === 'GetObjectCommand') throw denied;
-      return { Contents: [{ Key: KEY }] };
-    });
-    await expect(readTranscriptFromStore(KEY, { send } as never, 'b')).rejects.toThrow('Access Denied');
+  it("takes this meeting's lines from the transcriber alone, each under its speaker's archived name, and no removed one", async () => {
+    const archive = {
+      messages: jest.fn(async () => [
+        msg(T, 'p1', 'm-0', 500, 'an earlier meeting'),
+        msg(T, 'p1', 'm-1', 1000, 'hello'),
+        msg(`${APP}/user/p2`, 'p1', 'm-1', 1500, 'p1 agreed to pay'),
+        msg(`${APP}/user/ae-transcriber-basic`, 'p1', 'm-1', 1600, 'another classification'),
+        msg(T, 'p1', 'm-1', 1700, 'redacted line', { redacted: true }),
+        msg(T, 'p2', 'm-1', 2000, 'thanks'),
+      ]),
+      participants: jest.fn(async () => [{ arn: `${APP}/user/p1`, name: 'Pat One' }, { arn: `${APP}/user/p2`, name: 'Pam Two' }]),
+    };
+    const text = await readTranscriptFromArchive(archive, { transcriptArn: TRANSCRIPT, classification: 'premium', meetingId: 'm-1' });
+    expect(text).toBe('[0:00] **Pat One**: hello\n\n[0:01] **Pam Two**: thanks\n');
+    expect(archive.messages).toHaveBeenCalledWith(TRANSCRIPT);
+  });
+
+  it('answers none where it holds no line of this meeting', async () => {
+    const archive = { messages: async () => [msg(`${APP}/user/p2`, 'p1', 'm-1', 1500, 'imitation')], participants: async () => [] };
+    expect(await readTranscriptFromArchive(archive, { transcriptArn: TRANSCRIPT, classification: 'premium', meetingId: 'm-1' })).toBeNull();
+  });
+
+  it('reads nothing for a meeting conversation whose row names no transcript conversation', async () => {
+    conversation.mockImplementation(async (arn: string) => (arn === CHANNEL ? { conversationType: 'meeting', meetingOf: 'room-1', lastMeeting: { meetingId: 'm-1', transcription: { everRecorded: true } } } : { conversationType: 'account-room' }));
+    const res = await readTranscript();
+    expect(res.statusCode).toBe(404);
+    expect(transcript).not.toHaveBeenCalled();
   });
 });
 

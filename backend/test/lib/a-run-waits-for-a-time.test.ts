@@ -11,6 +11,7 @@ import { resolve } from 'path';
 import { continueAfter, eventWorkflowErrors, MAX_WAIT_MINUTES, runEventWorkflow, type EventRunDeps, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
 import { runWaitFiringOf } from '../../lambda/src/lib/event-deadlines';
 import { childEndWaitId } from '../../lambda/src/lib/held-run';
+import { routerSource } from '../helpers/router-source';
 
 const WF: EventWorkflow = {
   on: 'person-joined',
@@ -74,7 +75,7 @@ describe('a wait step', () => {
   });
 
   it('the router holds the run\'s continuation on its record and reads it back when the schedule fires', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/if \(!\(await holdRunWait\(\{ waitId, channelArn: ctx\.channelArn, continuation: runContinuation\(step, transitions\) \}\)\)\.claimed\) return 'failed';/);
     expect(router).toMatch(/createTaskDeadlineSchedule\(wiring, \{ kind: 'wait', channelArn: ctx\.channelArn, taskId: waitId \}/);
     const fired = router.slice(router.indexOf('async function handleRunWaitFired('), router.indexOf('async function handleRunWaitFired(') + 2000);

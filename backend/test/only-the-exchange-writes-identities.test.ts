@@ -35,10 +35,12 @@ describe('the Identities table', () => {
   }
   const reachesTable = (st: Statement) => list(st.Resource).some((r) => r === '*' || JSON.stringify(r).includes(tableId));
 
-  it('is keyed by issuer and subject, with the byPerson index, and retained', () => {
+  it('is keyed by issuer and subject, with the byPerson and byIssuer indexes, and retained', () => {
     expect(table.Properties.KeySchema).toEqual([{ AttributeName: 'issuerSubject', KeyType: 'HASH' }]);
     expect(table.Properties.GlobalSecondaryIndexes).toEqual([
       expect.objectContaining({ IndexName: 'byPerson', KeySchema: [{ AttributeName: 'personArn', KeyType: 'HASH' }] }),
+      // A NAMESPACE'S ROWS, by its leading key, the key and the person alone.
+      expect.objectContaining({ IndexName: 'byIssuer', KeySchema: [{ AttributeName: 'issuer', KeyType: 'HASH' }], Projection: { ProjectionType: 'INCLUDE', NonKeyAttributes: ['personArn'] } }),
     ]);
     expect(table.DeletionPolicy).toBe('Retain');
     expect(table.Properties.PointInTimeRecoverySpecification).toEqual({ PointInTimeRecoveryEnabled: true });
@@ -78,10 +80,10 @@ describe('the Identities table', () => {
     const readers = withTable.filter((f) => !writers.includes(f)).map((f) => JSON.stringify(f.Properties.Role));
     expect(writers).toHaveLength(1);
     for (const f of writers) expect(f.Properties.Environment.Variables.ACCESS_LOG_TABLE).toBeDefined();
-    // The one reader in this stack is offboarding; user management and the admin-conversation sync read
-    // it from the admin backend (AdminServices), below.
-    expect(readers).toHaveLength(1);
-    expect(readers.some((r) => /OffboardingRole/.test(r))).toBe(true);
+    // The reader in this stack is offboarding. The vendor-account link routes, which read and write a declared linking connector's
+    // rows alone, exist only where such a connector is declared (tenet D10), and none is here. User management and the
+    // admin-conversation sync read it from the admin backend (AdminServices), below.
+    expect(readers.map((r) => (/OffboardingRole/.test(r) ? 'offboarding' : r)).sort()).toEqual(['offboarding']);
     const params = (Object.values(template.findResources('AWS::SSM::Parameter')) as any[]).map((p) => p.Properties.Name);
     expect(params).toEqual(expect.arrayContaining([SHARED_SSM.identitiesName, SHARED_SSM.identitiesArn]));
   });

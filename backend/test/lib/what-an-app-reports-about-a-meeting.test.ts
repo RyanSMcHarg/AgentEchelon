@@ -50,7 +50,7 @@ describe('the chat app reports by the same names', () => {
     const fs = require('fs') as typeof import('fs');
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const path = require('path') as typeof import('path');
-    const client = fs.readFileSync(path.join(__dirname, '../../../frontend/packages/chat/src/services/meetingEventNames.ts'), 'utf8');
+    const client = fs.readFileSync(path.join(__dirname, '../../../frontend/packages/shared/src/meeting/services/meetingEventNames.ts'), 'utf8');
     const listed = (name: string) => [...(client.split(`export const ${name} = [`)[1]?.split(']')[0] ?? '').matchAll(/'([A-Za-z]+)'/g)].map((m) => m[1]);
     expect(listed('CLIENT_MEETING_EVENTS')).toEqual([...CLIENT_MEETING_EVENTS]);
     expect(listed('RING_OUTCOME_EVENTS')).toEqual([...RING_OUTCOME_EVENTS]);

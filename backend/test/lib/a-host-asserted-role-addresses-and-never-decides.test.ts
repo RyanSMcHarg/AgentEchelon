@@ -21,6 +21,7 @@ import {
 import { hostRoleHoldings, withHostHoldings } from '../../lambda/src/lib/participant-roles';
 import { NOT_BUILT_SOURCES, buildSourceTable, sourceLookup, whenErrors } from '../../lambda/src/lib/variables';
 import { CONVERSATION_TYPES, type ConversationTypeConfig } from '../../lib/config/conversation-types';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -96,7 +97,7 @@ describe('host:role is member trust', () => {
   });
 
   it('the router reads a host\'s holdings for addresses and mentions, keeps them out of conditions, and resolves host:role for one reader', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/const roles = Object\.keys\(host\)\.length \? withHostHoldings\(stored, host, conversationType\) : stored;/);
     expect(router).toMatch(/\.\.\.\(roles !== stored \? \{ deciding: stored \} : \{\}\),/);
     expect(router).toMatch(/const held = ctx\.decidingRoles \?\? ctx\.roles;/);

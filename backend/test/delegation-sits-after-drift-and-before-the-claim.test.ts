@@ -23,12 +23,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { inboundMessageId } from '../lambda/src/router-agent-handler';
+import { inboundMessageId } from '../lambda/src/lib/router/turn-request';
+import { routerSource } from './helpers/router-source';
 
-const router = fs.readFileSync(
-  path.join(__dirname, '../lambda/src/router-agent-handler.ts'),
-  'utf8',
-);
+const router = routerSource();
 
 const at = (needle: string): number => {
   const i = router.indexOf(needle);

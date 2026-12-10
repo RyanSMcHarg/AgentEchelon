@@ -105,7 +105,6 @@ const LEGACY = {
       eventSummary: safe(o.eventSummary, 400),
       parentRef: safe(o.parentRef, 512),
       priorMessage: safe(o.priorMessage, 400),
-      visitSummary: safe(o.visitSummary, 400),
     };
     const roleValues: Record<string, string | undefined> = {
       role: assistant.role,
@@ -131,8 +130,17 @@ const LEGACY = {
     memberWelcome: { name: 'text', recap: 'text', title: 'text', notifyPerson: 'arn', notifySubject: 'text' },
     meetingArrivalBrief: { brief: 'longText', accounts: 'text' },
     briefingReady: { source: 'text' },
+    fanOutPartial: { failed: 'text', total: 'text' },
     assistantUnavailable: { name: 'text' },
     battleSideDidNotFinish: { name: 'text' },
+    meetingAccepted: { when: 'text', length: 'text' },
+    meetingDeclined: { when: 'text' },
+    meetingReminder: { when: 'text', length: 'text', minutes: 'text', notifyPerson: 'arn' },
+    meetingCancelled: { when: 'text' },
+    meetingWithdrawn: { when: 'text' },
+    meetingMoved: { when: 'text', length: 'text' },
+    meetingMoveDeclined: { when: 'text', was: 'text' },
+    meetingMoveWithdrawn: { when: 'text', was: 'text' },
   },
   /** `parseBinding` before slice 1c. */
   parseBinding(value: unknown): ParsedBinding | null {
@@ -188,7 +196,7 @@ const LEGACY = {
 const WELCOME_TEMPLATES = [
   "Hi, I'm the {role} assistant.\nI opened this conversation because {eventSummary}\nHappy to help with {topic}.",
   "An alert opened this conversation: {eventSummary}\nI'm the {role} assistant. I can read the metrics and alarm state behind it.",
-  'This conversation picks up {priorSubject} ([where it came from]({parentRef})).\nYou asked: {priorMessage}\n{visitSummary}',
+  'This conversation picks up {priorSubject} ([where it came from]({parentRef})).\nYou asked: {priorMessage}',
   'A line naming {somethingElse} is left out.\nThis line stays.',
   '{topic} and {topic} again, for {role}.',
   'No fields at all.',
@@ -204,10 +212,10 @@ const WELCOME_ORIENTATIONS: WelcomeOrientation[] = [
   { eventSummary: 'p95 latency on the checkout API crossed its SLA for 10 minutes.' },
   {
     topic: 'the Q3 renewal forecast', priorSubject: 'quarterly revenue forecasting', parentRef: '?conversation=conv-1#message=m-2',
-    priorMessage: 'Can you pull the Q2 ARR review?', eventSummary: 'An alarm fired.', visitSummary: 'We talked about your order.',
+    priorMessage: 'Can you pull the Q2 ARR review?', eventSummary: 'An alarm fired.',
     examples: ['Summarize the Q3 renewals', '  ', 'Draft the board note', 'List open risks', 'One more', 'Sixth'],
   },
-  { topic: LONG, eventSummary: LONG, priorSubject: LONG, priorMessage: LONG, visitSummary: LONG, parentRef: LONG },
+  { topic: LONG, eventSummary: LONG, priorSubject: LONG, priorMessage: LONG, parentRef: LONG },
   { topic: '   ', eventSummary: '' },
   { topic: 'notes <!--corr:abc--> about it', examples: ['Only one'] },
 ];

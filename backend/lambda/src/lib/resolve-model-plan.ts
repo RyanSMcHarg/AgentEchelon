@@ -22,11 +22,11 @@ import type {
   BackendModelKey,
   IntentRouteDefinition,
   Classification,
-} from '../../../lib/config/model-strategy.js';
-import type { ClassificationModels } from '../../../lib/config/profiles.js';
+} from '../../../lib/config/model-strategy';
+import type { ClassificationModels } from '../../../lib/config/profiles';
 import { resolveModelForIntent, versionRouteStrategy, type ModelResolution } from './model-resolver.js';
 import { stepDelivers, type IntentRoute, type ModelFrom, type StepOutput } from './step-models.js';
-import { bedrockInvokeId } from '../../../lib/config/model-strategy.js';
+import { bedrockInvokeId } from '../../../lib/config/model-strategy';
 import type { When } from './variables.js';
 
 /**

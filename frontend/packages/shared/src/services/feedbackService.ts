@@ -40,11 +40,13 @@ function getFeedbackApiUrl(): string {
   return personUrl('/feedback');
 }
 
+/**
+ * A vote names the message and the vote only. The server reads what served the message (model, intent,
+ * experiment, variant) from the message itself (`backend/lambda/src/lib/vote-attribution.ts`).
+ */
 export async function submitMessageFeedback(payload: {
   messageId: string;
   channelArn: string;
-  modelId?: string;
-  intent?: string;
   // 'clear' un-votes (recorded server-side for the audit trail; not counted).
   feedback: 'up' | 'down' | 'clear';
   /**
@@ -53,14 +55,6 @@ export async function submitMessageFeedback(payload: {
    */
   reason?: FeedbackReason;
   note?: string;
-  // Feedback join: the experiment + variant
-  // that served this message, so thumbs aggregate per variant. Lifted from the
-  // bot message's Chime analytics metadata onto the Message (chimeService +
-  // MessagingProvider) and forwarded here by ConversationInterface.handleFeedback;
-  // undefined for messages not served by an experiment (the common case).
-  experimentId?: string;
-  variantId?: string;
-  assignmentMode?: string;
 }, token?: string): Promise<void> {
   await apiCall(getFeedbackApiUrl(), '', {
     method: 'POST',

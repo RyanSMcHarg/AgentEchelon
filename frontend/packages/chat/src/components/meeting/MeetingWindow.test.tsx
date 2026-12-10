@@ -12,7 +12,7 @@ const mockSelect = vi.fn();
 const mockConversations = vi.fn();
 vi.mock('../../providers/ConversationProvider.chime', () => ({ useConversations: () => mockConversations() }));
 const mockMeeting = vi.fn();
-vi.mock('../../providers/MeetingProvider', () => ({ useMeeting: () => mockMeeting() }));
+vi.mock('@ae/shared/meeting/providers/MeetingProvider.tsx', () => ({ useMeeting: () => mockMeeting() }));
 vi.mock('../../providers/AwsClientProvider', () => ({ useAwsClient: () => ({ userArn: null }) }));
 // What the server says of the open conversation's meeting before a start or a join names one (its status read).
 const mockBefore = vi.fn();

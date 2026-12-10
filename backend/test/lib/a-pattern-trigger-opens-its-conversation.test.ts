@@ -21,8 +21,9 @@ import * as path from 'path';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { CONVERSATION_TYPES, conversationPatternErrors } from '../../lib/config/conversation-types';
 import { LambdaClient } from '@aws-sdk/client-lambda';
-import { handleWatchEvent, openPatternConversation } from '../../lambda/src/router-agent-handler';
+import { handleWatchEvent, openPatternConversation } from '../../lambda/src/lib/router/watch-events';
 import { __setChannelContextStore, claimPatternCreation, putChannelContext, resetPatternRoomContext } from '../../lambda/src/lib/channel-context-client';
+import { routerSource } from '../helpers/router-source';
 
 const ROOT = path.join(__dirname, '..', '..');
 const read = (f: string) => fs.readFileSync(path.join(ROOT, f), 'utf8');
@@ -80,10 +81,18 @@ describe('the router, for a pattern trigger\'s event', () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it('derives the conversation\'s id as the creator does, and asks the creator asynchronously, so this router fires no synchronous invoke', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+  it('derives the conversation\'s id as the creator does, and asks the creator asynchronously, so a pattern event fires no synchronous invoke', () => {
+    const router = routerSource();
     expect(router).toContain('patternChannelId(STATIC_CLASSIFICATION, binding.type, resolved)');
-    expect(router).not.toContain('InvocationType.RequestResponse');
+    const pattern = router.slice(router.indexOf('export async function openPatternConversation('));
+    expect(pattern.slice(0, pattern.indexOf('\n}\n'))).toContain('InvocationType: InvocationType.Event');
+    // THE ROUTER'S ONE SYNCHRONOUS INVOKE is a call's transcript conversation (`askCallTranscript`, DESIGN-TELEPHONY
+    // section 4): the call ingress needs the creator's answer to accept or refuse the call's start, and the creator
+    // invokes nothing back. A pattern event is never on that path.
+    const sync = router.split('InvocationType.RequestResponse').length - 1;
+    expect(sync).toBe(1);
+    const ask = router.slice(router.indexOf('async function askCallTranscript('));
+    expect(ask.slice(0, ask.indexOf('\n}\n'))).toContain('InvocationType.RequestResponse');
     const creator = read('lambda/src/typed-conversation-from-event.ts');
     expect(creator).toContain('await handWatchEventBack({ ...(detail.patternRoom.handBack as Record<string, unknown>), handedBack: 1 });');
   });
@@ -158,10 +167,10 @@ describe('what IAM refuses the creator whatever its code asks', () => {
   const { creatorTypeBounds } = require('../../lib/constructs/conversation-creator') as typeof import('../../lib/constructs/conversation-creator');
   const json = (classification: string) => creatorTypeBounds(classification, 'arn:aws:chime:us-east-1:1:app-instance/i').map((s) => s.toStatementJson());
 
-  it('DENY: a create of a type the classification does not permit, and a pattern tag naming anything but a declared pattern type', () => {
+  it('DENY: a tag write naming a type the classification does not permit, and a pattern tag naming anything but a declared pattern type', () => {
     const [types, pattern] = json('premium');
-    expect(types).toMatchObject({ Effect: 'Deny', Action: 'chime:CreateChannel', Condition: { StringNotEquals: { 'aws:RequestTag/conversationType': expect.arrayContaining(['ops', 'ops-team']) } } });
-    expect(pattern).toMatchObject({ Effect: 'Deny', Action: 'chime:CreateChannel', Condition: { StringNotEquals: { 'aws:RequestTag/pattern-room': ['test-ticket'] }, Null: { 'aws:RequestTag/pattern-room': 'false' } } });
+    expect(types).toMatchObject({ Effect: 'Deny', Action: 'chime:TagResource', Condition: { StringNotEquals: { 'aws:RequestTag/conversationType': expect.arrayContaining(['ops', 'ops-team']) } } });
+    expect(pattern).toMatchObject({ Effect: 'Deny', Action: 'chime:TagResource', Condition: { StringNotEquals: { 'aws:RequestTag/pattern-room': ['test-ticket'] }, Null: { 'aws:RequestTag/pattern-room': 'false' } } });
   });
 
   it('a classification no type permits as a pattern refuses every pattern tag', () => {
@@ -176,8 +185,8 @@ describe('the attach API, for a pattern type', () => {
   it('writes a watch rule marked with the pattern kind, reading the key only where the pattern names {key}', () => {
     const api = read('lambda/src/event-triggers-api.ts');
     expect(api).toMatch(/const kind = named \? NAMED_WATCH_KIND : byPattern \? PATTERN_WATCH_KIND :/);
-    expect(api).toMatch(/const keyPath = handoff \? HANDOFF_KEY_PATH : named \|\| \(byPattern && !usesKey\) \? '\$\.resources\[0\]' :/);
-    expect(api).toMatch(/if \(!byPattern && !named && !handoff && \(!kindSource \|\| !recorded\)\)/);
+    expect(api).toContain("handoff ? HANDOFF_KEY_PATH : named || (byPattern && !usesKey) ? '$.resources[0]' :");
+    expect(api).toContain('if (!platformKind && !connectorKind && !byPattern && !named && (!handoff || byKey) && (!kindSource || !recorded))');
   });
 });
 
@@ -305,10 +314,11 @@ describe('DENY: an event that could never run opens no conversation', () => {
     const reads: string[] = [];
     try {
       const out = await handleWatchEvent(
-        { ...event({ source: 'ae.connector', detailType: 'Fact' }), fact: { connectorId: 'c1', eventId: 'e1', conversation: 'conv-gone' } },
+        { ...event({ source: 'ae.connector', detailType: 'Fact' }), fact: { connectorId: 'c1', eventId: 'e1', recordId: 'INC-1', conversation: 'conv-gone' } },
         {
           binding: async () => ({ workflow: 'ticket-updated', type: 'test-ticket', kind: 'named', source: 'ae.connector', detailType: 'Fact' }),
-          confirms: async () => true, roomTags: async (arn) => { reads.push(arn); return null; },
+          confirms: async () => ({ publishedAt: Math.floor(Date.now() / 1000), recordId: 'INC-1', admitted: [], unlinked: 0, conversation: 'conv-gone' }),
+          roomTags: async (arn) => { reads.push(arn); return null; },
         },
       );
       expect(out).toEqual({ ran: false, reason: 'the conversation the event names is gone' });
@@ -357,6 +367,6 @@ describe('a recreated pattern conversation, its id and its lead', () => {
     expect(conversationPatternErrors({ wide: { initiation: 'system', conversationPattern: '{key}:{person}' } } as never).join('\n')).toMatch(/can resolve to more than 200 characters/);
     expect(conversationPatternErrors({ narrow: { initiation: 'system', conversationPattern: 'ticket:{key}' } } as never)).toEqual([]);
     expect(MAX_PATTERN_RESOLVED).toBe(200);
-    expect(read('lambda/src/router-agent-handler.ts')).toContain('if (resolved.length > MAX_PATTERN_RESOLVED) return refuse(');
+    expect(routerSource()).toContain('if (resolved.length > MAX_PATTERN_RESOLVED) return refuse(');
   });
 });

@@ -92,10 +92,14 @@ describe('no handler reads the registry before it loads it', () => {
           const start = text.search(new RegExp(`\\n(?:const|async function|function)\\s+${wrapped}\\b`));
           body = start < 0 ? '' : text.slice(start, start + 400);
         }
-        if (!/await loadProfileRegistry\(\)|withProfileRegistry\(/.test(body)) missing.push(`${rel(f)} ${h}`);
+        // A router function's entry reads the registry through `readRouterInputs` (lib/router/router-entry.ts), held below to load it.
+        if (!/await loadProfileRegistry\(\)|withProfileRegistry\(|await readRouterInputs\(/.test(body)) missing.push(`${rel(f)} ${h}`);
       }
     }
     expect(missing).toEqual([]);
+    const entry = fs.readFileSync(path.join(__dirname, '../../lambda/src/lib/router/router-entry.ts'), 'utf8');
+    const inputs = entry.slice(entry.indexOf('export async function readRouterInputs('));
+    expect(inputs.slice(0, inputs.indexOf('\n}\n'))).toMatch(/await loadProfileRegistry\(\);/);
   });
 
   it('reads nothing from the registry while a handler module loads', () => {

@@ -102,9 +102,9 @@ import {
   adjudicateReplayLabel,
 } from './classifier-replay.js';
 import { evaluateClassifierGate } from '../lib/classifier-gate.js';
-import { DEFAULT_COMPLIANCE_RULES } from '../../../lib/config/compliance-rules.js';
-import { INTERNAL_MARKER_FINDING_IDS } from '../../../lib/config/guardrail-masks.js';
-import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy.js';
+import { DEFAULT_COMPLIANCE_RULES } from '../../../lib/config/compliance-rules';
+import { INTERNAL_MARKER_FINDING_IDS } from '../../../lib/config/guardrail-masks';
+import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy';
 import { responder, originsFrom, requestOrigin } from '../lib/http-response.js';
 import { loadProfileRegistry } from '../../../lib/profile-registry';
 
@@ -306,9 +306,8 @@ export async function handler(
       // the client body — so attribution can't be spoofed. Intercepted before query dispatch.
       const mod = await maybeRecordModeration(event.body, callerSub, (await callerPerson(event))?.contact ?? { email: null, name: null });
       if (mod) return mod;
-      // The complete raw event log reads conversation ARCHIVE content — a SEPARABLE authorization
-      // from base admin (a future role can be denied it). Interim group gate; IAM-enforceable
-      // capability is the tracked follow-up. See callerCanReadArchive.
+      // The complete raw event log reads conversation ARCHIVE content, its own authorization: its own path's grant at the
+      // gateway, and a trusted administrator's signed call here (`callerCanReadArchive`), never a group alone.
       if (isArchiveReadBody(event.body) && !callerCanReadArchive(event)) {
         return error(403, 'Archive-view permission required');
       }
@@ -1409,6 +1408,8 @@ const POST_DISPATCH: Record<
   workflow_editions: { fn: getWorkflowEditions, dataKey: 'data' },
   // Every run of a process, grouped by process, workflow and team (SPEC-PROCESSES P9). See `getProcessRuns`.
   process_runs: { fn: getProcessRuns, dataKey: 'data' },
+  // One fan-out and every leaf its reply recorded, for the process view's drill (section 8.1). See `getFanOutLeaves`.
+  fan_out_leaves: { fn: getFanOutLeaves, dataKey: 'data' },
   task_rework: { fn: getTaskRework, dataKey: 'data' },
   // A delivered document's own scores, by intent and task type or per conversation (FR22). See
   // `getDocumentEvaluation`.
@@ -1727,6 +1728,10 @@ const LATENCY_DIM = {
   assistant: `COALESCE(e.assistant, c.assistant, m.assistant, 'unknown')`,
   label: `lbl.delivery_option`,
   entry: `COALESCE(m.turn_entry, 'unknown')`,
+  // HOW A RELAYED TURN ARRIVED AND WHAT IT PROVED (migrations 108, 110): NULL on a typed turn, so the three group apart from it.
+  via: `m.relayed_via`,
+  assurance: `m.relayed_assurance`,
+  stepUp: `m.relayed_step_up`,
   role: `COALESCE(e.assistant_role, m.assistant_role, 'unknown')`,
   version: `COALESCE(e.profile_version, m.profile_version)`,
   round: `COALESCE(m.battle_round::text, 'none')`,
@@ -1876,6 +1881,8 @@ function buildParamsFromBody(body: Record<string, unknown>): BodyParams {
     'workflow',
     // The process, and one process's runs, a process read is narrowed to (`?process=`, `?processId=`, SPEC-PROCESSES P9).
     'process', 'processId',
+    // The fan-out a leaf drill reads (`?fanOutId=`, DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 8.1).
+    'fanOutId',
     // The ROOM's classification, which became a separate question when `agent_type` stopped carrying
     // it and started carrying the assistant that answered.
     'conversationClassification',
@@ -2047,6 +2054,12 @@ async function handlePostQuery(
   const teamReach = assistant && callerScope !== null
     ? defaultProfileRegistry.classificationValues().filter((c) => classificationAllowed(c, callerScope))
     : null;
+  // A SCOPED CALLER ON THE ROOT ROUTE is bounded in SQL as a team is, wherever the query takes the classification set: its rows
+  // (a process's runs among them) carry no classification for the row filter to read, so the bound is in the query itself.
+  if (!assistant && callerScope !== null && ASSISTANT_FILTERED_QUERIES.has(queryType)) {
+    (params as Record<string, unknown>).conversationClassifications =
+      defaultProfileRegistry.classificationValues().filter((c) => classificationAllowed(c, callerScope));
+  }
   if (assistant && ASSISTANT_BOUND_QUALITY.has(queryType)) {
     // A TEAM'S TRIAGE AND LABELS: its own assistant's responses, in rooms its clearance reaches.
     const reach = teamReach ?? [];
@@ -2187,6 +2200,8 @@ export const ASSISTANT_FILTERED_QUERIES: ReadonlySet<string> = new Set([
   'task_rework',
   // A process's runs, over its messages and run-end records filtered by assistant (its run key) and classification.
   'process_runs',
+  // One fan-out's leaves, read only through a reply the assistant posted in a room the clearance reaches.
+  'fan_out_leaves',
   'latency_exchanges',
   // Attributed per turn through `exchanges` (Phase 6), so a room with several assistants splits by
   // who answered, and a row no exchange claims - including one migration 055 could not backfill - is no
@@ -5358,6 +5373,9 @@ async function getMessageFlow(
     `SELECT ${LATENCY_DIM.entry} AS path,
             ${FLOW_INTENT_SQL} AS intent,
             ${FLOW_OUTCOME_SQL} AS outcome,
+            ${LATENCY_DIM.via} AS relayed_via,
+            ${LATENCY_DIM.assurance} AS relayed_assurance,
+            ${LATENCY_DIM.stepUp} AS relayed_step_up,
             COUNT(*)::int AS turns,
             ROUND(AVG(vl.ttff_ms))::int AS avg_ttff_ms, COUNT(vl.ttff_ms)::int AS ttff_n,
             ROUND(AVG(${FLOW_E2E_SQL}))::int AS avg_e2e_ms, COUNT(${FLOW_E2E_SQL})::int AS e2e_n,
@@ -5376,7 +5394,7 @@ async function getMessageFlow(
        ${LATENCY_TURN_JOINS_SQL}
       WHERE ${FLOW_POPULATION_SQL}
         ${FLOW_FILTER_SQL}
-      GROUP BY 1, 2, 3
+      GROUP BY 1, 2, 3, 4, 5, 6
       ORDER BY turns DESC`,
     [win.range, ...flowFilterParams(params)],
   );
@@ -5439,7 +5457,7 @@ async function getWelcomeFlow(
 export const WELCOME_FLOW_COLUMNS = ['kind', 'welcomes', 'measured', 'avg_ms', 'p95_ms'] as const;
 
 export const MESSAGE_FLOW_COLUMNS = [
-  'path', 'intent', 'outcome', 'turns',
+  'path', 'intent', 'outcome', 'relayed_via', 'relayed_assurance', 'relayed_step_up', 'turns',
   'avg_ttff_ms', 'ttff_n', 'avg_e2e_ms', 'e2e_n', 'avg_inbound_ms', 'inbound_n', 'avg_router_ms', 'router_n',
   'avg_classifier_ms', 'classifier_n', 'avg_total_ms', 'total_n', 'avg_guard_ms', 'guard_n', 'avg_resolve_ms',
   'resolve_n', 'poll_n', 'avg_latency_ms', 'latency_n', 'avg_model_ms', 'model_n', 'avg_tool_ms', 'tool_n', 'cold_n',
@@ -5493,6 +5511,7 @@ async function getFlowTurns(
     `SELECT m.id AS message_id, e.id AS exchange_id, m.channel_arn, m.created_at,
             ${LATENCY_DIM.entry} AS path, ${FLOW_INTENT_SQL} AS intent, ${FLOW_OUTCOME_SQL} AS outcome,
             ${LATENCY_DIM.assistant} AS assistant, ${LATENCY_DIM.classification} AS conversation_classification,
+            ${LATENCY_DIM.via} AS relayed_via, ${LATENCY_DIM.assurance} AS relayed_assurance, ${LATENCY_DIM.stepUp} AS relayed_step_up,
             vl.ttff_ms, ${FLOW_E2E_SQL} AS e2e_ms, m.total_ms, m.bedrock_model, m.input_tokens, m.output_tokens,
             e.task_type, e.task_step, e.task_state, e.model_kind, e.model_from,
             ${ROUTED_AS_SQL} AS routed_as,
@@ -5530,6 +5549,7 @@ async function getFlowTurn(
             ${LATENCY_DIM.entry} AS path, ${FLOW_INTENT_SQL} AS intent, ${FLOW_OUTCOME_SQL} AS outcome,
             ${LATENCY_DIM.assistant} AS assistant, ${LATENCY_DIM.classification} AS conversation_classification,
             ${LATENCY_DIM.version} AS profile_version,
+            ${LATENCY_DIM.via} AS relayed_via, ${LATENCY_DIM.assurance} AS relayed_assurance, ${LATENCY_DIM.stepUp} AS relayed_step_up,
             vl.ttff_ms, ${FLOW_E2E_SQL} AS e2e_ms, e.inbound_ms, m.router_ms, m.classifier_ms, m.guard_ms, m.placeholder_resolve_ms,
             m.poll_ms, m.latency_ms, m.model_ms, m.tool_ms, m.total_ms, m.cold_start,
             m.bedrock_model, m.input_tokens, m.output_tokens, e.task_id,
@@ -7990,18 +8010,56 @@ async function getWorkflowEditions(
  * row to one process, and `?processId=` to one process id, so the drill reads that process's own row (ended, succeeded, end
  * to end) beside its runs. Aurora only.
  */
-const PROCESS_RUNS_CTE = `WITH msg_runs AS (
+const PROCESS_RUNS_CTE = `WITH
+     -- THE PROCESSES THE WINDOW HOLDS ARE THE ONES THAT STARTED IN IT. Every process a run of which said something in the window
+     -- (seen), less any process that said something before it (started there, read in an earlier window), each found through the
+     -- metadata index. A process is then read over the read range ($7, the window's start to now), so one that started in the
+     -- window and ends after it reads as it ran, and none is measured over only part of its life.
+     seen AS (
+       SELECT m.metadata->'processRun'->>'processId' AS process_id
+         FROM messages m
+        WHERE m.created_at >= lower($1::tstzrange) AND m.created_at < upper($1::tstzrange)
+          AND m.workflow_run_key IS NOT NULL AND m.metadata ? 'processRun'
+          AND ($3::varchar IS NULL OR m.assistant = $3)
+          AND ($4::varchar IS NULL OR m.conversation_classification = $4)
+          AND ($5::text[] IS NULL OR m.conversation_classification = ANY($5))
+       UNION
+       SELECT f.metadata->>'processId'
+         FROM messages f
+        WHERE f.event_type = 'AE_RUN_ENDED' AND f.metadata ? 'processId'
+          AND f.created_at >= lower($1::tstzrange) AND f.created_at < upper($1::tstzrange)
+          AND ($3::varchar IS NULL OR f.metadata->>'runKey' LIKE '%#' || $3)
+          AND ($4::varchar IS NULL OR f.metadata->>'classification' = $4)
+          AND ($5::text[] IS NULL OR f.metadata->>'classification' = ANY($5))
+     ),
+     started AS MATERIALIZED (
+       SELECT s.process_id FROM seen s
+        WHERE s.process_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM messages b
+                           WHERE b.created_at < lower($1::tstzrange)
+                             AND b.metadata @> jsonb_build_object('processRun', jsonb_build_object('processId', s.process_id)))
+          AND NOT EXISTS (SELECT 1 FROM messages b
+                           WHERE b.created_at < lower($1::tstzrange) AND b.event_type = 'AE_RUN_ENDED'
+                             AND b.metadata @> jsonb_build_object('processId', s.process_id))
+     ),
+     msg_runs AS (
        SELECT m.workflow_run_key AS run_key, MAX(m.workflow_name) AS workflow, MIN(m.created_at) AS first_at,
               MAX(m.metadata->'processRun'->>'processId') AS process_id, MAX(m.metadata->'processRun'->>'process') AS process,
               MAX(m.metadata->'processRun'->>'processEdition') AS edition, MAX(m.metadata->'processRun'->>'ownerTeam') AS owner_team,
+              -- THE STAGE THAT ENDS THE PROCESS, where its version declares one, as the process's first run carries it.
+              MAX(m.metadata->'processRun'->'finalStage'->>'workflow') AS final_workflow, MAX(m.metadata->'processRun'->'finalStage'->>'step') AS final_step,
+              -- THE STEPS THE RUN SAID SOMETHING IN, so a final stage the run reached without an outcome of its own still counts.
+              ARRAY_AGG(DISTINCT m.workflow_step) FILTER (WHERE m.workflow_step IS NOT NULL) AS steps_said,
+              -- THE RUN REOPENED THE PROCESS (a reopened task's run), so the process ends where it ends.
+              BOOL_OR(m.metadata->'processRun'->>'reopen' = 'true') AS reopen,
               -- THE VERSION THE RUN RAN ON (its origin), so a run is read against its own stages whatever is active now.
               MAX(m.workflow_origin_config_id) AS origin_config_id,
               -- THE CONVERSATION THE RUN RAN IN: the one its first message was said in, so the console opens the run where it ran.
               (ARRAY_AGG(m.channel_arn ORDER BY m.created_at))[1] AS channel_arn
          FROM messages m
-        WHERE m.created_at >= lower($1::tstzrange) AND m.created_at < upper($1::tstzrange)
+        WHERE m.created_at >= lower($7::tstzrange) AND m.created_at < upper($7::tstzrange)
           AND m.workflow_run_key IS NOT NULL AND m.metadata ? 'processRun'
-          AND ($3::varchar IS NULL OR m.assistant = $3)
+          AND m.metadata->'processRun'->>'processId' IN (SELECT process_id FROM started)
           AND ($4::varchar IS NULL OR m.conversation_classification = $4)
           AND ($5::text[] IS NULL OR m.conversation_classification = ANY($5))
         GROUP BY m.workflow_run_key
@@ -8010,20 +8068,25 @@ const PROCESS_RUNS_CTE = `WITH msg_runs AS (
        SELECT DISTINCT ON (f.metadata->>'runKey') f.metadata->>'runKey' AS run_key, f.metadata->>'workflow' AS workflow,
               f.metadata->>'processId' AS process_id, f.metadata->>'process' AS process, f.metadata->>'processEdition' AS edition,
               f.metadata->>'ownerTeam' AS owner_team, f.metadata->>'disposition' AS disposition,
-              f.metadata->'steps' AS steps, f.created_at AS ended_at, f.channel_arn
+              f.metadata->'finalStage'->>'workflow' AS final_workflow, f.metadata->'finalStage'->>'step' AS final_step,
+              f.metadata->'steps' AS steps, f.created_at AS ended_at, f.channel_arn, f.metadata->>'reopen' = 'true' AS reopen
          FROM messages f
         WHERE f.event_type = 'AE_RUN_ENDED' AND f.metadata ? 'processId'
-          AND f.created_at >= lower($1::tstzrange) AND f.created_at < upper($1::tstzrange)
-          AND ($3::varchar IS NULL OR f.metadata->>'runKey' LIKE '%#' || $3)
+          AND f.created_at >= lower($7::tstzrange) AND f.created_at < upper($7::tstzrange)
+          AND f.metadata->>'processId' IN (SELECT process_id FROM started)
           AND ($4::varchar IS NULL OR f.metadata->>'classification' = $4)
           AND ($5::text[] IS NULL OR f.metadata->>'classification' = ANY($5))
         ORDER BY f.metadata->>'runKey', f.created_at
      ),
-     runs AS (
+     -- EVERY RUN OF THE PROCESSES, whichever assistant's workflow it is, so whether a process has ended and succeeded is decided
+     -- over all of it: a view narrowed to one assistant never reads a process as ended because the run still open is another's.
+     all_runs AS (
        SELECT COALESCE(m.run_key, e.run_key) AS run_key, COALESCE(e.process_id, m.process_id) AS process_id,
               COALESCE(e.process, m.process) AS process, COALESCE(e.workflow, m.workflow) AS workflow,
               COALESCE(e.owner_team, m.owner_team) AS owner_team, COALESCE(e.edition, m.edition) AS edition,
               COALESCE(m.first_at, e.ended_at) AS started_at, e.ended_at, e.disposition, e.steps, m.origin_config_id,
+              COALESCE(e.final_workflow, m.final_workflow) AS final_workflow, COALESCE(e.final_step, m.final_step) AS final_step,
+              m.steps_said, COALESCE(e.reopen, false) OR COALESCE(m.reopen, false) AS reopen,
               COALESCE(m.channel_arn, e.channel_arn) AS channel_arn,
               -- THE ASSISTANT WHOSE WORKFLOW THE RUN IS: the one its run key names last (its last segment after #).
               SUBSTRING(COALESCE(m.run_key, e.run_key) FROM '#([^#]+)$') AS assistant
@@ -8031,11 +8094,47 @@ const PROCESS_RUNS_CTE = `WITH msg_runs AS (
         WHERE ($2::varchar IS NULL OR COALESCE(e.process, m.process) = $2)
           AND ($6::varchar IS NULL OR COALESCE(e.process_id, m.process_id) = $6)
      ),
+     -- THE RUNS SHOWN AND COSTED: the chosen assistant's workflows' runs (the one its run key names last), else every run.
+     runs AS (
+       SELECT * FROM all_runs a WHERE $3::varchar IS NULL OR a.assistant = $3
+     ),
+     -- THE STAGE THAT ENDS THE PROCESS, as one run carries it (the earliest that names one), so its workflow and step are a pair.
+     proc_final AS (
+       SELECT DISTINCT ON (process_id) process_id, final_workflow, final_step
+         FROM all_runs WHERE final_step IS NOT NULL
+        ORDER BY process_id, started_at, run_key
+     ),
+     -- A RUN THAT ENDED THE PROCESS: one of the final stage's workflow that reached the final step (its end record names it, or it
+     -- said something in it) and has itself ended, or a run that reopened the process and has ended, since a reopened process is
+     -- done again only when its reopen is.
+     finals AS (
+       SELECT r.process_id, r.run_key, r.ended_at FROM all_runs r JOIN proc_final pf ON pf.process_id = r.process_id
+        WHERE pf.final_step IS NOT NULL AND r.ended_at IS NOT NULL
+          AND ((r.workflow = pf.final_workflow
+                AND (r.steps @> jsonb_build_array(jsonb_build_object('step', pf.final_step)) OR pf.final_step = ANY(r.steps_said)))
+               OR r.reopen)
+     ),
+     -- A PROCESS HAS ENDED once every run of it seen has ended (O31: both tracks of an incident) and, where it declares a final
+     -- stage, a run of it ended there, so a process waiting between its workflows reads as open. Its end is the final stage's run's
+     -- end where it declares one, so a run that joins after it (an alarm changing again) is counted and never moves the end; else its
+     -- last run's end. It succeeded where it ended and every run of it succeeded.
      procs AS (
-       SELECT process_id, MAX(process) AS process, MIN(started_at) AS started_at, MAX(ended_at) AS ended_at,
-              BOOL_AND(ended_at IS NOT NULL) AS all_ended, BOOL_AND(COALESCE(disposition = 'success', false)) AS all_succeeded,
-              (ARRAY_AGG(edition ORDER BY started_at) FILTER (WHERE edition IS NOT NULL))[1] AS edition
-         FROM runs GROUP BY process_id
+       SELECT r.process_id, MAX(r.process) AS process, MIN(r.started_at) AS started_at,
+              CASE WHEN BOOL_AND(r.ended_at IS NOT NULL)
+                    AND (MAX(pf.final_step) IS NULL OR EXISTS (SELECT 1 FROM finals f WHERE f.process_id = r.process_id))
+                   THEN COALESCE((SELECT MAX(f.ended_at) FROM finals f WHERE f.process_id = r.process_id), MAX(r.ended_at)) END AS ended_at,
+              BOOL_AND(r.ended_at IS NOT NULL) AND (MAX(pf.final_step) IS NULL OR EXISTS (SELECT 1 FROM finals f WHERE f.process_id = r.process_id)) AS all_ended,
+              -- IT SUCCEEDED where every run did and no run's final stage ended on a deadline or a failure, so a review whose
+              -- deadline passed, or a branch the workflow takes on a failure, never counts as a success.
+              BOOL_AND(COALESCE(r.disposition = 'success', false))
+                AND NOT EXISTS (SELECT 1 FROM all_runs fr, jsonb_array_elements(COALESCE(fr.steps, '[]'::jsonb)) AS st
+                                 WHERE fr.process_id = r.process_id AND fr.workflow = MAX(pf.final_workflow) AND st->>'step' = MAX(pf.final_step)
+                                   AND (st->>'outcome' = 'task:deadline' OR st->>'outcome' LIKE 'task:failure:%')) AS all_succeeded,
+              (ARRAY_AGG(r.edition ORDER BY r.started_at) FILTER (WHERE r.edition IS NOT NULL))[1] AS edition,
+              MAX(pf.final_workflow) AS final_workflow, MAX(pf.final_step) AS final_step
+         FROM all_runs r LEFT JOIN proc_final pf ON pf.process_id = r.process_id
+        WHERE r.process_id IN (SELECT process_id FROM runs)
+        GROUP BY r.process_id
      )`;
 
 const msBetween = (a: string, b: string) => `EXTRACT(EPOCH FROM (${b} - ${a})) * 1000`;
@@ -8045,7 +8144,9 @@ async function getProcessRuns(
 ): Promise<APIGatewayProxyResult> {
   const win = queryWindow(params, 30, 180);
   const conversationClassifications = (params as Record<string, unknown>).conversationClassifications as string[] | undefined ?? null;
-  const args = [win.range, params.process || null, params.agentType || null, params.conversationClassification || null, conversationClassifications, params.processId || null];
+  // THE READ RANGE ($7) spans the window's start to now, so a process chosen by its start ($1) is read through to its end.
+  const readRange = `[${new Date(win.startMs).toISOString()},${new Date(Number.isFinite(win.endMs) ? Math.max(Date.now(), win.endMs) : Date.now()).toISOString()})`;
+  const args = [win.range, params.process || null, params.agentType || null, params.conversationClassification || null, conversationClassifications, params.processId || null, readRange];
   const groups = await query(
     `${PROCESS_RUNS_CTE}
      SELECT 'process'::text AS dimension, p.process, NULL::text AS workflow, NULL::text AS owner_team,
@@ -8089,7 +8190,14 @@ async function getProcessRuns(
                    WHEN u.asked_run_key IS NOT NULL THEN u.asked_step
                    WHEN u.run_key IS NOT NULL THEN u.step
                    ELSE s.workflow_step END AS step,
-              s.assistant, s.bedrock_model, s.input_tokens, s.output_tokens, s.created_at AS at
+              s.assistant, s.bedrock_model, s.input_tokens, s.output_tokens, s.created_at AS at,
+              s.id AS row_id, s.channel_arn, s.message_id, s.model_ms, s.tool_ms,
+              -- THE TURN'S MODEL CALLS, as its steps record them on its newest edit carrying them (else the create): each call's own
+              -- model, tokens and prompt cache, so a turn that moved between models is priced at each, and a cached turn is priced
+              -- for what it read and wrote, never as free. Their tokens are summed, so what they do not account for is priced too.
+              calls.list AS calls, calls.tokens_in AS calls_in, calls.tokens_out AS calls_out,
+              -- THE CLASSIFIER'S CALL ON THE SAME TURN, at its own model.
+              s.classifier_model, s.classifier_tokens_in, s.classifier_tokens_out
          FROM messages s
          LEFT JOIN LATERAL (
            SELECT x.metadata->'askedStep'->>'runKey' AS asked_run_key, x.metadata->'askedStep'->>'step' AS asked_step,
@@ -8100,20 +8208,34 @@ async function getProcessRuns(
             ORDER BY (x.metadata ? 'askedStep') DESC, x.created_at DESC
             LIMIT 1
          ) u ON TRUE
-        WHERE s.created_at >= lower($1::tstzrange) AND s.created_at < upper($1::tstzrange)
+         LEFT JOIN LATERAL (
+           SELECT c.list,
+                  (SELECT COALESCE(SUM((e->>'tokensIn')::numeric), 0) FROM jsonb_array_elements(c.list) AS e) AS tokens_in,
+                  (SELECT COALESCE(SUM((e->>'tokensOut')::numeric), 0) FROM jsonb_array_elements(c.list) AS e) AS tokens_out
+             FROM (SELECT COALESCE(
+                    (SELECT x.metadata->'steps' FROM messages x
+                      WHERE x.channel_arn = s.channel_arn AND x.event_type = 'UPDATE_CHANNEL_MESSAGE' AND x.base_message_id = s.message_id
+                        AND jsonb_typeof(x.metadata->'steps') = 'array'
+                      ORDER BY x.created_at DESC LIMIT 1),
+                    CASE WHEN jsonb_typeof(s.metadata->'steps') = 'array' THEN s.metadata->'steps' END,
+                    '[]'::jsonb) AS list) c
+         ) calls ON TRUE
+        WHERE s.created_at >= lower($7::tstzrange) AND s.created_at < upper($7::tstzrange)
           AND s.event_type = 'CREATE_CHANNEL_MESSAGE' AND s.is_bot = true
           AND ($4::varchar IS NULL OR s.conversation_classification = $4)
           AND ($5::text[] IS NULL OR s.conversation_classification = ANY($5))
      ),
-     -- WHEN EACH STEP FIRST SAID SOMETHING: a run's own message by its own step, and a task's turn by the step its answer names,
-     -- at the turn's first message (its placeholder), not at the answer's edit, so a request's stage starts when its work did.
-     step_firsts AS MATERIALIZED (
-       SELECT f.run_key, f.step, MIN(f.at) AS at
+     -- WHEN EACH PASS OF A STEP BEGAN: a run's own message by its own step, and a task's turn by the step its answer names, at the
+     -- turn's first message (its placeholder), not at the answer's edit, so a request's stage starts when its work did. A run that
+     -- comes back to a step (a loop) begins a second pass there, so every pass is timed in its own stage rather than folded into
+     -- the first: a row is kept wherever the run's step is not the one it said something in just before.
+     step_said AS MATERIALIZED (
+       SELECT f.run_key, f.step, f.at
          FROM (
            SELECT COALESCE(s.metadata->'askedStep'->>'runKey', s.workflow_run_key) AS run_key,
                   COALESCE(s.metadata->'askedStep'->>'step', s.workflow_step) AS step, s.created_at AS at
              FROM messages s
-            WHERE s.created_at >= lower($1::tstzrange) AND s.created_at < upper($1::tstzrange)
+            WHERE s.created_at >= lower($7::tstzrange) AND s.created_at < upper($7::tstzrange)
               AND COALESCE(s.metadata->'askedStep'->>'step', s.workflow_step) IS NOT NULL
               AND ($4::varchar IS NULL OR s.conversation_classification = $4)
               AND ($5::text[] IS NULL OR s.conversation_classification = ANY($5))
@@ -8121,21 +8243,105 @@ async function getProcessRuns(
            SELECT m.run_key, m.step, m.at FROM step_msgs m WHERE m.step IS NOT NULL
          ) f
         WHERE f.run_key IN (SELECT run_key FROM runs)
-        GROUP BY f.run_key, f.step
      ),
-     step_usage AS MATERIALIZED (
-       SELECT m.run_key, m.step, MIN(m.assistant) AS assistant, m.bedrock_model AS model,
-              SUM(m.input_tokens) AS tokens_in, SUM(m.output_tokens) AS tokens_out
+     step_firsts AS MATERIALIZED (
+       SELECT v.run_key, v.step, v.at FROM (
+         SELECT s.run_key, s.step, s.at, LAG(s.step) OVER (PARTITION BY s.run_key ORDER BY s.at, s.step) AS prev FROM step_said s
+       ) v
+        WHERE v.prev IS DISTINCT FROM v.step
+     ),
+     -- A STEP'S LAST WORD AND ITS TASK'S SETTLEMENT, so a step the run went on beside (continue alongside or opened) is timed
+     -- on its own lane, between its first message and its task's settlement, else the last thing said under it, and never cuts the
+     -- stages the run went on to.
+     step_settles AS MATERIALIZED (
+       SELECT t.metadata->>'runKey' AS run_key, t.metadata->>'step' AS step, MIN(t.created_at) AS settled_at
+         FROM messages t
+        WHERE t.event_type = 'AE_TASK_SETTLED' AND t.metadata->>'terminal' IS NOT NULL AND t.metadata ? 'step'
+          AND t.created_at >= lower($7::tstzrange) AND t.created_at < upper($7::tstzrange)
+          AND t.metadata->>'runKey' IN (SELECT run_key FROM runs)
+        GROUP BY t.metadata->>'runKey', t.metadata->>'step'
+     ),
+     step_ends AS MATERIALIZED (
+       SELECT s.run_key, s.step, MAX(s.at) AS last_at, MIN(x.settled_at) AS settled_at
+         FROM step_said s LEFT JOIN step_settles x ON x.run_key = s.run_key AND x.step = s.step
+        GROUP BY s.run_key, s.step
+     ),
+     -- THE FAN-OUTS A STEP RAN (migration 114): a step message whose exchange carries a fan-out id. One row per fan-out, however
+     -- many exchanges the reply answers.
+     step_fan_outs AS MATERIALIZED (
+       SELECT DISTINCT m.run_key, m.step, ex.fan_out_id, m.channel_arn, m.message_id
          FROM step_msgs m
+         JOIN exchanges ex ON ex.agent_message_id = m.row_id AND ex.fan_out_id IS NOT NULL
         WHERE m.step IS NOT NULL AND m.run_key IN (SELECT run_key FROM runs)
-        GROUP BY m.run_key, m.step, m.bedrock_model
+     ),
+     -- EVERY LEAF OF THOSE FAN-OUTS, and only the leaves the step's own reply recorded: matched by the fan-out id AND the reply's
+     -- conversation and message id, so a leaf another run's reply recorded is never counted here.
+     step_leaves AS MATERIALIZED (
+       SELECT f.run_key, f.step, f.fan_out_id, l.leaf_key, l.status, l.model_id, l.input_tokens, l.output_tokens, l.cache_read_tokens,
+              l.model_ms, l.tool_ms
+         FROM step_fan_outs f
+         JOIN fan_out_leaves l ON l.fan_out_id = f.fan_out_id AND l.channel_arn = f.channel_arn AND l.source_message_id = f.message_id
+     ),
+     -- A STEP'S COST IS ITS TURNS' MODEL CALLS AND ITS LEAVES' TOKENS, each priced at its own model by the one rate table
+     -- (stepCosts): every call the turn's steps record, at that call's model; what those calls do not account for in the turn's
+     -- totals, at the turn's model; and the classifier's call, at the classifier's model. A run's turn that names no step is kept
+     -- under no step, so the process's cost holds every turn its runs spent on.
+     step_usage AS MATERIALIZED (
+       SELECT c.run_key, c.step, MIN(c.assistant) AS assistant, c.model,
+              SUM(c.tokens_in) AS tokens_in, SUM(c.tokens_out) AS tokens_out, SUM(c.cache_read) AS cache_read, SUM(c.cache_write) AS cache_write
+         FROM (
+           SELECT m.run_key, m.step, m.assistant, COALESCE(NULLIF(e->>'modelId', ''), m.bedrock_model) AS model,
+                  (e->>'tokensIn')::numeric AS tokens_in, (e->>'tokensOut')::numeric AS tokens_out,
+                  (e->>'cacheReadTokens')::numeric AS cache_read, (e->>'cacheWriteTokens')::numeric AS cache_write
+             FROM step_msgs m CROSS JOIN LATERAL jsonb_array_elements(m.calls) AS e
+           UNION ALL
+           SELECT m.run_key, m.step, m.assistant, m.bedrock_model,
+                  GREATEST(COALESCE(m.input_tokens, 0) - m.calls_in, 0), GREATEST(COALESCE(m.output_tokens, 0) - m.calls_out, 0), NULL, NULL
+             FROM step_msgs m
+            WHERE m.bedrock_model IS NOT NULL AND (COALESCE(m.input_tokens, 0) > m.calls_in OR COALESCE(m.output_tokens, 0) > m.calls_out)
+           UNION ALL
+           SELECT m.run_key, m.step, m.assistant, m.classifier_model, m.classifier_tokens_in, m.classifier_tokens_out, NULL, NULL
+             FROM step_msgs m
+            WHERE m.classifier_model IS NOT NULL AND (COALESCE(m.classifier_tokens_in, 0) > 0 OR COALESCE(m.classifier_tokens_out, 0) > 0)
+         ) c
+        WHERE c.run_key IN (SELECT run_key FROM runs)
+        GROUP BY c.run_key, c.step, c.model
+       UNION ALL
+       SELECT l.run_key, l.step, NULL, l.model_id, SUM(l.input_tokens), SUM(l.output_tokens), SUM(l.cache_read_tokens), NULL
+         FROM step_leaves l
+        GROUP BY l.run_key, l.step, l.model_id
+     ),
+     -- PER STEP THAT FANNED OUT: its fan-outs, its leaves by status, the fan-outs with a leaf that did not complete (a partial collation), and
+     -- the leaves' model and tool time. Counted over the rows, never a stored total.
+     step_fan_out_facts AS MATERIALIZED (
+       SELECT l.run_key, l.step, COUNT(DISTINCT l.fan_out_id) AS fan_outs, COUNT(*) AS leaves,
+              COUNT(*) FILTER (WHERE l.status = 'completed') AS completed,
+              COUNT(*) FILTER (WHERE l.status = 'partial') AS partial,
+              COUNT(*) FILTER (WHERE l.status = 'failed') AS failed,
+              COUNT(DISTINCT l.fan_out_id) FILTER (WHERE l.status <> 'completed') AS partial_collations,
+              SUM(COALESCE(l.model_ms, 0) + COALESCE(l.tool_ms, 0)) AS leaf_ms,
+              -- Which fan-outs, so the drill opens each one (the fan_out_leaves query).
+              ARRAY_AGG(DISTINCT l.fan_out_id) AS fan_out_ids
+         FROM step_leaves l
+        GROUP BY l.run_key, l.step
      )
      SELECT r.process_id, r.process, p.edition AS process_edition, r.workflow, r.owner_team, r.disposition, r.steps, r.origin_config_id,
             r.channel_arn, r.assistant, r.started_at, r.ended_at, p.started_at AS process_started_at,
+            -- WHETHER AND WHEN THE PROCESS ENDED, as the grouped rows decide it (its final stage, where declared), so the drill and
+            -- the list never disagree on a process's end.
+            p.all_ended AS process_ended, p.ended_at AS process_ended_at, p.all_ended AND p.all_succeeded AS process_succeeded, p.final_workflow, p.final_step,
             (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('step', f.step, 'at', f.at) ORDER BY f.at, f.step), '[]'::json)
                FROM step_firsts f WHERE f.run_key = r.run_key) AS step_times,
-            (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('step', u.step, 'assistant', u.assistant, 'model', u.model, 'tokensIn', u.tokens_in, 'tokensOut', u.tokens_out)), '[]'::json)
-               FROM step_usage u WHERE u.run_key = r.run_key) AS step_usage
+            (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('step', e.step, 'lastAt', e.last_at, 'settledAt', e.settled_at)), '[]'::json)
+               FROM step_ends e WHERE e.run_key = r.run_key) AS step_ends,
+            (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('step', u.step, 'assistant', u.assistant, 'model', u.model, 'tokensIn', u.tokens_in, 'tokensOut', u.tokens_out,
+                      'cacheReadTokens', u.cache_read, 'cacheWriteTokens', u.cache_write)), '[]'::json)
+               FROM step_usage u WHERE u.run_key = r.run_key) AS step_usage,
+            -- The step's own messages' model and tool time rides beside its leaves', so its compute is derived as their sum.
+            (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('step', x.step, 'fanOuts', x.fan_outs, 'leaves', x.leaves, 'completed', x.completed,
+                      'partial', x.partial, 'failed', x.failed, 'partialCollations', x.partial_collations, 'leafMs', x.leaf_ms, 'fanOutIds', x.fan_out_ids,
+                      'ownMs', (SELECT SUM(COALESCE(m.model_ms, 0) + COALESCE(m.tool_ms, 0)) FROM step_msgs m WHERE m.run_key = x.run_key AND m.step = x.step))), '[]'::json)
+               FROM step_fan_out_facts x WHERE x.run_key = r.run_key) AS step_fan_outs
        FROM runs r JOIN procs p ON p.process_id = r.process_id
       ORDER BY p.started_at DESC, r.started_at
       LIMIT ${PROCESS_RUNS_CAP + 1}`,
@@ -8169,6 +8375,7 @@ export function processRunRows(rows: Array<Record<string, unknown>>): Array<Reco
   const ms = (v: unknown): number | null => (v == null ? null : new Date(v as string).getTime());
   return rows.map((r) => ({
     dimension: 'run', ...r, started_at: ms(r.started_at), ended_at: ms(r.ended_at), process_started_at: ms(r.process_started_at),
+    process_ended_at: ms(r.process_ended_at), process_ended: r.process_ended === true, process_succeeded: r.process_succeeded === true,
     steps: Array.isArray(r.steps) ? (r.steps as Array<{ step?: unknown; outcome?: unknown }>).map((s) => ({ step: String(s.step ?? ''), outcome: String(s.outcome ?? '') })) : [],
     step_times: Array.isArray(r.step_times)
       ? (r.step_times as Array<{ step?: unknown; at?: unknown }>)
@@ -8176,9 +8383,56 @@ export function processRunRows(rows: Array<Record<string, unknown>>): Array<Reco
         .filter((s): s is { step: string; at: number } => !!s.step && s.at !== null && Number.isFinite(s.at))
         .sort((a, b) => a.at - b.at)
       : [],
+    // EACH STEP'S LAST MESSAGE AND ITS TASK'S SETTLEMENT, from which a step the run went on beside is timed on its own lane.
+    step_ends: Array.isArray(r.step_ends)
+      ? (r.step_ends as Array<{ step?: unknown; lastAt?: unknown; settledAt?: unknown }>)
+        .map((s) => ({ step: String(s.step ?? ''), last_at: ms(s.lastAt), settled_at: ms(s.settledAt) }))
+        .filter((s) => !!s.step)
+      : [],
     step_costs: stepCosts(r.step_usage),
     step_usage: undefined,
+    step_fan_outs: stepFanOuts(r.step_fan_outs),
   }));
+}
+
+/** A step's fan-outs as the drill reads them (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 8.1). */
+export interface StepFanOut {
+  step: string;
+  fanOuts: number;
+  leaves: number;
+  statuses: { completed: number; partial: number; failed: number };
+  /** Fan-outs collated from at least one leaf that did not complete. */
+  partialCollations: number;
+  /** The leaves' and the step's own model and tool time, in milliseconds: compute, beside the stage's wall-clock time. */
+  computeMs: number;
+  /** The fan-outs' ids, which the drill opens one at a time (`fan_out_leaves`). At most `STEP_FAN_OUT_IDS_MAX`. */
+  fanOutIds: string[];
+}
+
+/** The most fan-out ids one step's entry lists for the drill. */
+export const STEP_FAN_OUT_IDS_MAX = 20;
+
+/**
+ * EACH STEP THAT FANNED OUT: its fan-outs, its leaves by status, the partial collations and its compute. Compute is DERIVED
+ * here as the leaves' model and tool time plus the step's own messages', never read as a stored total. A step with no
+ * fan-out has no entry, so it reads exactly as a step always has.
+ */
+export function stepFanOuts(raw: unknown): StepFanOut[] {
+  const n = (v: unknown): number => (v == null || !Number.isFinite(Number(v)) ? 0 : Math.max(0, Math.round(Number(v))));
+  const out: StepFanOut[] = [];
+  for (const u of Array.isArray(raw) ? raw as Array<Record<string, unknown>> : []) {
+    if (!u || typeof u !== 'object') continue;
+    const step = String(u.step ?? '');
+    const statuses = { completed: n(u.completed), partial: n(u.partial), failed: n(u.failed) };
+    const leaves = statuses.completed + statuses.partial + statuses.failed;
+    if (!step || leaves === 0) continue;
+    const fanOutIds = (Array.isArray(u.fanOutIds) ? u.fanOutIds : [])
+      .filter((id): id is string => typeof id === 'string' && id.length > 0)
+      .sort()
+      .slice(0, STEP_FAN_OUT_IDS_MAX);
+    out.push({ step, fanOuts: n(u.fanOuts), leaves, statuses, partialCollations: n(u.partialCollations), computeMs: n(u.leafMs) + n(u.ownMs), fanOutIds });
+  }
+  return out;
 }
 
 /**
@@ -8189,17 +8443,196 @@ export function processRunRows(rows: Array<Record<string, unknown>>): Array<Reco
 export function stepCosts(raw: unknown): Array<{ step: string; assistant: string | null; usd: number | null; unpriced: number }> {
   const out = new Map<string, { step: string; assistant: string | null; usd: number | null; unpriced: number }>();
   for (const u of Array.isArray(raw) ? raw as Array<Record<string, unknown>> : []) {
+    // A TURN THAT NAMED NO STEP is kept under the empty step, which no stage is, so it is counted with the other steps.
     const step = String(u.step ?? '');
-    if (!step) continue;
     const row = out.get(step) ?? { step, assistant: null, usd: null, unpriced: 0 };
     if (!row.assistant && typeof u.assistant === 'string') row.assistant = u.assistant;
     const tokensIn = u.tokensIn == null ? null : Number(u.tokensIn);
     const tokensOut = u.tokensOut == null ? null : Number(u.tokensOut);
-    const usd = u.model && (tokensIn !== null || tokensOut !== null) ? estimateStepCostUsd({ modelId: String(u.model), tokensIn, tokensOut }) : null;
+    const cacheReadTokens = u.cacheReadTokens == null ? null : Number(u.cacheReadTokens);
+    const cacheWriteTokens = u.cacheWriteTokens == null ? null : Number(u.cacheWriteTokens);
+    // A ROW THAT SPENT NO TOKENS COST NOTHING, and is never counted as a model the table cannot price.
+    if (!(tokensIn || tokensOut || cacheReadTokens || cacheWriteTokens)) { out.set(step, row); continue; }
+    const usd = u.model && (tokensIn !== null || tokensOut !== null || cacheReadTokens !== null || cacheWriteTokens !== null)
+      ? estimateStepCostUsd({ modelId: String(u.model), tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens }) : null;
     if (usd === null) { if (u.model) row.unpriced += 1; } else row.usd = (row.usd ?? 0) + usd;
     out.set(step, row);
   }
   return [...out.values()];
+}
+
+/**
+ * ONE FAN-OUT AND EVERY LEAF ITS REPLY RECORDED (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 8.1): the process view's drill from a
+ * stage to its fan-out and from the fan-out to each leaf. Read through the consolidated reply alone: the exchange carrying the
+ * fan-out's id, the assistant message it answers with, and the `fan_out_leaves` rows that same reply recorded (its conversation
+ * and message id). So a team's route, which binds `agentType` and the holder's clearance, returns a fan-out only when its own
+ * assistant posted the reply in a room the clearance reaches, and another assistant's leaves never appear under its id.
+ * `?fanOutId=` is required. Aurora only.
+ */
+export const FAN_OUT_LEAVES_SQL = `
+  WITH reply AS (
+    SELECT ex.fan_out_id, ex.e2e_ms, am.channel_arn, am.message_id, am.assistant, am.conversation_classification,
+           am.bedrock_model, am.input_tokens, am.output_tokens, am.model_ms, am.tool_ms, am.created_at,
+           -- THE REPLY'S MODEL CALLS, as the stage's cost reads them (step_msgs): its newest edit carrying them, else the create.
+           COALESCE(
+             (SELECT x.metadata->'steps' FROM messages x
+               WHERE x.channel_arn = am.channel_arn AND x.event_type = 'UPDATE_CHANNEL_MESSAGE' AND x.base_message_id = am.message_id
+                 AND jsonb_typeof(x.metadata->'steps') = 'array'
+               ORDER BY x.created_at DESC LIMIT 1),
+             CASE WHEN jsonb_typeof(am.metadata->'steps') = 'array' THEN am.metadata->'steps' END,
+             '[]'::jsonb) AS calls
+      FROM exchanges ex
+      JOIN messages am ON am.id = ex.agent_message_id AND am.event_type = 'CREATE_CHANNEL_MESSAGE' AND am.is_bot = true
+     WHERE ex.fan_out_id = $1
+       AND ($2::varchar IS NULL OR am.assistant = $2)
+       AND ($3::varchar IS NULL OR am.conversation_classification = $3)
+       AND ($4::text[] IS NULL OR am.conversation_classification = ANY($4))
+     ORDER BY am.created_at
+     LIMIT 1
+  )
+  SELECT r.fan_out_id, r.channel_arn, r.e2e_ms, r.assistant, r.conversation_classification, r.bedrock_model, r.input_tokens, r.output_tokens,
+         r.model_ms, r.tool_ms, r.created_at, r.calls,
+         (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT(
+                   'key', l.leaf_key, 'status', l.status, 'modelId', l.model_id, 'inputTokens', l.input_tokens,
+                   'outputTokens', l.output_tokens, 'cacheReadTokens', l.cache_read_tokens, 'modelMs', l.model_ms,
+                   'toolMs', l.tool_ms, 'iterations', l.iterations, 'toolCalls', l.tool_calls,
+                   'guardrail', l.guardrail_findings, 'modelsUsed', l.models_used, 'summary', l.summary, 'error', l.error)
+                 ORDER BY l.leaf_key), '[]'::json)
+            FROM fan_out_leaves l
+           WHERE l.fan_out_id = r.fan_out_id AND l.channel_arn = r.channel_arn AND l.source_message_id = r.message_id) AS leaves
+    FROM reply r`;
+
+async function getFanOutLeaves(
+  params: Record<string, string | undefined>
+): Promise<APIGatewayProxyResult> {
+  const fanOutId = (params.fanOutId || '').trim();
+  if (!fanOutId || fanOutId.length > 64) return error(400, 'fanOutId is required');
+  const conversationClassifications = (params as Record<string, unknown>).conversationClassifications as string[] | undefined ?? null;
+  const result = await query(FAN_OUT_LEAVES_SQL, [
+    fanOutId, params.agentType || null, params.conversationClassification || null, conversationClassifications,
+  ]);
+  const drill = fanOutDrillRows(result.rows as Array<Record<string, unknown>>);
+  // A LEAF'S WORDS ARE CONVERSATION CONTENT, and this query is the analytics capability's: it answers figures and statuses alone,
+  // on every route. A leaf's words are read through the conversation's archived exchange (`readFanOutExchange`), which holds the
+  // content capability, states its reason and records the read.
+  for (const f of drill) f.leaves = f.leaves.map((l) => ({ ...l, summary: null, error: null }));
+  return success({ data: drill });
+}
+
+/** A leaf as the drill reads it: its row, its cost priced by the one rate table, and its time. */
+export interface FanOutDrillLeaf {
+  key: string;
+  status: string;
+  modelId: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  /** Priced by the one rate table; null when the model is unrecorded or unpriced (counted in `unpriced`). */
+  usd: number | null;
+  modelMs: number;
+  toolMs: number;
+  iterations: number | null;
+  toolCalls: Array<{ tool: string; outcome: string; ms: number }>;
+  guardrail: { input: string[]; output: string[] };
+  modelsUsed: string[];
+  summary: string | null;
+  error: string | null;
+}
+
+/** A fan-out as the drill reads it: wall time, compute, its leaves by status, and its cost as leaves plus the orchestrator. */
+export interface FanOutDrill {
+  dimension: 'fan_out';
+  fanOutId: string;
+  /** The conversation the reply is in, which the archived exchange is read through (the admin message read). */
+  channelArn: string | null;
+  assistant: string | null;
+  conversation_classification: string | null;
+  /** The person's wait: question to final answer (`exchanges.e2e_ms`). */
+  wallMs: number | null;
+  /** The leaves' and the reply's own model and tool time: compute, beside the wall time. */
+  computeMs: number;
+  leafCount: number;
+  statuses: { completed: number; partial: number; failed: number };
+  /** True when a leaf did not complete, so the reply collated from part of the work. */
+  partial: boolean;
+  /** The reply's own calls (the orchestrator's turn and collation), priced by the same table. */
+  orchestrator: { model: string | null; inputTokens: number | null; outputTokens: number | null; usd: number | null };
+  /** The leaves' cost plus the orchestrator's, a sum of the parts above, never a stored total. */
+  totalUsd: number | null;
+  /** How many priced parts had a model the table does not price, so a total never reads as cheaper than it was. */
+  unpriced: number;
+  leaves: FanOutDrillLeaf[];
+}
+
+/**
+ * THE DRILL'S ROWS. Every figure is derived from the leaf rows and the reply's own row: cost per leaf and for the orchestrator
+ * by the one rate table (`estimateStepCostUsd`, the function `stepCosts` prices a stage with), compute as the sum of model and
+ * tool time, and the partial flag from the statuses, so the drill and the stage it opens from agree by construction.
+ */
+export function fanOutDrillRows(rows: Array<Record<string, unknown>>): FanOutDrill[] {
+  const num = (v: unknown): number | null => (v == null || !Number.isFinite(Number(v)) ? null : Math.max(0, Math.round(Number(v))));
+  const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+  const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  const price = (model: string | null, tokensIn: number | null, tokensOut: number | null, cacheReadTokens: number | null = null): number | null =>
+    model && (tokensIn !== null || tokensOut !== null || cacheReadTokens !== null) ? estimateStepCostUsd({ modelId: model, tokensIn, tokensOut, cacheReadTokens }) : null;
+  return rows.map((r) => {
+    let unpriced = 0;
+    let total: number | null = null;
+    const add = (model: string | null, usd: number | null) => {
+      if (usd === null) { if (model) unpriced += 1; } else total = (total ?? 0) + usd;
+    };
+    const leaves: FanOutDrillLeaf[] = (Array.isArray(r.leaves) ? r.leaves as Array<Record<string, unknown>> : []).map((l) => {
+      const modelId = str(l.modelId);
+      const inputTokens = num(l.inputTokens);
+      const outputTokens = num(l.outputTokens);
+      const usd = price(modelId, inputTokens, outputTokens, num(l.cacheReadTokens));
+      add(modelId, usd);
+      const g = (l.guardrail && typeof l.guardrail === 'object' ? l.guardrail : {}) as Record<string, unknown>;
+      return {
+        key: String(l.key ?? ''), status: String(l.status ?? 'failed'), modelId, inputTokens, outputTokens,
+        cacheReadTokens: num(l.cacheReadTokens), usd, modelMs: num(l.modelMs) ?? 0, toolMs: num(l.toolMs) ?? 0,
+        iterations: num(l.iterations),
+        toolCalls: (Array.isArray(l.toolCalls) ? l.toolCalls as Array<Record<string, unknown>> : [])
+          .filter((c) => c && typeof c.tool === 'string')
+          .map((c) => ({ tool: String(c.tool), outcome: String(c.outcome ?? 'error'), ms: num(c.ms) ?? 0 })),
+        guardrail: { input: strs(g.input), output: strs(g.output) },
+        modelsUsed: strs(l.modelsUsed), summary: str(l.summary), error: str(l.error),
+      };
+    });
+    // THE ORCHESTRATOR AS THE STAGE PRICES IT (`stepCosts` over `step_usage`): each recorded call at its own model with its prompt
+    // cache, and what the calls do not account for at the reply's model, so the drill and the stage's cost never disagree.
+    const orchestratorModel = str(r.bedrock_model);
+    const orchestratorIn = num(r.input_tokens);
+    const orchestratorOut = num(r.output_tokens);
+    const calls = (Array.isArray(r.calls) ? r.calls as Array<Record<string, unknown>> : []).filter((c) => c && typeof c === 'object');
+    const usage: Array<Record<string, unknown>> = calls.map((c) => ({
+      model: str(c.modelId) ?? orchestratorModel, tokensIn: c.tokensIn, tokensOut: c.tokensOut,
+      cacheReadTokens: c.cacheReadTokens, cacheWriteTokens: c.cacheWriteTokens,
+    }));
+    const callsIn = calls.reduce((n, c) => n + (Number(c.tokensIn) || 0), 0);
+    const callsOut = calls.reduce((n, c) => n + (Number(c.tokensOut) || 0), 0);
+    if (orchestratorModel && ((orchestratorIn ?? 0) > callsIn || (orchestratorOut ?? 0) > callsOut)) {
+      usage.push({ model: orchestratorModel, tokensIn: Math.max((orchestratorIn ?? 0) - callsIn, 0), tokensOut: Math.max((orchestratorOut ?? 0) - callsOut, 0) });
+    }
+    const [priced] = stepCosts(usage.map((u) => ({ ...u, step: '' })));
+    const orchestrator = {
+      model: orchestratorModel, inputTokens: orchestratorIn, outputTokens: orchestratorOut,
+      usd: priced ? priced.usd : null,
+    };
+    if (orchestrator.usd === null) { if (priced?.unpriced) unpriced += priced.unpriced; } else total = (total ?? 0) + orchestrator.usd;
+    const statuses = {
+      completed: leaves.filter((l) => l.status === 'completed').length,
+      partial: leaves.filter((l) => l.status === 'partial').length,
+      failed: leaves.filter((l) => l.status !== 'completed' && l.status !== 'partial').length,
+    };
+    return {
+      dimension: 'fan_out' as const, fanOutId: String(r.fan_out_id ?? ''), channelArn: str(r.channel_arn), assistant: str(r.assistant),
+      conversation_classification: str(r.conversation_classification), wallMs: num(r.e2e_ms),
+      computeMs: leaves.reduce((s, l) => s + l.modelMs + l.toolMs, 0) + (num(r.model_ms) ?? 0) + (num(r.tool_ms) ?? 0),
+      leafCount: leaves.length, statuses, partial: statuses.partial + statuses.failed > 0,
+      orchestrator, totalUsd: total, unpriced, leaves,
+    };
+  });
 }
 
 /** The rows as the console reads them: counts as numbers, and an edition's success share over the runs that ended. */

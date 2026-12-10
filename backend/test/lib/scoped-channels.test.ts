@@ -38,6 +38,7 @@ const { resolveScopedChannelArns } = require('../../lambda/src/lib/scoped-channe
 const APP = 'arn:aws:chime:us-east-1:111:app-instance/i';
 const CHANNEL = `${APP}/channel/current`;
 const BOT = `${APP}/bot/premium`;
+const ADMIN = `${APP}/user/agent-echelon-admin`;
 
 const userArn = (s: string) => `${APP}/user/${s}`;
 
@@ -54,7 +55,7 @@ function prime(members: string[], channels: string[]) {
   });
 }
 
-const call = () => resolveScopedChannelArns({ currentChannelArn: CHANNEL, bearerArn: BOT, client: { send: mockSend } });
+const call = () => resolveScopedChannelArns({ currentChannelArn: CHANNEL, bearerArn: BOT, fallbackBearerArn: ADMIN, client: { send: mockSend } });
 
 beforeEach(() => mockSend.mockReset());
 
@@ -194,9 +195,9 @@ describe('resolveScopedChannelArns', () => {
     // Measured on this deployment: the search refuses at 1038 channels for the bearer, and the
     // assistant sat at 388 when it took over the bearing (2026-09-30). It is the principal that
     // grows fastest - one membership per conversation of its classification - so it is the one that
-    // will cross first. Rotation is gone with the human bearer, so there is nothing to fall back to
-    // and EVERY conversation loses drift at once. Owner accepted that risk; the requirement here is
-    // that it is not silent. Live error text, 2026-08-08.
+    // will cross first. The service admin re-asks the identical filter; where that fails too EVERY
+    // conversation loses drift at once, and the requirement here is that it is not silent. Live error
+    // text, 2026-08-08.
     const limitError = Object.assign(
       new Error('Primary search user arn:...:user/x exceeds channel membership limit to perform search.'),
       { name: 'BadRequestException' },
@@ -217,11 +218,10 @@ describe('resolveScopedChannelArns', () => {
       expect(said).toMatch(/SERVING ASSISTANT IS OVER THE CHANNEL MEMBERSHIP LIMIT/);
     });
 
-    it('falls back to a HUMAN bearer, asking the IDENTICAL filter', async () => {
-      // The fallback that was rejected intersected each member's own channel list and could not carry
-      // the assistant term, so it answered a WIDER question. Changing the bearer changes only who asks:
-      // measured 2026-09-30, human bearer with [human, bot] returned the same 265 as bot bearer with
-      // [human, bot]. So this must re-ask with the values UNCHANGED, which is what the last assertion pins.
+    it('falls back to the SERVICE ADMIN, never a person, asking the IDENTICAL filter', async () => {
+      // Changing the bearer changes only who asks: measured 2026-09-30, a second bearer with [human, bot] returned the
+      // same 265 as bot bearer with [human, bot]. So this must re-ask with the values UNCHANGED, which the last
+      // assertion pins. No person bears it (tenet D1).
       mockSend.mockImplementation(async (cmd: any) => {
         if (cmd.__type === 'ListMemberships') {
           return { ChannelMemberships: [{ Member: { Arn: userArn('a') } }, { Member: { Arn: userArn('b') } }] };
@@ -232,38 +232,20 @@ describe('resolveScopedChannelArns', () => {
 
       expect(await call()).toEqual([CHANNEL]);
       const searches = mockSend.mock.calls.map((c) => c[0]).filter((c: any) => c.__type === 'Search');
-      expect(searches.map((x: any) => x.input.ChimeBearer)).toEqual([BOT, userArn('a')]);
+      expect(searches.map((x: any) => x.input.ChimeBearer)).toEqual([BOT, ADMIN]);
       // The assistant term must survive the handover, or the fallback would widen the scope.
       expect(searches[1].input.Fields[0].Values).toEqual(searches[0].input.Fields[0].Values);
       expect(searches[1].input.Fields[0].Values).toContain(BOT);
     });
 
-    it('tries the next human when one of them is over the limit too', async () => {
-      mockSend.mockImplementation(async (cmd: any) => {
-        if (cmd.__type === 'ListMemberships') {
-          return { ChannelMemberships: [{ Member: { Arn: userArn('heavy') } }, { Member: { Arn: userArn('light') } }] };
-        }
-        if (cmd.input.ChimeBearer === userArn('light')) return { Channels: [{ ChannelArn: CHANNEL }] };
-        throw limitError;
-      });
-      expect(await call()).toEqual([CHANNEL]);
-      const bearers = mockSend.mock.calls.map((c) => c[0]).filter((c: any) => c.__type === 'Search')
-        .map((x: any) => x.input.ChimeBearer);
-      expect(bearers).toEqual([BOT, userArn('heavy'), userArn('light')]);
-    });
-
-    it('fails CLOSED, and says so as an ERROR, when the assistant AND every human are over', async () => {
-      // The assistant being over the limit is a deployment-wide condition: every conversation it serves
-      // then depends on a human under the limit. That is worth an error, because the symptom is silence.
+    it('fails CLOSED, and says so as an ERROR, when the assistant is over and no service admin is wired', async () => {
       const err = jest.spyOn(console, 'error').mockImplementation(() => {});
       mockSend.mockImplementation(async (cmd: any) => {
-        if (cmd.__type === 'ListMemberships') {
-          return { ChannelMemberships: [{ Member: { Arn: userArn('a') } }, { Member: { Arn: userArn('b') } }] };
-        }
+        if (cmd.__type === 'ListMemberships') return { ChannelMemberships: [{ Member: { Arn: userArn('a') } }] };
         throw limitError;
       });
-      expect(await call()).toEqual([]);
-      expect(err.mock.calls.flat().join(' ')).toMatch(/OVER THE CHANNEL MEMBERSHIP LIMIT and so is every/);
+      expect(await resolveScopedChannelArns({ currentChannelArn: CHANNEL, bearerArn: BOT, client: { send: mockSend } })).toEqual([]);
+      expect(err.mock.calls.flat().join(' ')).toMatch(/OVER THE CHANNEL MEMBERSHIP LIMIT and no service admin/);
     });
 
     it('does NOT fall back for an unrelated BadRequestException', async () => {

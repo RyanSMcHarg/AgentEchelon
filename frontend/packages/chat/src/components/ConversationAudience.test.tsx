@@ -7,6 +7,8 @@
  *  - An outside-audience conversation carries the header treatment and the label "Visible to the
  *    customer", and the composer's placeholder says the same, so a person with an inside and an outside
  *    conversation open sees which one they are typing into. An inside one says it is internal.
+ *  - A shared-audience conversation, which people from outside the deployment are members of, carries the same
+ *    treatment and says external people can see it, in the header and in the composer.
  *  - Every string comes from the locale: rendered in a second locale, none of it is English.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -20,6 +22,7 @@ import { AudienceLabel, ClassificationBadge, headerAudienceClass } from './Conve
 const CUSTOM: ClientClassification[] = [
   { value: 'legal', displayName: 'Legal', audience: 'members', badgeToken: 'cls-7', grants: ['legal'], conversational: true, models: { selected: ['haiku', 'sonnet'], default: 'sonnet' } },
   { value: 'client', displayName: 'Client room', audience: 'outside', badgeToken: 'cls-5', grants: ['client'], conversational: true, models: { selected: ['haiku'], default: 'haiku' } },
+  { value: 'visit', displayName: 'Visit', audience: 'shared', badgeToken: 'cls-3', grants: ['visit'], conversational: true, models: { selected: ['haiku'], default: 'haiku' } },
 ];
 
 const ARN = 'arn:aws:chime:us-east-1:111122223333:app-instance/i/channel/c1';
@@ -99,6 +102,13 @@ describe('the audience', () => {
     expect(headerAudienceClass('client')).toBe(' conversation-header--outside');
   });
 
+  it('marks a shared conversation, and says external people can see it', () => {
+    setClassificationsForTest(CUSTOM);
+    withLocale(<AudienceLabel value="visit" />);
+    expect(screen.getByText(en.conversation.audience.shared)).toHaveAttribute('data-audience', 'shared');
+    expect(headerAudienceClass('visit')).toBe(' conversation-header--outside');
+  });
+
   it('says an inside conversation is internal, with no outside treatment', () => {
     setClassificationsForTest(CUSTOM);
     withLocale(<AudienceLabel value="legal" />);
@@ -122,6 +132,14 @@ describe('the composer', () => {
     active = { conversationArn: ARN, modelTier: 'client' };
     withLocale(<MessageInput />);
     expect(placeholder()).toBe('Visible to the customer');
+  });
+
+  it('says external people can see a shared conversation, where the person types', () => {
+    setClassificationsForTest(CUSTOM);
+    active = { conversationArn: ARN, modelTier: 'visit' };
+    withLocale(<MessageInput />);
+    expect(placeholder()).toBe(en.conversation.placeholderShared);
+    active = { conversationArn: ARN, modelTier: 'legal' };
   });
 
   it('keeps the ordinary placeholder in an inside conversation', () => {

@@ -77,9 +77,10 @@ process.env.BATTLE_STATE_TABLE = 'battle-state';
 import { SPEAK_ACTIONS, SPEAK_EDGE, SPEAK_ROUTE_PREFIX, isSpeakRoute } from '../lambda/src/lib/assistant-grant';
 import { handler as vend, resetVendCaches } from '../lambda/src/assistant-vend';
 import { messagingClientAsAssistant, adoptSessionAsAssistant, releaseAssistantSession } from '../lambda/src/lib/assistant-session';
-import { dispatchRebuttalRound, clearDuelMarkers } from '../lambda/src/router-agent-handler';
+import { dispatchRebuttalRound, clearDuelMarkers } from '../lambda/src/lib/router/duel';
 import { INSTANCE_NAME, ownInstanceFunctions, speakAsAssistantStatements, SPEAK_ROUTES_ONLY } from '../lib/stacks/agent-classification-common';
 import { assistantsOf } from './helpers/assistants';
+import { routerSource } from './helpers/router-source';
 import { testMessageStream } from './helpers/synth';
 import { assistantClassifications } from '../lib/config/profiles';
 
@@ -167,8 +168,8 @@ describe('every service that speaks outside a turn writes a speak route', () => 
     expect(src('battle-orchestrator.ts')).toContain('sayThroughRouter(');
     // The router posts the placeholder and clears markers on speak routes of its own.
     // Each through the one scoped speak (`speakingAs`), whose route is `${SPEAK_ROUTE_PREFIX}<purpose>-`.
-    expect(src('router-agent-handler.ts').match(/speakingAs\(\{ botArn, channelArn, purpose: 'duel' \}/g)).toHaveLength(2);
-    expect(src('router-agent-handler.ts')).toContain('routeId: `${SPEAK_ROUTE_PREFIX}${speaker.purpose}-${randomUUID()}`');
+    expect(routerSource().match(/speakingAs\(\{ botArn, channelArn, purpose: 'duel' \}/g)).toHaveLength(2);
+    expect(routerSource()).toContain('routeId: `${SPEAK_ROUTE_PREFIX}${speaker.purpose}-${randomUUID()}`');
   });
 
   it('the modules that send on a speak session make only the speak calls', () => {

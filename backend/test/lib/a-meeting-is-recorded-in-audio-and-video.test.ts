@@ -39,6 +39,7 @@ import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 import { meetingRecordingsSinkStatements } from '../../lib/constructs/meeting-recordings';
 import type { EventBridgeEvent } from 'aws-lambda';
+import { routerSource } from '../helpers/router-source';
 
 const MEETING_ARN = `${APP}/channel/c1`;
 const MEETING = { meetingArn: MEETING_ARN, meetingId: 'm-1', classification: 'premium' };
@@ -396,10 +397,10 @@ describe('the conversation store lets the media pipelines service write the reco
 
 describe('the router rewrites the ended card on a recording\'s finish, from the event and never on a timer', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const router: string = require('fs').readFileSync(require('path').join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+  const router: string = routerSource();
   const fnOf = (name: string) => {
     const start = router.indexOf(`export async function ${name}(`);
-    return router.slice(start, router.indexOf('\nexport async function', start + 10));
+    return router.slice(start, router.indexOf('\n}\n', start));
   };
 
   it('answers recording-ready and recording-failed with a rewrite, before any card is posted or workflow run', () => {

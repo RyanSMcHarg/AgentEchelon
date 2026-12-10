@@ -17,10 +17,11 @@ jest.mock('../../lambda/src/lib/private-command', () => ({
 }));
 
 import { inboundTarget } from '../../lambda/src/lib/private-command';
-import { taskStepDeadline } from '../../lambda/src/router-agent-handler';
+import { taskStepDeadline } from '../../lambda/src/lib/router/workflow-runs';
 import { requestVisibility } from '../../lambda/src/lib/task-visibility';
 import { canonicalIntentWorkflow, intentWorkflowErrors, type IntentWorkflow } from '../../lambda/src/lib/intent-workflow';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const read = (f: string) => readFileSync(resolve(__dirname, '../../lambda/src', f), 'utf8');
 const NOW = 1_800_000_000;
@@ -71,12 +72,13 @@ describe('the request\'s own step', () => {
   });
 
   it('opens its task once, keeps the step\'s due time and row lifetime on either door, and a failed open abandons the run, taking no edge', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     expect(router).not.toMatch(/openOnce/);
     expect(router).toMatch(/const deadline = taskStepDeadline\(def, \{\}\);/);
     expect(router).not.toMatch(/the request\\'s task did not open; the step takes its failure edge/);
     expect(router).toMatch(/AN OPEN THAT FAILS ABANDONS THE RUN, taking no edge/);
-    expect(router).toMatch(/ttlSeconds: Math\.max\(extra\.ttlSeconds, taskOpts\?\.ttlSeconds \?\? 0\)/);
+    // The options are one helper's on either function (\`requestTaskOptions\`, DESIGN-ROUTER-DECOMPOSITION section 5).
+    expect(router).toMatch(/ttlSeconds: Math\.max\(extra\.ttlSeconds, baseTtl\)/);
     expect(router).toMatch(/attachRequestRun\(\{[^}]*\.\.\.extra \}\)\);/);
     expect(read('lib/task-tracking.ts')).toMatch(/\$\{extra\.dueBy \? ', dueBy = :due' : ''\}\$\{ttlSeconds \? ', #ttl = :ttl' : ''\}/);
   });

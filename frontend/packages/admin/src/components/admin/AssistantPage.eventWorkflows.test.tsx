@@ -82,9 +82,9 @@ async function openWorkflows(displayName: string) {
 describe('the serving version\'s event workflows', () => {
   it('lists every one, welcomes and the rest, with its event in words, its rooms and its steps', async () => {
     await openWorkflows('Ops');
-    for (const name of ['welcome', 'welcome-ops', 'ops-room']) expect(await screen.findByTestId(`assistant-workflow-own-${name}`)).toBeTruthy();
+    for (const name of ['welcome', 'welcome-incident', 'ops-room']) expect(await screen.findByTestId(`assistant-workflow-own-${name}`)).toBeTruthy();
     expect(within(screen.getByTestId('assistant-workflow-own-ops-room')).getByTestId('workflow-starts-ops-room')).toHaveTextContent('Starts once, when an event or a workflow creates a conversation, in ops.');
-    expect(within(screen.getByTestId('assistant-workflow-own-welcome-ops')).getByTestId('workflow-starts-welcome-ops')).toHaveTextContent('Starts when the assistant is added to a conversation, in ops.');
+    expect(within(screen.getByTestId('assistant-workflow-own-welcome-incident')).getByTestId('workflow-starts-welcome-incident')).toHaveTextContent('Starts when the assistant is added to a conversation, in checkout-incident.');
     expect(within(screen.getByTestId('assistant-workflow-own-welcome')).getByTestId('workflow-starts-welcome')).toHaveTextContent('in every conversation no other welcome names.');
     expect(within(screen.getByTestId('assistant-workflow-own-ops-room')).getByTestId('workflow-steps-ops-room')).toHaveTextContent(
       [
@@ -103,11 +103,11 @@ describe('the serving version\'s event workflows', () => {
 
   it('shows what a text welcome says, the room\'s event summary as a marked placeholder', async () => {
     await openWorkflows('Ops');
-    const opening = await screen.findByTestId('workflow-opening-welcome-ops');
+    const opening = await screen.findByTestId('workflow-opening-welcome-incident');
     expect(opening.textContent).toContain("Ask me what's happening");
     expect(opening.textContent).toContain('‹event summary›');
     expect(opening.textContent).not.toContain('{{eventSummary}}');
-    expect(within(screen.getByTestId('assistant-workflow-own-welcome-ops')).getByTestId('workflow-says-source-welcome-ops')).toHaveTextContent('Its own text');
+    expect(within(screen.getByTestId('assistant-workflow-own-welcome-incident')).getByTestId('workflow-says-source-welcome-incident')).toHaveTextContent('Its own text');
   });
 
   it('shows what a structured welcome says, its examples as the list a person sees', async () => {
@@ -139,7 +139,7 @@ describe('the serving version\'s event workflows', () => {
     } as unknown as Awaited<ReturnType<typeof svc.listProfilesAndTools>>);
     vi.mocked(svc.createProfileVersion).mockResolvedValue({ profileName: 'ops-premium', draftConfigId: 'draft-1' });
     await openWorkflows('Ops');
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit welcome-ops in a draft' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit welcome-incident in a draft' }));
     await waitFor(() => expect(svc.createProfileVersion).toHaveBeenCalledWith('ops-premium'));
   });
 });

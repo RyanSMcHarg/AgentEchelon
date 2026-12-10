@@ -11,11 +11,11 @@
       CSP source list:
       - script-src 'self'              — only first-party JS (no inline, no CDN)
       - style-src   'self' 'unsafe-inline' — Vite injects inline <style> on dev HMR
-      - connect-src 'self' …          — Cognito, Chime SDK WebSocket, S3 presigned URLs, API Gateway
-      - img-src     'self' data: …    — data: URLs are React inline assets; *.amazonaws.com covers S3 across any region / URL style. CSP only allows one wildcard per host, so the prior `*.s3.*.amazonaws.com` was rejected by browsers and emitted a console error (which fails the E2E console-monitor); use the same single-wildcard pattern connect-src already trusts.
+      - connect-src 'self' …          — Cognito, Chime SDK WebSocket, S3 presigned URLs, API Gateway, and each declared redirect sign-in issuer's origin, which the build writes from VITE_ISSUERS (src/security/signInOrigins.ts)
+      - img-src     'self' data: and the deployment's attachments bucket origin, by name. The build writes the origin from the Conversations stack's AttachmentImageOrigins output (src/security/imageOrigins.ts); a message's text loads no image.
       - object/frame-src 'none'        — no embeds, no iframes
     -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://*.amazonaws.com wss://*.chime.aws https://*.execute-api.us-east-1.amazonaws.com; img-src 'self' data: https://*.amazonaws.com; font-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self';" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://*.amazonaws.com wss://*.chime.aws https://*.execute-api.us-east-1.amazonaws.com __SIGN_IN_ORIGINS__; img-src 'self' data: __ATTACHMENT_IMAGE_ORIGINS__; font-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self';" />
     <meta http-equiv="X-Content-Type-Options" content="nosniff" />
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta http-equiv="Permissions-Policy" content="camera=(), microphone=(), geolocation=(), payment=()" />

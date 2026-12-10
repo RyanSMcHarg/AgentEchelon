@@ -40,9 +40,10 @@
 
 // A value import from a module that imports only a TYPE back from here, so there is no runtime cycle.
 import { resolvePrivateTarget } from './private-prefix.js';
+import { manualStageNames } from '../../../lib/config/conversation-types';
 
-/** The tokens that take a turn away from Lex. A closed set - see `FLOW_BYPASS_TOKENS`. */
-export type FlowBypassToken = '@all' | '/battle' | '/stop';
+/** The tokens that take a turn away from Lex: the platform's closed set (`FLOW_BYPASS_TOKENS`) and each declared manual stage's command. */
+export type FlowBypassToken = '@all' | '/battle' | '/stop' | '/person' | `/${string}`;
 
 /**
  * ── A COMMAND NOT ADDRESSED TO AN ASSISTANT GOES TO THE PRIMARY ONE ──────────
@@ -120,7 +121,30 @@ export const CHAT_COMMANDS: readonly ChatCommand[] = [
     dispatch: 'primary',
     answeredWhenRosterUnreadable: true,
   },
+  // "GET ME A PERSON" (WT28): the platform exit that brings the type's escalation role into the conversation. Like `/stop` it
+  // is the message itself, never a phrase read from prose (D11), and is answered even when the roster cannot be read.
+  {
+    token: '/person',
+    match: 'whole',
+    sizeBranched: true,
+    dispatch: 'primary',
+    answeredWhenRosterUnreadable: true,
+  },
 ] as const;
+
+/**
+ * A MANUAL STAGE (`manualStages` on a declared conversation type, `/<stage>`): the message itself (D11), acted on by the router for
+ * the declared role's holder alone, so a second answer is worse than none. One command per stage name the types this process runs
+ * declare (`manualStageNames`), and none where no type declares one.
+ */
+const MANUAL_STAGE_COMMAND: Omit<ChatCommand, 'token'> = { match: 'whole', sizeBranched: true, dispatch: 'primary', answeredWhenRosterUnreadable: false };
+
+/** Every command this process reads: the platform's own and one per declared manual stage. Read at call time. */
+export function chatCommands(): readonly ChatCommand[] {
+  const platform = new Set(CHAT_COMMANDS.map((c) => c.token));
+  const stages = manualStageNames().map((n) => `/${n}` as const).filter((t) => !platform.has(t));
+  return [...CHAT_COMMANDS, ...stages.map((token): ChatCommand => ({ ...MANUAL_STAGE_COMMAND, token }))];
+}
 
 /**
  * Every bypass token, for the guard that asserts this list is complete. DERIVED from the registry, so
@@ -133,9 +157,14 @@ export const FLOW_BYPASS_TOKENS: readonly FlowBypassToken[] = [
   ...CHAT_COMMANDS.map((c) => c.token),
 ] as const;
 
+/** Every bypass token this process reads: {@link FLOW_BYPASS_TOKENS} and each declared manual stage's command. */
+export function flowBypassTokens(): readonly FlowBypassToken[] {
+  return ['@all', ...chatCommands().map((c) => c.token)];
+}
+
 /** The declared behavior of a command token, or undefined when the token is not a command. */
 export function commandFor(token: string | null | undefined): ChatCommand | undefined {
-  return CHAT_COMMANDS.find((c) => c.token === token);
+  return chatCommands().find((c) => c.token === token);
 }
 
 /**
@@ -159,7 +188,7 @@ function patternFor(command: ChatCommand): RegExp {
 
 /** Which command this message invokes, or null. The one place a command is recognized. */
 export function matchCommand(text: string): ChatCommand | null {
-  return CHAT_COMMANDS.find((c) => patternFor(c).test(text || '')) || null;
+  return chatCommands().find((c) => patternFor(c).test(text || '')) || null;
 }
 
 /**

@@ -13,7 +13,7 @@ vi.mock('../providers/ConversationProvider.chime', () => ({ useConversations: ()
 vi.mock('../providers/AwsClientProvider', () => ({ useAwsClient: () => ({ userArn: ME }) }));
 vi.mock('../hooks/useConversationMeeting', () => ({ useConversationMeeting: () => ({}) }));
 vi.mock('../hooks/useTurnState', () => ({ useTurnState: () => ({ queuedIds: new Set<string>(), dispatchFailed: false }) }));
-vi.mock('../services/meetingService', () => ({ isMeetingEnabled: () => false }));
+vi.mock('@ae/shared/meeting/services/meetingService.ts', async (orig) => ({ ...(await orig() as object), isMeetingEnabled: () => false }));
 vi.mock('../services/channelBattleService', () => ({ getBattleConfig: () => Promise.resolve(null) }));
 vi.mock('../services/chimeService', () => ({ chimeService: { listModerators: () => Promise.resolve([]) } }));
 vi.mock('@ae/shared', async (orig) => ({ ...(await orig<object>()), personApiServes: () => false }));

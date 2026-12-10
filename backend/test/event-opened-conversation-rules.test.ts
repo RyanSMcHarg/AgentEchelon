@@ -92,8 +92,9 @@ describe('the ops event opens an ops conversation at premium, and only there', (
   it('grants the creator its welcomes: the router of its own classification, by name', () => {
     const policies = JSON.stringify(premium.findResources('AWS::IAM::Policy'));
     expect(policies).toContain('lambda:InvokeFunction');
-    expect(policies).toContain('/assistant/premium/router-arn');
-    expect(policies).not.toContain('/assistant/standard/router-arn');
+    expect(policies).toContain('/assistant/premium/router-workflows-arn');
+    expect(policies).toContain('/assistant/premium/router-notices-arn');
+    expect(policies).not.toContain('/assistant/standard/router-');
   });
 
   it('builds no rule, queue or alarm on a classification no declaration names', () => {

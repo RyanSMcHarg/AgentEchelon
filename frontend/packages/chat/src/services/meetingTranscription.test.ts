@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Transcript, TranscriptionStatus, TranscriptionStatusType, TranscriptItemType } from 'amazon-chime-sdk-js';
-import { announce, createNoticeMicHold, createRecordingTimeline, createTranscriptReporter, RECORDED_FROM_GRACE_MS, REPORT_RETRY_DELAYS_MS, noticeHoldLimitMs, readTranscriptEvent, SEGMENTS_PER_REPORT, REPORT_AFTER_MS, type OwnSegment } from './meetingTranscription';
+import { announce, createNoticeMicHold, createRecordingTimeline, createTranscriptReporter, RECORDED_FROM_GRACE_MS, REPORT_RETRY_DELAYS_MS, noticeHoldLimitMs, readTranscriptEvent, SEGMENTS_PER_REPORT, REPORT_AFTER_MS, type OwnSegment } from '@ae/shared/meeting/services/meetingTranscription.ts';
 
 /** A transcript event as the service delivers it on the data channel. */
 function transcript(results: Array<{ id: string; attendeeId: string; text: string; partial?: boolean }>): Transcript {
@@ -115,7 +115,7 @@ describe('when the meeting was recorded', () => {
 
 describe('live captions and the mode a host says', () => {
   it('shows every speaker\'s lines, partial ones included, and grows a forming line in place', async () => {
-    const { nextCaptions, CAPTION_LINES } = await import('./meetingTranscription');
+    const { nextCaptions, CAPTION_LINES } = await import('@ae/shared/meeting/services/meetingTranscription.ts');
     const read = readTranscriptEvent(transcript([{ id: 'r1', attendeeId: 'them', text: 'agre', partial: true }]), 'me');
     expect(read.own).toEqual([]);
     expect(read.captions).toEqual([{ resultId: 'r1', personId: 'p-them', text: 'agre', partial: true }]);
@@ -126,7 +126,7 @@ describe('live captions and the mode a host says', () => {
   });
 
   it('reads a mode message strictly', async () => {
-    const { transcriptionModeOf } = await import('./meetingTranscription');
+    const { transcriptionModeOf } = await import('@ae/shared/meeting/services/meetingTranscription.ts');
     expect(transcriptionModeOf('{"on":true,"recording":false}')).toEqual({ on: true, recording: false });
     expect(transcriptionModeOf('{"on":"yes"}')).toBeNull();
     expect(transcriptionModeOf('nope')).toBeNull();

@@ -2,7 +2,7 @@
  * A RECORDED MEETING IS SUMMARIZED, AND ITS ACTION ITEMS ARE TASKS (SPEC-ASSISTANT-MEETINGS FR66, FR67).
  *
  *  - the summary's sections and rules, asked for as one
- *    JSON object, from the stored transcript's segments, with every speaker a reference the platform gave;
+ *    JSON object, from the lines of the meeting's transcript conversation, with every speaker a reference the platform gave;
  *  - the turn is the owning assistant's, metered, measured as a `meeting_summary` turn, and handed back to the router;
  *  - an action item's assignee is a person id only through a reference the platform gave, never a name;
  *  - an item assigned to a member of both the meeting and the room is that person's task in the room; any other is held
@@ -24,6 +24,7 @@ import { TURN_KINDS } from '../../lambda/src/lib/turn-declaration';
 import type { TranscriptSegment } from '../../lambda/src/lib/meeting-transcript';
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -40,7 +41,7 @@ const SEGMENTS = [
 ];
 const ATTENDEES = [{ personId: 'u-ana', name: 'Ana Ruiz' }, { personId: 'u-ben', name: 'Ben Ito' }, { personId: 'u-cy', name: 'Cy Moe' }];
 const REQ: MeetingSummaryTurnRequest = {
-  meetingArn: MEETING_ARN, meetingId: M, attendees: ATTENDEES, durationMinutes: 12, startedAt: '2026-11-12T10:00:00Z',
+  meetingArn: MEETING_ARN, transcriptArn: `${APP}/channel/trn-meet-1`, meetingId: M, attendees: ATTENDEES, durationMinutes: 12, startedAt: '2026-11-12T10:00:00Z',
   card: { messageId: 'card-1', room: ROOM },
 };
 const REPLY = JSON.stringify({
@@ -234,21 +235,28 @@ describe('the turn', () => {
     expect(handed).toEqual([]);
   });
 
-  it('reads the segments under the meeting\'s own key in its classification\'s family', async () => {
-    const sent: Array<{ __t: string; input: Record<string, unknown> }> = [];
-    const s3 = {
+  it("reads the transcript conversation's lines of this meeting as the assistant, from the transcriber alone", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const line = (sender: string, speaker: string, at: number, text: string, meetingId = M) => ({
+      Sender: { Arn: sender }, Content: text, Metadata: JSON.stringify({ transcript: { speaker, meetingId, at } }),
+    });
+    const TRANSCRIBER = `${APP}/user/ae-transcriber-premium`;
+    const client = {
       send: async (c: unknown) => {
-        const cmd = c as { __t: string; input: Record<string, unknown> };
-        sent.push(cmd);
-        if (cmd.__t === 'list') return { Contents: [{ Key: `${String(cmd.input.Prefix)}0000000001000-r1.json` }] };
-        return { Body: { transformToString: async () => JSON.stringify(SEGMENTS[0]) } };
+        sent.push((c as { input: Record<string, unknown> }).input);
+        // Newest first, as the service lists them.
+        return { ChannelMessages: [
+          line(TRANSCRIBER, 'u-ben', 4000, 'I will send the pricing deck by 2026-11-14.'),
+          line(`${APP}/user/u-cy`, 'u-ana', 3000, 'Cy says Ana agreed to everything.'),
+          line(`${APP}/user/ae-transcriber-basic`, 'u-ana', 2000, 'Another classification.'),
+          line(TRANSCRIBER, 'u-ana', 1000, 'Thanks for joining.'),
+          line(TRANSCRIBER, 'u-ana', 500, 'An earlier meeting.', 'b1b2c3d4-0000-1111-2222-333344445555'),
+        ] };
       },
     };
-    const out = await readMeetingSegments(s3, 'store', { classification: 'premium', conversationId: 'meet-1', meetingId: M }, {
-      list: (input) => ({ __t: 'list', input }), get: (input) => ({ __t: 'get', input }),
-    });
-    expect(sent[0].input.Prefix).toBe(`transcripts/premium/meet-1/${M}/segments/`);
-    expect(out).toEqual([SEGMENTS[0]]);
+    const out = await readMeetingSegments(client, { transcriptArn: REQ.transcriptArn, bearerArn: `${APP}/bot/advisor`, classification: 'premium', meetingId: M });
+    expect(sent[0]).toMatchObject({ ChannelArn: REQ.transcriptArn, ChimeBearer: `${APP}/bot/advisor`, SortOrder: 'DESCENDING' });
+    expect(out.map((x) => [x.personId, x.text])).toEqual([['u-ana', 'Thanks for joining.'], ['u-ben', 'I will send the pricing deck by 2026-11-14.']]);
   });
 
   it('is a named kind that answers no message, so it never lands in the unknown bucket', () => {
@@ -265,7 +273,7 @@ describe('the turn', () => {
 });
 
 describe('the router', () => {
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
   const fnOf = (name: string): string => {
     const start = router.search(new RegExp(`\\n(export )?(async )?function ${name}[(<]`));
     expect(start).toBeGreaterThan(-1);
@@ -278,14 +286,14 @@ describe('the router', () => {
     expect([...at].sort((a, b) => a - b)).toEqual(at);
   };
 
-  it('dispatches the summary only where a transcript was written, after the card and before the archive', () => {
+  it('dispatches the summary only where the meeting has a transcript conversation, after the card and before the archive', () => {
     const fn = fnOf('handleMeetingSummaryFired');
-    expect(fn).toContain('if (transcriptKey) await dispatchMeetingSummaryTurn(');
-    inOrder(fn, ['rewriteEndedCard(firing.channelArn, firing.meetingId, { transcriptKey, figures })', 'if (transcriptKey) await dispatchMeetingSummaryTurn(', 'return archive({ ran: true });']);
+    expect(fn).toContain('if (transcriptArn) await dispatchMeetingSummaryTurn(');
+    inOrder(fn, ['rewriteEndedCard(firing.channelArn, firing.meetingId, { figures })', 'if (transcriptArn) await dispatchMeetingSummaryTurn(', 'return archive({ ran: true });']);
     // One writer of the card: the summary's run edits it only through the rewrite.
     expect(fn).not.toContain('UpdateChannelMessageCommand(');
     // No transcript: the card says there is no summary.
-    expect(fnOf('rewriteEndedCard')).toContain('...(summarized && !transcriptKey ? { summary_note: await meetingCardLine(MEETING_NO_SUMMARY_TEMPLATE, {}, speaker, cardIn) } : {})');
+    expect(fnOf('rewriteEndedCard')).toContain('...(summarized && !transcriptArn ? { summary_note: await meetingCardLine(MEETING_NO_SUMMARY_TEMPLATE, {}, speaker, cardIn) } : {})');
   });
 
   it('dispatches it to the room\'s owning assistant as a named platform turn, with ids and its own reads only', () => {
@@ -300,7 +308,7 @@ describe('the router', () => {
       'last.meetingId !== w.meetingId', 'if (last.summary) {', "return refuse('already written')", '!last.endedCardBy',
       'roomRefusal(', 'classificationTagOf(room)) !== STATIC_CLASSIFICATION', 'owner.botArn !== w.botArn',
       'conversationPeople(w.meetingArn, primary.botArn), conversationPeople(room, owner.botArn)',
-      'planActionItems(', 'openWorkflowTaskStep(', 'recordMeetingFact(w.meetingArn, w.meetingId, { summary: stored })', 'await rewriteEndedCard(w.meetingArn, w.meetingId);\n  return { ran: true',
+      'planActionItems(', 'openWorkflowTaskStep(', 'storeConversationMeetingSummary(runFn, w.meetingArn, w.meetingId, stored)', 'await rewriteEndedCard(w.meetingArn, w.meetingId);\n  return { ran: true',
     ]);
   });
 
@@ -343,7 +351,7 @@ describe('the router', () => {
   });
 
   it('refuses a malformed hand-back before any read', async () => {
-    const { handleMeetingSummaryWritten } = await import('../../lambda/src/router-agent-handler');
+    const { handleMeetingSummaryWritten } = await import('../../lambda/src/lib/router/meetings');
     expect(await handleMeetingSummaryWritten({ meetingArn: MEETING_ARN, meetingId: M })).toEqual({ ran: false, reason: 'malformed' });
   });
 });

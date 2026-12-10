@@ -32,11 +32,14 @@ jest.mock('../../lib/profile-registry', () => ({ ...jest.requireActual('../../li
 const reached = new Map<string, boolean>();
 const unreadable = new Set<string>();
 const reachAsked: string[] = [];
+/** Each reach read, in order: the meeting candidates first, then the rooms a meeting conversation is filed under. */
+const reachCalls: string[][] = [];
 jest.mock('../../lambda/src/lib/conversation-access', () => ({
   ...jest.requireActual('../../lambda/src/lib/conversation-access'),
   listReach: () => ({
     reaches: async (arns: string[]) => {
       reachAsked.push(...arns);
+      reachCalls.push([...arns]);
       return new Map(arns.map((a) => [a, unreadable.has(a) ? { ok: false, code: 'UNAVAILABLE' } : reached.get(a) === false ? { ok: false, code: 'NOT_CLEARED' } : { ok: true, classification: 'premium' }]));
     },
   }),
@@ -65,6 +68,7 @@ beforeEach(() => {
   reached.clear();
   unreadable.clear();
   reachAsked.length = 0;
+  reachCalls.length = 0;
   rowsFail = false;
   listFails = false;
   endedMeetings.clear();
@@ -104,10 +108,10 @@ const mine = async () => {
 };
 
 describe('the meetings a person is in now', () => {
-  it('lists their conversations bearing them, and answers the meetings whose conversation they are in, newest first', async () => {
+  it('lists their conversations bearing the service admin, never them, and answers the meetings whose conversation they are in, newest first', async () => {
     const out = await mine();
     expect(out.status).toBe(200);
-    expect(messagingSent[0]).toMatchObject({ AppInstanceUserArn: `${APP}/user/${PERSON}`, ChimeBearer: `${APP}/user/${PERSON}` });
+    expect(messagingSent[0]).toMatchObject({ AppInstanceUserArn: `${APP}/user/${PERSON}`, ChimeBearer: process.env.SERVICE_ADMIN_ARN });
     expect(out.body.meetings).toEqual([
       { conversationId: 'meet-2', roomConversationId: 'room-x', name: 'Meeting in Customer API outage', startedAt: '2026-11-13T19:30:00.000Z', isHost: false },
       { conversationId: 'meet-1', roomConversationId: 'room-1', name: 'Meeting in AgentEchelon Demo Incident', startedAt: '2026-11-13T19:00:00.000Z', isHost: false },
@@ -120,7 +124,7 @@ describe('the meetings a person is in now', () => {
     expect(ids).not.toContain('meet-3');
     // The meeting conversation itself is what is checked, never its room.
     expect(reachAsked).toEqual(expect.arrayContaining([MEET, ADDED_MEET]));
-    expect(reachAsked).not.toContain(ROOM);
+    expect(reachCalls[0]).not.toContain(ROOM);
   });
 
   it('DENY: leaves out a meeting whose conversation the person no longer reaches', async () => {
@@ -158,6 +162,22 @@ describe('the meetings a person is in now', () => {
     const out = await mine();
     expect(out.body.meetings.map((m: { conversationId: string }) => m.conversationId)).toEqual(['meet-2']);
     expect(out.body.rooms).toEqual([{ conversationId: 'meet-1', roomConversationId: 'room-1' }]);
+  });
+
+  // L10: A ROOM IS FILED ONLY WHERE THE CALLER REACHES BOTH CONVERSATIONS NOW, never on membership alone.
+  it('DENY: files no room where the caller is no longer cleared for the room or its meeting conversation, or their reach cannot be read', async () => {
+    rows[MEET] = { conversationType: 'meeting', meetingOf: ROOM };
+    reached.set(ROOM, false);
+    expect((await mine()).body.rooms).toEqual([]);
+    reached.delete(ROOM);
+    reached.set(MEET, false);
+    expect((await mine()).body.rooms).toEqual([]);
+    reached.delete(MEET);
+    unreadable.add(ROOM);
+    expect((await mine()).body.rooms).toEqual([]);
+    unreadable.delete(ROOM);
+    expect((await mine()).body.rooms).toEqual([{ conversationId: 'meet-1', roomConversationId: 'room-1' }]);
+    expect(reachCalls.at(-1)).toEqual(expect.arrayContaining([MEET, ROOM]));
   });
 
   it('DENY: answers no room for a conversation that is not a meeting conversation, or a meeting whose room the person is not in', async () => {

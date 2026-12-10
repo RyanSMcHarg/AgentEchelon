@@ -3,8 +3,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const { checkIssuers, issuersFromConfig } = createRequire(import.meta.url)('./lib/issuer-checks.cjs');
+const { frontendInstallGap } = createRequire(import.meta.url)('./lib/deploy-guards.cjs');
+const { resolveDeployRegion } = await import('./lib/deploy-region.mjs');
+// The region `npm run deploy` will use, resolved the way it and the CDK CLI resolve it.
+const deployRegion = await resolveDeployRegion();
 
 const repoRoot = path.resolve(process.cwd(), '..');
 const frontendEnvPath = path.join(repoRoot, 'frontend', 'packages', 'chat', '.env');
@@ -52,10 +57,15 @@ printCheck(
 );
 
 printCheck(
-  'AWS region present',
-  Boolean(process.env.CDK_DEFAULT_REGION || process.env.AWS_REGION),
-  'Expected CDK_DEFAULT_REGION or AWS_REGION.'
+  `AWS region: the deploy uses ${deployRegion}`,
+  Boolean(process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION) || deployRegion !== 'us-east-1',
+  'No region is set in AWS_REGION, AWS_DEFAULT_REGION or the profile, so the deploy falls back to us-east-1. Set one to choose.'
 );
+
+{
+  const gap = frontendInstallGap({ frontendDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'frontend') });
+  printCheck('Frontend dependencies installed', !gap, gap || '');
+}
 
 printCheck(
   'Frontend env file exists',
@@ -104,7 +114,7 @@ const issuers = issuersFromConfig(deployConfig);
 if (issuers.length === 0) {
   printCheck('Trusted issuers', true, "No issuers declared: this deployment trusts its own pool alone.");
 } else {
-  const region = process.env.CDK_DEFAULT_REGION || process.env.AWS_REGION || 'us-east-1';
+  const region = deployRegion;
   const results = await checkIssuers(issuers, {
     describePool: async (poolId) => {
       const { CognitoIdentityProviderClient, DescribeUserPoolCommand } = await import('@aws-sdk/client-cognito-identity-provider');
@@ -140,7 +150,7 @@ if (issuers.length === 0) {
 
 console.log('');
 console.log('Recommended next steps:');
-console.log('  1. Run "npm install" in backend, frontend, and tests.');
+console.log('  1. Run "npm ci" in backend, frontend, and tests (the exact, lockfile-pinned install).');
 console.log('  2. Deploy with "npm run deploy" from backend.');
 console.log('  3. Run the frontend locally (npm run deploy already wrote frontend/packages/{chat,admin}/.env).');
 console.log('  4. Verify Bedrock model access for Haiku, Sonnet, Opus, and Titan in your AWS account.');

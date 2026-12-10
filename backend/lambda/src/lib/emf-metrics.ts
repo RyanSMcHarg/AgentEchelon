@@ -11,7 +11,7 @@
  * wrap it for the SPEC-DRIFT-CONVERGENCE.md observability requirements.
  */
 
-import type { Classification } from '../../../lib/config/model-strategy.js';
+import type { Classification } from '../../../lib/config/model-strategy';
 
 const DRIFT_NAMESPACE = 'AgentEchelon/Drift';
 

@@ -1,5 +1,5 @@
 /** The room's started card exactly as the deployed router posted it: its text and its Metadata. */
-export const MEETING_CONVERSATION = 'conv-meeting-1794616948536-da83f54c6a64';
+export const MEETING_CONVERSATION = 'conv-meeting-1800000000109-0000000000a9';
 
 export const STARTED_CARD_METADATA = {
   meetingCard: { event: 'meeting-started', meetingId: '5f9350c8-1a2b-4c3d-8e9f-0a1b2c3d4e5f', conversationId: MEETING_CONVERSATION },

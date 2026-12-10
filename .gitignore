@@ -179,3 +179,21 @@ backend/.deploy-context.tmp
 
 # Generated cdk context flags - carries the account id and secret ARNs, never tracked.
 backend/cdk-flags.txt
+
+# The integrated edition's Okta subjects are the deployer's (demo/portable-assistants/integrated/README.md).
+demo/portable-assistants/integrated/okta-cast.json
+# The PagerDuty integration key the outage alarm pages through is the deployer's (npm run demo:outage -- setup --integrated).
+demo/portable-assistants/integrated/pagerduty-integration.json
+# The integrated edition's connector entries with the deployer's own vendor ids (npm run demo:integrated -- config --connectors=...).
+demo/portable-assistants/integrated/connectors.json
+
+# Secrets and vendor-account files, wherever they land. Key material and credential files are never source;
+# the one exception is the public Amazon RDS certificate bundle the Aurora functions verify the database against.
+*.pem
+!backend/lambda/src/analytics-aurora/certs/rds-bundle.pem
+credentials
+*.base
+# A deployer's own vendor ids, in any directory. Their `*.example.json` templates stay tracked.
+**/connectors.json
+**/okta-cast.json
+**/pagerduty-integration.json

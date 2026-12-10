@@ -28,6 +28,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const root = path.resolve(__dirname, '../..', 'lambda/src');
 const read = (p: string): string => fs.readFileSync(path.join(root, p), 'utf8');
@@ -46,7 +47,7 @@ describe('the notice names the message it acknowledges', () => {
   });
 
   it('the router tells it which message, or the field is dead weight', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const passes = router.match(/acknowledges: queuedMessageId/g) ?? [];
     // Both call sites: the ordinary post and the retry that waits for the notice id to appear.
     expect(passes.length).toBe(2);

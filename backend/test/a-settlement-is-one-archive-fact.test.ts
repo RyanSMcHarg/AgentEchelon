@@ -94,7 +94,7 @@ describe('the task service records a press and a deadline', () => {
   });
 });
 
-describe('only the task service may put to the stream (deny tests)', () => {
+describe('only the task service and the fan-out coordinator may put to the stream (deny tests)', () => {
   type Statement = { Effect?: string; Action: unknown; Resource: unknown };
   type Resource = { Type: string; Properties?: Record<string, any> };
   const app = new cdk.App();
@@ -115,14 +115,18 @@ describe('only the task service may put to the stream (deny tests)', () => {
   }
   const kinesisAllows = (st: Statement[]) => st.filter((s) => s.Effect !== 'Deny' && list(s.Action).some((a) => /^kinesis:/.test(String(a)) || a === '*'));
 
-  it('DENY: no role of the classification but the task service holds a Kinesis action', () => {
+  // THE FAN-OUT'S COORDINATOR AND ITS RECOVERY archive the fan-out's exchange as one fact (fan-out-archive.ts), PutRecord alone.
+  const PUTTERS = ['TaskServiceRole', 'FanOutFanOutCoordinatorRole', 'FanOutFanOutRecoveryRole'];
+  const roleNamed = (id: string, name: string) => id.startsWith(name) && /^[0-9A-F]{8}$/.test(id.slice(name.length));
+
+  it('DENY: no role of the classification but the task service and the fan-out coordinator and recovery holds a Kinesis action', () => {
     const holders = [...byRole.entries()].filter(([, st]) => kinesisAllows(st).length).map(([id]) => id);
-    expect(holders.length).toBe(1);
-    expect(holders[0]).toMatch(/^TaskServiceRole[0-9A-F]{8}$/);
+    expect(holders.length).toBe(3);
+    for (const h of holders) expect(PUTTERS.some((n) => roleNamed(h, n))).toBe(true);
   });
 
-  it('DENY: the task service puts records, reads none, and only on the stream the archive reads', () => {
-    const role = [...byRole.keys()].find((id) => /^TaskServiceRole[0-9A-F]{8}$/.test(id))!;
+  it.each(PUTTERS)('DENY: %s puts records, reads none, and only on the stream the archive reads', (name) => {
+    const role = [...byRole.keys()].find((id) => roleNamed(id, name))!;
     const allows = kinesisAllows(byRole.get(role)!);
     expect(allows).toHaveLength(1);
     expect(list(allows[0].Action)).toEqual(['kinesis:PutRecord']);

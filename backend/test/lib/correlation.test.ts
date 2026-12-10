@@ -40,7 +40,7 @@ describe('mentionCorrelationId (F2 dedup key)', () => {
  *
  * Past the bound the marker is unreadable, so the placeholder that question posts can never be
  * matched - and on THIS path that means a person who just typed `/stop` is asked which work to stop
- * and never sees the reply resolve. The two sibling builders were fixed for the same defect; this
+ * and never sees the reply resolve. The other two id builders were fixed for the same defect; this
  * pins that all three now hold, including under the composition that produced the longest ids.
  */
 describe('stopEvaluationCorrelationId', () => {

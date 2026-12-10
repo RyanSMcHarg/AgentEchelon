@@ -41,13 +41,19 @@ export const PROPOSAL_DRAFT_MAX = 1000;
 export const PROPOSAL_LABEL_MAX = 80;
 
 /** How the step addressed the person a proposal is for, which the apply endpoint checks again. */
-export type ProposalAddressee = 'invitation:inviter' | 'joined' | 'subject' | 'event:person' | `participantRole:${string}` | typeof MEETING_ADDER;
+export type ProposalAddressee = 'invitation:inviter' | 'joined' | 'subject' | 'event:person' | `participantRole:${string}` | typeof MEETING_ADDER | typeof PERSON_ASKER;
 
 /**
  * THE PERSON AN `add_to_meeting` PROPOSAL IS ADDRESSED AS: the one who asked, as the meeting's host or a moderator of its
  * room or its own conversation, which the apply endpoint reads again, live, before anything is added.
  */
 export const MEETING_ADDER = 'meeting:host-or-moderator' as const;
+
+/**
+ * THE PERSON A `request_person` PROPOSAL IS ADDRESSED AS: the one whose message the turn answered. Confirming it sends their own
+ * `/person` message, which the router acts on as it does any member's (`lib/person-request-offer.ts`).
+ */
+export const PERSON_ASKER = 'request:asker' as const;
 
 /** What a proposal record carries beside the fields every token record does. */
 export interface ProposalFields {
@@ -70,6 +76,16 @@ export interface ProposalFields {
   invites?: MeetingInvite[];
   /** `add_to_meeting`: the assistant that drafted it, as its AppInstanceBot ARN, which says each person's brief. */
   briefBy?: string;
+  /** `request_call`: the member the call is to, by AppInstanceUser id, whom the confirm's own message mentions. */
+  callee?: string;
+  /**
+   * THE LEAF THAT DRAFTED IT, when a fan-out's collation offered it (`lib/fan-out-proposals.ts`): the fan-out's id (the
+   * turn's correlation id) and the leaf's key, the pair that names one `fan_out_leaves` row. The apply endpoint carries it
+   * onto its audit line, so a decision is walked back to the leaf that proposed it.
+   */
+  origin?: ProposalOrigin;
+  /** What the act came to, recorded with the outcome (`settleProposal`): the act's own answer, ids and counts only. */
+  actResult?: Record<string, unknown>;
   /**
    * Set by the apply endpoint. `declined` at once; for an apply, `applying` while its act runs (the claim, so a second
    * apply is refused), then `applied` when the act was done, or `failed` when it may have been done in part and so is
@@ -80,6 +96,20 @@ export interface ProposalFields {
 
 export type ProposalRecord = TokenRecord & ProposalFields;
 
+/** The fan-out leaf a proposal came from. */
+export interface ProposalOrigin {
+  fanOutId: string;
+  leafKey: string;
+}
+
+/**
+ * A PROPOSAL'S AUDIT ID: its record's key, the hash of its handle (`tokenKey`). An audit line names a proposal by this and
+ * never by the handle, which is a single-use bearer only its addressee holds.
+ */
+export function proposalIdOf(handle: string): string {
+  return tokenKey('proposal', handle);
+}
+
 /** What a confirmation card carries on its message's Metadata: the proposal's handle, never its record. */
 export interface ProposalCard {
   /** The single-use handle the apply endpoint is called with. Only the addressee receives the message carrying it. */
@@ -87,6 +117,8 @@ export interface ProposalCard {
   op: ProposalOp;
   /** Epoch seconds. */
   expiresAt: number;
+  /** `request_call`: the member the confirm's own message mentions, by AppInstanceUser id. */
+  callee?: string;
 }
 
 /**
@@ -129,7 +161,7 @@ export function proposalRecordOf(args: {
     expiresAt,
     createdAt: new Date(args.now * 1000).toISOString(),
   }) as ProposalRecord;
-  return { token, record, card: { id: token, op: args.fields.op, expiresAt } };
+  return { token, record, card: { id: token, op: args.fields.op, expiresAt, ...(args.fields.op === 'request_call' && args.fields.callee ? { callee: args.fields.callee } : {}) } };
 }
 
 /** Write a proposal once. Its key is the hash of a fresh 256-bit handle, so it never collides. */
@@ -141,13 +173,17 @@ export async function writeProposal(doc: Sender, table: string, record: Proposal
  * RECORD WHAT AN APPLIED PROPOSAL'S ACT CAME TO: `applied` once it was done, `failed` when it may have been done in part.
  * Only the addressee's own claim (`applying`) is settled, once.
  */
-export async function settleProposal(doc: Sender, table: string, handle: string, addresseeArn: string, outcome: 'applied' | 'failed'): Promise<void> {
+export async function settleProposal(
+  doc: Sender, table: string, handle: string, addresseeArn: string, outcome: 'applied' | 'failed', actResult?: Record<string, unknown>,
+): Promise<void> {
+  // WHAT THE ACT ANSWERED rides the outcome, on the record the proposal already is, so the record says what was done.
+  const withResult = actResult && Object.keys(actResult).length > 0;
   await doc.send(new UpdateCommand({
     TableName: table, Key: { pk: tokenKey('proposal', handle) },
-    UpdateExpression: 'SET #d = :d',
+    UpdateExpression: withResult ? 'SET #d = :d, actResult = :r' : 'SET #d = :d',
     ConditionExpression: '#d = :applying AND personArn = :p',
     ExpressionAttributeNames: { '#d': 'decision' },
-    ExpressionAttributeValues: { ':d': outcome, ':applying': 'applying', ':p': addresseeArn },
+    ExpressionAttributeValues: { ':d': outcome, ':applying': 'applying', ':p': addresseeArn, ...(withResult ? { ':r': actResult } : {}) },
   }));
 }
 

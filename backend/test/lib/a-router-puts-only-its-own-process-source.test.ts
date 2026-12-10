@@ -19,8 +19,9 @@ import {
   type EventRunContext, type EventRunDeps, type EventWorkflow, type HandoffOutcome, type HandoffStep, type ProcessHandoff, type RunProcess,
 } from '../../lambda/src/lib/event-workflow';
 import { PROCESS_BUS_RULE_WRITES, STACK_PREFIX, createProcessEventBus, eventTriggersRoleName, processBusSenderPolicy, processEventBusName, routerRoleName } from '../../lib/stacks/agent-classification-common';
-import { putHandoff } from '../../lambda/src/router-agent-handler';
+import { putHandoff } from '../../lambda/src/lib/router/workflow-runs';
 import { adminServicesOnLiteralsTemplate, basicClassificationTemplate, identityStacks } from '../helpers/synth';
+import { routerSource } from '../helpers/router-source';
 
 const channelArn = 'arn:aws:chime:us-east-1:1:app-instance/ai/channel/incident-1';
 const declared: ProcessHandoff = {
@@ -167,6 +168,18 @@ describe('the router puts through one seam, on the process event bus (P4)', () =
     expect(entry.Source).toBe(`ae.process.${process.env.CLASSIFICATION || ''}`);
     expect(entry.DetailType).toBe('incident-response.customer-communication');
     expect(Object.keys(JSON.parse(entry.Detail).fields).sort()).toEqual(['customerImpact', 'incident']);
+    // THE CONVERSATION IT WAS PUT FROM is the run's own, written by the router beside the fields, never by the step.
+    expect(JSON.parse(entry.Detail).from).toBe(ctx.channelArn);
+  });
+
+  it('DENY: the detail holds the router\'s own keys alone, and no step writes where it was put from', async () => {
+    process.env.PROCESS_EVENT_BUS = processEventBusName();
+    const send = jest.fn(async () => ({ FailedEntryCount: 0 }));
+    await putHandoff(step, ctx, who, 'hand', { send } as never);
+    const [entry] = (send.mock.calls[0] as unknown as [{ input: { Entries: Array<Record<string, string>> } }])[0].input.Entries;
+    const detail = JSON.parse(entry.Detail);
+    expect(Object.keys(detail).sort()).toEqual(['fields', 'from', 'handoff', 'instance', 'process', 'processId']);
+    expect(detail.fields).not.toHaveProperty('from');
   });
 
   it('DENY: a value outside its type is refused before any put', async () => {
@@ -179,11 +192,11 @@ describe('the router puts through one seam, on the process event bus (P4)', () =
 
 describe('the router\'s role holds one put, on its own source on the process bus (synth, layer two)', () => {
   const t = basicClassificationTemplate();
-  const [roleId, role] = Object.entries(t.findResources('AWS::IAM::Role')).find(([id]) => id.startsWith('AgentHandlerRole')) as [string, any];
+  const [roleId, role] = Object.entries(t.findResources('AWS::IAM::Role')).find(([id]) => id.startsWith('RouterWorkflowsRole')) as [string, any];
 
   it('is named by its classification, so the bus policy can name it', () => {
-    expect(role.Properties.RoleName).toBe(routerRoleName('basic'));
-    expect(routerRoleName('basic')).toBe(`${STACK_PREFIX}-router-basic`);
+    expect(role.Properties.RoleName).toBe(routerRoleName('basic', 'workflows'));
+    expect(routerRoleName('basic', 'workflows')).toBe(`${STACK_PREFIX}-router-basic-workflows`);
   });
 
   it('one statement: PutEvents on the process bus only, the source pinned exactly, on a policy the router role holds', () => {
@@ -213,10 +226,14 @@ describe('the router\'s role holds one put, on its own source on the process bus
     ]);
   });
 
-  it('the router puts only that source, through the one bus seam', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  it('the router puts only that source on the process bus, and its one other put is a declared manual stage', () => {
+    const router = routerSource();
     expect(router).toMatch(/EventBusName: bus, Source: processSource\(STATIC_CLASSIFICATION\), DetailType: handoffDetailType\(def\.process, def\.name\)/);
-    expect(router.match(/new PutEventsCommand\(/g)).toHaveLength(1);
+    // THE OTHER PUT is a manual stage's (`manualStageDeps`): the entry `sendManualStage` builds from the type's declaration, on
+    // the own bus it declares, which the role holds only where the classification serves such a type (`putManualStageStatements`).
+    expect(router.match(/new PutEventsCommand\(/g)).toHaveLength(2);
+    const stagePut = router.slice(router.indexOf('export function manualStageDeps('), router.indexOf('export async function conversationWatchesRef('));
+    expect(stagePut).toContain('new PutEventsCommand({ Entries: [entry] })');
   });
 });
 
@@ -253,9 +270,9 @@ describe('the process event bus admits each process source from its router\'s ro
     expect(p.Statement.Action).toBe('events:PutEvents');
     expect(p.Statement.Condition).toEqual({
       StringEquals: { 'events:source': `ae.process.${c}` },
-      ArnNotEquals: { 'aws:PrincipalArn': `arn:aws:iam::123456789012:role/${routerRoleName(c)}` },
+      ArnNotEquals: { 'aws:PrincipalArn': `arn:aws:iam::123456789012:role/${routerRoleName(c, 'workflows')}` },
     });
-    for (const other of CLASSIFICATIONS.filter((x) => x !== c)) expect(JSON.stringify(p)).not.toContain(routerRoleName(other));
+    for (const other of CLASSIFICATIONS.filter((x) => x !== c)) expect(JSON.stringify(p)).not.toContain(routerRoleName(other, 'workflows'));
   });
 
   it('DENY: every source that is not a process source is denied to all', () => {
@@ -288,7 +305,23 @@ describe('the process event bus admits each process source from its router\'s ro
 });
 
 describe('no other role holds a put on the process bus, and only the trigger service writes its rules (synth)', () => {
-  const putsOnBus = (t: Template) => [...statementsOf(t, 'AWS::IAM::Policy'), ...statementsOf(t, 'AWS::IAM::ManagedPolicy')]
+  // A role's permissions boundary is a limit and grants nothing (the router's `RouterBoundary` allows `events:PutEvents` among the
+  // actions it takes), so a managed policy that is only ever some role's boundary is not a put. One that is also attached to a
+  // role, as a grant, is still read.
+  const boundaryIds = (t: Template) => {
+    const roles = Object.values(t.findResources('AWS::IAM::Role')) as any[];
+    const attached = new Set(roles.flatMap((r) => (r.Properties?.ManagedPolicyArns ?? []) as unknown[]).map((a) => JSON.stringify(a)));
+    return new Set(roles.map((r) => r.Properties?.PermissionsBoundary?.Ref)
+      .filter((x: unknown): x is string => typeof x === 'string' && !attached.has(JSON.stringify({ Ref: x }))));
+  };
+  const grantStatements = (t: Template) => {
+    const bounds = boundaryIds(t);
+    const managed = Object.entries(t.findResources('AWS::IAM::ManagedPolicy'))
+      .filter(([id, p]: [string, any]) => !bounds.has(id) || (p.Properties?.Roles ?? []).length > 0)
+      .flatMap(([, p]: [string, any]) => p.Properties.PolicyDocument.Statement as any[]);
+    return [...statementsOf(t, 'AWS::IAM::Policy'), ...managed];
+  };
+  const putsOnBus = (t: Template) => grantStatements(t)
     .filter((s: any) => s.Effect === 'Allow' && list(s.Action).some((a) => a === 'events:PutEvents' || a === 'events:*' || a === '*')
       && list(s.Resource).some((r) => r === '*' || r.includes(`event-bus/${processEventBusName()}`) || r.endsWith('event-bus/*')));
 

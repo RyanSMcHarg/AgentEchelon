@@ -19,9 +19,24 @@ function idAfter(arn: string | null | undefined, segment: string): string | null
   return id && !id.includes('/') ? id : null;
 }
 
-/** The AppInstanceUser id a person ARN names. Null for an assistant ARN, a non-ARN, or a malformed one. */
+/**
+ * A classification's TRANSCRIBER's AppInstanceUser id prefix (`backend/lambda/src/lib/person-arn.ts` `TRANSCRIBER_ID_PREFIX`):
+ * an identity the platform holds to post a meeting's lines, never a person.
+ */
+const TRANSCRIBER_ID_PREFIX = 'ae-transcriber-';
+
+/** Whether an ARN names a classification's transcriber. */
+export function isTranscriberArn(arn: string | null | undefined): boolean {
+  return (idAfter(arn, PERSON_SEGMENT) ?? '').startsWith(TRANSCRIBER_ID_PREFIX);
+}
+
+/**
+ * The AppInstanceUser id a person ARN names. Null for an assistant ARN, a classification's transcriber, a non-ARN, or a
+ * malformed one: the transcriber is no person, so it is never listed, counted or keyed as one.
+ */
 export function personIdFromArn(arn: string | null | undefined): string | null {
-  return idAfter(arn, PERSON_SEGMENT);
+  const id = idAfter(arn, PERSON_SEGMENT);
+  return id && !id.startsWith(TRANSCRIBER_ID_PREFIX) ? id : null;
 }
 
 /** The AppInstanceBot id an assistant ARN names. Null for a person ARN, a non-ARN, or a malformed one. */

@@ -19,8 +19,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act } from '@testing-library/react';
 import type { AudioVideoObserver } from 'amazon-chime-sdk-js';
 import '@ae/shared/i18n';
-import { MeetingProvider, useMeeting } from './MeetingProvider';
-import VideoTiles from '../components/meeting/VideoTiles';
+import { MeetingProvider, useMeeting } from '@ae/shared/meeting/providers/MeetingProvider.tsx';
+import VideoTiles from '@ae/shared/meeting/components/meeting/VideoTiles.tsx';
 
 /** The observers the fake session handed back, so a test can drive SDK callbacks. */
 let observers: AudioVideoObserver[] = [];
@@ -127,7 +127,7 @@ const startMeeting = vi.fn();
 const joinMeeting = vi.fn();
 const endMeeting = vi.fn();
 const statusRead = vi.fn();
-vi.mock('../services/meetingService', () => ({
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({
   meetingService: {
     startMeeting: (a: string) => startMeeting(a),
     joinMeeting: (a: string) => joinMeeting(a),
@@ -146,7 +146,7 @@ vi.mock('../services/chimeService', () => ({ chimeService: { sendRing: (...a: un
 const keepaliveStop = vi.fn();
 const keepaliveResume = vi.fn();
 let keepaliveStarts = 0;
-vi.mock('./meetingKeepalive', () => ({
+vi.mock('@ae/shared/meeting/providers/meetingKeepalive.ts', () => ({
   startKeepalive: () => { keepaliveStarts += 1; return Promise.resolve({ stop: keepaliveStop, resume: keepaliveResume }); },
 }));
 

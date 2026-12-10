@@ -3,7 +3,7 @@
  * cannot start releases what was captured, and the meeting window keeps the focus where the browser lets it say so.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { startScreenShare } from './meetingShare';
+import { startScreenShare } from '@ae/shared/meeting/services/meetingShare.ts';
 
 function stream(surface: string, audio: boolean) {
   const stop = vi.fn();

@@ -38,7 +38,7 @@
  * `CreateChannelMembership`, no other channel and no model. The exchange's session policy narrows the
  * same set again, and Amazon Chime SDK membership is the layer under both.
  */
-import { conversationCreatorArnKey, CONVERSATION_CREATOR_PARAM_ROOT } from './conversation-creator';
+import { conversationCreatorArnKey } from './conversation-creator';
 import * as cdk from 'aws-cdk-lib';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as iam from 'aws-cdk-lib/aws-iam';
@@ -73,6 +73,8 @@ export const GUEST_SESSION_ACTIONS = [
 export const GUEST_START_THROTTLE: RouteThrottle = { rate: 5, burst: 10 };
 /** Guest refresh: every visitor rotates about once a token lifetime. */
 export const GUEST_REFRESH_THROTTLE: RouteThrottle = { rate: 20, burst: 40 };
+/** Guest warm-up: every guest page load asks, and the function passes it on at most once a minute an instance. */
+export const GUEST_WARM_THROTTLE: RouteThrottle = { rate: 20, burst: 40 };
 
 export interface GuestIssuerProps {
   /** The registry's guest entry. */
@@ -158,6 +160,8 @@ export class GuestIssuer extends Construct {
         // creator is read under its own key, granted where the invoke is (`conversationCreatorInvoke`).
         parameterArn(SHARED_SSM.tokensName),
         parameterArn(SHARED_SSM.abuseControlsName),
+        // The user-profile table a bound visit is recorded on (`lib/guest-bind.ts`).
+        parameterArn(SHARED_SSM.userProfileName),
         ...(settings.captcha.secretParameter ? [parameterArn(settings.captcha.secretParameter)] : []),
       ],
     }));
@@ -176,7 +180,7 @@ export class GuestIssuer extends Construct {
       resources: [`${appInstanceArn}/user/*`],
     }));
     const alerts = alertEmitterWiring(this);
-    alerts.grant(exchangeRole);
+    alerts.grant(exchangeRole, ['guest-unavailable']);
 
     // ── THE GUEST-SESSION ROLE, UNDER ITS BOUNDARY ───────────────────────────────────────────────
     const pinnedUser = `${appInstanceArn}/user/` + '${aws:PrincipalTag/person}';
@@ -232,9 +236,9 @@ export class GuestIssuer extends Construct {
       guestRoleArn: this.sessionRole.roleArn,
       tokensTableParameter: SHARED_SSM.tokensName,
       abuseTableParameter: SHARED_SSM.abuseControlsName,
-      // The visitor classification's creator, and the root a bind finds the account classification's under.
+      profileTableParameter: SHARED_SSM.userProfileName,
+      // The visitor classification's creator, which names a visit's events and retires its conversation.
       creatorParameter: conversationCreatorArnKey(classification),
-      creatorParameterRoot: CONVERSATION_CREATOR_PARAM_ROOT,
       environment: environmentOf(this),
     }));
     for (const [k, v] of Object.entries(alerts.env)) exchangeFunction.addEnvironment(k, v);
@@ -242,6 +246,7 @@ export class GuestIssuer extends Construct {
     this.routes = [
       { api: 'person', method: 'POST', path: '/guest/start', handler: exchangeFunction, capability: 'core', auth: 'none', throttle: GUEST_START_THROTTLE },
       { api: 'person', method: 'POST', path: '/guest/refresh', handler: exchangeFunction, capability: 'core', auth: 'none', throttle: GUEST_REFRESH_THROTTLE },
+      { api: 'person', method: 'POST', path: '/guest/warm', handler: exchangeFunction, capability: 'core', auth: 'none', throttle: GUEST_WARM_THROTTLE },
     ];
 
     // ── THE ALARMS ───────────────────────────────────────────────────────────────────────────────

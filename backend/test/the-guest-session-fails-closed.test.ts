@@ -20,7 +20,7 @@ const session = require('../lambda/src/guest-session') as typeof import('../lamb
 const abuse = require('../lambda/src/lib/guest-abuse') as typeof import('../lambda/src/lib/guest-abuse');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const guestToken = require('../lambda/src/lib/guest-token') as typeof import('../lambda/src/lib/guest-token');
-import { guestSettingsOf } from '../lib/config/issuers';
+import { GUEST_LIFETIME_HOURS, guestSettingsOf } from '../lib/config/issuers';
 
 const APP = process.env.APP_INSTANCE_ARN!;
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
@@ -207,9 +207,9 @@ describe('guest start runs every control before it mints or signs anything, and 
     const r = await session.guestStart(startEvent(), w.deps);
     expect(r.statusCode).toBe(200);
     const out = json(r);
-    // The visitor expires a day after creation.
+    // The visitor expires seven days after creation, the longest a visit lasts.
     expect(w.chime.send.mock.calls[0][0].input).toEqual({
-      AppInstanceUserArn: out.userArn, ExpirationSettings: { ExpirationDays: 1, ExpirationCriterion: 'CREATED_TIMESTAMP' },
+      AppInstanceUserArn: out.userArn, ExpirationSettings: { ExpirationDays: 7, ExpirationCriterion: 'CREATED_TIMESTAMP' },
     });
     // The notice shown is recorded, keyed by the visitor.
     expect(w.audit).toHaveBeenCalledWith(expect.objectContaining({ _auditEvent: 'guest_notice_shown', personArn: out.userArn, noticeVersion: 'sample-1' }));
@@ -352,6 +352,20 @@ describe('guest start runs every control before it mints or signs anything, and 
     expect(w.lambda.send).not.toHaveBeenCalled();
     expect(signs(w.kms)).toBe(0);
   });
+
+  it('the visitor\'s classification and notice stand before the conversation is created, however long they take', async () => {
+    const w = world();
+    const done: string[] = [];
+    const slow = (name: string) => jest.fn(async (): Promise<never> => { await new Promise((r) => setTimeout(r, 20)); done.push(name); return undefined as never; });
+    w.deps.tag = slow('tag');
+    w.deps.audit = slow('notice');
+    const send = w.lambda.send.getMockImplementation();
+    w.lambda.send.mockImplementation(async (...args: unknown[]) => { done.push('conversation'); return send!(...(args as [any])); });
+    const r = await session.guestStart(startEvent(), w.deps);
+    expect(r.statusCode).toBe(200);
+    expect(done.indexOf('conversation')).toBe(2);
+    expect(done.slice(0, 2).sort()).toEqual(['notice', 'tag']);
+  });
 });
 
 describe('guest refresh rotates one family per visit, and a replay revokes it', () => {
@@ -459,7 +473,7 @@ describe('guest refresh rotates one family per visit, and a replay revokes it', 
   it('never refreshes past the visit\'s end', async () => {
     const { w, out } = await started();
     let token = out.refreshToken;
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < Math.ceil((GUEST_LIFETIME_HOURS * 60) / 59) + 2; i++) {
       w.advance(59 * 60);
       const r = await session.guestRefresh(refreshEvent(token), w.deps);
       if (r.statusCode !== 200) {
@@ -516,5 +530,60 @@ describe('the funnel stages guest start records (B12)', () => {
     const r = await session.guestStart(startEvent(), w.deps);
     warn.mockRestore();
     expect(r.statusCode).toBe(200);
+  });
+});
+
+describe('a guest frame warms the start before the visitor clicks', () => {
+  const warmEvent = () => ({ resource: '/guest/warm', httpMethod: 'POST', headers: {}, body: null, requestContext: { identity: { sourceIp: '203.0.113.7' } } });
+  const warmUps = (w: ReturnType<typeof world>) => w.lambda.send.mock.calls.filter(([c]) => c.input.InvocationType === 'Event');
+
+  it('passes the warm-up to the guest creator, asynchronously, carrying nothing but the warm-up', async () => {
+    const w = world();
+    const r = await session.guestWarm(warmEvent(), w.deps);
+    expect(r.statusCode).toBe(204);
+    expect(r.body).toBe('');
+    expect(warmUps(w)).toHaveLength(1);
+    const [cmd] = warmUps(w)[0];
+    expect(cmd.input.FunctionName).toBe('arn:aws:lambda:us-east-1:111122223333:function:creator');
+    expect(JSON.parse(new TextDecoder().decode(cmd.input.Payload))).toEqual({ warmUp: true });
+    expect(w.mint).not.toHaveBeenCalled();
+    expect(signs(w.kms)).toBe(0);
+  });
+
+  it('passes it on at most once a minute however many frames load, and answers each the same', async () => {
+    const w = world();
+    for (let i = 0; i < 5; i += 1) expect((await session.guestWarm(warmEvent(), w.deps)).statusCode).toBe(204);
+    expect(warmUps(w)).toHaveLength(1);
+    w.advance(61);
+    await session.guestWarm(warmEvent(), w.deps);
+    expect(warmUps(w)).toHaveLength(2);
+  });
+
+  it('also wakes the data plane the start writes its funnel stage through, where the deployment has one', async () => {
+    const saved = process.env.AURORA_DATA_PLANE_ARN;
+    process.env.AURORA_DATA_PLANE_ARN = 'arn:aws:lambda:us-east-1:111122223333:function:data-plane';
+    try {
+      const w = world();
+      await session.guestWarm(warmEvent(), w.deps);
+      expect(warmUps(w).map(([c]) => c.input.FunctionName).sort()).toEqual([
+        'arn:aws:lambda:us-east-1:111122223333:function:creator',
+        // THROUGH ITS EVENTS ALIAS, the one the funnel stage is written through and the only one this function holds.
+        'arn:aws:lambda:us-east-1:111122223333:function:data-plane:events',
+      ]);
+    } finally {
+      if (saved === undefined) delete process.env.AURORA_DATA_PLANE_ARN; else process.env.AURORA_DATA_PLANE_ARN = saved;
+    }
+  });
+
+  it('a paused issuer warms nothing, and answers the same', async () => {
+    const w = world({ paused: true });
+    expect((await session.guestWarm(warmEvent(), w.deps)).statusCode).toBe(204);
+    expect(w.lambda.send).not.toHaveBeenCalled();
+  });
+
+  it('a creator that cannot be woken never fails the frame', async () => {
+    const w = world();
+    w.lambda.send.mockRejectedValueOnce(Object.assign(new Error('throttled'), { name: 'TooManyRequestsException' }));
+    expect((await session.guestWarm(warmEvent(), w.deps)).statusCode).toBe(204);
   });
 });

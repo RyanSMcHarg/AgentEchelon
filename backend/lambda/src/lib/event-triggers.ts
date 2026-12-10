@@ -12,8 +12,9 @@
  * its time and its first resource, never its `detail`.
  */
 import { contentHash12 } from './canonical-json.js';
-import { ALARM_STATE_CHANGE } from '../../../lib/config/event-openers.js';
-import { handoffDetailType, processSource, type AttachedHandoff, type HandoffField } from './event-workflow.js';
+import { ALARM_STATE_CHANGE } from '../../../lib/config/event-openers';
+import { handoffDetailType, processSource, typedHandoffValue, HANDOFF_FIELD_NAME, type AttachedHandoff, type HandoffField } from './event-workflow.js';
+import { EVENT_VALUE_TYPES, MAX_EVENT_VALUES, RESERVED_EVENT_VALUES, eventValuePath, eventValuesOf, receivedEventValues, type EventValues } from './event-values.js';
 
 /** The tag on a team room saying which type's room it is. */
 export const TEAM_ROOM_TAG = 'team-room';
@@ -138,10 +139,13 @@ export const triggerRuleName = (prefix: string, classification: string, id: stri
 
 /**
  * The rule's one target's input: the room, the workflow and the assistant it was attached for fixed at creation, and the event's
- * references read from the event. The assistant's version runs the workflow (`workflowOwnerOf`).
+ * references read from the event. The assistant's version runs the workflow (`workflowOwnerOf`). A connector fact's rule carries
+ * the fact's references (`connectorFactPaths`), which the router confirms against the receiver's record before anything runs.
  */
 export function triggerTargetInput(args: {
   rule: string; channelArn: string; workflow: string; assistant?: string;
+  /** A connector fact's trigger: its connector, event id, record id and the person it admitted go with it. */
+  connector?: boolean;
   /** The trigger an edit replaced: its runs are keyed by that rule, so one event matched by both during the swap starts one run. */
   supersedes?: string;
   /** A hand-off's trigger: the declaration as it stood at attach, which the receiving router checks every event against. */
@@ -149,19 +153,33 @@ export function triggerTargetInput(args: {
 }): { InputPathsMap: Record<string, string>; InputTemplate: string } {
   const assistant = (args.assistant ? `"assistant":${JSON.stringify(args.assistant)},` : '') + (args.supersedes ? `"supersedes":${JSON.stringify(args.supersedes)},` : '');
   return {
-    InputPathsMap: { at: '$.time', source: '$.source', detailType: '$.detail-type', resource: '$.resources[0]', ...(args.handoff ? HANDOFF_PATHS : {}) },
-    InputTemplate: `{"aeRuleEvent":{"rule":${JSON.stringify(args.rule)},"channelArn":${JSON.stringify(args.channelArn)},"workflow":${JSON.stringify(args.workflow)},${assistant}"at":<at>,"source":<source>,"detailType":<detailType>,"resource":<resource>${handoffInput(args.handoff)}}}`,
+    InputPathsMap: { at: '$.time', source: '$.source', detailType: '$.detail-type', resource: '$.resources[0]', ...(args.connector ? CONNECTOR_FACT_PATHS : {}), ...(args.handoff ? HANDOFF_PATHS : {}) },
+    InputTemplate: `{"aeRuleEvent":{"rule":${JSON.stringify(args.rule)},"channelArn":${JSON.stringify(args.channelArn)},"workflow":${JSON.stringify(args.workflow)},${assistant}"at":<at>,"source":<source>,"detailType":<detailType>,"resource":<resource>${args.connector ? CONNECTOR_FACT_INPUT : ''}${handoffInput(args.handoff)}}}`,
   };
 }
 
+/**
+ * A CONNECTOR FACT'S REFERENCES (ADR-069 decision 2): the connector and the vendor event id that key the receiver's record, the
+ * external record it is about, and the person and conversation it names. Every one is compared with that record by the router
+ * before it is used, so the input is a claim, never a fact.
+ */
+const CONNECTOR_FACT_PATHS = {
+  connectorId: '$.detail.connectorId', eventId: '$.detail.eventId', recordId: '$.detail.ref.recordId',
+  person: '$.detail.admitted[0].personArn', conversation: '$.detail.conversation',
+};
+const CONNECTOR_FACT_INPUT = ',"fact":{"connectorId":<connectorId>,"eventId":<eventId>,"recordId":<recordId>,"person":<person>,"conversation":<conversation>}';
+
 // ── A HAND-OFF'S RULE (DESIGN-PROCESSES sections 4.2 and 12) ─────────────────────────────────────────────────────────
 
-/** The detail paths a hand-off's rule hands on: the process, the hand-off and its fields. Nothing else of the detail. */
-const HANDOFF_PATHS = { processId: '$.detail.processId', process: '$.detail.process', handoff: '$.detail.handoff', fields: '$.detail.fields' };
+/**
+ * The detail paths a hand-off's rule hands on: the process, the hand-off, its fields, and the conversation it was put from (`from`),
+ * which the sending router writes itself, never a workflow step. Nothing else of the detail.
+ */
+const HANDOFF_PATHS = { processId: '$.detail.processId', process: '$.detail.process', handoff: '$.detail.handoff', fields: '$.detail.fields', from: '$.detail.from' };
 
 /** The hand-off part of a rule's input: the declaration as it stood at attach, fixed, and the event's hand-off read from it. */
 function handoffInput(attached: AttachedHandoff | undefined): string {
-  return attached ? `,"handoff":{"attached":${JSON.stringify(attached)},"processId":<processId>,"process":<process>,"handoff":<handoff>,"fields":<fields>}` : '';
+  return attached ? `,"handoff":{"attached":${JSON.stringify(attached)},"processId":<processId>,"process":<process>,"handoff":<handoff>,"fields":<fields>,"from":<from>}` : '';
 }
 
 /** The longest input template EventBridge accepts on a target: a declaration that would not fit is refused at attach. */
@@ -230,9 +248,10 @@ export function editRunRoot(replaces: string, replacedRoot: string | undefined, 
 }
 
 /** The watch rule's short id: the same choice for the same type, workflow, key and assistant is the same rule. */
-export const watchRuleId = (args: { typeKey: string; workflow: string; pattern: EventPattern; kind: string; keyPath: string; assistant?: string }): string => {
-  const { assistant, ...rest } = args;
-  return contentHash12({ target: 'watched', ...rest, ...(assistant ? { assistant } : {}) });
+export const watchRuleId = (args: { typeKey: string; workflow: string; pattern: EventPattern; kind: string; keyPath: string; assistant?: string; values?: WatchValues }): string => {
+  // A trigger that declares no values keeps the id it had before values existed.
+  const { assistant, values, ...rest } = args;
+  return contentHash12({ target: 'watched', ...rest, ...(assistant ? { assistant } : {}), ...(values ? { values } : {}) });
 };
 
 /** The watch rule's tags. Its pattern names exactly one source and detail type, which the router compares with the event. */
@@ -250,24 +269,84 @@ export function watchRuleTags(args: { classification: string; workflow: string; 
 }
 
 /**
+ * A WATCH TRIGGER'S DECLARED VALUES (DESIGN-EVENT-TARGETS sections 4 and 14.2): the fields of the event's detail a workflow may
+ * print or test, such as a technician's ETA in minutes or a join form's answers. Each is declared as an event value
+ * (`eventValuesOf`, `event-values.ts`): a name, a type, and an optional path under `$.detail.` (absent, the top-level field of its
+ * name), fixed into the rule's input at attach, so the declaration the router checks is the one the rule was written with. Never a
+ * reference, a person or a key: those are trusted only from a connector fact or a hand-off, which carry their own checked fields.
+ * An `email`, `url` or `text` value is fenced (WT137): it travels with the fence and is said only where `fencedForSend` allows.
+ */
+export const WATCH_VALUE_TYPES = EVENT_VALUE_TYPES;
+export const MAX_WATCH_VALUES = MAX_EVENT_VALUES;
+/** The run's own values, and every name a fact or hand-off writes, which a declared value never takes. */
+export const RESERVED_WATCH_VALUES: readonly string[] = RESERVED_EVENT_VALUES;
+export type WatchValues = EventValues;
+
+/** A watch trigger's `values` as declared, or why they are refused. Absent or empty is none. */
+export function watchValuesOf(raw: unknown): { values: WatchValues | undefined } | { error: string } {
+  return eventValuesOf(raw);
+}
+
+/** The input path each declared value is read at, under a name no other path of the rule's input takes. */
+const watchValuePaths = (values: WatchValues): Record<string, string> =>
+  Object.fromEntries(Object.entries(values).map(([n, v]) => [`value_${n}`, eventValuePath(n, v)]));
+
+/** The values part of a rule's input: the declaration as it stood at attach, fixed, and each value read from the event. */
+function watchValuesInput(values: WatchValues | undefined): string {
+  if (!values) return '';
+  const read = Object.keys(values).map((n) => `${JSON.stringify(n)}:<value_${n}>`).join(',');
+  return `,"values":{"declared":${JSON.stringify(values)},"read":{${read}}}`;
+}
+
+/**
+ * THE VALUES A WATCH EVENT CARRIES TO ITS RUN: each the rule declared, of its declared type, as text, and the fence over those a
+ * person typed. The declaration is re-checked here, so a value the rule's input holds outside it, or one of the wrong type, missing
+ * or null, is left out, and the run goes on without it (a template line naming it is dropped). `who` names the person the fenced
+ * values belong to, where the conversation is theirs.
+ */
+export function receivedWatchValues(raw: unknown, who: { owner?: string; ownRoom?: boolean } = {}, recorded?: Record<string, string>): Record<string, string> {
+  const r = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+  const checked = watchValuesOf(r.declared);
+  if ('error' in checked || !checked.values) return {};
+  // A CONFIRMED FACT'S VALUES ARE THE RECEIVER'S RECORD'S, never what the event on the bus carried (`recorded`).
+  const read = recorded ?? (r.read && typeof r.read === 'object' ? r.read as Record<string, unknown> : {});
+  return receivedEventValues(checked.values, (name) => read[name], who);
+}
+
+/** The declared values a rule's input records, or undefined: what the trigger list shows. */
+export function watchValuesOfInput(template: string | undefined): WatchValues | undefined {
+  const m = template?.match(/"values":\{"declared":(\{.*?\}),"read":/);
+  if (!m) return undefined;
+  try {
+    const checked = watchValuesOf(JSON.parse(m[1]));
+    return 'error' in checked ? undefined : checked.values;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The watch rule's one target's input: its id fixed at creation, and the event's references and key read from the event. Every
  * placeholder is unquoted, so EventBridge writes each as the JSON value it is, and the router accepts the key only as an id.
  */
 export function watchTargetInput(args: {
   rule: string; keyPath: string; supersedes?: string;
-  /** A connector fact's trigger: its connector, its event id, the person it admitted and the conversation it named go with it. */
+  /** A connector fact's trigger: its connector, event id, record id, the person it admitted and the conversation it named go with it. */
   connector?: boolean;
   /** A hand-off's trigger: the declaration as it stood at attach, which the receiving router checks every event against. */
   handoff?: AttachedHandoff;
+  /** The detail fields the workflow may print or test (`watchValuesOf`). */
+  values?: WatchValues;
 }): { InputPathsMap: Record<string, string>; InputTemplate: string } {
   const supersedes = args.supersedes ? `"supersedes":${JSON.stringify(args.supersedes)},` : '';
-  const fact = args.connector ? ',"fact":{"connectorId":<connectorId>,"eventId":<eventId>,"person":<person>,"conversation":<conversation>}' : '';
+  const fact = args.connector ? CONNECTOR_FACT_INPUT : '';
   return {
     InputPathsMap: {
       at: '$.time', source: '$.source', detailType: '$.detail-type', resource: '$.resources[0]', key: args.keyPath,
-      ...(args.connector ? { connectorId: '$.detail.connectorId', eventId: '$.detail.eventId', person: '$.detail.admitted[0].personArn', conversation: '$.detail.conversation' } : {}),
+      ...(args.connector ? CONNECTOR_FACT_PATHS : {}),
       ...(args.handoff ? HANDOFF_PATHS : {}),
+      ...(args.values ? watchValuePaths(args.values) : {}),
     },
-    InputTemplate: `{"aeWatchEvent":{"rule":${JSON.stringify(args.rule)},${supersedes}"at":<at>,"source":<source>,"detailType":<detailType>,"resource":<resource>,"key":<key>${fact}${handoffInput(args.handoff)}}}`,
+    InputTemplate: `{"aeWatchEvent":{"rule":${JSON.stringify(args.rule)},${supersedes}"at":<at>,"source":<source>,"detailType":<detailType>,"resource":<resource>,"key":<key>${fact}${handoffInput(args.handoff)}${watchValuesInput(args.values)}}}`,
   };
 }

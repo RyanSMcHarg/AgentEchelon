@@ -57,6 +57,19 @@ describe('the golden run panel', () => {
     expect(svc.readGoldenGate).toHaveBeenCalledTimes(1);
   });
 
+  it('reads each side against the references, naming the entries the draft fell short on', async () => {
+    const compared: svc.GoldenResult = { ...refused, refused: false, failures: [], againstReference: {
+      draft: { better: 3, same: 5, worse: 2, worseEntries: ['e7', 'e9'] }, active: { better: 1, same: 8, worse: 1, worseEntries: ['e2'] },
+    } };
+    vi.mocked(svc.readGoldenGate).mockResolvedValue(gate({
+      runId: 'r', draftConfigId: 'cfg-2', k: 3, entriesTotal: 10, entriesDone: 10, status: 'complete', result: compared,
+      error: null, startedBy: 's', startedAt: '2026-12-05T00:00:00Z', completedAt: '2026-12-05T00:05:00Z',
+    }));
+    render(<GoldenRunPanel profileName="advisor" draftConfigId="cfg-2" canRun />);
+    expect((await screen.findByTestId('golden-run-reference-draft')).textContent).toBe('Draft against the references: 3 better, 5 as good, 2 worse. Worse on: e7, e9.');
+    expect(screen.getByTestId('golden-run-reference-active').textContent).toBe('Active against the references: 1 better, 8 as good, 1 worse.');
+  });
+
   it('names each failed entry and attempt of a refused run', async () => {
     vi.mocked(svc.readGoldenGate).mockResolvedValue(gate({
       runId: 'r', draftConfigId: 'cfg-2', k: 3, entriesTotal: 2, entriesDone: 2, status: 'complete', result: refused,

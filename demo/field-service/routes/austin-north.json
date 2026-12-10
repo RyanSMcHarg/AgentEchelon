@@ -1,0 +1,16 @@
+{
+  "description": "A recorded drive from the depot to a customer site in north Austin. Each point is the estimate the technician's device reported, at its offset from the start of travel.",
+  "points": [
+    { "atSeconds": 0, "etaMinutes": 32 },
+    { "atSeconds": 120, "etaMinutes": 31 },
+    { "atSeconds": 300, "etaMinutes": 29 },
+    { "atSeconds": 480, "etaMinutes": 33 },
+    { "atSeconds": 600, "etaMinutes": 38 },
+    { "atSeconds": 900, "etaMinutes": 30 },
+    { "atSeconds": 1200, "etaMinutes": 22 },
+    { "atSeconds": 1500, "etaMinutes": 15 },
+    { "atSeconds": 1800, "etaMinutes": 9 },
+    { "atSeconds": 2100, "etaMinutes": 4 },
+    { "atSeconds": 2280, "etaMinutes": 1 }
+  ]
+}

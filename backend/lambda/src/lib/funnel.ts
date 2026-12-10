@@ -12,8 +12,8 @@
  *
  * Every stage carries `journey`: the channel id of the visitor's conversation, the one the visit began in.
  * Under path A the visitor's AppInstanceUser becomes the account, so the journey and the person are the
- * same throughout. Under path B the account is another AppInstanceUser, and the `customer-engagement`
- * conversation a claim opens names the visitor's conversation by its `upgradedFrom` tag, so the claim's
+ * same throughout. Under path B the account is another AppInstanceUser, and the claim's stage carries the
+ * visitor's conversation it redeemed, which the new person's record names as their `visit` too, so the claim's
  * stage carries the same journey. The funnel query counts distinct journeys per stage and joins nothing by
  * an address (`guest_to_customer_funnel`, the analytics query in either mode).
  *

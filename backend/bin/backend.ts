@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 import * as cdk from 'aws-cdk-lib';
+import * as path from 'path';
+import { refuseStaleBuild } from '../lib/stale-build-guard';
 import { MessagingStack } from '../lib/stacks/messaging-stack';
+import { LocationTrackingStack } from '../lib/stacks/location-tracking-stack';
+import { parseLocationTracking } from '../lib/config/location-tracking';
 import { IdentityStack } from '../lib/stacks/identity-stack';
 import { ConversationsStack } from '../lib/stacks/conversations-stack';
 import { ArchiveStack } from '../lib/stacks/archive-stack';
@@ -8,7 +12,7 @@ import { ArchiveStackAurora } from '../lib/stacks/archive-stack-aurora';
 import { IArchiveStackOutputs } from '../lib/interfaces/archive-stack-interface';
 import { TestInboxStack, testInboxStackProps } from '../lib/stacks/test-inbox-stack';
 import { IMAGE_GEN_MODELS } from '../lambda/src/lib/image-gen-models';
-import { RES_PREFIX, SSM_ROOT } from '../lib/stacks/agent-classification-common';
+import { RES_PREFIX, SSM_ROOT, parseEventBusPublishers } from '../lib/stacks/agent-classification-common';
 import { ImageGuardrailStack } from '../lib/stacks/image-guardrail-stack';
 import { AssistantsStack, assistantsStackName } from '../lib/stacks/assistant-profile-stack';
 import { ChannelFlowStack } from '../lib/stacks/channel-flow-stack';
@@ -16,32 +20,40 @@ import { PostProcessingStack } from '../lib/stacks/post-processing-stack';
 import { PersonApiStack } from '../lib/stacks/person-api-stack';
 import { isRouteSource, routesFor } from '../lib/constructs/http-api';
 import { describeGap, typeCapabilityGaps } from '../lib/config/type-capabilities';
+import { CONVERSATION_TYPES, GUEST_VISITOR_TYPE, claimTargetOf } from '../lib/config/conversation-types';
+import { ownBusesInUse, ownEventBuses } from '../lib/config/event-openers';
 import {
   STACK_PREFIX,
   APP_INSTANCE_NAME,
   INSTANCE_NAME,
 } from '../lib/stacks/agent-classification-common';
 import { deployedAssistantClassifications, resolveDeploymentProfiles } from '../lib/config/profiles';
+import { parseConversationTypesContext, withDeclaredConversationTypes } from '../lib/config/deployment-conversation-types';
+import { parseMembershipGroupsContext, withDeclaredMembershipGroups } from '../lib/config/deployment-membership-groups';
 import { defaultProfileRegistry, useDeploymentProfiles } from '../lib/profile-registry';
 import { assertClassificationsDeclared } from '../lib/config/declared-classifications';
 import { ProfileRegistryReaders } from '../lib/constructs/profile-registry-readers';
 import { DeploymentLanguagesEnv } from '../lib/constructs/deployment-languages-env';
+import { RelayedTransportsEnv, deploymentTransportsOf } from '../lib/constructs/relayed-transports';
 import { resolveDeploymentLanguages } from '../lib/config/languages';
 import { assertNoRetiredContext } from '../lib/config/deploy-context';
 import { parseEnvironment } from '../lib/config/environment';
-import { declaresWidgetHost, directoryOf, issuerRegistry, parseIssuersContext } from '../lib/config/issuers';
+import { declaresWidgetHost, directoryOf, guestSettingsOf, issuerRegistry, parseIssuersContext } from '../lib/config/issuers';
 import { provisionerIssuers } from '../lib/constructs/subject-provisioner';
 import { splitTestFixtures } from '../lib/config/test-issuers';
 import { TestIssuerStack } from '../lib/stacks/test-issuer-stack';
 import { WidgetHostStack } from '../lib/stacks/widget-host-stack';
 import { buildCapabilities, resolveCapabilities, type CoreStacks, type DeploymentSettings } from '../lib/config/capabilities';
 import { applyStandardTags } from '../lib/tagging';
-import { enforceInlinePolicyBudget } from '../lib/constructs/inline-policy-budget';
+import { enforceInlinePolicyBudget, enforceManagedPolicyQuota, enforceUniqueSids } from '../lib/constructs/inline-policy-budget';
+import { enforceFunctionEnvironmentLimit } from '../lib/constructs/lambda-env-size';
 import { publishAlarmNames } from '../lib/constructs/alarm-names';
 import { ExcludeOwnerTeamTag } from '../lib/constructs/exclude-owner-team-tag';
 import { stackIdOf } from '../lib/config/stack-names';
-import { connectorRegistry } from '../lib/config/connectors';
-import { connectorContextOf } from '../lib/constructs/connectors';
+import { TOKEN_LINK_VENDORS, connectorRegistry, phoneVerificationErrors } from '../lib/config/connectors';
+import { runtimeIdpProvisioning } from '../lib/config/idp-provisioning';
+import { connectorContextOf, deploymentOf } from '../lib/constructs/connectors';
+import { loadContextFile } from '../lib/config/context-file';
 import { connectorGrantsFunctionName } from '../lib/stacks/connectors-stack';
 
 /** A stack id under this instance's prefix, for a name `lib/config/stack-names.json` lists (the one name source). */
@@ -71,6 +83,10 @@ function parseWafAllowedIps(raw: unknown): string[] {
 }
 
 const app = new cdk.App();
+// A synth that bundles functions refuses while a compiled file is older than its source (`stale-build-guard.ts`).
+refuseStaleBuild(app, path.join(__dirname, '..'));
+// A deploy config too large for a command line arrives as a file (`aeContextFile`), set as context before anything reads it.
+loadContextFile(app);
 // Only the ownership function may write an assistant's `owner-team` tag: every other tag grant in
 // the app is rendered with that key excluded (SPEC-ADMIN-CONSOLE FR47).
 cdk.Aspects.of(app).add(new ExcludeOwnerTeamTag());
@@ -83,7 +99,21 @@ cdk.Aspects.of(app).add(new ExcludeOwnerTeamTag());
 // alias collisions). Installed as the registry every stack reads. Each classification's stack publishes its own
 // row of it, and Identity the admin plane's, and every function the app builds reads those rows at runtime
 // (`ProfileRegistryReaders`), so the stacks and the handlers read one set and no stack carries another's.
-const deploymentProfiles = resolveDeploymentProfiles(app.node.tryGetContext('profiles'));
+//
+// THE DEPLOYMENT'S OWN CONVERSATION TYPES (`conversationTypes` in deploy.config.json, `lib/config/deployment-conversation-types.ts`)
+// join the set: each is published in the registry row of every classification it is permitted at, so the stacks and the
+// handlers run the core types and these. Refused at synth when a key is a core type, a named classification is not declared,
+// or a declaration fails the rules the core types are held to.
+//
+// THE DEPLOYMENT'S OWN MEMBERSHIP GROUPS (`membershipGroups` in deploy.config.json, `lib/config/deployment-membership-groups.ts`) join
+// the set first, so a declared type may take its people from one. Refused at synth when a group is a clearance group, names a
+// classification the deployment does not declare, or is the set's own with another requirement.
+const declaredConversationTypes = parseConversationTypesContext(app.node.tryGetContext('conversationTypes'));
+const declaredMembershipGroups = parseMembershipGroupsContext(app.node.tryGetContext('membershipGroups'));
+const deploymentProfiles = withDeclaredConversationTypes(
+  withDeclaredMembershipGroups(resolveDeploymentProfiles(app.node.tryGetContext('profiles')), declaredMembershipGroups),
+  declaredConversationTypes,
+);
 useDeploymentProfiles(deploymentProfiles);
 cdk.Aspects.of(app).add(new ProfileRegistryReaders(SSM_ROOT, RES_PREFIX));
 
@@ -134,7 +164,34 @@ const issuers = issuerRegistry(testFixtures?.trusted, defaultProfileRegistry, {
 // THE CONNECTOR REGISTRY (`lib/config/connectors.ts`): the vendors this deployment integrates with, beside
 // the `connectors` capability. Refused at synth when an entry is malformed, names a vendor or capability not
 // built, or names an issuer the registry does not declare; and when either is declared without the other.
-const connectors = connectorRegistry(app.node.tryGetContext('connectors'), connectorContextOf(issuers), capabilities.names);
+// A DECLARED ALARM (a service's `alarms`) is checked against the account and region the stacks deploy to, as `env` below names them.
+const connectors = connectorRegistry(
+  app.node.tryGetContext('connectors'),
+  connectorContextOf(issuers, deploymentOf(process.env.CDK_DEFAULT_ACCOUNT, process.env.CDK_DEFAULT_REGION || 'us-east-1')),
+  capabilities.names,
+);
+// A GUEST REGISTRATION'S PHONE VERIFICATION, WHERE A TWILIO CONNECTOR RINGS IT (`guest.registration.phoneVerification: { connector }`),
+// NAMES ONE CARRYING THE CLAIM'S CLASSIFICATION WITH ITS OWN VERIFICATION NUMBER: refused here otherwise. An End User Messaging
+// number is checked where it is declared (`issuerErrors`).
+{
+  const guestIssuer = issuers.guest();
+  const verifying = guestIssuer ? guestSettingsOf(guestIssuer).phoneVerificationConnector : undefined;
+  const errors = phoneVerificationErrors(verifying, connectors.entries, claimTargetOf(GUEST_VISITOR_TYPE)?.classification);
+  if (errors.length) throw new Error(`issuers: ${errors.join('; ')}`);
+}
+// CONTEXT FEEDS (`contextFeeds`) ARE KEPT ONLY BY THE `context-feeds` CAPABILITY: declared without it, nothing would keep them.
+if (app.node.tryGetContext('contextFeeds') !== undefined && !capabilities.has('context-feeds')) {
+  throw new Error('contextFeeds: declare the "context-feeds" capability, which keeps them');
+}
+// A CLIENT SURFACE'S MIRROR RIDES THE NOTIFICATION FAN-OUT (Phase 4a item 4): a surface connector declared without it would post
+// people's words into the conversation and never mirror the conversation back, so it is refused here.
+if (connectors.runtime().some((c) => TOKEN_LINK_VENDORS.includes(c.vendor)) && !capabilities.has('notifications')) {
+  throw new Error('connectors: a slack connector mirrors its conversations through the notification fan-out; declare the "notifications" capability');
+}
+
+// THE TRANSPORTS THIS DEPLOYMENT RELAYS (`lib/constructs/relayed-transports.ts`): an email reply with `replyDomain`, and each declared
+// connector vendor's own. Every function is told them, so a creator adds the relay only for a carried transport; none, nothing.
+cdk.Aspects.of(app).add(new RelayedTransportsEnv(deploymentTransportsOf(app)));
 {
   // THE GUEST'S PER-PERSON MESSAGE LIMIT IS A LIMIT IN PRODUCTION (L16): a 0 there would limit nothing.
   const guest = issuers.guest();
@@ -276,13 +333,34 @@ if (senderEmail === PLACEHOLDER_SENDER) {
 // resolved above): each capability's stacks come from its registry entry (`lib/config/capabilities.ts`),
 // and a capability that is not declared leaves no stack behind.
 
+// LOCATION TRACKING, where the deployment declares it (`lib/config/location-tracking.ts`): its bus must be one a declared opener
+// names, and its classification one the deployment declares. Refused at synth otherwise.
+const ownBusesHere = ownBusesInUse(CONVERSATION_TYPES, assistantClassificationValues);
+const locationTracking = parseLocationTracking(app.node.tryGetContext('locationTracking'), {
+  classifications: assistantClassificationValues,
+  ownBuses: Object.fromEntries(Object.entries(ownEventBuses()).filter(([key]) => ownBusesHere.includes(key))),
+});
+
 // 1. Messaging: the Amazon Chime SDK app instance, and the message stream it publishes to.
 const messagingStack = new MessagingStack(app, stackId('Messaging'), {
   env,
   appInstanceName: APP_INSTANCE_NAME,
+  // WHO MAY PUT ON EACH OF THE DEPLOYMENT'S OWN EVENT BUSES (`ownEventBuses`, the buses its declared types open from); refused at synth when malformed.
+  eventBusPublishers: parseEventBusPublishers(app.node.tryGetContext('eventBusPublishers')),
+  // ONLY THE OWN BUSES A DECLARED OPENER NAMES, at a classification this deployment declares (`ownBusesInUse`).
+  ownBuses: ownBusesHere,
+  ...(locationTracking ? { locationBridgeBus: locationTracking.bus } : {}),
+
   // Each classification's process source is admitted on the process event bus from its router's role alone (DESIGN-PROCESSES section 12).
   description: 'The Amazon Chime SDK app instance, its service admin and retention, and the message stream',
 });
+
+// The tracker, its route calculator and the bridge, after the bus and the bridge's role exist (`location-tracking-stack.ts`).
+if (locationTracking) {
+  new LocationTrackingStack(app, stackId('LocationTracking'), {
+    env, tracking: locationTracking, description: 'The tracker people publish their own position to, and the bridge to the declared stages',
+  }).addDependency(messagingStack);
+}
 
 // 2. Identity: the credential exchange and its roles, Identities, offboarding, the trail, and this
 // deployment's own user pool when the registry declares an issuer on it (L15). Nothing in it is
@@ -291,11 +369,23 @@ const identityStack = new IdentityStack(app, stackId('Identity'), {
   env,
   appInstanceArn: messagingStack.appInstanceArn,
   adminConsoleClient: capabilities.has('admin'),
+  // WHO MAY ASK THE EXCHANGE FOR A POSITION SESSION: the classification `locationTracking` declares, to its tracker.
+  ...(locationTracking ? { positionClassification: locationTracking.classification } : {}),
+  // Offboarding erases a person's meeting requests, and an export reads them, where the deployment takes them.
+  meetingRequests: capabilities.has('meeting-requests'),
   // Offboarding revokes a person's connector grants (K3) when a declared connector takes them.
   connectorGrantsFunction: connectors.withGrants().length ? connectorGrantsFunctionName() : undefined,
+  // A person links their own vendor account (P-13): the routes are core; each connector that declares `link`, or whose accounts
+  // are linked by a link token (`TOKEN_LINK_VENDORS`), gives them its own reach.
+  linkingConnectors: connectors.runtime().filter((c) => c.link || TOKEN_LINK_VENDORS.includes(c.vendor)),
+  // The identity provider links the vendor accounts it provisions: each issuer declaring `accountProvisioning` that a connector names.
+  idpProvisioning: {
+    provisioning: runtimeIdpProvisioning(issuers.entries, connectors.provisioned()),
+    connectors: connectors.provisioned(),
+  },
   // Who may pre-assign a provisioned-only issuer's subject (P-13): the admin backend, and the connector receiver.
   subjectProvisioners: provisionerIssuers(issuers, connectors, capabilities),
-  // Replies by email (M-8): the reply poster posts on the `restricted` role, so its role is created here.
+  // Replies by email (M-8): the reply poster's role is created here; a reply is posted by the classification's relay.
   emailReplies: capabilities.has('notifications') && Boolean(String(app.node.tryGetContext('replyDomain') || '').trim()),
   // Offboarding erases the person named on a conversation's battle setting (the Battle stack's table) with `battle`.
   battle: capabilities.has('battle'),
@@ -563,6 +653,8 @@ const assistantsSharedProps = {
   companyBucketArn: conversationsStack.companyBucket.bucketArn,
   profileBucketName: conversationsStack.profileBucket.bucketName,
   profileBucketArn: conversationsStack.profileBucket.bucketArn,
+  // THE TRACKER ITS PEOPLE PUBLISH THEIR OWN POSITION TO, granted on the vend role of the declared classification alone.
+  ...(locationTracking ? { positionTracking: { classification: locationTracking.classification } } : {}),
   // The battle and experiments tables are NAMED to the functions that use them when those capabilities are
   // declared (`CAPABILITY_RESOURCES`); their stacks deploy after this one and attach the grants.
   battle: capabilities.has('battle'),
@@ -607,6 +699,7 @@ const assistantStacks = assistantClassificationValues.map((classification) => {
 const channelFlowStack = new ChannelFlowStack(app, stackId('ChannelFlow'), {
   env,
   appInstanceArn: messagingStack.appInstanceArn,
+
   // @all + /battle fan-out target the classifications' routers, which ChannelFlow finds by name at call
   // time. The battle tables, and the experiments table a duel's fan-out reads for its per-variant
   // image models, are named to it when declared; their stacks attach the grants to its role.
@@ -661,10 +754,12 @@ buildCapabilities('surface', {
 // declares person routes: the core's and each declared capability's. A capability that is not declared
 // has no stack, and so no route here.
 const personRouteSources = [identityStack, conversationsStack, archiveStack, ...capabilityStacks.values()]
-  .filter((s) => isRouteSource(s) && s.routes.some((r) => r.api === 'person'));
+  .filter((s) => isRouteSource(s) && s.routes.some((r) => r.api === 'person' || r.api === 'pages'));
 const personApiStack = new PersonApiStack(app, stackId('PersonApi'), {
   env,
   routes: routesFor('person', personRouteSources),
+  // THE PAGES A PERSON OPENS WITH NO SESSION, on their own API behind AWS WAF's per-address limit (`PersonPagesApi`).
+  pageRoutes: routesFor('pages', personRouteSources),
   appInstanceArn: messagingStack.appInstanceArn,
   selfPoolId: identityStack.selfPoolId,
   selfClientIds: identityStack.selfClientIds,
@@ -697,5 +792,8 @@ publishAlarmNames(app, SSM_ROOT);
 // (context, cross-stack tokens and the owner-team aspect included), so a deploy that would cross it fails
 // here rather than mid-update in CloudFormation.
 enforceInlinePolicyBudget(app);
+enforceManagedPolicyQuota(app);
+enforceUniqueSids(app);
+enforceFunctionEnvironmentLimit(app);
 
 app.synth();

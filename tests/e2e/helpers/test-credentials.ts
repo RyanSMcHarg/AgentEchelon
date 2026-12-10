@@ -62,6 +62,42 @@ export interface TestCredentials {
    * naming how to add one (`helpers/test-inbox.ts`).
    */
   testInbox?: { bucket: string; prefix: string; domain: string };
+  /**
+   * THE INTEGRATED EDITION'S VENDOR ACCOUNTS (demo/portable-assistants/integrated), written into the secret by hand once the
+   * vendor accounts exist: no provisioning script creates them, and `provision-test-users.mjs` merges, so it keeps them. Each
+   * value has an environment variable that wins over it (`helpers/integrated-edition.ts`), and every field is optional: a spec
+   * whose value is absent skips, naming the variable.
+   */
+  integratedEdition?: IntegratedEditionSecret;
+}
+
+/** A person who signs in at the identity provider's own page, with the password their sign-in policy asks for and nothing more. */
+export interface ProviderSignIn {
+  username: string;
+  password: string;
+}
+
+/** The integrated edition's block of the test secret. */
+export interface IntegratedEditionSecret {
+  okta?: {
+    /** A cast member in `Stratum-Checkout` or `Stratum-Checkout-OnCall`, who signs in through Okta alone (integrated PLAN.md section 5.2). */
+    castMember?: ProviderSignIn;
+    /** An Okta user whose only group is one the `okta` issuer entry does not map. */
+    unmappedUser?: ProviderSignIn;
+  };
+  slack?: {
+    /** A Slack user token (`xoxp-`) of the ops lead, whose Slack account is linked: scopes `chat:write`, `groups:history`, `groups:read`. */
+    memberUserToken?: string;
+    /** A Slack user token of the ops engineer, a second linked member of the team conversation: `groups:history`, `groups:read`. */
+    deniedMemberUserToken?: string;
+    /** The Slack user id (`U...`) of the addressed assistant's own app's bot user, as `auth.test` answers with that app's bot token. */
+    assistantBotUserId?: string;
+  };
+  /**
+   * A Zoom Server-to-Server OAuth app in the connector's account that this run alone reads with, never the deployment's: the
+   * created meeting (`meeting:read:meeting:admin`) and the fixture recording's transcript (`cloud_recording:read:list_recording_files:admin`).
+   */
+  zoom?: { accountId: string; clientId: string; clientSecret: string };
 }
 
 const cachedSecrets = new Map<string, unknown>();

@@ -26,16 +26,20 @@ import {
   taskServiceByNameStatements,
   CHANNEL_FLOW_ARN_SSM_KEY,
   resolveSharedSSM,
-  abuseControlsWiring,
+  abuseControlsWiring, ABUSE_FAMILIES_OF,
   turnQueueWiring,
   roomPrimaryReadStatements,
   battleResourcesOf,
   experimentsResourcesOf,
   EVERY_CLASSIFICATION,
   anyConversationTagged,
+  anyClassificationTagged,
+  serviceAdminArnOf,
 } from './agent-classification-common';
+
 import { defaultProfileRegistry as profiles } from '../profile-registry';
 import { utilityModelArns } from '../config/model-strategy';
+import { grantLiveClearance } from '../constructs/directory-access';
 
 /** SSM parameter key for the channel flow ARN. Read at runtime by create-conversation
  *  so we avoid a circular stack dependency with ConversationsStack. Re-exported from the
@@ -44,6 +48,7 @@ export { CHANNEL_FLOW_ARN_SSM_KEY };
 
 export interface ChannelFlowStackProps extends cdk.StackProps {
   appInstanceArn: string;
+
   /**
    * The deployment declares `battle`: the flow is told the battle tables' fixed names
    * (`CAPABILITY_RESOURCES`), and the `Battle` stack grants its role on them (`processorRole`).
@@ -110,20 +115,36 @@ export class ChannelFlowStack extends cdk.Stack {
       inlinePolicies: {
         ChimePolicy: new iam.PolicyDocument({
           statements: [
+            // NO SEND AND NO EDIT. Everything the flow says in a conversation - a handed-back placeholder, a notice, a
+            // duel's waiting marker cleared - goes out as the assistant on that assistant's own vended session
+            // (DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION, Phase 1b), which can act only as that bot. NO PERSON IS
+            // BORNE (tenet D1): the roster is read bearing the assistant the flow acts as, and a moderator check
+            // bearing the service admin by its exact ARN.
+            // Two legs (tenet D12): the conversation must carry a classification, and the bearer leg names an assistant.
+            new iam.PolicyStatement({
+              sid: 'TheRosterAsTheAssistant',
+              actions: ['chime:ListChannelMemberships'],
+              resources: [`${props.appInstanceArn}/channel/*`],
+              conditions: anyClassificationTagged(),
+            }),
+            new iam.PolicyStatement({
+              sid: 'TheRosterBearingTheAssistant',
+              actions: ['chime:ListChannelMemberships'],
+              resources: [`${props.appInstanceArn}/bot/*`],
+            }),
+            // `/battle end` asks whether the sender is a channel MODERATOR, because ending a duel
+            // destroys work in flight for everyone in it (DESIGN-BATTLE 2a-i). The check is
+            // deliberately fail-closed, which makes a missing grant INVISIBLE: every moderator
+            // would simply be told they are not one, and only the duel's initiator could ever end
+            // a battle. A silently narrower authority is exactly the shape that goes unnoticed.
+            new iam.PolicyStatement({
+              sid: 'ModeratorsAsTheServiceAdmin',
+              actions: ['chime:ListChannelModerators'],
+              resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
+            }),
             new iam.PolicyStatement({
               actions: [
                 'chime:ChannelFlowCallback',
-                // NO SEND AND NO EDIT. Everything the flow says in a conversation - a handed-back
-                // placeholder, a notice, a duel's waiting marker cleared - goes out as the assistant on
-                // that assistant's own vended session (DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION, Phase 1b), which can act only as that bot. This
-                // role, holding `${appInstanceArn}/*`, could otherwise post as ANY bot in ANY channel.
-                'chime:ListChannelMemberships',
-                // `/battle end` asks whether the sender is a channel MODERATOR, because ending a duel
-                // destroys work in flight for everyone in it (DESIGN-BATTLE 2a-i). The check is
-                // deliberately fail-closed, which makes a missing grant INVISIBLE: every moderator
-                // would simply be told they are not one, and only the duel's initiator could ever end
-                // a battle. A silently narrower authority is exactly the shape that goes unnoticed.
-                'chime:ListChannelModerators',
                 // A PRIVATE ADDRESS THAT DISAGREES WITH ITS STORED `Target`. After release the flow reads
                 // the stored message back as the assistant to see its `Target` (the read below) and tells
                 // the sender what happened (`lib/private-command.ts`).
@@ -141,13 +162,15 @@ export class ChannelFlowStack extends cdk.Stack {
                 // longer needed here (the classification no longer comes from channel metadata).
                 'chime:ListTagsForResource',
               ],
-              resources: [`${props.appInstanceArn}/*`],
+              resources: [`${props.appInstanceArn}/channel/*`],
             }),
             // ONE MESSAGE'S CONTENT: only in a conversation that carries a classification, and only bearing an
             // assistant that carries one (tenet D12, one shared principal across every conversation). Every
             // read this role makes bears the assistant: the `Target` above, a handover's own message, the
             // originating message of a moved subject, and the `<!--battlewaiting-->` marker `/battle end` takes
             // down, which is a read-then-write on the message and fails soft without this grant.
+            // A RELAYED TURN'S PERSON'S MEMBERSHIP is read under a grant the capability that relays turns attaches to this role
+            // from its own stack (`attachRelayedTurnReads`), so a deployment relaying none holds no such read.
             new iam.PolicyStatement({
               sid: 'ReadOneMessageInAClassifiedConversationAsAClassifiedAssistant',
               actions: ['chime:GetChannelMessage'],
@@ -220,7 +243,7 @@ export class ChannelFlowStack extends cdk.Stack {
         // carry a classification, so neither reaches a classification's vend or processor.
         LambdaInvokePolicy: new iam.PolicyDocument({
           statements: [
-            ...routerByNameStatements(this, EVERY_CLASSIFICATION),
+            ...routerByNameStatements(this, EVERY_CLASSIFICATION, ['turns', 'notices']),
             ...taskServiceByNameStatements(this, EVERY_CLASSIFICATION),
           ],
         }),
@@ -299,6 +322,8 @@ export class ChannelFlowStack extends cdk.Stack {
       role: processorRole,
       environment: {
         SSM_ROOT,
+        // The service admin's exact ARN, which a moderator check reads bearing (`lib/channel-moderator.ts`).
+        SERVICE_ADMIN_ARN: serviceAdminArnOf(props.appInstanceArn),
         // @all hands the turn to the classification's ROUTER, which classifies, resolves the profile
         // and variant, and dispatches the processor - the same code Lex fulfills into. Each
         // classification reaches only its own router (`lib/router-arn.ts`), found by name at call time.
@@ -326,18 +351,28 @@ export class ChannelFlowStack extends cdk.Stack {
       bundling: { minify: false, forceDockerBundling: false },
     });
 
+    // A RELAYED TURN'S PERSON'S CLEARANCE NOW (`relayedTurnOf`): their subjects from `Identities` and each asked of its issuer, so a
+    // relayed text or email reply from a person still cleared starts a turn, and one from a person no longer cleared does not. As
+    // its own managed policy, beside the role's inline policies.
+    grantLiveClearance(processorFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.userPoolId ?? '', managed: true });
+
     this.processorFunctionArn = processorFn.functionArn;
     this.processorRole = processorRole;
 
     // Grant the processor role PutItem/UpdateItem/GetItem on the shared abuse-controls table (+ the
     // circuit SSM param when a global budget is wired) so the rate-limit / budget counters can bump.
-    abuse.grant(processorRole);
+    abuse.grant(processorRole, ABUSE_FAMILIES_OF.channelFlow);
     turnQueue.grant(processorRole);
 
-    // Grant Chime SDK permission to invoke the processor
+    // THE AMAZON CHIME SDK INVOKES THE PROCESSOR FOR THIS DEPLOYMENT'S OWN CONVERSATIONS ALONE: a channel of this app instance, in
+    // this account. The source the service presents on a channel flow's invoke is the CHANNEL whose message is processed, not the
+    // flow: a source of `channel-flow/*` (or the app instance itself) matches no invoke, and with the flow's CONTINUE fallback
+    // every message then passes unprocessed while nothing reports an error. Measured on dev 2026-11-30 by probe: only a
+    // `channel/*` source admitted the invoke.
     processorFn.addPermission('ChimeInvoke', {
       principal: new iam.ServicePrincipal('chime.amazonaws.com'),
       sourceAccount: this.account,
+      sourceArn: `${props.appInstanceArn}/channel/*`,
     });
 
     // ============================================================

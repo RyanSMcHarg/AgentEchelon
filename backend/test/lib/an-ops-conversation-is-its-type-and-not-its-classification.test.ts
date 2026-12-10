@@ -31,6 +31,8 @@ jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
   })),
   ListTagsForResourceCommand: jest.fn((input: unknown) => ({ __type: 'ListTags', input })),
   CreateChannelCommand: jest.fn((input: unknown) => ({ __type: 'CreateChannel', input })),
+  PutChannelExpirationSettingsCommand: jest.fn((input: unknown) => ({ __type: 'PutChannelExpiration', input })),
+  TagResourceCommand: jest.fn((input: unknown) => ({ __type: 'TagResource', input })),
   CreateChannelMembershipCommand: jest.fn((input: unknown) => ({ __type: 'CreateMembership', input })),
   CreateChannelModeratorCommand: jest.fn((input: unknown) => ({ __type: 'CreateModerator', input })),
   AssociateChannelFlowCommand: jest.fn((input: unknown) => ({ __type: 'AssociateFlow', input })),
@@ -94,7 +96,7 @@ beforeEach(() => {
 describe('the type constrains the classification rather than supplying it', () => {
   it('carries the classification the caller supplied, as the channel tag', async () => {
     await create();
-    expect(callsOfType('CreateChannel')[0].input.Tags)
+    expect(callsOfType('TagResource')[0].input.Tags)
       .toEqual([
         { Key: 'classification', Value: 'premium' },
         { Key: 'audience', Value: 'members' },
@@ -151,10 +153,15 @@ describe('the conversation gets the TYPE\'S policy, not the classification\'s', 
     // The case that catches the type being inert. `ops` declares 30 days and `general` the platform maximum, so
     // a creator resolving its config by anything but the type key sets the maximum.
     await create();
-    expect(callsOfType('CreateChannel')[0].input.ExpirationSettings).toEqual({
+    // SET ON THE TAGGED CHANNEL, never in the create: a create's ExpirationSettings is authorized before any tag is on the
+    // channel, where the creator holds no expiration grant, so the whole create was refused.
+    expect(callsOfType('CreateChannel')[0].input.ExpirationSettings).toBeUndefined();
+    expect(callsOfType('PutChannelExpiration')[0].input.ExpirationSettings).toEqual({
       ExpirationDays: CONVERSATION_TYPES.ops.expiration!.days,
       ExpirationCriterion: CONVERSATION_TYPES.ops.expiration!.criterion,
     });
+    const order = calls().map((c) => c.__type);
+    expect(order.indexOf('PutChannelExpiration')).toBeGreaterThan(order.indexOf('TagResource'));
     // Stated as the inequality too, so this keeps failing if someone "fixes" it by making the two equal.
     expect(CONVERSATION_TYPES.ops.expiration!.days)
       .not.toBe(CONVERSATION_TYPES.general.expiration!.days);

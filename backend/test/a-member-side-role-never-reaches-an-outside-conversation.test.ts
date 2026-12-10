@@ -135,12 +135,24 @@ describe('a member-side role never reaches an outside conversation', () => {
       .toEqual([{ sid: 'UpgradeSourceEraseInOutsideConversations', effect: 'Allow', audience: 'outside' }]);
   });
 
-  it('every create requires its own classification\'s audience in the request, outside for an outside classification', () => {
+  /**
+   * A create either requires its own classification's audience in the request (the admin plane, which tags inside its create), or
+   * carries no tag key at all (every conversation creator, which creates untagged and then stamps the classification and the audience
+   * on its one tag call, `createConversationCore`): then the role's tag grant on the channel pins that audience, the next test.
+   */
+  it('every create requires its own classification\'s audience in the request, or carries no tag and stamps it on the channel', () => {
     const creates = all.filter(({ s }) => s.Effect === 'Allow' && actionsOf(s).includes('chime:CreateChannel'));
     expect(creates.length).toBeGreaterThan(0);
     const wrong: string[] = [];
     const audiences = new Set<string>();
-    for (const { stack, id, s } of creates) {
+    const untagged = creates.filter(({ s }) => s.Condition?.Null?.['aws:TagKeys'] === 'true' && !s.Condition?.StringEquals);
+    for (const { stack, id, role } of untagged) {
+      const stamps = all.filter((x) => x.stack === stack && x.role === role && x.s.Effect === 'Allow' && actionsOf(x.s).includes('chime:TagResource')
+        && list(x.s.Resource).some((r) => JSON.stringify(r).includes('/channel/*')) && x.s.Condition?.StringEquals?.[REQUESTED_AUDIENCE] !== undefined);
+      if (!stamps.length) wrong.push(`${stack}/${id}: creates untagged and stamps no audience on the channel`);
+      stamps.forEach(({ s }) => list(s.Condition?.StringEquals?.[REQUESTED_AUDIENCE]).forEach((a) => audiences.add(String(a))));
+    }
+    for (const { stack, id, s } of creates.filter((c) => !untagged.includes(c))) {
       const classifications = list(s.Condition?.StringEquals?.['aws:RequestTag/classification']).map(String);
       const requested = list(s.Condition?.StringEquals?.[REQUESTED_AUDIENCE]).map(String);
       const expected = [...new Set(classifications.map((c) => profiles.audienceOf(c)))];
@@ -176,11 +188,11 @@ describe('the audience rule refuses the shapes it names', () => {
 
   it('a role serving every conversation carries both denials; a role of one classification carries none', () => {
     const shared = json(membershipAsAssistantStatements('S', appInstance, EVERY_CLASSIFICATION));
-    expect(shared.filter((s) => s.Effect === 'Deny').map((s) => s.Sid)).toEqual(['SNeverAnOutsideConversation', 'SNeverAConversationWithNoAudience']);
+    expect(shared.filter((s) => s.Effect === 'Deny').map((s) => s.Sid)).toEqual(['SNeverAnOutsideConversation', 'SNeverASharedConversation', 'SNeverAConversationWithNoAudience']);
     const own = json(membershipAsAssistantStatements('S', appInstance, ['basic']));
     expect(own.filter((s) => s.Effect === 'Deny')).toEqual([]);
     const asAdmin = json(membershipAsServiceAdminStatements('S', appInstance, EVERY_CLASSIFICATION, `${appInstance}/user/admin`));
-    expect(asAdmin.filter((s) => s.Effect === 'Deny').length).toBe(2);
+    expect(asAdmin.filter((s) => s.Effect === 'Deny').length).toBe(3);
     expect(() => neverAnOutsideConversation('S', appInstance, [])).toThrow(/no action/);
   });
 

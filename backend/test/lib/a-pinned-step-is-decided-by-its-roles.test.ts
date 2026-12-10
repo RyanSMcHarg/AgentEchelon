@@ -16,6 +16,7 @@ import { authorizeTransition, DEFAULT_TASK_STATE_MACHINES } from '../../lambda/s
 import { decisionOf } from '../../lambda/src/lib/runbook-progress';
 import { SHIPPED_EVENT_WORKFLOWS, declaredWorkflowOn, eventWorkflowErrors, type EventWorkflow } from '../../lambda/src/lib/event-workflow';
 import type { Task } from '../../lambda/src/lib/task-tracking';
+import { routerSource } from '../helpers/router-source';
 
 const machines = DEFAULT_TASK_STATE_MACHINES;
 const ROLES = ['on-call:ops', 'secondary:ops', 'lead'];
@@ -79,7 +80,7 @@ describe('the band is told who decides the pinned step and what they may choose'
   const wf = SHIPPED_EVENT_WORKFLOWS['ops-room'];
   const roles = { 'on-call:ops': ['arn:aws:chime:r:1:app-instance/i/user/jordan'], lead: ['arn:aws:chime:r:1:app-instance/i/user/jordan'], 'secondary:ops': ['arn:aws:chime:r:1:app-instance/i/user/priya'] };
   it('open: its state\'s choices; resolved: the states its ending reopens into; each person once', () => {
-    expect(decisionOf(wf, { 'lead-task': task() }, roles, () => machines)).toEqual({ taskId: 't1', state: 'open', choices: ['resolved'], by: ['jordan', 'priya'] });
+    expect(decisionOf(wf, { 'lead-task': task() }, roles, () => machines)).toEqual({ taskId: 't1', state: 'open', choices: ['acknowledged', 'resolved'], by: ['jordan', 'priya'] });
     expect(decisionOf(wf, { 'lead-task': task({ taskState: 'resolved' }) }, roles, () => machines)).toEqual({ taskId: 't1', state: 'resolved', choices: ['open'], by: ['jordan', 'priya'], reopen: true });
   });
   it('nothing where nobody holds a deciding role, or no step names deciders', () => {
@@ -121,7 +122,7 @@ describe('a reopen runs the version\'s workflow for that machine, which takes th
   });
 
   it('a reopen ends what the reopened task\'s run went on to, and carries that run\'s values', () => {
-    const router = SRC('router-agent-handler.ts');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('async function handleTaskReopened('), router.indexOf('async function handleRequestAwaitingRun('));
     expect(fn).toMatch(/declaredWorkflowOn\(served\?\.version\.eventWorkflows, 'task-reopened', task\.taskType\)/);
     expect(fn).toMatch(/claimEventStep\(\{ runKey: from\.runKey, channelArn: task\.channelArn, step: RUN_END_CLAIM, outcome: 'reopened' \}\)/);

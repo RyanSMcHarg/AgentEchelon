@@ -21,8 +21,8 @@
 import { ChimeSDKMessagingClient, ListChannelMembershipsCommand, ListTagsForResourceCommand } from '@aws-sdk/client-chime-sdk-messaging';
 import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { classificationAllowedForType } from '../../lib/config/conversation-types.js';
-import { groupSourcedRoles, roleGroups } from '../../lib/config/participant-roles.js';
+import { classificationAllowedForType } from '../../lib/config/conversation-types';
+import { groupSourcedRoles, participantRolesOf, roleGroups, sourceKindOf } from '../../lib/config/participant-roles';
 import { groupRoleHoldings, moderationOrigin, parseHoldings, setRoleHoldings, type ParticipantRoleHolding } from './lib/participant-roles.js';
 import { addInvitedMember, setParticipantRoleModerator } from './lib/channel-creation.js';
 import { personJoinedThroughRouter } from './lib/say-through-router.js';
@@ -34,7 +34,7 @@ import {
   membershipSourceStamp,
   typesSourcedFromGroup,
   sourcedTypes,
-} from '../../lib/config/conversation-types.js';
+} from '../../lib/config/conversation-types';
 import { defaultDirectory, resolveAllowedSet, type AllowedSet, type Directory } from './lib/membership-source.js';
 import { reconcileHumans } from './lib/membership-reconcile.js';
 import { listChannelsOfType } from './lib/channel-context-client.js';
@@ -56,6 +56,8 @@ export interface GroupChangeEvent {
   detail?: {
     eventName?: string;
     requestParameters?: { userPoolId?: string; groupName?: string; username?: string };
+    /** A SCIM receiver's change (`ae.directory`, ADR-070 decision 0): the AgentEchelon groups a pushed change moved. */
+    groups?: unknown;
   };
 }
 
@@ -72,10 +74,31 @@ export function groupsToReconcile(event: GroupChangeEvent | undefined, classific
   if ((name === 'AdminAddUserToGroup' || name === 'AdminRemoveUserFromGroup') && group) {
     return all.includes(group) ? [group] : [];
   }
+  // AN IDENTITY PROVIDER'S PUSHED CHANGE names the AgentEchelon groups it moved; only those this classification sources from.
+  if (event?.source === 'ae.directory' && event['detail-type'] === 'Directory groups changed') {
+    const moved = Array.isArray(event.detail?.groups) ? event.detail!.groups.filter((g): g is string => typeof g === 'string') : [];
+    return all.filter((g) => moved.includes(g));
+  }
   return all;
 }
 
 const errName = (e: unknown): string => (e as { name?: string })?.name || '';
+
+/**
+ * THE PEOPLE A CONFIRMED CONNECTOR FACT GAVE A HOLDING (ADR-069 decision 9): each holder of a role the type fills from a fact
+ * (`{ fact: true }`), whose holding the fact gave (`origin: 'fact'`), as AppInstanceUser ARNs of this instance. Read from the row's
+ * holdings as the type declares them, so a role the type does not fill from a fact keeps nobody.
+ */
+export function factHoldersOf(raw: unknown, typeKey: string, appInstanceArn: string): string[] {
+  const factRoles = new Set(Object.entries(participantRolesOf(typeKey)).filter(([, d]) => d.from.some((s) => sourceKindOf(s) === 'fact')).map(([r]) => r));
+  if (!factRoles.size) return [];
+  const out = new Set<string>();
+  for (const [role, people] of Object.entries(parseHoldings(raw, typeKey))) {
+    if (!factRoles.has(role)) continue;
+    for (const [id, h] of Object.entries(people)) if (h.origin === 'fact' && !h.call) out.add(userArnFor(appInstanceArn, id));
+  }
+  return [...out];
+}
 
 
 /** What keeping a group-sourced role's holdings needs, each one a seam a test supplies. */
@@ -172,6 +195,8 @@ export async function reconcileClassification(args: {
   messaging: ChimeSDKMessagingClient;
   listChannels: (typeKey: string) => Promise<string[]>;
   classificationOf: (channelArn: string) => Promise<string>;
+  /** The conversation's stored holdings, as written; a read that fails throws, and the conversation is left as it is this pass. */
+  readHoldings?: (channelArn: string) => Promise<unknown>;
 }): Promise<{ conversations: number; added: number; removed: number; failed: number }> {
   const totals = { conversations: 0, added: 0, removed: 0, failed: 0 };
   const groups = groupsToReconcile(args.event, args.classification);
@@ -214,12 +239,20 @@ export async function reconcileClassification(args: {
         // that classification's reconcile's, and this one's assistant does not moderate it anyway.
         if ((await args.classificationOf(channelArn)) !== args.classification) continue;
         totals.conversations += 1;
+        // A PERSON A CONFIRMED CONNECTOR FACT BROUGHT IN STAYS (ADR-069 decision 9): the source does not name them, so they are kept,
+        // never added, while the classification still admits them this pass; one it refuses now is removed, and one undecidable is
+        // left as they are.
+        const factHeld = args.readHoldings ? factHoldersOf(await args.readHoldings(channelArn), typeKey, args.appInstanceArn) : [];
+        const kept = factHeld.length
+          ? await resolveAllowedSet({ list: factHeld }, args.classification, args.appInstanceArn, args.directory, typeKey)
+          : undefined;
         const res = await reconcileHumans({
           messaging: args.messaging,
           channelArn,
           bearer: args.bearer,
           allowed: allowed.admitted,
-          undetermined: allowed.undetermined,
+          undetermined: kept ? new Set([...allowed.undetermined, ...kept.undetermined]) : allowed.undetermined,
+          ...(kept?.admitted.size ? { keep: kept.admitted } : {}),
           moderators: 'revoke-only',
         });
         totals.added += res.added.length;
@@ -265,8 +298,12 @@ export const handler = async (event?: GroupChangeEvent) => {
     console.warn('[group-membership] not configured; nothing reconciled');
     return { ok: false };
   }
+  const table = process.env.CHANNEL_CONTEXT_TABLE || '';
+  const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
+  const readHoldings = async (channelArn: string) => (await doc.send(new GetCommand({ TableName: table, Key: { channelArn }, ProjectionExpression: 'participantRoles', ConsistentRead: true })))?.Item?.participantRoles;
   const totals = await reconcileClassification({
     event,
+    readHoldings,
     classification: CLASSIFICATION,
     appInstanceArn: APP_INSTANCE_ARN,
     bearer: await botArn(),
@@ -278,8 +315,6 @@ export const handler = async (event?: GroupChangeEvent) => {
     },
   });
   const bearer = await botArn();
-  const table = process.env.CHANNEL_CONTEXT_TABLE || '';
-  const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
   const roles = await reconcileGroupRoles({
     classification: CLASSIFICATION, appInstanceArn: APP_INSTANCE_ARN, bearer, directory: defaultDirectory(),
     listChannels: listChannelsOfType,
@@ -294,12 +329,12 @@ export const handler = async (event?: GroupChangeEvent) => {
       } while (NextToken);
       return out;
     },
-    readHoldings: async (channelArn) => (await doc.send(new GetCommand({ TableName: table, Key: { channelArn }, ProjectionExpression: 'participantRoles' })))?.Item?.participantRoles,
+    readHoldings,
     writeHoldings: (channelArn, role, holdings) => setRoleHoldings(doc, table, channelArn, role, holdings),
     addMember: (channelArn, personArn) => addInvitedMember({ channelArn, inviteeArn: personArn, bearerArn: bearer }),
     setModerator: (channelArn, personArn, moderator) => setParticipantRoleModerator({ channelArn, personArn, bearerArn: bearer, moderator }),
     nameJoined: (channelArn, people) => personJoinedThroughRouter(CLASSIFICATION, channelArn, people),
   }, groupsToReconcile(event, CLASSIFICATION));
-  console.log('[group-membership] reconciled', { classification: CLASSIFICATION, trigger: event?.detail?.eventName || 'schedule', ...totals, roles });
+  console.log('[group-membership] reconciled', { classification: CLASSIFICATION, trigger: event?.detail?.eventName || (event?.source === 'ae.directory' ? event['detail-type'] : undefined) || 'schedule', ...totals, roles });
   return { ok: true, ...totals, roles };
 };

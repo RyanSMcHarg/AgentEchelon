@@ -10,8 +10,8 @@ import { useEffect } from 'react';
 import { render, screen, act } from '@testing-library/react';
 import type { AudioVideoObserver } from 'amazon-chime-sdk-js';
 import '@ae/shared/i18n';
-import { MeetingProvider, useMeeting } from './MeetingProvider';
-import { saveDeviceChoices } from '../services/meetingDevices';
+import { MeetingProvider, useMeeting } from '@ae/shared/meeting/providers/MeetingProvider.tsx';
+import { saveDeviceChoices } from '@ae/shared/meeting/services/meetingDevices.ts';
 
 let observers: AudioVideoObserver[] = [];
 let deviceChangeObservers: Array<Record<string, (...a: unknown[]) => void>> = [];
@@ -80,7 +80,7 @@ vi.mock('amazon-chime-sdk-js', () => {
 });
 
 const startMeeting = vi.fn();
-vi.mock('../services/meetingService', () => ({
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({
   meetingService: {
     startMeeting: (a: string) => startMeeting(a),
     joinMeeting: (a: string) => startMeeting(a),
@@ -91,7 +91,7 @@ vi.mock('../services/meetingService', () => ({
   isMeetingEnabled: () => true,
 }));
 vi.mock('../services/chimeService', () => ({ chimeService: { sendRing: () => Promise.resolve() } }));
-vi.mock('./meetingKeepalive', () => ({ startKeepalive: () => Promise.resolve({ stop: vi.fn(), resume: vi.fn() }) }));
+vi.mock('@ae/shared/meeting/providers/meetingKeepalive.ts', () => ({ startKeepalive: () => Promise.resolve({ stop: vi.fn(), resume: vi.fn() }) }));
 
 const CHANNEL = 'arn:aws:chime:us-east-1:111122223333:app-instance/abc/channel/c1';
 const JOIN_INFO = {
@@ -265,5 +265,34 @@ describe('joining muted (FR51)', () => {
     await startAMeeting();
     expect(screen.getByTestId('muted').textContent).toBe('false');
     expect(muteCalls).toEqual([]);
+  });
+});
+
+describe('a join carrying a session left in another window', () => {
+  async function joinAs(as: { muted: boolean; cameraOn: boolean }) {
+    render(<MeetingProvider><Probe /></MeetingProvider>);
+    await act(async () => { await live.current!.join(CHANNEL, as); });
+    expect(screen.getByTestId('status').textContent).toBe('joined');
+    await settle();
+  }
+
+  it('joins muted with the camera off as it came, whatever the pre-join remembered', async () => {
+    saveDeviceChoices({ joinMuted: false, cameraOff: false });
+    await joinAs({ muted: true, cameraOn: false });
+    expect(screen.getByTestId('muted').textContent).toBe('true');
+    expect(startVideoInput).not.toHaveBeenCalled();
+  });
+
+  it('joins unmuted with the camera on as it came, whatever the pre-join remembered', async () => {
+    saveDeviceChoices({ joinMuted: true, cameraOff: true });
+    await joinAs({ muted: false, cameraOn: true });
+    expect(screen.getByTestId('muted').textContent).toBe('false');
+    expect(startVideoInput).toHaveBeenCalled();
+  });
+
+  it('DENY: a server startMuted mutes them whatever the hand-off said', async () => {
+    startMeeting.mockReset().mockResolvedValue({ ...JOIN_INFO, startMuted: true });
+    await joinAs({ muted: false, cameraOn: false });
+    expect(screen.getByTestId('muted').textContent).toBe('true');
   });
 });

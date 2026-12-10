@@ -17,7 +17,7 @@
  *  - A PROMPT'S FIELDS ARE DATA. They follow its instructions inside delimiters, never spliced into them.
  */
 import { stripMessageMarkers } from './message-markers.js';
-import { messageFieldType, type MessageValueType, type ParsedTemplate } from './document-template.js';
+import { messageFieldType, renderPromptOutline, type MessageValueType, type ParsedTemplate } from './document-template.js';
 import { isResolverBinding } from './step-bindings.js';
 import type { SourceLookup, When } from './variables.js';
 
@@ -45,6 +45,9 @@ export function cleanMessageValue(type: MessageValueType, raw: unknown, field = 
   let value = stripMessageMarkers(String(raw ?? ''))
     .replace(/NAVIGATE_CHANNEL:/g, '')
     .replace(/<!--|-->/g, '')
+    // NO VALUE IS AN ADDRESS: `@<Name|id>` is the member address a surface says as its own mention (`delimitedMentionTokens`), and
+    // only the platform builds one, from a declared source's member id (a send's `ping`). Taken last, so no stripping above rejoins one.
+    .replace(/@+(?=\s*<)/g, '')
     .trim();
   const cap = MESSAGE_VALUE_CAPS[type];
   if (value.length > cap) {
@@ -136,20 +139,38 @@ export function renderMessageTemplate(
 export const PROMPT_DATA_OPEN = '<template-data>';
 export const PROMPT_DATA_CLOSE = '</template-data>';
 
+/** A data delimiter, opening or closing, as a value could carry one: any case, any spacing, its closing `>` optional. */
+const DATA_DELIMITER = /<\s*\/?\s*(template-data|context)\b[^>]*>?/gi;
+
+/**
+ * A VALUE WITH NO DATA DELIMITER LEFT IN IT. Stripped until none remains, so a delimiter nested inside another
+ * (`<</template-data>/template-data>`) cannot rebuild itself from what one pass leaves, and an untrusted value cannot close the
+ * data block it is placed in and continue as an instruction.
+ */
+export function withoutDataDelimiters(text: string): string {
+  let out = text;
+  for (let prev = ''; prev !== out;) {
+    prev = out;
+    out = out.replace(DATA_DELIMITER, '');
+  }
+  return out;
+}
+
 /**
  * A prompt template as the model is asked it: its instructions, then each declared field that has a value as
  * one `name: value` line inside the data delimiters. A value is stripped and capped like any other, folded to
  * one line, and loses any delimiter it carries, so it cannot close the data block and continue as an
- * instruction. A prompt with no field values is its instructions alone.
+ * instruction. A prompt with no field values is its instructions alone. A prompt that declares an outline carries it after
+ * its instructions (`renderPromptOutline`), so the structure the output is checked against is the one the model was given.
  */
 export function renderPromptTemplate(template: ParsedTemplate, values: Record<string, unknown> = {}): { ok: true; prompt: string } | { ok: false; refused: string } {
-  const instructions = template.messageSections?.prompt ?? '';
+  const instructions = [template.messageSections?.prompt ?? '', renderPromptOutline(template)].filter(Boolean).join('\n\n');
   const rows: string[] = [];
   for (const [field, binding] of Object.entries(template.fields ?? {})) {
     if (values[field] === undefined || values[field] === null) continue;
     const checked = cleanMessageValue(messageFieldType(binding) ?? 'text', values[field], field);
     if ('refused' in checked) return { ok: false, refused: `the template ${template.name}: ${checked.refused}` };
-    const value = checked.value.replace(/<\/?template-data>/gi, '').replace(/\s+/g, ' ').trim();
+    const value = withoutDataDelimiters(checked.value).replace(/\s+/g, ' ').trim();
     if (value) rows.push(`${field}: ${value}`);
   }
   return { ok: true, prompt: rows.length ? `${instructions}\n\n${PROMPT_DATA_OPEN}\n${rows.join('\n')}\n${PROMPT_DATA_CLOSE}` : instructions };

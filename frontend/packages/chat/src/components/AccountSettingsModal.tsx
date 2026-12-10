@@ -3,15 +3,16 @@ import { useTranslation } from 'react-i18next';
 import { useAuth } from '@ae/shared';
 import EmailPreferences from './EmailPreferences';
 import LanguagePreference from './LanguagePreference';
+import LinkedAccounts from './LinkedAccounts';
 import './AccountSettings.css';
 
 /**
- * ACCOUNT SETTINGS: who the person is signed in as, the language messages addressed to them are said in, and their
- * email preferences.
+ * ACCOUNT SETTINGS: who the person is signed in as, the language messages addressed to them are said in, the vendor
+ * accounts they have linked, and their email preferences.
  *
  * Opened from the account menu in the header, and by the `?settings=email-preferences` link an email's
  * preference page carries, which lands on the email section. The email section is offered only where the
- * deployment sends email.
+ * deployment sends email. The linked accounts section is shown only where a declared connector declares `link`.
  */
 interface Props {
   isOpen: boolean;
@@ -24,9 +25,15 @@ interface Props {
   languageDeps?: React.ComponentProps<typeof LanguagePreference>['deps'];
   /** Injected for tests. */
   emailDeps?: React.ComponentProps<typeof EmailPreferences>['deps'];
+  /** The deployment serves the link routes; the section shows only where a connector may be linked. */
+  linkingOffered?: boolean;
+  /** What completing a vendor link came to, when the app opened settings for it. */
+  linkOutcome?: string | null;
+  /** Injected for tests. */
+  linkDeps?: React.ComponentProps<typeof LinkedAccounts>['deps'];
 }
 
-const AccountSettingsModal: React.FC<Props> = ({ isOpen, onClose, emailOffered, focusEmail, languageDeps, emailDeps }) => {
+const AccountSettingsModal: React.FC<Props> = ({ isOpen, onClose, emailOffered, focusEmail, languageDeps, emailDeps, linkingOffered, linkOutcome, linkDeps }) => {
   const { t } = useTranslation();
   const { user } = useAuth();
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -70,6 +77,7 @@ const AccountSettingsModal: React.FC<Props> = ({ isOpen, onClose, emailOffered, 
             </dl>
           </section>
           <LanguagePreference deps={languageDeps} />
+          {linkingOffered && <LinkedAccounts outcome={linkOutcome} deps={linkDeps} />}
           {emailOffered && <EmailPreferences deps={emailDeps} />}
         </div>
         <div className="modal-actions settings-actions">

@@ -1,3 +1,5 @@
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 /**
  * ONE THING SHOWS PROGRESS WHILE A QUEUE IS READ, AND THE PROPOSAL LANDS AT THE END.
  *
@@ -39,7 +41,7 @@ const path = require('path') as typeof import('path');
 const read = (rel: string) => fs.readFileSync(path.resolve(__dirname, '../..', rel), 'utf8');
 
 describe('the router opens nothing for a reading', () => {
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
 
   it('returns silence instead of posting a placeholder', () => {
     // A SOURCE GUARD, because the branch is one line inside a handler whose other thirty dependencies
@@ -66,7 +68,7 @@ describe('the router opens nothing for a reading', () => {
 });
 
 describe('the proposal is posted fresh, so it falls after the messages it read', () => {
-  const core = read('lambda/src/lib/async-processor-core.ts');
+  const core = processorSource();
 
   it('posts a new message when a reading has no placeholder', () => {
     expect(core).toContain('const postReadingCarrier = async (): Promise<void> => {');
@@ -185,7 +187,7 @@ describe('an update with no message to write to', () => {
  * Tenet D6 in its plainest form. The absence is designed, so it is neither waited for nor warned about.
  */
 describe('a reading does not wait for a mapping nobody writes', () => {
-  const core = read('lambda/src/lib/async-processor-core.ts');
+  const core = processorSource();
 
   it('skips the mapping read at dispatch', () => {
     expect(core).toContain('readingOwnsNoPlaceholder ? null : await readPlaceholderMapping(correlationId)');

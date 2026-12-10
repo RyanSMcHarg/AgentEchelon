@@ -27,7 +27,7 @@
  * The suffix is asserted rather than the handler, because the handler needs a Lex event, a channel
  * and a model to reach this line - and the defect is entirely in one string.
  */
-import { deliveryAttemptSuffix } from '../../lambda/src/router-agent-handler';
+import { deliveryAttemptSuffix } from '../../lambda/src/lib/router/turn-request';
 
 /** The attribute names are the router's own; a test that guessed them would pass while broken. */
 const TRIAGE = 'AE.triage.queued';

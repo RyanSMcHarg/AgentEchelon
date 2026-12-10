@@ -37,9 +37,46 @@ function incident(id: string, scale = 1, open = false): StageRun[] {
       { step: 'runbook-verify', at: at(30) }, { step: 'resolved', at: at(60) }, { step: 'tell-team', at: at(61) },
       ...(open ? [] : [{ step: 'review-draft', at: at(90) }, { step: 'review', at: at(100) }]),
     ],
+    // THE STEPS IT WENT ON BESIDE: the owner's task settled at the resolve, the investigation before the review, and the first
+    // look's findings posted at 30 minutes.
+    step_ends: [
+      { step: 'lead-task', last_at: at(6), settled_at: open ? null : at(60) },
+      { step: 'investigation', last_at: at(7), settled_at: open ? null : at(85) },
+      { step: 'first-look', last_at: at(30), settled_at: null },
+    ],
   };
   return [team, room];
 }
+
+describe('a step the run goes on beside is its own lane', () => {
+  it("is timed from its first message to its task's settlement, else its last message, and never cuts the stages after it", () => {
+    const [, room] = incident('p1');
+    const stages = runStages(room, shape);
+    expect(stages.find((s) => s.step === 'lead-task')).toMatchObject({ start: T0 + 6 * M, end: T0 + 60 * M, ms: 54 * M });
+    expect(stages.find((s) => s.step === 'investigation')).toMatchObject({ start: T0 + 7 * M, end: T0 + 85 * M, ms: 78 * M });
+    expect(stages.find((s) => s.step === 'first-look')).toMatchObject({ end: T0 + 30 * M, ms: 22 * M });
+    // The first look's findings, said after the recovery check began, start no second pass and do not end the check.
+    const late = { ...room, step_times: [...(room.step_times as Array<{ step: string; at: number }>), { step: 'first-look', at: T0 + 40 * M }] };
+    const verify = runStages(late, shape).filter((s) => s.step === 'runbook-verify');
+    expect(verify).toHaveLength(1);
+    expect(verify[0]).toMatchObject({ start: T0 + 30 * M, end: T0 + 60 * M });
+    expect(runStages(late, shape).filter((s) => s.step === 'first-look')).toHaveLength(1);
+  });
+
+  it('a lane whose task has not settled in a run still open is open', () => {
+    const [, room] = incident('p1', 1, true);
+    expect(runStages(room, shape).find((s) => s.step === 'investigation')).toMatchObject({ end: null, ms: null });
+  });
+
+  it('DENY: a lane in a run still open is never read as done from the last thing said under it', () => {
+    const [, room] = incident('p1', 1, true);
+    // The first look said its findings at 30 minutes and its task has not settled: while the run is open, so is the lane.
+    expect(runStages(room, shape).find((s) => s.step === 'first-look')).toMatchObject({ start: T0 + 8 * M, end: null, ms: null });
+    // The same lane, once its run has ended, ends at the last thing said under it.
+    const [, ended] = incident('p1');
+    expect(runStages(ended, shape).find((s) => s.step === 'first-look')).toMatchObject({ end: T0 + 30 * M, ms: 22 * M });
+  });
+});
 
 describe('the process as its owner\'s version declares it', () => {
   it('its workflows in the declared order, and each one\'s steps with their labels', () => {

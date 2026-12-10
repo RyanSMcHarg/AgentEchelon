@@ -19,6 +19,7 @@ import { ArchiveStack } from '../../lib/stacks/archive-stack';
 import { ExperimentsStack } from '../../lib/stacks/experiments-stack';
 import { AdminServicesStack } from '../../lib/stacks/admin-services-stack';
 import { AdminApiStack } from '../../lib/stacks/admin-api-stack';
+import { installOwnEventBuses, ownEventBuses } from '../../lib/config/event-openers';
 import { assistantsOf } from './assistants';
 
 export const TEST_ENV = { account: '123456789012', region: 'us-east-1' };
@@ -138,25 +139,33 @@ export const adminServicesOnLiterals = memo((context) => {
   const app = new cdk.App({ context: { 'aws:cdk:bundling-stacks': [], ...context } });
   const host = new cdk.Stack(app, 'Core', { env: TEST_ENV });
   const table = (id: string, name: string) => dynamodb.Table.fromTableName(host, id, name);
-  const stack = new AdminServicesStack(app, 'AdminServices', {
-    env: TEST_ENV,
-    appInstanceArn: TEST_APP_INSTANCE_ARN,
-    appInstanceAdminArn: TEST_APP_INSTANCE_ARN + '/user/agent-echelon-admin',
-    userPool: cognito.UserPool.fromUserPoolId(host, 'Pool', 'us-east-1_TestPool'),
-    selfPoolId: 'us-east-1_TestPool',
-    conversationManagementFunction: lambda.Function.fromFunctionArn(host, 'ConversationManagement', 'arn:aws:lambda:us-east-1:123456789012:function:test-conversation-management'),
-    identitiesTable: table('Identities', 'test-identities'),
-    accessLogTable: table('AccessLog', 'test-access-log'),
-    offboardingFunction: lambda.Function.fromFunctionArn(host, 'Offboarding', 'arn:aws:lambda:us-east-1:123456789012:function:test-offboarding'),
+  // A DEPLOYMENT WHOSE DECLARED TYPES OPEN FROM A SERVICE BUS CARRYING `ae.service` (`ownBusesOf`), for this synth alone.
+  const buses = ownEventBuses();
+  installOwnEventBuses({ ...buses, service: { sources: ['ae.service'] } });
+  try {
+    return new AdminServicesStack(app, 'AdminServices', {
+      env: TEST_ENV,
+      appInstanceArn: TEST_APP_INSTANCE_ARN,
+      appInstanceAdminArn: TEST_APP_INSTANCE_ARN + '/user/agent-echelon-admin',
+      userPool: cognito.UserPool.fromUserPoolId(host, 'Pool', 'us-east-1_TestPool'),
+      selfPoolId: 'us-east-1_TestPool',
+      conversationManagementFunction: lambda.Function.fromFunctionArn(host, 'ConversationManagement', 'arn:aws:lambda:us-east-1:123456789012:function:test-conversation-management'),
+      identitiesTable: table('Identities', 'test-identities'),
+      accessLogTable: table('AccessLog', 'test-access-log'),
+      offboardingFunction: lambda.Function.fromFunctionArn(host, 'Offboarding', 'arn:aws:lambda:us-east-1:123456789012:function:test-offboarding'),
 
-    attachmentsBucketArn: 'arn:aws:s3:::test-attachments',
-    companyBucketName: 'test-company',
-    profileBucketArn: 'arn:aws:s3:::test-profile',
-    feedbackTable: { tableName: 'test-feedback', tableArn: 'arn:aws:dynamodb:us-east-1:123456789012:table/test-feedback' },
-    archiveBucketArn: 'arn:aws:s3:::test-archive',
-    battle: false,
-  });
-  return stack;
+      attachmentsBucketArn: 'arn:aws:s3:::test-attachments',
+      companyBucketName: 'test-company',
+      profileBucketArn: 'arn:aws:s3:::test-profile',
+      feedbackTable: { tableName: 'test-feedback', tableArn: 'arn:aws:dynamodb:us-east-1:123456789012:table/test-feedback' },
+      archiveBucketArn: 'arn:aws:s3:::test-archive',
+      battle: false,
+      // A deployment whose types open from the service bus (`ownBusesInUse`), so the own-bus grants are read here.
+      ownBuses: ['service'],
+    });
+  } finally {
+    installOwnEventBuses(buses);
+  }
 });
 
 /** The literal-reference AdminServices template, and its two nested stacks'. */

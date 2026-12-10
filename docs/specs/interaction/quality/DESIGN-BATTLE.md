@@ -14,6 +14,10 @@
 
 ---
 
+## Problem
+
+Evaluating a new model or assistant version solely through aggregate dashboards or single-arm A/B assignments leaves stakeholders unable to compare two variants side by side on the exact same prompt and context. Building a parallel chat path just for side-by-side comparisons would cause evaluation behavior to diverge from production turns, invalidating the test. This design implements Battle Mode directly over the ordinary governed turn path and A/B experiment variants so side-by-side human comparison tests the exact runtime that will ship.
+
 ## 1. Overview
 
 **Design anchor 1, the turn. A battle turn is a NORMAL turn.**

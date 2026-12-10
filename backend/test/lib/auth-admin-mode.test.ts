@@ -136,9 +136,9 @@ describe('admin auth — A14 per-resource IAM enforcement (adminIamEnforcement)'
     expect(auth.callerIsAdmin(eventWith(null, {}))).toBe(false);
   });
 
-  test('a Cognito-JWT call under the flag still resolves via the group gate (fallback)', () => {
+  test('DENY: a group alone never reads the archive; only a trusted administrator\'s signed call does', () => {
     const auth = loadAuth({ ADMIN_AUTH_MODE: 'ae-cognito', ADMIN_IAM_ENFORCEMENT: 'true' });
-    expect(auth.callerCanReadArchive(eventWith({ sub: 'a1', 'cognito:groups': 'admins' }))).toBe(true);
+    expect(auth.callerCanReadArchive(eventWith({ sub: 'a1', 'cognito:groups': 'admins' }))).toBe(false);
     expect(auth.callerCanReadArchive(eventWith({ sub: 'u1', 'cognito:groups': 'standard' }))).toBe(false);
   });
 });
@@ -226,6 +226,23 @@ describe('admin auth: only this instance\'s administrators', () => {
       resource: '/admin/conversations/{channelId}/messages',
     } as unknown as APIGatewayProxyEvent;
     expect(auth.trustedIamAdminPrincipal(channelNamedAssistants)).toBeNull();
+  });
+
+  /**
+   * L9: A TEAM CONSOLE SESSION IS NOT AN ADMINISTRATOR. On its team route `requireAdmin` admits it (the gateway granted the route, and
+   * the handler binds it to the team's own assistant through `requireOwnedAssistant`), with claims naming no admin group, `admin: false`,
+   * and the clearance the exchange vended the session at. The admin console session's claims are the administrators'.
+   */
+  test('a team console session on its team route holds its own clearance and no admin claims; an admin session holds the admins\'', async () => {
+    const auth = loadAuth(ENFORCED);
+    const teamGuard = await auth.requireAdmin(signedOn('agent-echelon-team-console', `console-${PERSON}@standard`, '/admin/assistants/{assistant}/profiles'));
+    expect('claims' in teamGuard).toBe(true);
+    const team = (teamGuard as unknown as { claims: Record<string, unknown> }).claims;
+    expect(team).toMatchObject({ admin: false, groups: [], clearance: 'standard', personId: PERSON });
+    const adminGuard = await auth.requireAdmin(signedOn('agent-echelon-admin-console', `console-${PERSON}`, '/admin/conversations'));
+    const admin = (adminGuard as { claims: { admin: boolean; groups: string[] } }).claims;
+    expect(admin.admin).toBe(true);
+    expect(admin.groups.length).toBeGreaterThan(0);
   });
 
   test('a handler not told this instance\'s roles admits none of its sessions', () => {

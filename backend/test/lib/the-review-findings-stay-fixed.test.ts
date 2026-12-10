@@ -7,6 +7,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { processorSource } from '../helpers/processor-source';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const read = (rel: string): string => fs.readFileSync(path.resolve(ROOT, rel), 'utf8');
@@ -48,7 +49,7 @@ describe('a finished task is not reopened by a late write', () => {
 describe('a message with nothing left in it still leaves the queue', () => {
   it('carries the emptied ids to the clear', () => {
     const triage = read('lambda/src/lib/turn-triage.ts');
-    const core = read('lambda/src/lib/async-processor-core.ts');
+    const core = processorSource();
     // Dropped silently, the id sat in `queued` forever: the notice never settled, the client kept
     // showing the wait, and every later notice re-entered triage to produce nothing.
     expect(triage).toContain('emptiedIds.push(messageId)');
@@ -61,7 +62,7 @@ describe('a broadcast answer does not go half private', () => {
     // `broadcastTheAnswer` moves delivery to a NEW public message precisely BECAUSE the placeholder
     // was targeted, so it is exactly the case where the target is non-empty. Passing it made the
     // first chunk public and every chunk after it targeted.
-    expect(read('lambda/src/lib/async-processor-core.ts'))
+    expect(processorSource())
       .toContain('delivery.broadcastTheAnswer ? undefined : (answerTarget ?? placeholderTarget),');
   });
 });

@@ -26,7 +26,7 @@
  * minutes, and every channel call it makes is refused once the membership is gone.
  */
 import { GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import type { RedemptionMode } from '../../../lib/config/conversation-types.js';
+import type { RedemptionMode } from '../../../lib/config/conversation-types';
 import type { TokenRecord } from './tokens.js';
 import { emitEmfMetric } from './emf-metrics.js';
 

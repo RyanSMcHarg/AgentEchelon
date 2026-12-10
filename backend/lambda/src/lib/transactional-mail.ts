@@ -16,11 +16,17 @@
  *
  * Neither mail carries a reply address: a reply would post as a person who has not yet redeemed the link.
  */
+import { meetingInvitationIcs } from './meeting-invitation-ics.js';
+import { ownerTime } from './meeting-request-notice.js';
+import { conversationDeepLink } from './notify-directive.js';
+import { conversationKey } from './event-workflow.js';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { emailPeople } from './channel-notify.js';
 import { emailLine, emailVoiceForRoom, type EmailVoice } from './email-copy.js';
-import { escapeHtml } from './notification.js';
+import { emailButton, escapeHtml } from './notification.js';
 import { oneRecipientDirectory } from './one-recipient-directory.js';
+import { templateLine } from './message-lines.js';
+import { transactionalMailAliasOf } from './transactional-mail-aliases.js';
 
 type Sender = { send(command: unknown): Promise<any> };
 
@@ -28,7 +34,22 @@ type Sender = { send(command: unknown): Promise<any> };
 export type TransactionalMail =
   | { mail: 'invitation'; personArn: string; address: string; name: string; channelArn: string; link: string; sender?: string; title?: string }
   | { mail: 'nudge'; personArn: string; address: string; name: string; channelArn: string; link: string; sender?: string; title?: string; note?: string }
-  | { mail: 'claim'; personArn: string; address: string; name: string; channelArn: string; link: string };
+  | { mail: 'claim'; personArn: string; address: string; name: string; channelArn: string; link: string }
+  /** An account of a vendor was linked to the person (integrated edition PLAN, Phase 4a item 3), to their own address on record. */
+  | { mail: 'account-linked'; personArn: string; vendor: string }
+  /**
+   * An accepted meeting's confirmation with its calendar invitation (DESIGN-MEETING-REQUESTS decision 1), to the person who asked and the
+   * owner, at their addresses on record. Ids and times only: the words are the template's.
+   */
+  | MeetingMail<'meeting-invitation'>
+  | MeetingMail<'meeting-cancellation'>;
+
+/** An accepted meeting's invitation, or its cancellation: both sides, one request, its start, length and time zone. */
+type MeetingMail<K extends string> = {
+  mail: K; personArns: string[]; channelArn: string; requestId: string; start: string; length: number; timeZone: string;
+  /** A moved meeting's calendar event: its first request's id and its version. */
+  uid?: string; sequence?: number;
+};
 
 export interface ComposeDeps {
   /** The fan-out. Default `emailPeople`. */
@@ -40,12 +61,28 @@ export interface ComposeDeps {
 const ARN = /^arn:aws:chime:[a-z0-9-]+:\d{1,12}:app-instance\/[^/]+\/(user|channel)\/[^/]+$/;
 const ADDRESS = /^[^\s@"\\]{1,64}@[^\s@"\\]{1,253}$/;
 
+/**
+ * A LINK INTO THE DEPLOYMENT'S OWN APP, never anywhere else: its origin is the app's (`APP_URL`), https unless the app itself is
+ * served over http (a local development server). No app origin known: no link is sent.
+ */
+export function isAppLink(link: string, appUrl: string = process.env.APP_URL || ''): boolean {
+  try {
+    const app = new URL(appUrl);
+    const url = new URL(link);
+    return url.origin === app.origin && (url.protocol === 'https:' || app.protocol === 'http:') && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
 /** The request, when it is one this function sends; null otherwise. */
 export function transactionalMailOf(input: unknown): TransactionalMail | null {
   const m = input as Record<string, unknown> | null;
-  if (!m || (m.mail !== 'invitation' && m.mail !== 'nudge' && m.mail !== 'claim')) return null;
+  if (!m || (m.mail !== 'invitation' && m.mail !== 'nudge' && m.mail !== 'claim' && m.mail !== 'account-linked' && m.mail !== 'meeting-invitation' && m.mail !== 'meeting-cancellation')) return null;
   const str = (k: string) => (typeof m[k] === 'string' ? (m[k] as string) : '');
-  if (!ARN.test(str('personArn')) || !ARN.test(str('channelArn')) || !ADDRESS.test(str('address')) || !/^https?:\/\//.test(str('link'))) return null;
+  if (m.mail === 'meeting-invitation' || m.mail === 'meeting-cancellation') return meetingInvitationOf(m, str, m.mail);
+  if (m.mail === 'account-linked') return ARN.test(str('personArn')) && /^[a-z][a-z-]{0,31}$/.test(str('vendor')) ? { mail: 'account-linked', personArn: str('personArn'), vendor: str('vendor') } : null;
+  if (!ARN.test(str('personArn')) || !ARN.test(str('channelArn')) || !ADDRESS.test(str('address')) || !isAppLink(str('link'))) return null;
   const base = { personArn: str('personArn'), address: str('address'), name: str('name'), channelArn: str('channelArn'), link: str('link') };
   if (m.mail === 'claim') return { mail: 'claim', ...base };
   const named = { ...(str('sender') ? { sender: str('sender') } : {}), ...(str('title') ? { title: str('title') } : {}) };
@@ -54,12 +91,70 @@ export function transactionalMailOf(input: unknown): TransactionalMail | null {
     : { mail: 'nudge', ...base, ...named, ...(str('note') ? { note: str('note').slice(0, 1000) } : {}) };
 }
 
-const buttonOf = (link: string, label: string): string =>
-  `<p style="margin: 24px 0;"><a href="${escapeHtml(link)}" style="background: #2d2d2d; color: #fff; `
-  + `padding: 12px 24px; border-radius: 6px; text-decoration: none; display: inline-block;">${escapeHtml(label)}</a></p>`;
+const USER_ARN = /^arn:aws:chime:[a-z0-9-]+:\d{1,12}:app-instance\/[^/]+\/user\/[^/]+$/;
+const CHANNEL_ARN = /^arn:aws:chime:[a-z0-9-]+:\d{1,12}:app-instance\/[^/]+\/channel\/[^/]+$/;
+const instanceOf = (arn: string): string => arn.split('/').slice(0, 2).join('/');
+const validZone = (tz: string): boolean => {
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return Boolean(tz); } catch { return false; }
+};
+
+/** A meeting invitation: one or two people of the conversation's app instance, a request id, a real start, a length, a time zone. */
+function meetingInvitationOf(m: Record<string, unknown>, str: (k: string) => string, mail: 'meeting-invitation' | 'meeting-cancellation'): TransactionalMail | null {
+  const people = Array.isArray(m.personArns) ? [...new Set(m.personArns.filter((p): p is string => typeof p === 'string'))] : [];
+  const channelArn = str('channelArn');
+  if (!CHANNEL_ARN.test(channelArn) || people.length < 1 || people.length > 2) return null;
+  if (people.some((p) => !USER_ARN.test(p) || instanceOf(p) !== instanceOf(channelArn))) return null;
+  if (!/^[0-9a-f-]{36}$/i.test(str('requestId')) || Number.isNaN(Date.parse(str('start'))) || !validZone(str('timeZone'))) return null;
+  const length = m.length;
+  if (typeof length !== 'number' || !Number.isInteger(length) || length < 5 || length > 480) return null;
+  const uid = m.uid === undefined ? undefined : str('uid');
+  if (uid !== undefined && !/^[0-9a-f-]{36}$/i.test(uid)) return null;
+  const sequence = m.sequence;
+  if (sequence !== undefined && (typeof sequence !== 'number' || !Number.isInteger(sequence) || sequence < 0 || sequence > 1000)) return null;
+  const fields = {
+    personArns: people, channelArn, requestId: str('requestId'), start: new Date(str('start')).toISOString(), length, timeZone: str('timeZone'),
+    ...(uid ? { uid } : {}), ...(typeof sequence === 'number' ? { sequence } : {}),
+  };
+  return mail === 'meeting-invitation' ? { mail, ...fields } : { mail, ...fields };
+}
+
+/** The mail's one button, as every mail that opens something says it (`emailButton`). */
+const buttonOf = emailButton;
 
 /** Compose the mail and send it through the one fan-out, to the given address alone. True when it was sent. */
 export async function sendTransactionalMail(m: TransactionalMail, d: ComposeDeps = {}): Promise<boolean> {
+  // A NEW LINK IS TOLD TO ITS PERSON, at their address on record, in the template's words: never to an address anyone gave.
+  if (m.mail === 'account-linked') {
+    const values = { values: { vendor: m.vendor } };
+    const res = await (d.email ?? emailPeople)({
+      personArns: [m.personArn], kind: 'account-linked',
+      subject: templateLine('account-linked', {}, { section: 'email', form: 'subject', ...values }),
+      bodyText: templateLine('account-linked', {}, { section: 'email', form: 'body', ...values }),
+    });
+    return res.emailed.length > 0;
+  }
+  // AN ACCEPTED MEETING, TO BOTH SIDES at their addresses on record, in the conversation assistant's voice, with its calendar event.
+  // No `channelArn` to the fan-out: the owner is not a member of the customer's conversation, so no reply address is minted.
+  // A CANCELLED MEETING, the same way, its calendar event at `METHOD:CANCEL` with the invitation's UID, so each calendar removes it.
+  if (m.mail === 'meeting-invitation' || m.mail === 'meeting-cancellation') {
+    const voice = await (d.voice ?? emailVoiceForRoom)(m.channelArn);
+    const cancel = m.mail === 'meeting-cancellation';
+    const start = new Date(m.start);
+    const values = { values: { when: ownerTime(start, m.timeZone), length: String(m.length) } };
+    const subject = templateLine(m.mail, {}, { section: 'email', form: 'subject', ...values });
+    const bodyText = templateLine(m.mail, {}, { section: 'email', form: 'body', ...values });
+    const conversationId = conversationKey(m.channelArn);
+    const ics = meetingInvitationIcs({
+      requestId: m.requestId, start, length: m.length, summary: subject, description: bodyText, now: new Date(),
+      url: conversationDeepLink(process.env.APP_URL || '', conversationId), ...(cancel ? { method: 'CANCEL' as const } : {}),
+      ...(m.uid ? { uid: m.uid } : {}), ...(m.sequence !== undefined ? { sequence: m.sequence } : {}),
+    });
+    const res = await (d.email ?? emailPeople)({
+      personArns: m.personArns, kind: m.mail, subject, bodyText, voice, conversationId,
+      attachments: [{ fileName: 'meeting.ics', contentType: `text/calendar; charset=UTF-8; method=${cancel ? 'CANCEL' : 'PUBLISH'}`, content: ics }],
+    });
+    return res.emailed.length > 0;
+  }
   const voice = await (d.voice ?? emailVoiceForRoom)(m.channelArn);
   const { copy } = voice;
   const content = m.mail === 'nudge'
@@ -115,7 +210,8 @@ export async function invokeTransactionalMail(m: TransactionalMail, d: { lambda?
   if (!functionName) return false;
   const lambda = d.lambda ?? (defaultLambda ??= new LambdaClient({}));
   try {
-    const res = await lambda.send(new InvokeCommand({ FunctionName: functionName, Payload: Buffer.from(JSON.stringify(m)) }));
+    // THROUGH THE KIND'S OWN ALIAS, the one this caller is granted (`transactional-mail-aliases.ts`).
+    const res = await lambda.send(new InvokeCommand({ FunctionName: functionName, Qualifier: transactionalMailAliasOf(m.mail), Payload: Buffer.from(JSON.stringify(m)) }));
     if (res.FunctionError) {
       console.warn('[TransactionalMail] the send failed', { mail: m.mail, error: res.FunctionError });
       return false;

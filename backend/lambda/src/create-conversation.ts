@@ -53,16 +53,19 @@
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import {
+  CONVERSATION_TYPES,
   DEFAULT_CONVERSATION_TYPE,
   MAX_CONVERSATION_TTL_DAYS,
+  ownConversationTypeOf,
+  resolveConversationPattern,
   typeAdmitsIssuers,
   type ExpirationCriterion,
-} from '../../lib/config/conversation-types.js';
+} from '../../lib/config/conversation-types';
 import type {
   CreateAtClassificationRequest,
   CreateAtClassificationResult,
 } from './create-conversation-at-classification.js';
-import { userArnFor } from './lib/person-arn.js';
+import { personIdFromArn, userArnFor } from './lib/person-arn.js';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 import { callerHolderToken, callerPerson, callerPersonId } from './lib/auth.js';
 import { callerStillCleared } from './lib/conversation-access.js';
@@ -72,6 +75,7 @@ import { loadProfileRegistry, useProfileRegistrySsmClient } from '../../lib/prof
 import { SSMClient } from '@aws-sdk/client-ssm';
 import { BOUNDED_REQUEST_HANDLER } from './lib/bounded-request-handler.js';
 import { logPhaseTiming, phaseTimer, PrimedRead, runsInLambda, type PhaseTimer } from './lib/cold-path.js';
+import { readEventPolicy, DEV_EVENT_POLICY } from './lib/event-policy.js';
 
 const lambdaClient = new LambdaClient({});
 // ONE SSM CLIENT for the registry and the creators' keys, so a cold container pays its first-call setup once.
@@ -104,12 +108,13 @@ export function primeColdPath(): Promise<void> {
 if (runsInLambda()) void primeColdPath();
 
 /**
- * A MEMBER CLASSIFICATION'S CREATOR, found by its key at call time (`resolveConversationCreatorArn`). Never an
- * outside one's: a person never opens a visitor's or a customer's conversation through this API, and the
- * function's invoke is bounded to the members' creators by their `audience` tag besides.
+ * A MEMBER OR A SHARED CLASSIFICATION'S CREATOR, found by its key at call time (`resolveConversationCreatorArn`). Never an
+ * outside one's: a person never opens a visitor's or a customer's outside conversation through this API, and the
+ * function's invoke is bounded to the member and shared creators by their `audience` tag besides. A customer whose
+ * clearance is a shared classification opens their own conversations here, which support can read.
  */
 async function creatorFor(classification: string, timer?: PhaseTimer): Promise<string | undefined> {
-  if (profiles.audienceOf(classification) !== 'members') return undefined;
+  if (profiles.audienceOf(classification) === 'outside') return undefined;
   const primed = primedCreators.get(classification);
   primedCreators.delete(classification);
   const read = () => (primed ? primed.get() : resolveConversationCreatorArn(classification));
@@ -128,6 +133,28 @@ async function invokeCreator(creator: string, request: unknown, timer: PhaseTime
   })));
   if (invoked.FunctionError) return { functionError: invoked.FunctionError, result: undefined as unknown as CreateAtClassificationResult };
   return { result: JSON.parse(new TextDecoder().decode(invoked.Payload)) as CreateAtClassificationResult };
+}
+
+/**
+ * THE CALLER'S OWN CONVERSATION, opened or found by its classification's typed creator at the id its `{person}` pattern names for
+ * them (DESIGN-EVENT-TARGETS 11.2 and 14.5): one per person, created once under the type's daily cap, and its opening runs the type's
+ * `conversation-opened` workflow. The person is the caller, by their own session (tenet D1); the creator refuses an id resolved for
+ * anyone else besides.
+ */
+async function openOwnConversation(type: string, classification: string, userArn: string, timer: PhaseTimer) {
+  if (!process.env.TYPED_CREATOR_NAME_PATTERN) return reply(404, { error: 'this deployment declares no conversation of a person\'s own', code: 'NO_OWN_CONVERSATION' });
+  const personId = personIdFromArn(userArn) ?? '';
+  const resolved = resolveConversationPattern(CONVERSATION_TYPES[type]!.conversationPattern!, { person: personId });
+  if (!resolved) return reply(400, { error: 'your conversation could not be named', code: 'NO_OWN_CONVERSATION' });
+  const policy = await readEventPolicy();
+  const invoked = await timer.time('invokeTypedCreator', () => lambdaClient.send(new InvokeCommand({
+    FunctionName: (process.env.TYPED_CREATOR_NAME_PATTERN || '').replace('{classification}', classification),
+    InvocationType: 'RequestResponse',
+    Payload: new TextEncoder().encode(JSON.stringify({ detail: { conversationType: type, forUserArn: userArn, patternRoom: { resolved, capPerDay: policy.maxPatternConversationsPerDay ?? DEV_EVENT_POLICY.maxPatternConversationsPerDay! } } })),
+  })));
+  const out = invoked.FunctionError ? undefined : JSON.parse(new TextDecoder().decode(invoked.Payload)) as { ok?: boolean; reused?: boolean; channelArn?: string; channelId?: string };
+  if (!out?.ok || !out.channelArn) throw new Error(`the ${classification} typed creator did not open the person's own conversation: ${invoked.FunctionError ?? 'refused'}`);
+  return reply(200, { success: true, own: true, reused: out.reused === true, conversation: { id: out.channelId, conversationArn: out.channelArn, conversationType: type, modelTier: classification } });
 }
 
 // This route allows any origin and any header, and sends no Content-Type header.
@@ -187,10 +214,12 @@ async function openConversation(event: ApiEvent, timer: PhaseTimer) {
     const {
       title, modelId, modelName, modelTier, topic, triggerContext, expirationDays, expirationCriterion,
     } = body as Record<string, unknown>;
+    // THE CALLER'S OWN CONVERSATION (DESIGN-EVENT-TARGETS 14.5): opened or found for the person their session names, never another.
+    const own = (body as Record<string, unknown>).own === true;
 
     // NO TITLE IS A ROOM OPENED UNNAMED: the creator writes the platform's placeholder, which the first message replaces
     // (`conversation-name.ts`). A title sent is the person's own name for the room.
-    if (!modelId) {
+    if (!own && !modelId) {
       return reply(400, {
         error: 'modelId is required (userArn is derived from JWT)',
         code: 'MISSING_REQUIRED_FIELDS',
@@ -208,13 +237,15 @@ async function openConversation(event: ApiEvent, timer: PhaseTimer) {
     // IT WAS NEVER AN ESCALATION, and saying so is not a reason to keep it: the reach gate below and the
     // IAM classification condition both still bound what the caller gets. What it was is an omitted
     // field silently choosing someone else's classification.
-    if (modelTier === undefined || modelTier === null || String(modelTier) === '') {
+    // A PERSON'S OWN CONVERSATION IS AT THEIR OWN CLASSIFICATION where they name none: the one declared classification their token holds.
+    const ownDefault = own && (modelTier === undefined || modelTier === null || String(modelTier) === '') ? callerHolderToken(apiEvent) : undefined;
+    if (!ownDefault && (modelTier === undefined || modelTier === null || String(modelTier) === '')) {
       return reply(400, {
         error: 'modelTier is required; this deployment declares no default classification to fall back to',
         code: 'CLASSIFICATION_REQUIRED',
       });
     }
-    const requestedClassification = String(modelTier);
+    const requestedClassification = ownDefault ?? String(modelTier);
 
     // ── RETENTION TOGGLE 3: a per-conversation TTL, bounded by the DEPLOYMENT's limit ─────────────
     //
@@ -286,9 +317,12 @@ async function openConversation(event: ApiEvent, timer: PhaseTimer) {
     // refuses one signed in through another, even where the classification admits them. It can only
     // refuse: it never admits somebody the gate above did not.
     const openerIssuer = (await callerPerson(apiEvent))?.issuer?.id;
-    if (!typeAdmitsIssuers(DEFAULT_CONVERSATION_TYPE, openerIssuer ? [openerIssuer] : [])) {
+    const ownType = own ? ownConversationTypeOf(requestedClassification) : undefined;
+    if (own && !ownType) return reply(404, { error: 'this classification declares no conversation of a person\'s own', code: 'NO_OWN_CONVERSATION' });
+    if (!typeAdmitsIssuers(ownType ?? DEFAULT_CONVERSATION_TYPE, openerIssuer ? [openerIssuer] : [])) {
       return reply(403, { error: 'conversations of this kind do not admit people who sign in this way', code: 'ISSUER_NOT_ADMITTED' });
     }
+    if (ownType) return openOwnConversation(ownType, requestedClassification, userArn, timer);
 
     // ── DISPATCHED TO THAT CLASSIFICATION'S CREATOR ───────────────
     //

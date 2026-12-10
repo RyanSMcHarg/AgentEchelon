@@ -32,21 +32,22 @@
  * capability, conversation or assistant asked for, the stated reason and the refusal's code. A refusal
  * whose record cannot be written is answered all the same.
  */
+import { deliverablesPrefix } from './lib/conversation-files.js';
 import { AssumeRoleCommand } from '@aws-sdk/client-sts';
 import { CreateAppInstanceAdminCommand } from '@aws-sdk/client-chime-sdk-identity';
 import { DescribeChannelMembershipForAppInstanceUserCommand } from '@aws-sdk/client-chime-sdk-messaging';
 import { bucketNameOf, resolveAttachmentsBucketArn as resolveSharedAttachmentsBucketArn } from './lib/attachments-bucket.js';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import { listAssistantIdentities, scopeFor, teamsOfGroups } from './lib/assistant-ownership.js';
-import { TEAM_NAME_PATTERN } from '../../lib/config/profiles.js';
+import { TEAM_NAME_PATTERN } from '../../lib/config/profiles';
 import { requireOwnedAssistant, isRefusal as isScopeRefusal } from './lib/assistant-scope.js';
 import {
   ADMIN_CAPABILITIES,
   roleIsGranted,
   type AdminRole,
   rolesNeedingAdministrationIdentity,
-} from '../../lib/config/admin-capabilities.js';
-import { heldWithinIssuer } from '../../lib/config/issuers.js';
+} from '../../lib/config/admin-capabilities';
+import { heldWithinIssuer } from '../../lib/config/issuers';
 import { adminTwinIdFor, userArnFor } from './lib/person-arn.js';
 import { identityStateOf } from './lib/person-identity.js';
 import { consoleSessionOf } from './lib/auth.js';
@@ -151,8 +152,10 @@ export function archiveResourceFor(template: string, apiId: unknown, id: string)
 /**
  * THE S3 ATTACHMENT PLANE. S3 ARNs condition on the object-key prefix, so the session policy is
  * `s3:GetObject` on ONLY the named channel's keys:
- *   - attachment-read          -> generated-docs/<channelId>/*  (assistant DELIVERABLES)
- *   - attachment-read-uploads  -> attachments/<channelId>/*     (USER-UPLOADED input, may carry PII)
+ *   - attachment-read          -> generated-docs/<any classification>/<channelId>/  (assistant DELIVERABLES)
+ *   - attachment-read-uploads  -> attachments/<any classification>/<channelId>/     (USER-UPLOADED input, may carry PII)
+ * The key's classification segment (`conversation-files.ts`) is any: the admin plane spans every classification, and the
+ * channel id alone names one conversation.
  */
 const S3_ATTACHMENT_CAP_PREFIXES: Record<string, string> = {
   'attachment-read': 'generated-docs',
@@ -352,7 +355,7 @@ async function teamAttachmentVend(event: any, assistant: string): Promise<HttpRe
     ],
     Policy: JSON.stringify({
       Version: '2012-10-17',
-      Statement: [{ Sid: 'DeliverableGet', Effect: 'Allow', Action: ['s3:GetObject'], Resource: [`${bucketArn}/generated-docs/${channelId}/*`] }],
+      Statement: [{ Sid: 'DeliverableGet', Effect: 'Allow', Action: ['s3:GetObject'], Resource: [`${bucketArn}/${deliverablesPrefix(member.classification)}${channelId}/*`] }],
     }),
   }));
   const credentials = credentialsOf(assumed);
@@ -662,7 +665,11 @@ async function adminVend(event: any, capabilityKey: string): Promise<HttpResult>
       if (!/^[a-zA-Z0-9-]+$/.test(scopedChannelId)) {
         return reply(event, 400, { error: 'channelArn is not a valid channel of this app instance' });
       }
-      const resources = s3Caps.map((c) => `${bucketArn}/${S3_ATTACHMENT_CAP_PREFIXES[c]}/${scopedChannelId}/*`);
+      // THE CONVERSATION'S OWN SEGMENT, under each declared classification: `<family>/<classification>/<conversation>/`. IAM's `*`
+      // matches `/`, so a wildcard classification would let a channel id match any deeper segment, a person's id among them.
+      const resources = s3Caps.flatMap((c) => profiles.classificationValues()
+        .filter((cls) => /^[a-z0-9-]{1,32}$/.test(cls))
+        .map((cls) => `${bucketArn}/${S3_ATTACHMENT_CAP_PREFIXES[c]}/${cls}/${scopedChannelId}/*`));
       const assumed = await sts.send(new AssumeRoleCommand({
         RoleArn: EXCHANGE_ROLE_ADMIN_PLANE,
         RoleSessionName: `attach-${personId}`.slice(0, 64),

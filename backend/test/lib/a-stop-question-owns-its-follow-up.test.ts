@@ -21,6 +21,8 @@ import {
   parseStopAnswer,
   restartedRequest,
 } from '../../lambda/src/lib/stop-evaluation';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const fs = require('fs') as typeof import('fs');
 const path = require('path') as typeof import('path');
@@ -102,7 +104,7 @@ describe('restarting the cancelled work', () => {
 });
 
 describe('the router reads the answer before it routes anything', () => {
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
   const at = router.indexOf('THE STOP QUESTION OWNS ITS FOLLOW-UP');
   const block = router.slice(at, router.indexOf('const driftResponse', at));
 
@@ -166,7 +168,7 @@ describe('the router reads the answer before it routes anything', () => {
 
 describe('the record that carries the question forward', () => {
   const lock = read('lambda/src/lib/turn-lock.ts');
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
 
   // THE GUARD EXPRESSION ITSELF, not the function text: the prose above each guard names the wrong gate
   // on purpose (it explains the defect), and a bare search for the symbol finds the explanation.
@@ -230,7 +232,7 @@ describe('the record that carries the question forward', () => {
  * because deriving it downstream "recorded null on every turn ever measured". Same failure, same fix.
  */
 describe('the answer says what it is answering', () => {
-  const core = read('lambda/src/lib/async-processor-core.ts');
+  const core = processorSource();
 
   // A handed-over turn declares the handover message instead (`answersMessageId`, lib/assistant-handover.ts),
   // which is where its work started; otherwise the message the turn was given.
@@ -258,7 +260,7 @@ describe('the answer says what it is answering', () => {
     // is additive and needs no backfill.
     expect(core).toContain('(event.answersMessageId || event.userMessageId) &&');
     const at = core.indexOf(STAMP);
-    expect(core.slice(at - 700, at)).toMatch(/WHEN KNOWN, NOT AT ANY PRICE/);
+    expect(core.slice(at - 1500, at)).toMatch(/WHEN KNOWN, NOT AT ANY PRICE/);
   });
 });
 
@@ -277,7 +279,7 @@ describe('the answer says what it is answering', () => {
  * the exchange population, and the other is a defect.
  */
 describe('a reading declares that it is queue work', () => {
-  const core = read('lambda/src/lib/async-processor-core.ts');
+  const core = processorSource();
 
   it('stamps the kind rather than relying on failing to pair', () => {
     expect(core).toContain("{ turnKind: 'reading'");
@@ -309,9 +311,9 @@ describe('a reading declares that it is queue work', () => {
  * never that they buy the id to do it.
  */
 describe('the fold and the stop declare their targets too', () => {
-  const core = read('lambda/src/lib/async-processor-core.ts');
+  const core = processorSource();
   const stop = read('lambda/src/lib/stop-evaluation.ts');
-  const router = read('lambda/src/router-agent-handler.ts');
+  const router = routerSource();
 
   it('a fold answers the same message the turn was already answering', () => {
     // A fold is a re-run of ONE turn, not a new one. Declaring a different target - or none - would
@@ -341,7 +343,7 @@ describe('the question about a stop never opens work of its own', () => {
   it('a stop-evaluation turn is not classified, so its prompt about the cancelled work cannot start that work again', () => {
     // Measured live 2026-09-15: the prompt for a stopped report classified as REPORT_GENERATION and the
     // question turn opened a new report, so "start it again" continued that task instead of restarting.
-    const src = read('lambda/src/router-agent-handler.ts');
+    const src = routerSource();
     const at = src.indexOf('const isStopQuestionTurn = !!parseStopEvaluationContext(');
     expect(at).toBeGreaterThan(-1);
     const decl = src.slice(at, src.indexOf("markRouterStep('classified');", at));

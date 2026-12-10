@@ -64,8 +64,9 @@ import { buildTaskSystemPrompt } from '../../lambda/src/lib/task-step-prompt';
 import { pickupReadiness } from '../../lambda/src/lib/workflow-task';
 import { resolveModelPlan, routedModel } from '../../lambda/src/lib/resolve-model-plan';
 import { buildIntentStrategy } from '../../lambda/src/lib/active-profile';
-import { pickupArmFields } from '../../lambda/src/router-agent-handler';
+import { pickupArmFields } from '../../lambda/src/lib/router/workflow-runs';
 import { getModelCatalog, type BackendModelDefinition, type BackendModelKey } from '../../lib/config/model-strategy';
+import { routerSource } from '../helpers/router-source';
 
 process.env.ADMIN_IAM_ENFORCEMENT = 'true';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -340,7 +341,7 @@ describe('the version a turn serves decides which model writes the document', ()
     expect(await pickupArmFields({ ...task, experimentArm: undefined } as Task)).toEqual({});
     expect(mockResolveTaskArm).not.toHaveBeenCalled();
     // The dispatch carries it.
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/taskPickup: \{ taskId: task\.taskId, state: task\.taskState \},\s*\.\.\.await pickupArmFields\(task\),/);
   });
 });

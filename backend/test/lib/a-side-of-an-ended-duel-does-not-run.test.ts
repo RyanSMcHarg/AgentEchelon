@@ -14,9 +14,10 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 describe('a side of an ended duel does not run', () => {
-  const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const standDown = router.indexOf('if (duelEntry && duelWasAbandoned(await readBattleRows(duelEntry.battleId)))');
 
   it('stands down a declared side whose duel was ended, saying nothing', () => {
@@ -42,7 +43,7 @@ describe('a side of an ended duel does not run', () => {
  * conversation, an unclaimed round 2, a foreign side) is still refused as a SecurityEvent.
  */
 describe('a rebuttal round of an ended duel stands down without a SecurityEvent', () => {
-  const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const fn = router.slice(router.indexOf('export async function dispatchRebuttalRound('), router.indexOf("let placeholderMessageId: string | undefined;"));
 
   it('an ended duel and an ended experiment both stand down, at info', () => {

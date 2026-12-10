@@ -35,6 +35,7 @@ import {
 import { exportManifest, importManifest, ProfileManifestError } from '../../lambda/src/lib/profile-manifest';
 import { fakeSsmStore } from '../helpers/fake-ssm-store';
 import { AGENT_STEP_OPS_ROOM } from '../helpers/agent-step-ops-room';
+import { routerSource } from '../helpers/router-source';
 
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 // A version's own ops room as a draft declares it, its first look an agent step, which these rules edit. The step opens
@@ -168,9 +169,9 @@ describe('the runtime reads the served version\'s own workflow', () => {
   });
 
   it('the welcome, the event and the continuation read the served version, an experiment arm\'s when enrolled', () => {
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const served = router.slice(router.indexOf('async function servedWelcomeVersion('));
-    expect(served).toMatch(/enrollmentOf\(channelArn, [\s\S]{0,200}resolveEnrollment\(/);
+    expect(served).toMatch(/enrollmentOf\(channelArn!?, [\s\S]{0,200}resolveEnrollment\(/);
     expect(served).toMatch(/await Promise\.all\(\[resolveActiveProfile\(profileName/);
     expect(served).toMatch(/return \{ version: resolveFromDefinition\(await hydrateBodies\(arm\.variantProfile\), profileName\), variantProfile: arm\.variantProfile \};/);
     expect(router).toMatch(/welcome = welcomeWorkflowOf\(active\.eventWorkflows, conversationType\);/);

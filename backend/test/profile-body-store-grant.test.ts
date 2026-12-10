@@ -50,10 +50,19 @@ describe('the profile body store is wired end to end', () => {
   it('FAILS the way it is meant to: a template without manage-profiles carries neither', () => {
     // Proving the two assertions above can fail. Without this, a template that contained both strings
     // everywhere would pass them by accident and the guard would be decorative. The admin backend's own
-    // template holds no profile writer: that is its nested assistant administration.
+    // template holds no profile writer: that is its nested assistant administration. Its admin notice run (DESIGN-EVENT-TARGETS
+    // 13.4) and the admin assistant's turn each read the admin assistant's own bodies, so each carries the bucket, read-only and on
+    // that assistant's prefix alone.
     const json = adminServicesTemplate({ noExperiments: true }).toJSON() as Record<string, never>;
-    expect(JSON.stringify(json)).not.toContain('PROFILE_BODY_BUCKET');
     expect(() => manageProfilesEnv(json)).toThrow(/exactly one ManageProfilesFunction/);
+    const bodyGrants = Object.values((json as any).Resources).filter((r: any) => r.Type === 'AWS::IAM::Policy')
+      .flatMap((r: any) => r.Properties.PolicyDocument.Statement).filter((st: any) => JSON.stringify(st.Resource ?? '').includes('/profiles/'));
+    expect(bodyGrants.length).toBeGreaterThan(0);
+    expect([...new Set(bodyGrants.flatMap((st: any) => [].concat(st.Action)))]).toEqual(['s3:GetObject']);
+    // THE ADMIN ASSISTANT'S OWN BODIES, and the trigger service's read of each active version's processes body alone (its declared
+    // hand-offs, DESIGN-PROCESSES section 4.2): no other body, and no write.
+    for (const st of bodyGrants) expect(JSON.stringify(st.Resource)).toMatch(/\/profiles\/admin-agent\/\*|\/profiles\/\*\/\*\/processes"/);
+    expect(bodyGrants.filter((st: any) => JSON.stringify(st.Resource).includes('/processes')).map((st: any) => st.Sid)).toEqual(['ReadProcessBodies']);
   });
 
   it('the async processor can READ the prefix its definition points into', () => {

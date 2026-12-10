@@ -31,7 +31,8 @@ import type { EventWorkflow } from '../../backend/lambda/src/lib/event-workflow.
  * the room is the same company's, and what distinguishes this assistant is what it reaches, so the difference is carried
  * by `accessBlurb` and `examples`.
  *
- * AND A DIFFERENT OPENING ENTIRELY IN AN ALERT ROOM. In an `ops` conversation the clause assembly says nothing useful:
+ * AND A DIFFERENT OPENING ENTIRELY IN AN INCIDENT CONVERSATION. In the service team's incident conversation (`SERVICE_TEAM`,
+ * service-team.ts) the clause assembly says nothing useful:
  * the room is spawned, so the assembly suppresses the introduction (correctly - nobody arrived cold) and prints only the
  * continuity line, which is the ROOM's and therefore identical for every assistant in it. The text below replaces it with
  * what this assistant is actually for, and names the event. `{{eventSummary}}` sits on its own line because a line whose
@@ -39,8 +40,9 @@ import type { EventWorkflow } from '../../backend/lambda/src/lib/event-workflow.
  */
 export declare const OPS_WELCOME: Record<string, EventWorkflow>;
 /**
- * The premium PRIMARY, the Advisor, in an alert room and the operations team's standing room only. It is a member of both
- * and the primary of both; the ops assistant owns their workflows (`workflowOwner`).
+ * The premium PRIMARY, the Advisor, in the service team's incident conversation and its standing conversation only, in both editions
+ * (the Advisor's version is the same whichever Ops version is active). It is a
+ * member of both and the primary of both; the ops assistant owns their workflows (`workflowOwner`).
  *
  * NO WELCOME FOR EVERY OTHER ROOM, AND THAT IS THE DESIGN RATHER THAN AN OMISSION. This assistant's ordinary opening is
  * the platform's `welcome`, which says the premium classification's configured orientation, written for it and seeded
@@ -48,7 +50,7 @@ export declare const OPS_WELCOME: Record<string, EventWorkflow>;
  * deployment reads.
  *
  * IT SAYS WHAT IT IS THERE FOR, AND RE-TELLS NEITHER THE EVENT NOR THE ROOM. The ops assistant reads the telemetry and runs
- * the runbook; the Advisor is the room's customer side: which customer accounts an incident reaches, what they are worth
+ * the runbook; the Advisor is the conversation's customer side: which customer accounts an incident reaches, what they are worth
  * and when they renew, and who their account contacts are, whom it can bring into the call.
  */
 export declare const ADVISOR_WELCOME: Record<string, EventWorkflow>;

@@ -200,6 +200,24 @@ function deletionRounds(stacks, imports, defaultRegion) {
   return [...order(home), ...order(away)].map((round) => round.map((name) => ({ name, region: regionOf.get(name) })));
 }
 
+/**
+ * WHAT ONE STACK ATTACHES TO ANOTHER'S ROLE BY ITS FIXED NAME, which CloudFormation records as no export: the Connectors stack attaches
+ * each classification's `RouterIntegrationGrants-<classification>` to that `Assistants-<classification>` router role by name. A role
+ * that still carries another stack's policy cannot be deleted, so the attaching stack goes first, as an importer would. Returns
+ * `imports` with each such pair added, the attaching stack as an importer of the role's stack.
+ */
+function withNamedAttachments(stacks, imports, prefix) {
+  const names = new Set(stacks.map((s) => s.name));
+  const connectors = `${prefix}Connectors`;
+  const out = Object.fromEntries(Object.entries(imports || {}).map(([k, v]) => [k, [...v]]));
+  if (!names.has(connectors)) return out;
+  for (const name of names) {
+    if (!name.startsWith(`${prefix}Assistants-`)) continue;
+    out[name] = [...new Set([...(out[name] || []), connectors])];
+  }
+  return out;
+}
+
 // ── Retained resources ─────────────────────────────────────────────────────────────────────────────
 
 /** The only kinds a teardown deletes. Everything else it finds is reported and left. */
@@ -396,6 +414,7 @@ module.exports = {
   instanceStacks,
   knownStackNames,
   deletionRounds,
+  withNamedAttachments,
   PURGEABLE_KINDS,
   EXTERNAL_KEY_NAME,
   assertPurgeable,

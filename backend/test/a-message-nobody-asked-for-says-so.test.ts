@@ -23,9 +23,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { TURN_KINDS } from '../lambda/src/lib/turn-declaration';
+import { routerSource } from './helpers/router-source';
 
 const SRC = path.join(__dirname, '..', 'lambda', 'src');
-const router = fs.readFileSync(path.join(SRC, 'router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const attribution = fs.readFileSync(path.join(SRC, 'lib', 'bot-message-attribution.ts'), 'utf8');
 
 describe('the declarable kinds cover the messages that are not answers', () => {

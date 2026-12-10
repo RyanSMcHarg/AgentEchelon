@@ -97,6 +97,9 @@ describe('which routes a verified token is admitted to', () => {
   it.each<[string, () => string, IdentityState, string[]]>([
     ['a person', () => selfToken(), { state: 'active', personArn: PERSON_ARN }, EVERY_ROUTE],
     ['a first sign-in (no Identities row)', () => selfToken(), { state: 'unbound' }, [EXCHANGE_ROUTE]],
+    // DESIGN-EVENT-TARGETS section 14.5: a person the deployment's own app made known has not signed in, so the exchange alone.
+    ['a person made known before their first sign-in', () => selfToken(), { state: 'active', personArn: PERSON_ARN, awaitingFirstSignIn: true }, [EXCHANGE_ROUTE]],
+    ['a host pool person made known before their first sign-in', () => hostToken(), { state: 'active', personArn: PERSON_ARN, awaitingFirstSignIn: true }, [EXCHANGE_ROUTE]],
     ['a host pool person', () => hostToken(), { state: 'active', personArn: PERSON_ARN }, EVERY_ROUTE],
     ['a host pool first sign-in', () => hostToken(), { state: 'unbound' }, [EXCHANGE_ROUTE]],
     ['a subject whose row is not active', () => selfToken(), { state: 'refused', status: 'pending' }, []],

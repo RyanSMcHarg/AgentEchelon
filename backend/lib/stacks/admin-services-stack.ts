@@ -30,7 +30,7 @@
  */
 import * as cdk from 'aws-cdk-lib';
 import * as path from 'path';
-import { TRANSCRIPTS_FAMILY } from '../../lambda/src/lib/meeting-transcript';
+import { claimTargetOf, GUEST_VISITOR_TYPE } from '../config/conversation-types';
 import * as appsync from 'aws-cdk-lib/aws-appsync';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
@@ -42,17 +42,25 @@ import { exchangeRoleName } from '../constructs/exchange-role';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaNodeJs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as lambdaDestinations from 'aws-cdk-lib/aws-lambda-destinations';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import { adminAlarmTopic } from '../constructs/admin-alarm-action';
 import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import { adminAuthEnv } from '../constructs/admin-auth-mode';
+import { connectorKindsEnv, connectorsOf } from '../constructs/connectors';
 import { adminOrigin } from '../config/app-origins';
 import { ADMIN_CAPABILITIES, ADMIN_ROLE_GROUP, vendRoutePath, type AdminRole } from '../config/admin-capabilities';
 import { ADMIN_CONSOLE_ROLE_NAME, ADMIN_PLANE_ROLE_NAME, ADMIN_PLANE_ROUTES, adminRoute } from '../constructs/admin-role-grants';
+import { MEETING_SCHEDULER_CONSOLE_ALIAS } from '../../lambda/src/lib/meeting-tools';
 import { grantAssistantScopeCheck } from '../constructs/assistant-scope-grants';
 import { grantAccountStateRead, grantDirectoryRead } from '../constructs/directory-access';
+import { UTILITY_MODEL_ID, utilityModelArns } from '../config/model-strategy';
+import { ADMIN_ASSISTANT_REGISTRATION_ATTRIBUTES, REGISTRATIONS_AWAITING_APPROVAL } from '../../lambda/src/lib/upgrade';
 import { MEMBERSHIP_AUDIT_FN_NAME } from '../constructs/membership-audit';
-import { issuersOf, trustedIssuersJson } from '../constructs/trusted-issuers';
+import { issuerRegistryMarker, issuersOf } from '../constructs/trusted-issuers';
 import { guestSettingsOf } from '../config/issuers';
 import type { RouteSource, RouteSpec } from '../constructs/http-api';
 import { AdminAssistantAdministration } from '../constructs/admin-assistant-administration';
@@ -61,6 +69,7 @@ import { DeclaredAssistantsSeed } from '../constructs/declared-assistants-seed';
 import { defaultProfileRegistry as profiles } from '../profile-registry';
 import {
   ALERT_SOURCE,
+  RES_PREFIX,
   ANALYTICS_DB_NAME,
   ANALYTICS_PREFIX,
   ATHENA_WORKGROUP_NAME,
@@ -76,8 +85,10 @@ import {
   guestKillSwitchParameter,
   ownInstanceFunctions,
   ownInstanceFunctionsOnly,
+  invokeByPattern,
   serviceAdminArnOf,
   tagOnCreateStatements,
+  channelTypeIsSetOnlyAtCreation,
   taskServiceByNameEnvironment,
   taskServiceByNameStatements,
   EVERY_CLASSIFICATION,
@@ -85,14 +96,20 @@ import {
   eventTriggersRoleName,
   processBusRuleArn,
   processEventBusName,
+  ownBusRuleArn,
+  adminNoticeBusName,
+  adminNoticeRuleArn,
 } from './agent-classification-common';
+import { ownEventBuses } from '../config/event-openers';
+import { WATCH_TAG } from '../../lambda/src/lib/event-triggers';
 import type { ArchiveStackAurora } from './archive-stack-aurora';
 import { TEAM_MEMBERS_GROUP_PRECEDENCE } from '../config/profiles';
 import { templateFamilyPrefix, templatePointerPath } from '../../lambda/src/lib/template-store';
 import { ADMIN_NOTICE_ASSISTANT, ADMIN_NOTICE_CLASSIFICATION } from '../../lambda/src/lib/admin-notice-templates';
-import { ADMIN_NOTICE_TYPES, BOUNDARY_REFUSAL_ALARM_SUFFIX, adminNoticeRuleName, adminNoticeStateParam } from '../../lambda/src/lib/admin-notice-types';
+import { ADMIN_NOTICE_METRICS_NAMESPACE, ADMIN_NOTICE_TYPES, BOUNDARY_REFUSAL_ALARM_SUFFIX, adminNoticeRuleName, adminNoticeStateParam } from '../../lambda/src/lib/admin-notice-types';
 import { ADMIN_TWIN_OWNER_TAG } from '../../lambda/src/lib/person-arn';
 import { typedCreatorName } from '../constructs/conversation-creator';
+import { TASK_SERVICE_OPERATOR_ALIAS } from '../../lambda/src/lib/task-service-callers';
 
 /** The team-members group's Cognito precedence, which no classification may declare (`validateProfilesConfig`). */
 export const TEAM_MEMBERS_PRECEDENCE = TEAM_MEMBERS_GROUP_PRECEDENCE;
@@ -114,6 +131,8 @@ export interface AdminServicesStackProps extends cdk.StackProps {
   invitationsFunction?: lambda.IFunction;
   /** Path B's function (Conversations): the console lists and approves visitors' registrations through it. */
   guestUpgradeFunction?: lambda.IFunction;
+  /** Path B's token table, whose registrations index the admin assistant reads, field-limited (`adminAssistantTurn`). */
+  registrationsTable?: dynamodb.ITable;
   /** (issuer id, subject) -> person (Identity): read by user management, the sync and the exchange. */
   identitiesTable: dynamodb.ITable;
   /** The access log (Identity): written by the admin exchange, read by the console. */
@@ -143,6 +162,10 @@ export interface AdminServicesStackProps extends cdk.StackProps {
   battle: boolean;
   /** Whether `meetings` is declared: the console's meeting routes join this stack. */
   meetings?: boolean;
+  /** Whether `meeting-requests` is declared: the console's meeting requests routes join this stack. */
+  meetingRequests?: boolean;
+  /** The own buses the deployment stands up (`ownBusesInUse`): the trigger service writes watch rules on these alone. */
+  ownBuses?: readonly string[];
   /** The group that marks an admin of this deployment's pool. Default `admins`. */
   adminGroupName?: string;
 }
@@ -168,15 +191,18 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
     super(scope, id, props);
     const adminAppUrl = adminOrigin(this);
     const issuers = issuersOf(this);
-    const trustedIssuersJsonValue = trustedIssuersJson(this, props.selfPoolId);
+    // Each function reads the registry from its parameter (`issuerRegistryMarker`); none carries it.
+    const trustedIssuersEnv = issuerRegistryMarker(this);
 
     const notification = this.adminNotificationChannel(props);
     this.channelArn = notification.channelArn;
     this.adminAgentBotArn = notification.botArn;
-    this.alertRule(props, notification);
+    this.alertRule(props, notification, issuers);
+    // WHO IS AN ADMIN IS READ FROM THE POOL, so a deployment without one has no turn and the assistant stays silent.
+    if (props.userPool) this.adminAssistantTurn({ ...props, userPool: props.userPool }, notification, issuers);
 
     // ── THE ADMIN CREDENTIAL EXCHANGE AND ITS ROLES (L3) ────────────────────────────────────────────
-    const exchange = this.adminExchange(props, trustedIssuersJsonValue);
+    const exchange = this.adminExchange(props, trustedIssuersEnv);
     const consoleRoles: Record<AdminRole, iam.IRole> = { admins: exchange.adminConsoleRole, 'team-members': exchange.teamConsoleRole };
     this.consoleRoles = consoleRoles;
     this.adminPlaneRole = exchange.adminPlaneRole;
@@ -212,12 +238,13 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
     });
     this.routes.push(...assistants.routes);
     // AN ACTIVATION'S TRIGGER CLEANUP (DESIGN-EVENT-TARGETS section 7): manage-profiles names the activated assistant to the
-    // trigger service, which removes the rules the active version no longer runs with the grants it already holds. The one
-    // new grant is manage-profiles' invoke of this function, by name.
-    if (this.triggersFn) {
-      this.triggersFn.grantInvoke(assistants.manageProfilesFn);
-      (assistants.manageProfilesFn as lambda.Function).addEnvironment('EVENT_TRIGGERS_FUNCTION', this.triggersFn.functionName);
-    }
+    // trigger service, which removes the rules no version the assistant serves still runs: its active version and the versions its
+    // experiments pin (`ReadExperimentPins`). Manage-profiles' grant is the invoke of this function, by name.
+    // THE TRIGGER SERVICE IS MADE FIRST (`adminConversations`, above): a reordering that left it unmade fails the synth, rather than
+    // deploying activations that clean up nothing.
+    if (!this.triggersFn) throw new Error('the event trigger service must be made before manage-profiles is wired to it');
+    this.triggersFn.grantInvoke(assistants.manageProfilesFn);
+    (assistants.manageProfilesFn as lambda.Function).addEnvironment('EVENT_TRIGGERS_FUNCTION', this.triggersFn.functionName);
 
     const analytics = new AdminAnalytics(this, 'Analytics', {
       appInstanceArn: props.appInstanceArn,
@@ -230,10 +257,16 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       // Resolved here, at deploy, from the battle contract: the Battle stack deploys first.
       battleOutcomeTableName: props.aurora && props.battle ? ssm.StringParameter.valueForStringParameter(this, SHARED_SSM.battleOutcomeName) : undefined,
       profileBucketArn: props.profileBucketArn,
+      // THE OPTIONAL CHANNELS THIS DEPLOYMENT CARRIES (SPEC-ADMIN-CONSOLE FR61), each with its own console view.
+      channels: {
+        email: Boolean(props.emailConfigured),
+        sms: Boolean(this.node.tryGetContext('connectors')) && connectorsOf(this).entries.some((c) => c.vendor === 'twilio'),
+      },
     });
     this.routes.push(...analytics.routes);
 
     if (props.meetings) this.adminMeetings(props, adminAppUrl, classificationRoleScopes);
+    if (props.meetingRequests) this.adminMeetingRequests(adminAppUrl);
 
     cdk.Tags.of(this).add('Component', 'AdminServices');
   }
@@ -246,6 +279,9 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
   // `CreateChannelMembership` only, because bots cannot call it, and never joins. HUMAN ADMINS are the
   // members. A post by the service admin to a RESTRICTED, PRIVATE channel it is not a member of is refused
   // (verified live: `ForbiddenException`); a bot that creates a channel is its moderator and may post to it.
+  /** The admin assistant's Lex hook, which hands an admin's private question to its turn (`adminAssistantTurn`). */
+  private adminAgentLexHandler!: lambda.Function;
+
   private adminNotificationChannel(props: AdminServicesStackProps): { channelArn: string; botArn: string } {
     // The Lex half is required rather than wanted: `CreateAppInstanceBot` has no form without a
     // `Configuration.Lex`, and its fulfillment is deliberately silent (admin-agent-lex-handler.ts). The role Amazon
@@ -258,13 +294,6 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       timeout: cdk.Duration.seconds(10),
       memorySize: 256,
       bundling: { minify: false, forceDockerBundling: false },
-    });
-    // `sourceAccount`: `grantInvoke` on the Lex SERVICE principal alone accepts an invoke from ANY account.
-    new lambda.CfnPermission(this, 'AdminAgentLexHandlerLexInvoke', {
-      action: 'lambda:InvokeFunction',
-      functionName: lexHandler.functionName,
-      principal: 'lexv2.amazonaws.com',
-      sourceAccount: cdk.Stack.of(this).account,
     });
     // THE ADMIN PLANE'S CLASSIFICATION, RESOLVED ONCE AND REQUIRED: the seed's grant and the identity's own
     // `classification` tag read it.
@@ -279,6 +308,11 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
     // Amazon Lex bot are the provisioner's (`Messaging`), built once from this declaration, and this stack reads its ARN from
     // the seed's answer. It stays silent when it joins and is invoked by no standard message: its fulfillment has
     // nothing to say, and a silent fulfillment on join makes Amazon Chime SDK post a 500 into the alert room.
+    // WHO MAY INVOKE IT: the admin assistant's own bot alias alone, a permission the provisioner writes when it builds
+    // the bot and reconciles on every seed (`allowLexToFulfill`, `reconcileLexInvoke`), on a function carrying the admin
+    // plane's classification, the one tag its grant admits.
+    cdk.Tags.of(lexHandler).add('classification', adminClassification);
+    this.adminAgentLexHandler = lexHandler;
     const adminAgent = profiles.requireProfileFor(adminClassification).name;
     const seed = new DeclaredAssistantsSeed(this, 'AdminAgentSeed', {
       classification: adminClassification,
@@ -391,6 +425,7 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       classifications: [adminClassification],
       serviceAdminArn: props.appInstanceAdminArn,
     })) fn.addToRolePolicy(stmt);
+    channelTypeIsSetOnlyAtCreation(this, fn.role);
     // Who to add: the admins group's enabled members, each resolved through Identities to the person they
     // sign in as (`Directory.personsInGroup`).
     grantDirectoryRead(fn, {
@@ -420,6 +455,15 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       stringValue: channelArn,
       description: 'Admin notification channel ARN (operator scripts and the e2e suite read it)',
     });
+    // THE DEPLOYMENT'S OWN SYSTEMS' ALARMS reach the admins here, through the one notifier (a host site's budget and page
+    // monitoring, for example), rather than each posting into the channel by its ARN.
+    const hostAlarms = adminAlarmTopic(this, 'HostAlarms', 'Alarms from systems the deployment runs');
+    new ssm.StringParameter(this, 'HostAlarmTopicArnParameter', {
+      parameterName: INSTANCE_SSM.hostAlarmTopicArn,
+      stringValue: hostAlarms.topicArn,
+      description: 'The topic alarms and budgets of the deployment name to reach the admins',
+    });
+    new cdk.CfnOutput(this, 'HostAlarmTopicArn', { value: hostAlarms.topicArn, description: 'Name this topic as an alarm or budget action to tell the admins' });
     new cdk.CfnOutput(this, 'AdminNotificationChannelArn', {
       value: channelArn,
       description: 'Admin notification channel ARN (every ae.alert is posted here)',
@@ -433,7 +477,7 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
 
   // ── THE ONE RULE THAT POSTS AN ALERT INTO THE ADMIN CHANNEL (L2) ────────────────────────────────────
   //
-  // Every platform alert is an `ae.alert` event on the default bus (`lib/admin-notice.ts`), carrying the
+  // Every platform alert is an `ae.alert` event on the admin notice bus (`lib/admin-notice.ts`, made by Identity), carrying the
   // instance that raised it. This rule matches this instance's, and the poster posts each as the admin
   // assistant. Nothing else in the deployment holds a send into this channel.
   /**
@@ -508,20 +552,119 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
     });
   }
 
-  private alertRule(props: AdminServicesStackProps, notification: { channelArn: string; botArn: string }): void {
-    const poster = new lambdaNodeJs.NodejsFunction(this, 'AdminAlertPosterFunction', {
-      entry: path.join(__dirname, '../../lambda/src/admin-alert-poster.ts'),
+  // THE ADMIN ASSISTANT'S TURN (DESIGN-ADMIN-AGENT-NOTIFICATIONS section 5.1): an admin's private question to it in the admin
+  // conversation, handed over by its Lex hook and answered to that admin alone. Read-only, each read under the console capability
+  // that reads the same thing and recorded in the access log first; approving stays a console action.
+  private adminAssistantTurn(props: AdminServicesStackProps & { userPool: cognito.IUserPool }, notification: { channelArn: string; botArn: string }, issuers: ReturnType<typeof issuersOf>): void {
+    const deploymentAdminGroups = issuers.deploymentAdminGroups();
+    // BY A FIXED NAME, which the Lex hook is told and granted: the turn refers to the channel, the channel to the hook (through the
+    // seed), so a reference from the hook back to the turn would close a cycle.
+    const turnName = `${RES_PREFIX}-admin-assistant-turn`;
+    const fn = new lambdaNodeJs.NodejsFunction(this, 'AdminAssistantTurnFunction', {
+      functionName: turnName,
+      entry: path.join(__dirname, '../../lambda/src/admin-assistant-turn.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(60),
+      memorySize: 512,
+      // A QUESTION IS ANSWERED ONCE OR NOT AT ALL: a retry would answer it twice.
+      retryAttempts: 0,
+      environment: {
+        USER_POOL_ID: props.userPool.userPoolId,
+        APP_INSTANCE_ARN: props.appInstanceArn,
+        ADMIN_ALERT_CHANNEL_ARN: notification.channelArn,
+        ADMIN_ALERT_BEARER_ARN: notification.botArn,
+        ACCESS_LOG_TABLE: props.accessLogTable.tableName,
+        ADMIN_ASSISTANT_MODEL: UTILITY_MODEL_ID,
+        ADMIN_CONSOLE_ORIGIN: (this.node.tryGetContext('adminAppUrl') as string | undefined) ?? '',
+        SSM_ROOT,
+        PROFILE_BODY_BUCKET: cdk.Arn.split(props.profileBucketArn, cdk.ArnFormat.NO_RESOURCE_NAME).resource,
+        ...(deploymentAdminGroups ? { ADMIN_GROUP_NAME: deploymentAdminGroups[0] } : {}),
+      },
+      bundling: { externalModules: ['@aws-sdk/*'], minify: true },
+    });
+    // WHO IS AN ADMIN NOW: the same directory read the roster reconcile makes.
+    grantDirectoryRead(fn, {
+      appInstanceArn: props.appInstanceArn,
+      userPoolId: props.userPool.userPoolId,
+      poolReads: ['cognito-idp:ListUsersInGroup'],
+      identities: { tableName: props.identitiesTable.tableName, tableArn: props.identitiesTable.tableArn },
+    });
+    fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'RecordsEachTurnsReads', actions: ['dynamodb:PutItem'], resources: [props.accessLogTable.tableArn] }));
+    // THE WAITING REGISTRATIONS, where the guest issuer routes them to an admin: a Query of the registrations index alone, limited by
+    // IAM to who and what (`ADMIN_ASSISTANT_REGISTRATION_ATTRIBUTES`), never `deliverTo` or `phone`. No invoke of path B's function,
+    // which also approves: approval stays the console's route (DESIGN-EVENT-TARGETS 13.11).
+    if (props.registrationsTable && registrationApprovalRouted(props, issuers)) {
+      fn.addEnvironment('REGISTRATIONS_TABLE', props.registrationsTable.tableName);
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'ReadsWhoIsWaitingNeverWhere', actions: ['dynamodb:Query'],
+        resources: [`${props.registrationsTable.tableArn}/index/${REGISTRATIONS_AWAITING_APPROVAL}`],
+        conditions: {
+          'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...ADMIN_ASSISTANT_REGISTRATION_ATTRIBUTES] },
+          StringEqualsIfExists: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+          Null: { 'dynamodb:Attributes': 'false' },
+        },
+      }));
+    }
+    // THE ALARMS IN ALARM: a read, and `DescribeAlarms` has no resource-level form.
+    fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadsAlarmStates', actions: ['cloudwatch:DescribeAlarms'], resources: ['*'] }));
+    fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'AnswersWithTheUtilityModel', actions: ['bedrock:InvokeModel'], resources: utilityModelArns(this.region, this.account) }));
+    // ITS PERSONA: the admin assistant's active version, and no other assistant's.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadsTheAdminAssistantsVersion', actions: ['ssm:GetParameter'],
+      resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant/${ADMIN_NOTICE_ASSISTANT}/definition`],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadsTheAdminAssistantsBodies', actions: ['s3:GetObject'],
+      resources: [`${props.profileBucketArn}/profiles/${ADMIN_NOTICE_ASSISTANT}/*`],
+    }));
+    // ITS ANSWER: into this channel alone, as the admin assistant.
+    fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'AnswersInTheAdminConversation', actions: ['chime:SendChannelMessage'], resources: [notification.channelArn] }));
+    // As the admin assistant's own bot, by its exact ARN: no other admin-plane bot (security review 2026-12-06).
+    fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'AnswersAsTheAdminAssistant', actions: ['chime:SendChannelMessage'], resources: [notification.botArn] }));
+    // THE LEX HOOK HANDS OVER, and holds this invoke alone.
+    this.adminAgentLexHandler.addEnvironment('ADMIN_TURN_FUNCTION', turnName);
+    this.adminAgentLexHandler.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'HandsOverToTheAdminAssistantsTurn', actions: ['lambda:InvokeFunction'],
+      resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${turnName}`],
+    }));
+  }
+
+  private alertRule(props: AdminServicesStackProps, notification: { channelArn: string; botArn: string }, issuers: ReturnType<typeof issuersOf>): void {
+    // THE ADMIN NOTICE RUN (DESIGN-EVENT-TARGETS 13.1), which replaced the poster: each notice's workflow, run on the shared
+    // interpreter, once per event under its own claim. A notice its retries could not post, or that EventBridge could not deliver,
+    // is kept in the failure queue, which an alarm watches.
+    const failed = new sqs.Queue(this, 'AdminNoticeFailedQueue', {
+      queueName: `${RES_PREFIX}-admin-notice-failed`,
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      retentionPeriod: cdk.Duration.days(4),
+    });
+    const shared = resolveSharedSSM(this);
+    const poster = new lambdaNodeJs.NodejsFunction(this, 'AdminNoticeRunFunction', {
+      entry: path.join(__dirname, '../../lambda/src/admin-notice-run.ts'),
       handler: 'handler',
       runtime: lambda.Runtime.NODEJS_20_X,
       timeout: cdk.Duration.seconds(30),
       memorySize: 256,
+      retryAttempts: 2,
+      onFailure: new lambdaDestinations.SqsDestination(failed),
       environment: {
         ALERT_INSTANCE: INSTANCE_NAME,
+        // THE RUN'S CLAIMS: `admin-run#<event id>` rows of the channel-context table, and no other row.
+        CHANNEL_CONTEXT_TABLE: shared.channelContextName,
         ADMIN_ALERT_CHANNEL_ARN: notification.channelArn,
         ADMIN_ALERT_BEARER_ARN: notification.botArn,
         // The admin assistant's own notice templates (ADR-062 decision 6): the store's bucket and the pointers' root.
         TEMPLATE_BUCKET: cdk.Arn.split(props.profileBucketArn, cdk.ArnFormat.NO_RESOURCE_NAME).resource,
         SSM_ROOT,
+        // A REGISTRATION NOTICE'S CHECKS (13.11), fixed here, so the run holds no registry read: the guest issuer, the type the
+        // claim opens, and the console's origin where the deployment declares one (no fallback to the chat app's).
+        ...(registrationApprovalRouted(props, issuers) ? {
+          GUEST_ISSUER_IDS: issuers.guest()!.id,
+          REGISTRATION_INTO: claimTargetOf(GUEST_VISITOR_TYPE)?.typeKey ?? '',
+          ADMIN_CONSOLE_ORIGIN: (this.node.tryGetContext('adminAppUrl') as string | undefined) ?? '',
+        } : {}),
       },
       bundling: { externalModules: ['@aws-sdk/*'], minify: true, sourceMap: true },
     });
@@ -550,22 +693,101 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       resources: [`${props.appInstanceArn}/bot/*`],
       conditions: { StringEquals: { 'aws:ResourceTag/classification': profiles.adminPlaneValues() } },
     }));
+    // THE RUN'S CLAIM, ITS POSTED MARK AND ITS RELEASE (13.1): its own rows of the channel-context table, by their key's prefix.
+    poster.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ClaimsOnlyAdminRunRows',
+      actions: ['dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem'],
+      resources: [shared.channelContextArn],
+      conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['admin-run#*'] }, Null: { 'dynamodb:LeadingKeys': 'false' } },
+    }));
+    // THE ADMIN ASSISTANT'S ACTIVE VERSION, AND NO OTHER ASSISTANT'S (13.8): its definition parameter and its bodies, read for an
+    // operational notice's own workflow.
+    poster.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadsTheAdminAssistantsVersion', actions: ['ssm:GetParameter'],
+      resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${SSM_ROOT}/assistant/${ADMIN_NOTICE_ASSISTANT}/definition`],
+    }));
+    poster.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadsTheAdminAssistantsBodies', actions: ['s3:GetObject'],
+      resources: [`${props.profileBucketArn}/profiles/${ADMIN_NOTICE_ASSISTANT}/*`],
+    }));
+    poster.addEnvironment('PROFILE_BODY_BUCKET', cdk.Arn.split(props.profileBucketArn, cdk.ArnFormat.NO_RESOURCE_NAME).resource);
+    // THE TAG CHECK (13.4): the conversation's own tags, by its exact ARN.
+    poster.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadsTheAdminNotificationsTags', actions: ['chime:ListTagsForResource'], resources: [notification.channelArn],
+    }));
+    // A LOST NOTICE IS TOLD (13.1): the failure queue holding anything; a raise the bus refused (`NoticeUnraised`, emitted by every
+    // raiser); a notice the run refused (`NoticeRefused`). None posts in the admin notifications conversation, the path it reports.
+    const noticeAlarm = (id: string, suffix: string, description: string, metric: cloudwatch.IMetric): cloudwatch.Alarm => new cloudwatch.Alarm(this, id, {
+      alarmName: `${this.stackName}-${suffix}`, alarmDescription: description, metric,
+      threshold: 0, comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD, evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    noticeAlarm('AdminNoticeFailedAlarm', 'admin-notice-failed',
+      'An admin notice was not posted after its retries, or could not be delivered to the admin notice run. It is kept in the admin-notice-failed queue with its failure: read it there, fix the cause, and redrive it.',
+      failed.metricApproximateNumberOfMessagesVisible({ period: cdk.Duration.minutes(5), statistic: 'Maximum' }));
+    const instanceMetric = (metricName: string): cloudwatch.Metric => new cloudwatch.Metric({
+      namespace: ADMIN_NOTICE_METRICS_NAMESPACE, metricName, dimensionsMap: { Instance: INSTANCE_NAME }, period: cdk.Duration.minutes(5), statistic: 'Sum',
+    });
+    noticeAlarm('AdminNoticeUnraisedAlarm', 'admin-notice-unraised',
+      'A platform component could not put an admin notice on the admin notice bus. Its log line (admin_notice_unraised) names the notice type and the reason.',
+      instanceMetric('NoticeUnraised'));
+    noticeAlarm('AdminNoticeRefusedAlarm', 'admin-notice-refused',
+      'The admin notice run refused a notice: an unknown key, another source or instance, a type its rule does not carry, a notice without its fields, an event with no usable id, or an alarm on the other side of the split. Its log line (admin_notice_refused) names the reason and the event.',
+      instanceMetric('NoticeRefused'));
+    // ONLY THE RUN IS A TARGET ON THE ADMIN NOTICE BUS (13.2): a notice is never forwarded to another bus, a relay or a router.
+    new events.CfnEventBusPolicy(this, 'AdminNoticeBusOnlyTheRunIsATarget', {
+      eventBusName: adminNoticeBusName(),
+      statementId: 'OnlyTheRunIsATarget',
+      statement: {
+        Sid: 'OnlyTheRunIsATarget', Effect: 'Deny', Principal: '*', Action: 'events:PutTargets',
+        Resource: adminNoticeRuleArn(this, '*'),
+        Condition: { ArnNotEquals: { 'events:TargetArn': poster.functionArn } },
+      },
+    });
     // ONE RULE PER NOTICE TYPE (DESIGN-EVENT-TARGETS section 12), this stack's, outside the trigger service's rule prefix, so no
     // person creates one and the service's targets stay relays. A security notice's rule is always enabled; an operational
     // notice's state is read at deploy from a parameter no stack owns, which the trigger service writes when an administrator
     // switches it, so the switch survives a deploy (the deploy scripts write ENABLED where it is absent).
+    // ON THE ADMIN NOTICE BUS (13.2), which only a raiser puts on and only a deploy subscribes to; the bus is Identity's, and this
+    // stack deploys after it.
+    const noticeBus = events.EventBus.fromEventBusName(this, 'AdminNoticeBus', adminNoticeBusName());
+    // ONE STATEMENT ADMITS EVERY NOTICE RULE'S UNDELIVERED EVENTS TO THE FAILURE QUEUE, by the rules' own name prefix on the admin
+    // notice bus, so the queue's policy stays one size however many notice types the catalog holds (SQS refuses a policy over 8 KB).
+    failed.addToResourcePolicy(new iam.PolicyStatement({
+      sid: 'AdminNoticeRulesDeadLetter',
+      principals: [new iam.ServicePrincipal('events.amazonaws.com')],
+      actions: ['sqs:SendMessage'],
+      resources: [failed.queueArn],
+      conditions: {
+        ArnLike: { 'aws:SourceArn': adminNoticeRuleArn(this, adminNoticeRuleName(STACK_PREFIX, '*')) },
+        StringEquals: { 'aws:SourceAccount': this.account },
+      },
+    }));
     for (const t of ADMIN_NOTICE_TYPES) {
       const alarmName = t.alarms === 'boundary-refusal' ? events.Match.suffix(BOUNDARY_REFUSAL_ALARM_SUFFIX)
         : t.alarms === 'every-other' ? events.Match.anythingButSuffix(BOUNDARY_REFUSAL_ALARM_SUFFIX) : undefined;
       const rule = new events.Rule(this, `AdminNotice-${t.key}`, {
         ruleName: adminNoticeRuleName(STACK_PREFIX, t.key),
+        eventBus: noticeBus,
         description: `Post the ${t.messageType} notices this instance raises into the admin notifications conversation${t.security ? ' (security: always on)' : ''}`,
         eventPattern: {
           source: [ALERT_SOURCE], detailType: [t.messageType],
           detail: { instance: [INSTANCE_NAME], ...(alarmName ? { notice: { extra: { alarmName } } } : {}) },
         },
-        targets: [new targets.LambdaFunction(poster, { retryAttempts: 2 })],
+        // THE RULE'S KEY, FIXED AT DEPLOY, AND THE EVENT (13.2): the run checks the event against its key's catalog entry.
+        targets: [new targets.LambdaFunction(poster, {
+          retryAttempts: 2,
+          event: events.RuleTargetInput.fromObject({
+            key: t.key,
+            event: {
+              source: events.EventField.source, 'detail-type': events.EventField.detailType, id: events.EventField.eventId,
+              time: events.EventField.time, detail: events.EventField.fromPath('$.detail'),
+            },
+          }),
+        })],
       });
+      // ITS UNDELIVERED EVENTS GO TO THE FAILURE QUEUE, admitted by the one statement below rather than one per rule.
+      (rule.node.defaultChild as events.CfnRule).addPropertyOverride('Targets.0.DeadLetterConfig.Arn', failed.queueArn);
       if (!t.security) {
         (rule.node.defaultChild as events.CfnRule).state = new cdk.CfnDynamicReference(cdk.CfnDynamicReferenceService.SSM, adminNoticeStateParam(SSM_ROOT, t.key)).toString();
       }
@@ -573,7 +795,7 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
   }
 
   // ── THE ADMIN CREDENTIAL EXCHANGE (L3) ──────────────────────────────────────────────────────────────
-  private adminExchange(props: AdminServicesStackProps, trustedIssuersJsonValue: string): {
+  private adminExchange(props: AdminServicesStackProps, trustedIssuersEnv: string): {
     adminPlaneRole: iam.Role; adminConsoleRole: iam.Role; teamConsoleRole: iam.Role; exchangeFn: lambda.IFunction;
   } {
     const exchangeOrigins = [adminOrigin(this)];
@@ -809,7 +1031,7 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
         IDENTITIES_TABLE: props.identitiesTable.tableName,
         ACCESS_LOG_TABLE: props.accessLogTable.tableName,
         // Every issuer's entry: whether it declares `admin`, its subject claim, and its clearance source.
-        TRUSTED_ISSUERS: trustedIssuersJsonValue,
+        TRUSTED_ISSUERS: trustedIssuersEnv,
         EXCHANGE_ATTACHMENTS_BUCKET_ARN_PARAM: SHARED_SSM.attachmentsBucketArn,
         // Per vend, `{apiId}` is the id of the API that carried the request and `{id}` the channel or owner id the vend is scoped to.
         EXCHANGE_EXECUTE_API_MESSAGES_ARN: sessionTemplate('GET', '/admin/conversations/{id}/messages'),
@@ -944,6 +1166,14 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       resources: [`${props.appInstanceArn}/user/*`],
       conditions: { 'ForAllValues:StringEquals': { 'aws:TagKeys': ['classification'] } },
     }));
+    // A PERSON'S IDENTITY, NEVER THE SERVICE ADMIN'S: its classification is never re-stamped, so it is never a bearer another
+    // classification's roles admit.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'NeverRestampsTheServiceAdmin',
+      effect: iam.Effect.DENY,
+      actions: ['chime:TagResource'],
+      resources: [serviceAdminArnOf(props.appInstanceArn)],
+    }));
     fn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['ssm:GetParameter'],
       resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${INSTANCE_SSM.appInstanceAdminArn}`],
@@ -1000,6 +1230,8 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       this.routes.push(
         adminRoute('user-management', 'GET', '/users/guest/registrations', registrationsFn),
         adminRoute('user-management', 'POST', '/users/guest/registrations/{registrationId}/approve', registrationsFn),
+        // DECLINING ONE (D4), under the same capability: nothing is sent, and the address is forgotten.
+        adminRoute('user-management', 'POST', '/users/guest/registrations/{registrationId}/reject', registrationsFn),
       );
     }
 
@@ -1186,6 +1418,38 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
   // Aurora projection through the data plane. Whether a meeting runs now is read from its conversation's record and
   // confirmed with Amazon Chime SDK; ending one for everyone (`end-meetings`) writes the access log first and asks the
   // meetings function's run entry to end it, so the console holds no meeting write of its own.
+  /**
+   * A CUSTOMER'S MEETING REQUEST, READ AND ANSWERED (`answer-meeting-requests`, DESIGN-MEETING-REQUESTS 3): asked of the meeting
+   * scheduler through its `console` alias by its fixed name, the one qualifier that lists and answers. The function's one grant
+   * is that invoke; no deploy-time value comes from the MeetingRequests stack, so neither waits on the other.
+   */
+  private adminMeetingRequests(adminAppUrl: string): void {
+    const consoleAlias = `arn:${this.partition}:lambda:${this.region}:${this.account}:function:${CAPABILITY_RESOURCES.meetingScheduler}:${MEETING_SCHEDULER_CONSOLE_ALIAS}`;
+    const fn = new lambdaNodeJs.NodejsFunction(this, 'AdminMeetingRequestsFunction', {
+      entry: './lambda/src/admin-meeting-requests.ts',
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(25),
+      memorySize: 256,
+      environment: {
+        ...adminAuthEnv(this),
+        ADMIN_IAM_ENFORCEMENT: 'true',
+        ALLOWED_ORIGINS: adminAppUrl,
+        MEETING_SCHEDULER_CONSOLE: consoleAlias,
+      },
+      bundling: { minify: false, forceDockerBundling: false },
+    });
+    fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'AsksTheSchedulersConsoleAlias', actions: ['lambda:InvokeFunction'], resources: [consoleAlias] }));
+    this.routes.push(
+      adminRoute('admin-conversations', 'GET', '/admin/meeting-requests', fn, { capability: 'meeting-requests' }),
+      adminRoute('admin-conversations', 'POST', '/admin/meeting-requests/{requestId}/accept', fn, { capability: 'meeting-requests' }),
+      adminRoute('admin-conversations', 'POST', '/admin/meeting-requests/{requestId}/decline', fn, { capability: 'meeting-requests' }),
+      adminRoute('admin-conversations', 'POST', '/admin/meeting-requests/{requestId}/cancel', fn, { capability: 'meeting-requests' }),
+      adminRoute('admin-conversations', 'POST', '/admin/meeting-requests/{requestId}/move', fn, { capability: 'meeting-requests' }),
+      adminRoute('admin-conversations', 'GET', '/admin/meeting-requests/starts', fn, { capability: 'meeting-requests' }),
+    );
+  }
+
   private adminMeetings(props: AdminServicesStackProps, adminAppUrl: string, classificationRoleScopes: string): void {
     const shared = resolveSharedSSM(this);
     const meetingMaxMinutes = String(this.node.tryGetContext('meetingMaxMinutes') ?? '').trim();
@@ -1216,8 +1480,6 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
         ACCESS_LOG_TABLE: props.accessLogTable.tableName,
         // THE RUN ENTRY OF THE MEETING'S RECORDED CLASSIFICATION, its name with the classification filled in.
         MEETING_RUN_FUNCTION_PATTERN: CAPABILITY_RESOURCES.meetingRun('{classification}'),
-        // A MEETING'S TRANSCRIPT, read under `view-events` with a stated reason, from the conversation store.
-        TRANSCRIPT_BUCKET: cdk.Fn.select(5, cdk.Fn.split(':', props.attachmentsBucketArn)),
         // The deployment's longest meeting (`meetingMaxMinutes`), so a meeting still within it is never folded as abandoned.
         ...(meetingMaxMinutes ? { MEETING_MAX_MINUTES: meetingMaxMinutes } : {}),
         // The deployment's experience thresholds (`meetingExperienceThresholds`), where it tunes them.
@@ -1226,13 +1488,8 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       bundling: { minify: false, forceDockerBundling: false },
     });
     for (const st of this.archiveReadStatements()) fn.addToRolePolicy(st);
-    // THE TRANSCRIPT FAMILY ONLY (`meeting-transcript.ts`): each meeting's written transcript, and the listing that lets a
-    // meeting with none be answered as having none.
-    fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadAMeetingsTranscript', actions: ['s3:GetObject'], resources: [`${props.attachmentsBucketArn}/${TRANSCRIPTS_FAMILY}*/*.md`] }));
-    fn.addToRolePolicy(new iam.PolicyStatement({
-      sid: 'KnowATranscriptIsMissing', actions: ['s3:ListBucket'], resources: [props.attachmentsBucketArn],
-      conditions: { StringLike: { 's3:prefix': [`${TRANSCRIPTS_FAMILY}*`] } },
-    }));
+    // A MEETING'S TRANSCRIPT, read under `view-events` with a stated reason, from the archive of its transcript conversation
+    // (`readTranscriptFromArchive`), through the archive read above.
     // WHETHER A MEETING RUNS NOW: its conversation's record, read only, and the service's own answer, on meetings only.
     fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadAMeetingsRecord', actions: ['dynamodb:GetItem'], resources: [shared.channelContextArn] }));
     fn.addToRolePolicy(new iam.PolicyStatement({
@@ -1244,18 +1501,16 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
     // name. An admin spans every classification, so every classification's run entry, and each entry refuses a conversation
     // of any classification but its own.
     fn.addToRolePolicy(new iam.PolicyStatement({ sid: 'RecordAnEnd', actions: ['dynamodb:PutItem'], resources: [props.accessLogTable.tableArn] }));
-    fn.addToRolePolicy(new iam.PolicyStatement({
-      sid: 'EndAMeetingThroughItsOwnFunction',
-      actions: ['lambda:InvokeFunction'],
-      resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${CAPABILITY_RESOURCES.meetingRun('*')}`],
-      // The name pattern also matches an instance whose prefix starts with this one, so the Instance tag bounds it.
-      conditions: ownInstanceFunctionsOnly(),
-    }));
+    // The name pattern also matches an instance whose prefix starts with this one, so the Instance tag bounds it.
+    for (const st of invokeByPattern('EndAMeetingThroughItsOwnFunction', `arn:${this.partition}:lambda:${this.region}:${this.account}:function:${CAPABILITY_RESOURCES.meetingRun('*')}`, ownInstanceFunctionsOnly())) {
+      fn.addToRolePolicy(st);
+    }
     fn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['ssm:GetParameter'],
       resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${SHARED_SSM.auroraDataPlaneArn}`],
     }));
-    if (props.aurora) fn.addToRolePolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [props.aurora.dataPlaneLambdaArn] }));
+    // THE MEETING EVENTS AND THE TRANSCRIPT'S ARCHIVE READ, through those two aliases alone (`data-plane-aliases.ts`).
+    if (props.aurora) fn.addToRolePolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: (['meeting-read', 'admin-read'] as const).map((a) => `${props.aurora!.dataPlaneLambdaArn}:${a}`) }));
     this.routes.push(adminRoute('admin-conversations', 'GET', '/admin/meetings', fn, { capability: 'meetings' }));
     this.routes.push(adminRoute('admin-conversations', 'GET', '/admin/meetings/{meetingId}', fn, { capability: 'meetings' }));
     this.routes.push(adminRoute('admin-conversations', 'POST', '/admin/meetings/{meetingId}/end', fn, { capability: 'meetings' }));
@@ -1324,8 +1579,8 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       }));
     }
     if (props.aurora) {
-      // This instance's data plane, by its ARN.
-      readFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [props.aurora.dataPlaneLambdaArn] }));
+      // This instance's data plane, through the console's archive-read alias alone (`data-plane-aliases.ts`).
+      readFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [`${props.aurora.dataPlaneLambdaArn}:admin-read`] }));
     }
     grantAssistantScopeCheck(readFn, props.appInstanceArn, props.selfPoolId, { tableName: props.identitiesTable.tableName, tableArn: props.identitiesTable.tableArn });
     const conversations = (method: 'GET' | 'POST', path: string, handler: lambda.IFunction = readFn): void => {
@@ -1354,8 +1609,9 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
     });
     // THE TASK SERVICES, each found by name at call time from its classification's parameter and invoked on
     // the service's construct id, bounded to this instance's functions that carry a classification by their
-    // tags. No deploy-time value comes from the classification stacks, so this stack deploys without them.
-    for (const statement of taskServiceByNameStatements(this, EVERY_CLASSIFICATION)) tasksFn.addToRolePolicy(statement);
+    // tags. No deploy-time value comes from the classification stacks, so this stack deploys without them. THROUGH THE
+    // `operator` ALIAS ALONE, the one that serves an operator's reads, cancels and reassignments (`task-service-callers.ts`).
+    for (const statement of taskServiceByNameStatements(this, EVERY_CLASSIFICATION, TASK_SERVICE_OPERATOR_ALIAS)) tasksFn.addToRolePolicy(statement);
     conversations('GET', '/admin/tasks/channel/{channelId}', tasksFn);
     conversations('POST', '/admin/tasks/channel/{channelId}/cancel', tasksFn);
     // Handing a task to a different owner, channel-scoped because a task is keyed by (taskId, channelArn).
@@ -1389,6 +1645,11 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
         AE_INSTANCE_NAME: INSTANCE_NAME,
         // THE PROCESS EVENT BUS (DESIGN-PROCESSES section 12): a hand-off's rule is written there, and nowhere else.
         PROCESS_EVENT_BUS: processEventBusName(),
+        // THE ADMIN NOTICE BUS (DESIGN-EVENT-TARGETS 13.2): an operational notice's rule is switched there.
+        ADMIN_NOTICE_BUS: adminNoticeBusName(),
+        // THE DEPLOYMENT'S EVENT CONNECTORS (ADR-069 decision 4): a watch of a connector's own kind names one, at its vendor and
+        // classification. Absent where no connector receives events, so a deployment without connectors is unchanged.
+        ...connectorKindsEnv(this),
       },
       bundling: { minify: false, forceDockerBundling: false },
     });
@@ -1404,6 +1665,25 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
       processBusRuleArn(this, `${STACK_PREFIX}-*-trigger-*`), processBusRuleArn(this, `${STACK_PREFIX}-*-watch-*`),
     ];
     triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'WriteOnlyTriggerRules', actions: ['events:PutRule', 'events:DeleteRule', 'events:RemoveTargets', 'events:TagResource'], resources: triggerRules }));
+    // AN OWN BUS'S RULES (`ownEventBuses`): this instance's watch rules on that bus alone, and a rule is written or tagged only
+    // when it is tagged with a source the bus carries, so the service never subscribes another source's rule there.
+    // Only the own buses this deployment stands up (`ownBuses`): none, and the service holds no own-bus grant.
+    const ownBuses = props.ownBuses ?? [];
+    const ownBusWatchRules = ownBuses.map((key) => ownBusRuleArn(this, key, `${STACK_PREFIX}-*-watch-*`));
+    for (const key of ownBuses) {
+      triggersFn.addToRolePolicy(new iam.PolicyStatement({
+        sid: `WriteOwnBusWatchRulesOfItsSources${key.replace(/[^A-Za-z0-9]/g, '')}`, actions: ['events:PutRule', 'events:TagResource'],
+        resources: [ownBusRuleArn(this, key, `${STACK_PREFIX}-*-watch-*`)],
+        conditions: { StringEquals: { [`aws:RequestTag/${WATCH_TAG.source}`]: [...ownEventBuses()[key].sources] } },
+      }));
+    }
+    if (ownBusWatchRules.length) {
+      triggersFn.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'TargetOnlyARelayOnOwnBuses', actions: ['events:PutTargets'], resources: ownBusWatchRules,
+        conditions: { ArnLike: { 'events:TargetArn': `arn:aws:lambda:${this.region}:${this.account}:function:${STACK_PREFIX}Assistants-*-EventTriggerRelay` } },
+      }));
+      triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'RemoveOwnBusWatchRules', actions: ['events:DeleteRule', 'events:RemoveTargets'], resources: ownBusWatchRules }));
+    }
     triggersFn.addToRolePolicy(new iam.PolicyStatement({
       sid: 'TargetOnlyARelay', actions: ['events:PutTargets'], resources: triggerRules,
       conditions: { ArnLike: { 'events:TargetArn': `arn:aws:lambda:${this.region}:${this.account}:function:${STACK_PREFIX}Assistants-*-EventTriggerRelay` } },
@@ -1411,18 +1691,25 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
     // AN OPERATIONAL NOTICE IS SWITCHED, NEVER REWRITTEN (DESIGN-EVENT-TARGETS section 12): enable and disable on those rules
     // alone, and their state parameters. A security notice's rule is named in no grant.
     const switchable = ADMIN_NOTICE_TYPES.filter((t) => !t.security);
-    triggersFn.addToRolePolicy(new iam.PolicyStatement({
-      sid: 'SwitchOperationalNotices', actions: ['events:EnableRule', 'events:DisableRule'],
-      resources: switchable.map((t) => `arn:aws:events:${this.region}:${this.account}:rule/${adminNoticeRuleName(STACK_PREFIX, t.key)}`),
-    }));
-    triggersFn.addToRolePolicy(new iam.PolicyStatement({
-      sid: 'RecordOperationalNoticeState', actions: ['ssm:GetParameter', 'ssm:PutParameter'],
-      resources: switchable.map((t) => cdk.Arn.format({ service: 'ssm', resource: 'parameter', resourceName: adminNoticeStateParam(SSM_ROOT, t.key).replace(/^\//, '') }, this)),
-    }));
+    // ONE ARN PER OPERATIONAL NOTICE TYPE grows with the catalog, so these two grants are the role's managed policy rather than
+    // its inline one, which holds the rest under IAM's 10 KB bound (`inline-policy-budget.ts`). Each still names its rules.
+    new iam.ManagedPolicy(this, 'EventTriggersSwitchesOperationalNotices', {
+      roles: [triggersFn.role!],
+      statements: [
+        new iam.PolicyStatement({
+          sid: 'SwitchOperationalNotices', actions: ['events:EnableRule', 'events:DisableRule'],
+          resources: switchable.map((t) => adminNoticeRuleArn(this, adminNoticeRuleName(STACK_PREFIX, t.key))),
+        }),
+        new iam.PolicyStatement({
+          sid: 'RecordOperationalNoticeState', actions: ['ssm:GetParameter', 'ssm:PutParameter'],
+          resources: switchable.map((t) => cdk.Arn.format({ service: 'ssm', resource: 'parameter', resourceName: adminNoticeStateParam(SSM_ROOT, t.key).replace(/^\//, '') }, this)),
+        }),
+      ],
+    });
     triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadARuleToCopy', actions: ['events:DescribeRule'], resources: [`arn:aws:events:${this.region}:${this.account}:rule/*`] }));
     // A WATCH RULE IS LISTED BY ITS OWN TAGS AND ITS TARGET'S KEY PATH, on this instance's watch rules only, and a team
     // room's trigger by the `assistant` tag it was attached for, on this instance's trigger rules only.
-    triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadWatchRules', actions: ['events:ListTagsForResource', 'events:ListTargetsByRule'], resources: [triggerRules[1], triggerRules[3]] }));
+    triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadWatchRules', actions: ['events:ListTagsForResource', 'events:ListTargetsByRule'], resources: [triggerRules[1], triggerRules[3], ...ownBusWatchRules] }));
     triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadTriggerRuleTags', actions: ['events:ListTagsForResource'], resources: [triggerRules[0], triggerRules[2]] }));
     // LIST IS EVALUATED ON THE REGISTRY'S OWN SCHEMA PATH (`schema/aws.events`, no name after it), DESCRIBE ON ONE SCHEMA's.
     triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadEventTypes', actions: ['schemas:ListSchemas', 'schemas:DescribeSchema'], resources: ['aws.events', 'discovered-schemas'].flatMap((r) => [`arn:aws:schemas:${this.region}:${this.account}:registry/${r}`, `arn:aws:schemas:${this.region}:${this.account}:schema/${r}`, `arn:aws:schemas:${this.region}:aws:schema/${r}/*`, `arn:aws:schemas:${this.region}:${this.account}:schema/${r}/*`]) }));
@@ -1435,12 +1722,26 @@ export class AdminServicesStack extends cdk.Stack implements RouteSource {
     // LISTING RULES TAKES NO RESOURCE: AWS evaluates `events:ListRules` on `*`, so a rule ARN never matches. It reads names only.
     triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'CountTriggerRules', actions: ['events:ListRules'], resources: ['*'] }));
     triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadAndWriteTheEventPolicy', actions: ['ssm:GetParameter', 'ssm:PutParameter'], resources: [cdk.Arn.format({ service: 'ssm', resource: 'parameter', resourceName: `${SSM_ROOT}/event-triggers/policy`.replace(/^\//, '') }, this)] }));
-    // THE ACTIVE DEFINITIONS' DECLARED HAND-OFFS (DESIGN-PROCESSES section 4.2): one read, of the definition parameters only. No
-    // path read, no history, no draft, no KMS and no body: a hand-off's declaration is inline on the definition.
+    // THE ACTIVE DEFINITIONS' DECLARED HAND-OFFS (DESIGN-PROCESSES section 4.2): one read of the definition parameters, and one of
+    // the processes bodies they point at. No path read, no history, no draft, no KMS (the profile bucket is S3-managed), no
+    // listing, and no other body: not a persona, a pack, a workflow or a fan-out.
     triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadActiveDefinitions', actions: ['ssm:GetParameter'], resources: [cdk.Arn.format({ service: 'ssm', resource: 'parameter', resourceName: `${SSM_ROOT}/assistant/*/definition`.replace(/^\//, '') }, this)] }));
+    // THE VERSIONS AN EXPERIMENT PINS (DESIGN-EVENT-TARGETS section 7): an activation's cleanup keeps a rule any of them still runs,
+    // so it reads the experiments' statuses and pins, the one table and only a Scan. The table is encrypted with an AWS owned key.
+    if (props.experimentsTable) {
+      triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadExperimentPins', actions: ['dynamodb:Scan'], resources: [props.experimentsTable.tableArn] }));
+      triggersFn.addEnvironment('EXPERIMENTS_TABLE', props.experimentsTable.tableName);
+    }
+    triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ReadProcessBodies', actions: ['s3:GetObject'], resources: [`${props.profileBucketArn}/profiles/*/*/processes`] }));
+    triggersFn.addEnvironment('PROFILE_BODY_BUCKET', cdk.Arn.split(props.profileBucketArn, cdk.ArnFormat.NO_RESOURCE_NAME).resource);
     conversations('GET', '/admin/event-policy', triggersFn);
     conversations('POST', '/admin/event-policy', triggersFn);
     conversations('GET', '/admin/event-types', triggersFn);
+    // THE DEPLOYMENT'S DECLARED CONVERSATION TYPES (`manage-event-triggers`), read from the registry this function already loads.
+    conversations('GET', '/admin/conversation-types', triggersFn);
+    // A TEAM'S DECLARED CONVERSATION TYPES (`view-event-triggers`): only those permitting a classification its assistant serves, after
+    // the handler re-reads the caller's teams and the assistant's owner.
+    conversations('GET', '/admin/assistants/{assistant}/conversation-types', triggersFn);
     // THE ACCOUNT'S RULES AND ALARMS for the trigger form (`manage-event-triggers`). Rules are read on the grants above. Alarms
     // are read only, and a listing takes no alarm ARN, as `events:ListRules` takes none: `cloudwatch:DescribeAlarms` changes nothing.
     triggersFn.addToRolePolicy(new iam.PolicyStatement({ sid: 'ListAlarmsForTheForm', actions: ['cloudwatch:DescribeAlarms'], resources: ['*'] }));

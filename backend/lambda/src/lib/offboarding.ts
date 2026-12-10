@@ -15,24 +15,28 @@
  * ── WHAT IS ERASED, IN THIS ORDER (SPEC-CREDENTIAL-EXCHANGE §5b) ────────────────────────────────────
  *
  *  1. the `-admin` twin, found by its `owner` tag, with its memberships and its app-instance-admin;
- *  1b. FOLLOWING THE UPGRADE TAG (P-11, P-12): in each conversation the person is in that an upgrade opened (a path B claim, or a path A bind's continuation)
- *     (it carries `upgradedFrom`), the visitor's conversation it names loses every message sent by the
- *     person or by the visitor `upgradedFromPerson` names, and the visit's registration record is deleted.
+ *  1b. FOLLOWING THE VISIT (P-11, P-12, DESIGN-PROCESSES section 14.3): the visitor's conversation the person's record names
+ *     (`visit`, written where a visit became this new account), and the one each conversation tagged `upgradedFrom` names (a claim
+ *     or a bind made before the record), loses every message sent by the person or by the visitor the record or `upgradedFromPerson`
+ *     names, and every relayed message or transcript line attributed to either, and the visit's registration record is deleted.
  *     The visitor's conversation and other members' messages remain until it expires;
  *  2. the person's channel memberships;
  *  3. the UserProfile row, the contact copies and the email preferences (`<personId>#notices`), the
  *     UserTasks partition (`principalId`) and the rows they own in another's (`ownerPersonId`), the task
  *     records naming them (`agentTaskFilter`), the turn-state stop records
  *     (`stop#<channel>#<personId>#<responder>`), their entries in each conversation's member identity lookup
- *     and an onboarding intake that is theirs (the conversation context row), their name on a conversation's
+ *     and an onboarding intake that is theirs (the conversation context row), their linked Slack account's id in the surface
+ *     index (each `surface-dm#` row deleted, each direct or private-thread watch naming it stripped of it and marked ended), their name on a conversation's
  *     battle setting (`enabledBy`, `battle` only) and the per-person budget rows (`budget#user#<personId>#`);
- *  4. the `attachments/<conversationId>/<personId>/` objects, every version;
+ *  4. the `attachments/<classification>/<conversationId>/<personId>/` objects, every version;
  *  4a. in Aurora mode, the person's own rows in the projection, through the data plane's `erasePerson`
  *     (`analytics-aurora/person-erasure.ts`);
  *  4b. the person's connector grants (K3), when a declared connector takes them: each revoked at the
  *     vendor and then deleted, through the Connectors stack's revoker. A revocation the vendor does not
  *     confirm is retried there, left `revoke-failed` for its daily sweep and counted in the `offboarding`
  *     event (`connectorGrantsRevokeFailed`), so the erasure never waits on a vendor;
+ *  4b2. where the deployment tracks positions (`locationTracking`), the tracker's history for the device id that is their person id,
+ *     and the location bridge's binding of them to a visit and its site;
  *  4c. the person's own tokens in `Tokens` (`reply`, `unsubscribe`, a path B `claim` and every `invitation` they
  *     issued or are named by, `PERSON_TOKEN_KINDS`), so no reply address, preference link or claim outlives them
  *     and no invitation they issued can still be redeemed;
@@ -68,6 +72,8 @@
  * AppInstanceUser ARNs and the count removed from each store. Each `Identities` change writes an access
  * log record. No email address or username appears in either, or in any log line here.
  */
+import { MEETING_PERSON_INDEX, meetingOpenKey } from './meeting-store.js';
+import { uploadConversationPrefixes } from './conversation-files.js';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
   DynamoDBDocumentClient,
@@ -104,6 +110,7 @@ import {
   personIdFromArn,
   userArnFor,
 } from './person-arn.js';
+import { isMessageOfPeople } from './relayed-message.js';
 import {
   IDENTITIES_BY_PERSON,
   issuerSubjectKey,
@@ -119,6 +126,7 @@ import { issuerIdOf, trustedIssuers } from './trusted-issuers.js';
 import { recordAccess, type AccessAuditLine } from './access-log.js';
 import { appendServerEvent, eraseFromProjection } from './event-archive.js';
 import { mapBounded } from './bounded-map.js';
+import { SLACK_WATCH_FAMILY } from './connectors/slack-keys.js';
 import { hourKeyAt, userBudgetKey } from './abuse-control-keys.js';
 import { appInstanceAdminBearer, chimeIdentityClient, chimeMessagingClient } from './chime/clients.js';
 
@@ -144,6 +152,8 @@ export const OFFBOARDED_STORES = [
   'attachments',
   'auroraProjection',
   'connectorGrants',
+  'positionHistory',
+  'meetingRequests',
   'personTokens',
   'identities',
   'appInstanceUser',
@@ -197,6 +207,13 @@ export interface OffboardingDeps {
    * mode; null where the deployment keeps no projection (Athena mode). Throws when the erasure failed.
    */
   auroraProjection?(personId: string): Promise<number | null>;
+  /**
+   * The person's position history on the deployment's tracker (their device id is their person id) and the location bridge's
+   * binding of them, where `locationTracking` is declared; absent otherwise. Resolves to the records removed. Throws on failure.
+   */
+  positionHistory?(personId: string): Promise<number>;
+  /** The meeting requests table, where `meeting-requests` is declared (its fixed name); absent otherwise. */
+  meetingRequestsTable?: string;
   /** Append the `offboarding` event to the archive. Throws when it was not delivered. */
   archive(event: { personId: string; properties: Record<string, string | number | boolean> }): Promise<void>;
   /** Write one access-log record for an `Identities` change. */
@@ -387,25 +404,34 @@ export async function channelsOf(userArn: string, bearer: string, deps: Offboard
 }
 
 /**
- * ERASURE FOLLOWS THE UPGRADE TAG (P-11, P-12). For each conversation of the person's that a claim or a bind opened, the
- * messages the person or the visitor sent in the visitor's conversation are deleted, and the visit's
- * registration record with them. The tags are read, never Metadata: only the creator's role writes them.
- * A visitor's conversation already gone (it expires a day after its last message) has nothing to remove.
+ * ERASURE FOLLOWS THE VISIT (P-11, P-12). A visit that became this new account is named by their record (`visit`, DESIGN-PROCESSES
+ * section 14.3), which only the claim and the bind write, and it is followed before the record is erased. A conversation a claim or a
+ * bind opened before the record existed names its visit by its `upgradedFrom` tag, read from the tags, never Metadata: only the
+ * creator's role wrote them. Either way the messages the person or the visitor sent in the visitor's conversation are deleted, and
+ * the visit's registration record with them. A visitor's conversation already gone (it expires two days after its last message)
+ * has nothing to remove.
  * Returns how many messages were removed.
  */
 async function followUpgradeTags(personArn: string, deps: OffboardingDeps, stores: PersonStores): Promise<number> {
   const bearer = await deps.adminBearer();
   if (!bearer) throw new Error('no app-instance admin to bear the upgrade-source removals');
   let removed = 0;
+  const visits = new Map<string, string | undefined>();
   for (const channelArn of await channelsOf(personArn, bearer, deps)) {
     const tags = (await deps.messaging.send(new ListChannelTagsCommand({ ResourceARN: channelArn })))?.Tags as Array<{ Key?: string; Value?: string }> | undefined;
     const source = tags?.find((t) => t.Key === UPGRADE_SOURCE_TAG)?.Value;
-    if (!source || appInstanceArnOf(source) !== deps.appInstanceArn) continue;
-    const visitor = tags?.find((t) => t.Key === UPGRADE_SOURCE_PERSON_TAG)?.Value;
-    const senders = new Set([personArn, ...(visitor ? [visitor] : [])]);
+    if (source) visits.set(source, tags?.find((t) => t.Key === UPGRADE_SOURCE_PERSON_TAG)?.Value);
+  }
+  const recorded = await recordedVisitOf(personArn, deps, stores);
+  if (recorded && !visits.has(recorded.source)) visits.set(recorded.source, recorded.visitor);
+  for (const [source, visitor] of visits) {
+    if (appInstanceArnOf(source) !== deps.appInstanceArn) continue;
+    const senders = new Set([personArn, ...(visitor && appInstanceArnOf(visitor) === deps.appInstanceArn ? [visitor] : [])]);
+    // THEIR WORDS POSTED BY THE RELAY GO WITH THEM: a relayed message or a transcript line the strict readers attribute to either
+    // person (`isMessageOfPeople`). A member's message carrying an imitated marker is attributed to its sender alone.
     try {
       for (const m of await everyChannelMessage(deps.messaging, source, bearer)) {
-        if (!m.MessageId || !senders.has(m.Sender?.Arn ?? '')) continue;
+        if (!m.MessageId || !isMessageOfPeople(m, senders)) continue;
         try {
           await deps.messaging.send(new DeleteChannelMessageCommand({ ChannelArn: source, MessageId: m.MessageId, ChimeBearer: bearer }));
           removed++;
@@ -421,6 +447,17 @@ async function followUpgradeTags(personArn: string, deps: OffboardingDeps, store
     }
   }
   return removed;
+}
+
+/** The visit the person's record names (`visit`), or null: none, or no record. A record that cannot be read fails the step. */
+async function recordedVisitOf(personArn: string, deps: OffboardingDeps, stores: PersonStores): Promise<{ source: string; visitor?: string } | null> {
+  if (!stores.userProfile) return null;
+  const personId = personIdFromArn(personArn) ?? '';
+  if (!personId) return null;
+  const item = (await deps.doc.send(new GetCommand({ TableName: stores.userProfile, Key: { personId }, ProjectionExpression: 'visit' })))?.Item;
+  const v = item?.visit as { conversation?: unknown; visitor?: unknown } | undefined;
+  if (typeof v?.conversation !== 'string') return null;
+  return { source: v.conversation, ...(typeof v.visitor === 'string' ? { visitor: v.visitor } : {}) };
 }
 
 async function removeMemberships(userArn: string, deps: OffboardingDeps): Promise<number> {
@@ -512,6 +549,21 @@ async function scanItems(doc: Sender, input: Record<string, unknown>): Promise<A
     ExclusiveStartKey = r?.LastEvaluatedKey;
   } while (ExclusiveStartKey);
   return items;
+}
+
+/** The keys of every request a person made, by the requests table's person index. */
+export async function meetingRequestKeys(doc: Sender, table: string, personId: string): Promise<Array<Record<string, unknown>>> {
+  const keys: Array<Record<string, unknown>> = [];
+  let ExclusiveStartKey: Record<string, unknown> | undefined;
+  do {
+    const r = await doc.send(new QueryCommand({
+      TableName: table, IndexName: MEETING_PERSON_INDEX, KeyConditionExpression: 'personId = :p', ExpressionAttributeValues: { ':p': personId },
+      ProjectionExpression: 'pk', ...(ExclusiveStartKey ? { ExclusiveStartKey } : {}),
+    }));
+    for (const item of (r?.Items || []) as Array<{ pk?: string }>) if (item.pk?.startsWith('request#')) keys.push({ pk: item.pk });
+    ExclusiveStartKey = r?.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  return keys;
 }
 
 async function scanKeys(doc: Sender, input: Record<string, unknown>): Promise<Array<Record<string, unknown>>> {
@@ -610,6 +662,68 @@ async function eraseFromChannelContext(
   throw new Error('a conversation context row kept changing while the person was removed from it');
 }
 
+/** A Slack account a linked vendor row names: `<team>:<user>` under its connector's id, read from the row before it is erased. */
+const SLACK_TEAM = /^[TE][A-Z0-9]{2,31}$/;
+const SLACK_USER = /^[UW][A-Z0-9]{2,31}$/;
+export function slackAccountsOf(subjects: Array<{ issuer: string; subject: string }>): Array<{ connector: string; team: string; user: string }> {
+  const out: Array<{ connector: string; team: string; user: string }> = [];
+  for (const { issuer, subject } of subjects) {
+    const [team, user, extra] = subject.split(':');
+    if (extra === undefined && SLACK_TEAM.test(team ?? '') && SLACK_USER.test(user ?? '')) out.push({ connector: issuer, team, user });
+  }
+  return out;
+}
+
+/**
+ * THE PERSON'S SLACK ACCOUNT ID IN THE SURFACE INDEX: each `surface-dm#<connector>#<conversation>#<user>[#<app>]` row (which private
+ * thread a conversation opened with them) is deleted, and each direct binding's or private thread's watch that names their account
+ * loses that `user` and is marked `ended`, so a delete still reaches what was said there and nothing else is said. Found by a scan, as
+ * the context rows are: their keys hold the account id, not the person. Returns how many were changed.
+ *
+ * A message's index rows (`surface-ref#`, with each member's copy, `surface-group#` and `surface-wait#`) name no account: who a private
+ * thread's message is for is read from that thread's watch, stripped here. They keep the direct channel's id, which the connector's
+ * own token can still resolve, so they are pseudonymous; they are kept so a later delete or redaction still reaches the Slack copy,
+ * and they expire on the table's `ttl` a day past the live message window (SPEC-CREDENTIAL-EXCHANGE §5b).
+ */
+async function eraseSurfaceAccountIds(doc: Sender, table: string, accounts: Array<{ connector: string; team: string; user: string }>): Promise<number> {
+  if (!accounts.length) return 0;
+  const values: Record<string, unknown> = { ':w': SLACK_WATCH_FAMILY };
+  const clauses = accounts.map((a, j) => {
+    values[`:dm${j}`] = `surface-dm#${a.connector}#`;
+    values[`:du${j}`] = `#${a.user}`;
+    values[`:u${j}`] = a.user;
+    return `(begins_with(channelArn, :dm${j}) AND contains(channelArn, :du${j})) OR (begins_with(channelArn, :w) AND #u = :u${j})`;
+  });
+  const items = await scanItems(doc, {
+    TableName: table, FilterExpression: clauses.join(' OR '), ExpressionAttributeNames: { '#u': 'user' }, ExpressionAttributeValues: values,
+    ProjectionExpression: 'channelArn, #u',
+  });
+  const changed = await mapBounded(items, STORE_CONCURRENCY, async (item) => {
+    const key = String(item.channelArn ?? '');
+    const [family, connector, , user] = key.split('#');
+    // A PRIVATE THREAD'S INDEX ROW, the account exactly (a prefix of another id is not it).
+    if (family === 'surface-dm' && accounts.some((a) => a.connector === connector && a.user === user)) {
+      await doc.send(new DeleteCommand({ TableName: table, Key: { channelArn: key } }));
+      return 1;
+    }
+    // A WATCH OF THE ACCOUNT'S CONNECTOR AND WORKSPACE: `watch#slack#<classification>#<connector>#<team>#<channel>`.
+    const [, , , wConnector, wTeam] = key.split('#');
+    const account = accounts.find((a) => a.connector === wConnector && a.team === wTeam && a.user === item.user);
+    if (!key.startsWith(SLACK_WATCH_FAMILY) || !account) return 0;
+    try {
+      await doc.send(new UpdateCommand({
+        TableName: table, Key: { channelArn: key }, UpdateExpression: 'REMOVE #u SET ended = :at', ConditionExpression: '#u = :u',
+        ExpressionAttributeNames: { '#u': 'user' }, ExpressionAttributeValues: { ':u': account.user, ':at': new Date().toISOString() },
+      }));
+      return 1;
+    } catch (err) {
+      if (nameOf(err) === 'ConditionalCheckFailedException') return 0;
+      throw err;
+    }
+  });
+  return changed.reduce((a: number, b: number) => a + b, 0);
+}
+
 /** Remove the person who enabled a conversation's battle setting from it; the setting itself is the conversation's. */
 async function eraseBattleEnabler(doc: Sender, table: string, personArn: string): Promise<number> {
   const rows = await scanItems(doc, {
@@ -637,24 +751,27 @@ async function eraseBattleEnabler(doc: Sender, table: string, personArn: string)
 }
 
 /**
- * Every version of every object under `attachments/<conversation>/<personId>/`, removed. Returns the keys removed.
+ * Every version of every object under `attachments/<classification>/<conversation>/<personId>/`, removed. Returns the keys removed.
  *
  * THE COST GROWS WITH THE BUCKET'S CONVERSATIONS, NOT WITH THE PERSON'S, and it cannot be bounded per
- * person without changing the key layout (tenet D15): the person is the second segment, so S3 has no
- * listing of one person's objects across conversations, and the rooms they are a member of now do not
- * name the rooms they have left. So every conversation prefix is listed once, and each conversation's
+ * person without changing the key layout (tenet D15): the person is the segment after the conversation, so S3 has
+ * no listing of one person's objects across conversations, and the rooms they are a member of now do not
+ * name the rooms they have left. So every classification's conversation prefixes are listed once, and each conversation's
  * versions under the person are listed and deleted with `STORE_CONCURRENCY` in flight rather than one
  * after another. It is safe to retry: a step that fails throws before any identity is removed, and a
  * re-run lists only what is still there, so the retry continues where the failed run stopped.
  */
 async function removeAttachments(s3: Sender, bucket: string, personId: string): Promise<number> {
-  const conversations: string[] = [];
-  let ContinuationToken: string | undefined;
-  do {
-    const page = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: 'attachments/', Delimiter: '/', ContinuationToken }));
-    for (const p of page?.CommonPrefixes || []) if (p.Prefix) conversations.push(p.Prefix);
-    ContinuationToken = page?.NextContinuationToken;
-  } while (ContinuationToken);
+  const conversations = await uploadConversationPrefixes(async (prefix) => {
+    const found: string[] = [];
+    let ContinuationToken: string | undefined;
+    do {
+      const page = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, Delimiter: '/', ContinuationToken }));
+      for (const p of page?.CommonPrefixes || []) if (p.Prefix) found.push(p.Prefix);
+      ContinuationToken = page?.NextContinuationToken;
+    } while (ContinuationToken);
+    return found;
+  });
 
   const keys = new Set<string>();
   await mapBounded(conversations, STORE_CONCURRENCY, async (conversation) => {
@@ -809,7 +926,9 @@ export async function offboardPerson(personArn: string, actor: OffboardingActor,
         ProjectionExpression: 'channelArn, #m, #i',
       });
       const counts = await mapBounded(items, STORE_CONCURRENCY, (item) => eraseFromChannelContext(deps.doc, stores.channelContext!, item, personId, subjects));
-      return counts.reduce((a: number, b: number) => a + b, 0);
+      // AND THEIR SLACK ACCOUNT ID in the surface index, read from their linked rows before those are erased (step 5).
+      const surface = await eraseSurfaceAccountIds(deps.doc, stores.channelContext!, slackAccountsOf(subjects));
+      return counts.reduce((a: number, b: number) => a + b, 0) + surface;
     });
   }
   if (stores.battleConfig) {
@@ -836,6 +955,19 @@ export async function offboardPerson(personArn: string, actor: OffboardingActor,
     const grants = await step('connectorGrants', () => deps.connectorGrants!(personId));
     removed.connectorGrants = grants.revoked;
     connectorGrantsRevokeFailed = grants.failed;
+  }
+
+  // 4b2. THEIR POSITIONS: the tracker's history for their own device id, and the bridge's binding of them.
+  if (deps.positionHistory) {
+    removed.positionHistory = await step('positionHistory', () => deps.positionHistory!(personId));
+  }
+
+  // 4b3. THEIR MEETING REQUESTS, where the deployment takes them: each request by the person index, and their open marker.
+  if (deps.meetingRequestsTable) {
+    removed.meetingRequests = await step('meetingRequests', async () => deleteAll(deps.doc, deps.meetingRequestsTable!, [
+      ...(await meetingRequestKeys(deps.doc, deps.meetingRequestsTable!, personId)),
+      { pk: meetingOpenKey(personId) },
+    ]));
   }
 
   // 4c. THE PERSON'S TOKENS. A SCAN, as for the stop records: a token is found by its hash, and the store has no
@@ -1082,8 +1214,10 @@ export function defaultOffboardingDeps(): OffboardingDeps {
   const cognito = new CognitoIdentityProviderClient({ region });
   const others = (process.env.OFFBOARDING_OTHER_POOL_IDS || '').split(',').map((s) => s.trim())
     .filter((id) => id && id !== process.env.USER_POOL_ID);
+  const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region }), { marshallOptions: { removeUndefinedValues: true } });
+  const docForPositions = () => doc;
   defaults = {
-    doc: DynamoDBDocumentClient.from(new DynamoDBClient({ region }), { marshallOptions: { removeUndefinedValues: true } }),
+    doc,
     // ADAPTIVE RETRY, MORE ATTEMPTS: erasure and export walk a call per conversation the person is in
     // (tags, memberships, messages), on Amazon Chime SDK APIs with low request limits. Three attempts left
     // the export of a person in many conversations failing on ThrottledClientException (2026-10-21). These
@@ -1114,6 +1248,12 @@ export function defaultOffboardingDeps(): OffboardingDeps {
     ...(process.env.CONNECTOR_GRANTS_FUNCTION
       ? { connectorGrants: connectorGrantsRevoker(process.env.CONNECTOR_GRANTS_FUNCTION, region) }
       : {}),
+    // POSITIONS, where the deployment tracks them (`locationTracking`): the tracker and the bridge's bindings are named by prefix.
+    ...(process.env.POSITION_TRACKER_NAME && process.env.POSITION_BINDINGS_TABLE
+      ? { positionHistory: positionHistoryEraser(process.env.POSITION_TRACKER_NAME, process.env.POSITION_BINDINGS_TABLE, region, docForPositions) }
+      : {}),
+    // MEETING REQUESTS, where the deployment takes them (`meeting-requests`): the table is named by prefix.
+    ...(process.env.MEETING_REQUESTS_TABLE ? { meetingRequestsTable: process.env.MEETING_REQUESTS_TABLE } : {}),
     // The Aurora projection exists exactly when the data plane does: its ARN is published by the Archive stack
     // in Aurora mode, and read the way the offboarding event's delivery reads it.
     auroraProjection: (personId) => eraseFromProjection(personId),
@@ -1126,4 +1266,29 @@ export function defaultOffboardingDeps(): OffboardingDeps {
 /** Test seam: replace the deployment's offboarding wiring. `null` restores it. */
 export function __setOffboardingDepsForTests(d: OffboardingDeps | null): void {
   defaults = d;
+}
+
+/**
+ * ERASE A PERSON'S POSITIONS (`locationTracking`): the tracker's history for the device id that is their person id, and the location
+ * bridge's binding of them (`person#<id>`) with the visit's own row where it still names them. Each is idempotent: nothing left is 0.
+ */
+export function positionHistoryEraser(trackerName: string, bindingsTable: string, region: string, doc: () => Sender) {
+  return async (personId: string): Promise<number> => {
+    const { LocationClient, BatchDeleteDevicePositionHistoryCommand } = await import('@aws-sdk/client-location');
+    const res = await new LocationClient({ region }).send(new BatchDeleteDevicePositionHistoryCommand({ TrackerName: trackerName, DeviceIds: [personId] }));
+    if (res.Errors?.length) throw new Error(`the tracker refused the deletion: ${res.Errors[0].Error?.Code ?? 'error'}`);
+    let removed = 1;
+    const bound = (await doc().send(new GetCommand({ TableName: bindingsTable, Key: { pk: `person#${personId}` }, ConsistentRead: true })))?.Item as { subject?: string } | undefined;
+    if (bound) {
+      await doc().send(new DeleteCommand({ TableName: bindingsTable, Key: { pk: `person#${personId}` } }));
+      removed += 1;
+      if (bound.subject) {
+        await doc().send(new DeleteCommand({
+          TableName: bindingsTable, Key: { pk: `subject#${bound.subject}` },
+          ConditionExpression: 'subject = :p', ExpressionAttributeValues: { ':p': personId },
+        })).then(() => { removed += 1; }, (err: { name?: string }) => { if (err?.name !== 'ConditionalCheckFailedException') throw err; });
+      }
+    }
+    return removed;
+  };
 }

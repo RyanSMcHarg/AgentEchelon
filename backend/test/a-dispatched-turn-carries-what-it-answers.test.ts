@@ -15,6 +15,7 @@ jest.mock('../lambda/src/lib/inbound-message', () => ({
 import * as fs from 'fs';
 import * as path from 'path';
 import { resolveOriginatingMessage } from '../lambda/src/lib/live-drift-flow';
+import { routerSource } from './helpers/router-source';
 
 const src = (rel: string) => fs.readFileSync(path.join(__dirname, '..', 'lambda', 'src', rel), 'utf8');
 const ARGS = {
@@ -46,7 +47,7 @@ describe('a carried turn reconstructs nothing', () => {
   });
 
   it('the router and the processor both take the carried id before any search (source)', () => {
-    const router = src('router-agent-handler.ts');
+    const router = routerSource();
     const lookup = router.slice(router.indexOf('const inboundMessage = ()'), router.indexOf('const inboundMessage = ()') + 400);
     expect(lookup).toContain('resolveOriginatingMessage({');
     expect(router).not.toMatch(/findInboundMessage\(/);

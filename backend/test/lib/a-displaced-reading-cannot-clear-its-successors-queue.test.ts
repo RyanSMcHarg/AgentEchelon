@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * A READING DISPLACED AS STALE CANNOT CLEAR THE QUEUE OF THE READING THAT REPLACED IT.
  *
@@ -52,7 +53,7 @@ beforeEach(() => mockSend.mockReset());
 
 describe('the processor clear names the drain claim', () => {
   it('passes its own correlation id as the claim', () => {
-    const args = callArgs(read('async-processor-core.ts'), 'clearQueue');
+    const args = callArgs(processorSource(), 'clearQueue');
     expect(args).not.toBe('');
     expect(args).toMatch(/claimedBy:\s*event\.correlationId/);
   });
@@ -115,7 +116,7 @@ describe('a triage turn runs under the id its dispatcher claimed', () => {
   });
 
   it('a further pass from the processor keeps the correlation id it was dispatched under', () => {
-    const src = read('async-processor-core.ts');
+    const src = processorSource();
     const calls: string[] = [];
     for (let at = src.indexOf('await dispatchTriageTurn({'); at >= 0; at = src.indexOf('await dispatchTriageTurn({', at + 1)) {
       calls.push(callArgs(src, 'dispatchTriageTurn', at));

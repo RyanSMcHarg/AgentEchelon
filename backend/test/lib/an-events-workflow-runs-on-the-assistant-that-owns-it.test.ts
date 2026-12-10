@@ -33,6 +33,7 @@ import { routeHandover, type HandoverDispatch } from '../../lambda/src/lib/hando
 import { handoverContent, handoverMetadata } from '../../lambda/src/lib/assistant-handover';
 import { triggerRuleId, triggerTargetInput, watchRuleTags, WATCH_TAG } from '../../lambda/src/lib/event-triggers';
 import type { Roommate } from '../../lambda/src/lib/assistant-advertisement';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/app-1';
 const ROOM = `${APP}/channel/room-1`;
@@ -219,7 +220,7 @@ describe('an ops room keeps the classification\'s primary, the ops assistant own
 });
 
 describe('every event handler runs its workflow as the assistant that owns it', () => {
-  const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const fnOf = (name: string): string => {
     const start = router.search(new RegExp(`\\n(export )?(async )?function ${name}[(<]`));
     expect(start).toBeGreaterThan(-1);

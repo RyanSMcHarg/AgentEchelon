@@ -1,3 +1,5 @@
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 /**
  * WHAT THE OWNER'S FIRST LIVE BURST AFTER THE PARK/RESUME DEPLOY STILL SHOWED (2026-09-14).
  *
@@ -19,9 +21,9 @@
 const fs = require('fs') as typeof import('fs');
 const path = require('path') as typeof import('path');
 const read = (rel: string) => fs.readFileSync(path.resolve(__dirname, '../..', rel), 'utf8');
-const core = read('lambda/src/lib/async-processor-core.ts');
+const core = processorSource();
 const processor = read('lambda/src/assistant-async-processor.ts');
-const router = read('lambda/src/router-agent-handler.ts');
+const router = routerSource();
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { buildTriagePrompt, parseTriageTurnContext } = require('../../lambda/src/lib/turn-triage-proposal');

@@ -73,7 +73,7 @@
  * ── THE UPLOAD CAP AND THIS BUDGET DISAGREE, DELIBERATELY ───────────────────────────────────────
  *
  * The presigned upload still accepts 10 MiB (`backend/lambda/presigned-url/index.js`,
- * `frontend/packages/chat/src/services/attachmentService.ts`) while the model budget is 3.75 MB. That
+ * `frontend/packages/shared/src/services/attachments.ts`) while the model budget is 3.75 MB. That
  * is a choice, not an oversight: an attachment has uses beyond being read by a model. A 6 MB PDF
  * uploaded to a conversation is still stored, still downloadable by every member, and still the thing
  * the conversation is about. Lowering the upload cap to the model budget would refuse a file the

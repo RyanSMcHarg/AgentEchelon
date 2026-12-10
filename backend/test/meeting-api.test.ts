@@ -316,22 +316,20 @@ describe('a workflow run\'s start', () => {
 describe('a run entry acts only in its own classification\'s conversations (tenets D3, D12)', () => {
   afterEach(() => { process.env.MEETING_RUN_CLASSIFICATION = 'premium'; });
 
-  it('REFUSED: a start, an end or a transcript in a conversation of another classification, before anything is read or created', async () => {
+  it('REFUSED: a start or an end in a conversation of another classification, before anything is read or created', async () => {
     mockReadClassification.mockResolvedValue('standard');
     mockGetContext.mockResolvedValue({ activeMeeting: RECORD, lastMeeting: { meetingId: 'm-1', transcription: { everRecorded: true } } });
     expect(await runHandler({ channelArn: CHANNEL, startedBy: 'ops-bot' })).toEqual({ ok: false, code: 'OTHER_CLASSIFICATION' });
     expect(await runHandler({ op: 'end', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: false, code: 'OTHER_CLASSIFICATION' });
-    expect(await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: false, code: 'OTHER_CLASSIFICATION' });
     expect(mockMeetingsSend).not.toHaveBeenCalled();
     expect(mockGetContext).not.toHaveBeenCalled();
     expect(mockClaim).not.toHaveBeenCalled();
     expect(mockRelease).not.toHaveBeenCalled();
   });
 
-  it('REFUSED: an end or a transcript where the conversation\'s classification cannot be read', async () => {
+  it('REFUSED: an end where the conversation\'s classification cannot be read', async () => {
     mockReadClassification.mockResolvedValue(undefined);
     expect(await runHandler({ op: 'end', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: false, code: 'CLASSIFICATION_UNREADABLE' });
-    expect(await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: false, code: 'CLASSIFICATION_UNREADABLE' });
     expect(mockMeetingsSend).not.toHaveBeenCalled();
   });
 
@@ -339,7 +337,6 @@ describe('a run entry acts only in its own classification\'s conversations (tene
     delete process.env.MEETING_RUN_CLASSIFICATION;
     expect(await runHandler({ channelArn: CHANNEL, startedBy: 'ops-bot' })).toEqual({ ok: false, code: 'NOT_CONFIGURED' });
     expect(await runHandler({ op: 'end', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: false, code: 'NOT_CONFIGURED' });
-    expect(await runHandler({ op: 'transcript', channelArn: CHANNEL, meetingId: 'm-1' })).toEqual({ ok: false, code: 'NOT_CONFIGURED' });
     expect(mockReadClassification).not.toHaveBeenCalled();
     expect(mockMeetingsSend).not.toHaveBeenCalled();
   });
@@ -352,12 +349,35 @@ describe('a run entry acts only in its own classification\'s conversations (tene
 
   it('every run entry passes one gate, so which conversations a run may act in is decided in one place', () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'lambda', 'src', 'meeting-api.ts'), 'utf8') as string;
-    for (const entry of ['startFromRun', 'endFromRun', 'transcriptFromRun']) {
+    for (const entry of ['startFromRun', 'endFromRun', 'releaseFromRun', 'summaryFromRun']) {
       const body = src.slice(src.indexOf(`async function ${entry}(`), src.indexOf('\n}\n', src.indexOf(`async function ${entry}(`)));
       expect(body).toMatch(/return inRunConversation\(/);
     }
     // The classification is read against the entry's own in that gate alone.
     expect(src.match(/await notThisRunsClassification\(/g)).toHaveLength(1);
+  });
+
+  /**
+   * THE ROUTER'S RECORD OF AN ENDED MEETING AND OF ITS SUMMARY IS WRITTEN HERE: the router holds no write of a conversation's running
+   * meeting (`ROUTER_NEVER_WRITES`), so it asks its classification's run entry, which acts in its own classification's conversations alone.
+   */
+  it('REFUSED: a release or a summary in a conversation of another classification, before the record is written', async () => {
+    mockReadClassification.mockResolvedValue('standard');
+    const summary = { summary: 's', keyPoints: [], nextSteps: [], topics: [], actionItems: [], writtenBy: 'ops-bot', writtenAt: '2026-12-09T00:00:00.000Z' };
+    expect(await runHandler({ op: 'release', channelArn: CHANNEL, meetingId: 'm-1', endedAt: '2026-12-09T00:00:00.000Z' })).toEqual({ ok: false, code: 'OTHER_CLASSIFICATION' });
+    expect(await runHandler({ op: 'record-summary', channelArn: CHANNEL, meetingId: 'm-1', summary })).toEqual({ ok: false, code: 'OTHER_CLASSIFICATION' });
+    expect(mockRelease).not.toHaveBeenCalled();
+  });
+
+  it("releases its own classification's ended meeting with the service's end time", async () => {
+    expect(await runHandler({ op: 'release', channelArn: CHANNEL, meetingId: 'm-1', endedAt: '2026-12-09T00:00:00.000Z' })).toEqual({ ok: true, released: 'released' });
+    expect(mockRelease).toHaveBeenCalledWith(CHANNEL, 'm-1', '2026-12-09T00:00:00.000Z');
+  });
+
+  it('REFUSED: a release naming no end time, before anything is read', async () => {
+    expect(await runHandler({ op: 'release', channelArn: CHANNEL, meetingId: 'm-1', endedAt: 'never' })).toEqual({ ok: false, code: 'INVALID_CONVERSATION' });
+    expect(mockReadClassification).not.toHaveBeenCalled();
+    expect(mockRelease).not.toHaveBeenCalled();
   });
 
   it('REFUSED: a request naming no meeting or no starter, before anything is read', async () => {
@@ -710,8 +730,8 @@ describe('every meeting is its own conversation (FR27, FR42)', () => {
   describe('who may end the meeting, from the room and without joining', () => {
     const mockMessaging = jest.fn();
     const moderatorOf = (...arns: string[]) => mockMessaging.mockImplementation(async (cmd: { input: { ChannelArn: string; ChannelModeratorArn: string; ChimeBearer: string } }) => {
-      // The read bears the caller, about the caller.
-      expect(cmd.input.ChimeBearer).toBe(PERSON_ARN);
+      // The read bears the service admin, about the caller (tenet D1).
+      expect(cmd.input.ChimeBearer).toBe(process.env.SERVICE_ADMIN_ARN);
       expect(cmd.input.ChannelModeratorArn).toBe(PERSON_ARN);
       if (arns.includes(cmd.input.ChannelArn)) return { ChannelModerator: { Moderator: { Arn: PERSON_ARN } } };
       throw Object.assign(new Error('x'), { name: 'NotFoundException' });

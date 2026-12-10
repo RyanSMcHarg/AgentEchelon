@@ -9,17 +9,14 @@
  * The service is where "may this caller see this task" is decided, and it can only be that if callers
  * stop reading the table themselves. The seam is what makes moving a call site a one-line change.
  *
- * ── THE PHASED PATH, STATED SO IT CANNOT BE FORGOTTEN ────────────────────────────────────────────
+ * ── THE SERVICE IS THE ONLY PATH IN A DEPLOYMENT ──────────────────────────────────────────────────
  *
- * `hasTaskService()` gates it, exactly as `hasDataPlane()` gates retrieval. Until a deployment sets
- * `TASK_SERVICE_ARN`, callers keep their existing direct read, because dropping task context on an
- * unmigrated deployment would be a behavior regression for a security change nobody had enabled yet.
- *
- * THAT FALLBACK IS A BYPASS AND IT IS TEMPORARY. While it exists the boundary holds only where the
- * service is wired. What closes it is not discipline: it is removing the direct table grant from the
- * router and processor roles, at which point the fallback cannot read anything and must be deleted.
- * `test/task-store-boundary.test.ts` names the three current holders and says out loud that the list
- * should shrink to one, so the unfinished state is visible rather than assumed complete.
+ * Every turn function a stack deploys is told the service's ARN (`TASK_SERVICE_ARN`), and the task
+ * tables are granted to the task service's role alone: `test/task-store-boundary.test.ts` asserts that
+ * the role is their one holder and that every turn function is told where the service is. This client
+ * reads no table itself. `hasTaskService()` answers whether the ARN is set, which only a unit test
+ * leaves unset, so `task-store.ts` can exercise the real task logic against a mocked table there; in a
+ * deployment no other role could read the tables even if it tried.
  *
  * ── DEGRADATION ──────────────────────────────────────────────────────────────────────────────────
  *
@@ -463,13 +460,44 @@ export async function holdRunWait(input: { waitId: string; channelArn: string; c
   }
 }
 
+/** A run's arrival at its conversation's `stages` wait. A transport fault records nothing. */
+export async function arriveAtStages(input: { waitId: string; channelArn: string; stage: string; stages: string[] }): Promise<'last' | 'earlier' | 'failed'> {
+  try {
+    const out = await invoke<'last' | 'earlier' | 'failed'>('arriveAtStages', input);
+    return out === 'last' || out === 'earlier' ? out : 'failed';
+  } catch (err) {
+    console.warn('[task-service-client] arriveAtStages failed', { err: (err as Error)?.message });
+    return 'failed';
+  }
+}
+
 /** The continuation a run's wait holds. A transport fault reads nothing. */
+/** Give back a connector fact's wait record once a run and a fact met on it. A failure leaves it, and is only logged. */
+export async function releaseFactWait(input: { waitId: string; channelArn: string; met: { runKey: string; step: string } | 'ended' }): Promise<boolean> {
+  try {
+    return (await invoke<boolean>('releaseFactWait', input)) === true;
+  } catch (err) {
+    console.warn('[task-service-client] releaseFactWait failed', { err: (err as Error)?.message });
+    return false;
+  }
+}
+
 export async function readRunWait(input: { waitId: string; channelArn: string }): Promise<Record<string, unknown> | null> {
   try {
     return (await invoke<Record<string, unknown> | null>('readRunWait', input)) ?? null;
   } catch (err) {
     console.warn('[task-service-client] readRunWait failed', { err: (err as Error)?.message });
     return null;
+  }
+}
+
+/** Record a run's start and what started it (ADR-069 decision 13). A transport fault records nothing and fails nothing. */
+export async function recordRunStarted(input: Record<string, unknown>): Promise<{ recorded: boolean }> {
+  try {
+    return (await invoke<{ recorded: boolean }>('recordRunStarted', input)) ?? { recorded: false };
+  } catch (err) {
+    console.warn('[task-service-client] recordRunStarted failed', { err: (err as Error)?.message });
+    return { recorded: false };
   }
 }
 
@@ -540,12 +568,40 @@ export async function settleArchivedTasks(input: { channelArn: string }): Promis
 }
 
 /** Cancel the open work of a run a settlement ended mid-way (`endsRun`): the ids it cancelled, or null when it could not. */
-export async function endRunTasks(input: { channelArn: string; runKey: string; keepAlongside?: boolean; keepTaskId?: string }): Promise<string[] | null> {
+export async function endRunTasks(input: { channelArn: string; runKey: string; keepAlongside?: boolean; keepTaskId?: string; settledBy?: string }): Promise<string[] | null> {
   try {
     const out = await invoke<{ cancelled?: string[]; failed?: true }>('endRunTasks', input);
     return Array.isArray(out?.cancelled) ? out!.cancelled : null;
   } catch (err) {
     console.warn('[task-service-client] endRunTasks failed', { err: (err as Error)?.message });
+    return null;
+  }
+}
+
+/**
+ * A confirmed connector fact takes the edges the conversation's open tasks declared for its type (`movedBy`, ADR-069 decision 5):
+ * the ids it moved, or null when it could not be asked. Called by the router only after it confirmed the fact.
+ */
+export async function advanceByFact(input: { channelArn: string; detailType: string; connector: string; eventId: string }): Promise<string[] | null> {
+  try {
+    const out = await invoke<{ moved?: string[]; failed?: true }>('advanceByFact', input);
+    return Array.isArray(out?.moved) ? out!.moved : null;
+  } catch (err) {
+    console.warn('[task-service-client] advanceByFact failed', { err: (err as Error)?.message });
+    return null;
+  }
+}
+
+/**
+ * A confirmed fact that replaced a role's holder hands the tasks that role works to the new holder (ADR-069 decision 10): the ids
+ * handed, or null when it could not be asked. Called by the router only with the holder the conversation's row records.
+ */
+export async function handRoleTasks(input: { channelArn: string; role: string; personId: string; detailType: string; connector: string; eventId: string }): Promise<string[] | null> {
+  try {
+    const out = await invoke<{ handed?: string[]; failed?: true }>('handRoleTasks', input);
+    return Array.isArray(out?.handed) ? out!.handed : null;
+  } catch (err) {
+    console.warn('[task-service-client] handRoleTasks failed', { err: (err as Error)?.message });
     return null;
   }
 }
@@ -599,6 +655,29 @@ export async function abandonRevision(input: { taskId: string; channelArn: strin
   } catch (err) {
     console.warn('[task-service-client] abandonRevision failed', { err: (err as Error)?.message });
     return { cleared: false };
+  }
+}
+
+/**
+ * A DELIVERED DOCUMENT'S TEXT, RECORDED BY THE TASK SERVICE (DESIGN-PROCESSES section 13): its SHA-256 always, its text where it
+ * fits one message, so a release reads the text recorded at delivery and no file. Never throws.
+ */
+export async function recordDocumentText(input: { channelArn: string; fileKey: string; text: string }): Promise<{ recorded: boolean }> {
+  try {
+    return (await invoke<{ recorded: boolean }>('recordDocumentText', input)) ?? { recorded: false };
+  } catch (err) {
+    console.warn('[task-service-client] recordDocumentText failed', { err: (err as Error)?.message });
+    return { recorded: false };
+  }
+}
+
+/** A PERSON-APPROVED RELEASE, written by the task service alone (`releaseApproval`): the release's id, or why not. Never throws. */
+export async function releaseApproval(input: { channelArn: string; runKey: string; step: string; watch: { kind: string; key: string } }): Promise<{ id: string } | { refused: string }> {
+  try {
+    return (await invoke<{ id: string } | { refused: string }>('releaseApproval', input)) ?? { refused: 'the task service answered nothing' };
+  } catch (err) {
+    console.warn('[task-service-client] releaseApproval failed', { err: (err as Error)?.message });
+    return { refused: 'the task service could not be asked' };
   }
 }
 

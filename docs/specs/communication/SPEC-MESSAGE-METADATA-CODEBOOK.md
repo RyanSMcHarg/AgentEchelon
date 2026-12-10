@@ -195,6 +195,7 @@ Hey, what can I help you with? <!--corr:{id}--><!--turn:answers={MessageId};deli
 | `kind` | `reading`, `drift`, `welcome`, `notification`, `join_recap`, `receipt`, `queue_ack`, `event_step`, `task_step`, or absent | what kind of turn this is; absent means an ordinary answer |
 | `phase` | the `respPhase` vocabulary | the response phase this message is. `final` says the message is the whole answer |
 | `entry` | `lex`, `flow` or `platform` | how this turn entered, which under `StandardMessages: NONE` is also whether the message was targeted. `platform` is a turn no message entered (a rebuttal, a welcome, an event step, a task taken up) |
+| `via` | `sms`, `email` or `call`, or absent | how a relayed turn's message arrived: a text, an email reply or a call's line the classification's relay posted with its person attributed. Absent for a turn a typed message started. Also carried as `relayedVia` on the analytics record, and folded into `messages.relayed_via` (migration 108); any other value is dropped |
 
 **One marker with keys, not a marker per fact.** The five travel together and arrive from one decision. Separate markers would be separate patterns, separate strippers to keep in step, and a standing chance that a reader knows about four of them.
 
@@ -210,7 +211,7 @@ Hey, what can I help you with? <!--corr:{id}--><!--turn:answers={MessageId};deli
 - **Composed once, last.** `withTurnDeclaration` removes any declaration already present before appending its own, and a reader takes the last, so model-composed prose cannot bring one along. A leaked marker is masked at the guardrail boundary alongside the other internal markers.
 - **Read from bot messages only.** A declaration is a statement a turn makes about its own answer. Read off a person's message it would let anyone who can type assert who answered what.
 
-**The declared facts are folded once, at archival**, into `messages.answers_message_id`, `messages.turn_kind`, `messages.delivery_option` and `messages.turn_entry`, so no downstream reader parses content to learn them. Adding a marker to a class of message that did not carry one is a change to every reader of that contract: four readers - the model's history loader, the evaluation runner, the client's latency clock and the turn ledger - treated a `<!--corr:-->` marker alone as proof of a placeholder, and each now asks for the declared `phase` first.
+**The declared facts are folded once, at archival**, into `messages.answers_message_id`, `messages.turn_kind`, `messages.delivery_option`, `messages.turn_entry` and `messages.relayed_via`, so no downstream reader parses content to learn them. Adding a marker to a class of message that did not carry one is a change to every reader of that contract: four readers - the model's history loader, the evaluation runner, the client's latency clock and the turn ledger - treated a `<!--corr:-->` marker alone as proof of a placeholder, and each now asks for the declared `phase` first.
 
 ### The resulting split
 

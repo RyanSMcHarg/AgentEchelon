@@ -15,8 +15,9 @@
  * carries:
  *
  *  - `displayName`, what a person reads (authored per deployment, in its language);
- *  - `audience`, `members` (the deployment's own people) or `outside` (a guest or a customer), which the
- *    conversation header shows and the composer's placeholder follows;
+ *  - `audience`, `members` (the deployment's own people), `outside` (a guest or a customer) or `shared` (both at
+ *    once, such as a customer and a technician), which the conversation header shows and the composer's placeholder
+ *    follows;
  *  - `badgeToken`, one of the design system's categorical palette (`--cls-1` to `--cls-8`), so a badge's
  *    color comes from the definition and never from the name, and no color reads as higher;
  *  - `grants`, what a person holding it reaches, which decides the conversations the New conversation
@@ -29,7 +30,7 @@ import type { CSSProperties } from 'react';
 import { personUrl } from '../platform/config';
 
 export type BadgeToken = `cls-${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8}`;
-export type Audience = 'members' | 'outside';
+export type Audience = 'members' | 'outside' | 'shared';
 
 export interface ClientClassification {
   value: string;
@@ -68,7 +69,7 @@ export function parseClassifications(raw: unknown): ClientClassification[] {
     return [{
       value: String(r.value),
       displayName: typeof r.displayName === 'string' && r.displayName ? r.displayName : String(r.value),
-      audience: r.audience === 'outside' ? 'outside' : 'members',
+      audience: r.audience === 'outside' || r.audience === 'shared' ? r.audience : 'members',
       badgeToken: typeof r.badgeToken === 'string' && BADGE.test(r.badgeToken) ? (r.badgeToken as BadgeToken) : 'cls-1',
       grants: Array.isArray(r.grants) ? r.grants.map(String) : [String(r.value)],
       conversational: r.conversational === true,

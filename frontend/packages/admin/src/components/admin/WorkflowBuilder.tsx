@@ -23,7 +23,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  MAX_EVENT_WORKFLOW_STEPS, conditionSources, isMeetingAction, versionEventWorkflowsErrors, type EventStepDef, type EventWorkflow,
+  MAX_EVENT_WORKFLOW_STEPS, conditionSources, isFunctionAction, isMeetingAction, isRenameAction, versionEventWorkflowsErrors, type EventStepDef, type EventWorkflow,
 } from '../../../../../../backend/lambda/src/lib/event-workflow.ts';
 import { TASK_STEP_ALONGSIDE } from '../../../../../../backend/lambda/src/lib/task-step.ts';
 import { layoutFor, type StepPosition, type WorkflowLayout } from '../../../../../../backend/lambda/src/lib/workflow-layout.ts';
@@ -272,6 +272,8 @@ const WorkflowBuilder: React.FC<WorkflowOptions & {
         ? t('admin.workflowBuilder.detail_meetingDefault')
         : t('admin.workflowBuilder.detail_meeting', { seconds: def.action.ringSeconds });
     }
+    if (isFunctionAction(def.action)) return t('admin.workflowBuilder.detail_function', { name: def.action.function });
+    if (isRenameAction(def.action)) return t('admin.workflowBuilder.detail_rename', { name: def.action.name });
     if (def.action) return t('admin.workflowBuilder.detail_intake', { to: toLabel(def.action.to) });
     if (def.open) return t('admin.workflowBuilder.detail_open', { type: def.open.type });
     if (def.handoff) return t('admin.workflowBuilder.detail_handoff', { name: def.handoff.name, process: def.handoff.process });

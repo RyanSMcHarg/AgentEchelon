@@ -69,7 +69,7 @@ describe('every admin notice type is catalogued', () => {
 
   it('holds the security notices always on, and splits the boundary refusal alarm from every other alarm', () => {
     expect(ADMIN_NOTICE_TYPES.filter((t) => t.security).map((t) => t.key).sort())
-      .toEqual(['activated-past-golden-gate', 'boundary-refusal-alarm', 'membership-audit']);
+      .toEqual(['activated-past-golden-gate', 'boundary-refusal-alarm', 'idp-answer-unclear', 'idp-link-conflict', 'membership-audit', 'surface-member-unidentified', 'surface-original-remains']);
     expect(switchableNotice('membership-audit')).toBeUndefined();
     expect(switchableNotice('alarm')?.key).toBe('alarm');
     expect(new Set(ADMIN_NOTICE_TYPES.map((t) => t.key)).size).toBe(ADMIN_NOTICE_TYPES.length);

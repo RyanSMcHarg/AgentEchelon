@@ -30,13 +30,14 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { SSMClient, GetParametersByPathCommand, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { STSClient, AssumeRoleCommand } from '@aws-sdk/client-sts';
 import { readTurnRouting } from './lib/turn-routing.js';
-import { ASSISTANT_ID_PATTERN, botIdFromArn } from './lib/assistant-acting-policy.js';
+import { ASSISTANT_ID_PATTERN, REQUESTER_ID_PATTERN, botIdFromArn } from './lib/assistant-acting-policy.js';
 import { grantEdgesFor, grantDefinitionOf, isSpeakRoute, SPEAK_EDGE, type GrantDefinition, type GrantCatalog } from './lib/assistant-grant.js';
 import { defaultProfileRegistry } from '../../lib/profile-registry';
 import { isServingRecord, runtimeSeedFor, type AssignmentRecord } from './lib/runtime-assistant.js';
 import { isNoActiveVersion } from './lib/active-label.js';
-import type { AssistantProfile } from '../../lib/config/profiles.js';
+import type { AssistantProfile } from '../../lib/config/profiles';
 import { loadProfileRegistry } from '../../lib/profile-registry';
+import { LEAF_SESSION_TAG, LEAF_SESSION_TAG_VALUE, isNarrowingOf, leafDefinitionRefusal, leafEdgesFor, leafSessionPolicy, type LeafGrantRequest } from './lib/fan-out-leaf-session.js';
 
 const REGION = process.env.AWS_REGION || 'us-east-1';
 const CLASSIFICATION = process.env.CLASSIFICATION || '';
@@ -65,6 +66,12 @@ const sts = new STSClient({ region: REGION });
 
 export interface VendRequest {
   correlationId: string;
+  /**
+   * A LEAF SESSION for a fan-out of this turn (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 7): the turn's own session,
+   * narrowed to the leaf's model and read-only tools, with no channel messaging and nothing that acts. Allowed only where
+   * the assistant's approved version declares a fan-out naming this model and these tools.
+   */
+  leaf?: LeafGrantRequest;
 }
 
 export interface VendResponse {
@@ -230,12 +237,28 @@ export async function handler(event: VendRequest): Promise<VendResponse | VendRe
   if (isRuntime && !approved.definition && !routing.variant?.definition) {
     return refuse('the runtime assistant has no active version');
   }
-  const grants = isSpeakRoute(correlationId) ? [SPEAK_EDGE] : grantEdgesFor(approved.definition, routing.variant, GRANT_CATALOG);
+  const turnGrants = isSpeakRoute(correlationId) ? [SPEAK_EDGE] : grantEdgesFor(approved.definition, routing.variant, GRANT_CATALOG);
+  // A LEAF IS THE TURN'S SESSION NARROWED, NEVER A WIDER ONE (tenet D4). Its edges are computed from the turn session's
+  // and refused unless they are a subset; the definition the vend read itself decides whether this leaf is declared.
+  const leaf = event?.leaf;
+  let grants = turnGrants;
+  if (leaf) {
+    if (isSpeakRoute(correlationId)) return refuse('a speak route has no fan-out');
+    if (typeof leaf.modelKey !== 'string' || !Array.isArray(leaf.tools) || leaf.tools.some((t) => typeof t !== 'string')) return refuse('the leaf request is malformed');
+    const why = leafDefinitionRefusal(routing.variant?.definition ?? approved.definition, leaf);
+    if (why) return refuse(why);
+    const narrowed = leafEdgesFor(turnGrants, leaf, GRANT_CATALOG);
+    if ('refusal' in narrowed) return refuse(narrowed.refusal);
+    if (!isNarrowingOf(narrowed.edges, turnGrants)) return refuse('the leaf grant is not a subset of the turn session');
+    grants = narrowed.edges;
+  }
 
   // Keyed by what the session IS: the bot, the definition version it was narrowed by, and the grants.
   // An activation or a different variant changes the key, so a narrowed session never outlives the
   // definition that narrowed it.
-  const cacheKey = `${routing.botArn}|${approved.version ?? 'seed'}|${grants.join(',')}`;
+  // THE REQUESTER IS PART OF WHAT THE SESSION IS: a per-person read is pinned to it, so two people's turns never share one.
+  const requester = routing.requester && REQUESTER_ID_PATTERN.test(routing.requester) ? routing.requester : '';
+  const cacheKey = `${routing.botArn}|${approved.version ?? 'seed'}|${leaf ? 'leaf|' : ''}${requester ? `requester:${requester}|` : ''}${grants.join(',')}`;
   const cached = sessions.get(cacheKey);
   if (cached && cached.assistant === entry.assistant && cached.role === entry.role
     && Date.parse(cached.credentials.expiration) - REFRESH_MARGIN_MS > Date.now()) {
@@ -244,7 +267,7 @@ export async function handler(event: VendRequest): Promise<VendResponse | VendRe
 
   const res = await sts.send(new AssumeRoleCommand({
     RoleArn: ACTING_ROLE_ARN,
-    RoleSessionName: `${entry.assistant}-${botId.slice(0, 8)}`.slice(0, 64),
+    RoleSessionName: `${entry.assistant}-${leaf ? 'leaf-' : ''}${botId.slice(0, 8)}`.slice(0, 64),
     SourceIdentity: entry.assistant,
     // Literal keys, so an auditor reading this call sees exactly what the trust policy and the
     // acting role's statements compare. They are the `SESSION_TAG` names.
@@ -253,10 +276,17 @@ export async function handler(event: VendRequest): Promise<VendResponse | VendRe
       { Key: 'classification', Value: CLASSIFICATION },
       { Key: 'role', Value: entry.role },
       { Key: 'bot', Value: botId },
+      // THE REQUESTER, where a person started the turn: absent, every per-person read is refused (`contextSourceGrant`).
+      ...(requester ? [{ Key: 'requester', Value: requester }] : []),
+      // THE LEAF TAG, which the boundary reads to deny a leaf session everything outside its reads.
+      ...(leaf ? [{ Key: LEAF_SESSION_TAG, Value: LEAF_SESSION_TAG_VALUE }] : []),
     ],
     // THE NARROWING: the session is the acting role intersected with these.
     PolicyArns: grants.map((edge) => ({ arn: `${GRANT_POLICY_PREFIX}${edge}` })),
-    DurationSeconds: 3600,
+    // A LEAF'S INLINE POLICY ONLY DENIES, so it narrows the session and grants nothing.
+    ...(leaf ? { Policy: leafSessionPolicy() } : {}),
+    // A leaf lives no longer than a fan-out: the shortest session STS mints.
+    DurationSeconds: leaf ? 900 : 3600,
   }));
   const c = res.Credentials;
   if (!c?.AccessKeyId || !c.SecretAccessKey || !c.SessionToken || !c.Expiration) {
@@ -280,7 +310,7 @@ export async function handler(event: VendRequest): Promise<VendResponse | VendRe
   sessions.set(cacheKey, out);
   // PACKED SIZE, logged because it is a limit of its own: STS compresses the session policies and tags and
   // refuses the call past 100 percent. The number of policy ARNs is bounded by `grantEdgesFor`; this is not.
-  console.log('[AssistantVend] vended', { assistant: entry.assistant, role: entry.role, definition: out.definition, grants, packedPolicySize: res.PackedPolicySize });
+  console.log('[AssistantVend] vended', { assistant: entry.assistant, role: entry.role, definition: out.definition, grants, leaf: !!leaf, packedPolicySize: res.PackedPolicySize });
   return out;
 }
 

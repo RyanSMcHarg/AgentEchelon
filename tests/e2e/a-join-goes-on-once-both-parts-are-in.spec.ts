@@ -5,8 +5,8 @@
  * (`a-join-waits-on-several-parts.test.ts`), the e2e's own workflow among them. What only a deployment proves is a join held
  * across real hand-backs:
  *  - with the ops version declaring a workflow whose two checks run beside each other (`continue: 'alongside'`) and a join on
- *    both (`helpers/join-workflow.ts`), linked by its own process, an alarm in the team conversation opens both checks for the
- *    on-call at once, under one run and one process id;
+ *    both (`helpers/join-workflow.ts`), linked by its own process, an alarm in the service team's conversation (`SERVICE_TEAM`)
+ *    opens both checks for the on-call at once, under one run and one process id;
  *  - the on-call acknowledges the first check, and the run holds: the join's continuation is not claimed;
  *  - the on-call acknowledges the second, and the run goes on once: the join's continuation records both parts as succeeded,
  *    the second as the one it waited on last, and the run ends;
@@ -36,14 +36,20 @@ import { joinMembershipGroup } from './helpers/team-group';
 import { acknowledge, cancelOpenRuns, isLive, liveTaskAt, runTasksIn, ssmValue, type RunTask } from './helpers/ops-incident';
 import { JOIN_E2E_PARTS, JOIN_E2E_PROCESS, JOIN_E2E_STEP, JOIN_E2E_WORKFLOW, joinE2eProcess, joinE2eWorkflow } from './helpers/join-workflow';
 import { joinOutcomeOf } from '../../backend/lambda/src/lib/event-workflow';
+import { SERVICE_TEAM, SERVICE_TEAM_CONVERSATION_TYPES } from '../../demo/portable-assistants/service-team';
+import { installDeploymentConversationTypes } from '../../backend/lib/config/conversation-types';
+
+// THE DEPLOYMENT DECLARES THE SERVICE TEAM'S TYPES (`npm run demo:team-room -- config`), as every handler installs them from its
+// registry rows, so this run reads them the same way: the team's membership group and its on-call.
+installDeploymentConversationTypes(SERVICE_TEAM_CONVERSATION_TYPES);
 
 const RUN = process.env.PROCESS_E2E === '1';
 const haveCreds = () => Boolean(process.env.AWS_PROFILE || process.env.AWS_ACCESS_KEY_ID || process.env.AWS_SESSION_TOKEN);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const STAMP = Date.now().toString(36);
 const ALARM = `${STACK_PREFIX}-e2e-join-${STAMP}`;
-const ON_CALL_GROUP = 'ops-on-call';
-const TEAM = 'ops-team';
+const ON_CALL_GROUP = SERVICE_TEAM.onCallGroup;
+const TEAM = SERVICE_TEAM.teamType;
 const AT = 'premium';
 const [FIRST, SECOND] = JOIN_E2E_PARTS;
 type Row = Record<string, unknown>;
@@ -154,7 +160,7 @@ test.describe.serial('a join goes on once both parts are in (P14)', () => {
     expect(attached.status, JSON.stringify(attached.body).slice(0, 400)).toBe(200);
     ruleId = attached.body.id;
     teamRoom = attached.body.channelArn;
-    expect(teamRoom).toMatch(/\/channel\/team-ops-team-premium$/);
+    expect(teamRoom.endsWith(`/channel/team-${TEAM}-${AT}`), teamRoom).toBe(true);
   });
 
   test('the alarm opens both checks at once, under one run and one process id', async () => {

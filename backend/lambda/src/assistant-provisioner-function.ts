@@ -59,6 +59,7 @@ import {
   deleteIdentity,
   deleteLexBot,
   lexBotNameFor,
+  reconcileLexInvoke,
   type ProvisionerClients,
 } from './lib/assistant-provisioner.js';
 import { claimRefusal } from './lib/provisioner-claim.js';
@@ -189,7 +190,11 @@ async function sessionClients(classification: string): Promise<ProvisionerClient
   const credentials = { accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, sessionToken: c.SessionToken };
   const clients = {
     identity: chimeIdentityClient({ region: REGION, credentials }),
-    lex: new LexModelsV2Client({ region: REGION, credentials }),
+    // BACKED OFF, NOT FAILED, WHEN THROTTLED. Each classification's seeds reconcile the same fulfillment function's permissions
+    // at once (`reconcileLexInvoke`), and Lambda throttles concurrent permission changes on one function (429); Amazon Lex's
+    // model-building calls are rate limited too. Adaptive retry with room to back off keeps a deploy from failing on either.
+    lex: new LexModelsV2Client({ region: REGION, credentials, maxAttempts: 10, retryMode: 'adaptive' }),
+    lambda: new LambdaClient({ region: REGION, credentials, maxAttempts: 10, retryMode: 'adaptive' }),
   };
   sessions.set(classification, { clients, until: Date.now() + 50 * 60_000 });
   return clients;
@@ -344,9 +349,10 @@ export async function seedDeclared(req: SeedDeclaredRequest): Promise<SeedResult
   const classification = checkDeclaration(req.declaration, req.callerClassification).classification;
   const fulfillmentArn = req.requestType === 'Delete' ? req.fulfillmentArn : ownFunction(req.fulfillmentArn, 'fulfillment');
   const profiles = defaultProfileRegistry;
-  return seed({
+  const clients = await sessionClients(classification);
+  const result = await seed({
     ssm,
-    clients: await sessionClients(classification),
+    clients,
     invokeOwnership: async (assistantId: string, botArn: string) => {
       if (!OWNERSHIP_FUNCTION_NAME || !profiles.profileByName(assistantId)?.ownerTeam) return;
       const out = await lambdaClient.send(new InvokeCommand({ FunctionName: OWNERSHIP_FUNCTION_NAME, Payload: Buffer.from(JSON.stringify({ op: 'seed', botArn })) }));
@@ -369,6 +375,14 @@ export async function seedDeclared(req: SeedDeclaredRequest): Promise<SeedResult
     oldDeclaration: req.oldDeclaration,
     rollback: req.rollback === true,
   });
+  // THE FUNCTION ADMITS EXACTLY THE BOTS THAT FULFILL THROUGH IT, reconciled on every seed but a deletion
+  // (`reconcileLexInvoke`): the bots this seed built, the ones built in the console, and the ones built before
+  // permissions were per alias.
+  if (req.requestType !== 'Delete') {
+    const lexInvoke = await reconcileLexInvoke(clients, { fulfillmentArn, region: REGION, account: ACCOUNT_ID });
+    console.log(JSON.stringify({ _audit: 'seed-declared-assistants', action: 'lex-invoke-reconciled', classification, ...lexInvoke }));
+  }
+  return result;
 }
 
 // ── THE HANDLER ────────────────────────────────────────────────────────────────────────────────────

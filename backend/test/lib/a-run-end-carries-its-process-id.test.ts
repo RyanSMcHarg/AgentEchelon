@@ -10,9 +10,10 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { wireMessageAnalytics } from '../../lib/stacks/agent-classification-common';
+import { routerSource } from '../helpers/router-source';
 
 const read = (p: string) => readFileSync(resolve(__dirname, '../..', p), 'utf8');
-const router = read('lambda/src/router-agent-handler.ts');
+const router = routerSource();
 const processor = read('lambda/src/assistant-async-processor.ts');
 const service = read('lambda/src/task-service.ts');
 const facts = read('lambda/src/lib/archive-facts.ts');
@@ -43,17 +44,18 @@ describe('the facts carry the process (P8)', () => {
 
 describe('a run message\'s process rides its out-of-band record, never its Metadata', () => {
   it('the router writes it for each run send, by the id the send returned', () => {
-    const fn = router.slice(router.indexOf('async function recordRunMessageProcess('), router.indexOf('function runnerOf('));
+    const fn = router.slice(router.indexOf('async function recordRunMessageProcess('), router.indexOf('function runWorkflowHash('));
     expect(fn).toMatch(/writeMessageAnalytics\(\{ messageId: sent\.MessageId, channelArn, analytics: \{ processRun: processFactFields\(proc\) \} \}\)/);
-    // The workflow send, the welcome's opening, the intake offer and a move's notice.
-    expect(router.match(/await recordRunMessageProcess\(sent, /g)?.length).toBe(4);
+    // The workflow send, the welcome's opening, the intake offer, a move's notice, a released text (`postReleasedText`) and an
+    // incident's status message when it is first posted (`sayStatusMessage`).
+    expect(router.match(/await recordRunMessageProcess\(sent, /g)?.length).toBe(6);
   });
 
   it('the processor writes it for an agent step\'s and a voiced send\'s message, on the one record a welcome\'s turn also uses', () => {
     expect(processor.match(/await recordRunMessageProcess\(sent, event\.channelArn, /g)?.length).toBe(3);
     expect(processor).toMatch(/\.\.\.\(proc \? \{ processRun: processRunOf\(proc\) \} : \{\}\)/);
     // ONE SHAPE FOR EVERY WRITER (`processRunOf`): the id, the name, and the edition and team where the run has them.
-    expect(read('lambda/src/lib/analytics-metadata.ts')).toMatch(/return \{ processId: proc\.id, process: proc\.name, \.\.\.\(proc\.edition \? \{ processEdition: proc\.edition \}/);
+    expect(read('lambda/src/lib/analytics-metadata.ts')).toMatch(/return \{\s+processId: proc\.id, process: proc\.name, \.\.\.\(proc\.edition \? \{ processEdition: proc\.edition \}/);
   });
 
   it('no run message\'s Metadata gains a key: neither the run card nor any other inline field names the process', () => {
@@ -81,6 +83,6 @@ describe('the router\'s grant: write-only, on the analytics table only (synth)',
 
   it('is wired on the router\'s own role, beside the processor\'s', () => {
     const stack = read('lib/stacks/assistant-profile-stack.ts');
-    expect(stack).toMatch(/addEnvironment: \(k: string, v: string\) => agentHandler\.addEnvironment\(k, v\),\s+addToRolePolicy: \(st: iam\.PolicyStatement\) => handlerRole\.addToPrincipalPolicy\(st\),\s+\}, props\.messageAnalytics\);/);
+    expect(stack).toMatch(/addEnvironment: \(k: string, v: string\) => routerWorkflows\.addEnvironment\(k, v\),\s+addToRolePolicy: \(st: iam\.PolicyStatement\) => workflowsRole\.addToPrincipalPolicy\(st\),\s+\}, props\.messageAnalytics\);/);
   });
 });

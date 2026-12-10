@@ -71,6 +71,8 @@ export const PROFILE_FIELD_DECISIONS: Record<keyof ProfileDefinitionBody, FieldD
   // The values a version names (ADR-060 decision 1). Named as JSON with a draft patch; the console lists them in its
   // variable picker beside the sources the classification publishes, which every condition and insertion reads.
   variables: { kind: 'json', command: PATCH, guide: 'variables' },
+  // WHICH INTENTS FAN OUT (DESIGN-MULTI-AGENT-STRANDS-RUNTIME section 6.3), named as JSON with a draft patch.
+  delegation: { kind: 'json', command: PATCH, guide: 'models' },
   // Owner decision pending on the JSON shape: edited as JSON for now.
   intentPack: { kind: 'json', command: PATCH, guide: 'personaOrPack' },
   workflows: { kind: 'json', command: PATCH, guide: 'globalWorkflows' },

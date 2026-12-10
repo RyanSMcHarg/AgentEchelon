@@ -3,7 +3,7 @@
  * a swipe or a key lands.
  */
 import { describe, it, expect } from 'vitest';
-import { meetingPanes, paneAfterSwipe, paneForKey, paneShown, SWIPE_MIN_DISTANCE } from './meetingPanes';
+import { meetingPanes, paneAfterSwipe, paneForKey, paneShown, SWIPE_MIN_DISTANCE } from '@ae/shared/meeting/components/meeting/meetingPanes.ts';
 
 const all = meetingPanes({ people: true, chat: true });
 

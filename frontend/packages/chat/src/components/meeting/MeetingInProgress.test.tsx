@@ -10,7 +10,7 @@ import MeetingInProgress from './MeetingInProgress';
 import type { ConversationMeeting } from '../../hooks/useConversationMeeting';
 
 const mockEnd = vi.fn();
-vi.mock('../../services/meetingService', () => ({ meetingService: { endMeeting: (...a: unknown[]) => mockEnd(...a) } }));
+vi.mock('@ae/shared/meeting/services/meetingService.ts', () => ({ meetingService: { endMeeting: (...a: unknown[]) => mockEnd(...a) } }));
 const mockRing = vi.fn();
 vi.mock('../../services/chimeService', () => ({ chimeService: { sendRing: (...a: unknown[]) => mockRing(...a) } }));
 const mockOpen = vi.fn();

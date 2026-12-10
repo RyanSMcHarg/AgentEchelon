@@ -390,8 +390,18 @@ export async function requesterMovableTask(input: { channelArn: string; personId
 export async function holdRunWait(input: { waitId: string; channelArn: string; continuation: Record<string, unknown> }): Promise<{ claimed: boolean; reason?: string }> {
   return hasTaskService() ? service.holdRunWait(input) : { claimed: false };
 }
+export async function arriveAtStages(input: { waitId: string; channelArn: string; stage: string; stages: string[] }): Promise<'last' | 'earlier' | 'failed'> {
+  return hasTaskService() ? service.arriveAtStages(input) : 'failed';
+}
 export async function readRunWait(input: { waitId: string; channelArn: string }): Promise<Record<string, unknown> | null> {
   return hasTaskService() ? service.readRunWait(input) : null;
+}
+/** A connector fact's wait record given back once a run and a fact met on it; nothing to give back without the task service. */
+export async function releaseFactWait(input: { waitId: string; channelArn: string; met: { runKey: string; step: string } | 'ended' }): Promise<boolean> {
+  return hasTaskService() ? service.releaseFactWait(input) : false;
+}
+export async function recordRunStarted(input: Record<string, unknown>): Promise<{ recorded: boolean }> {
+  return hasTaskService() ? service.recordRunStarted(input) : { recorded: false };
 }
 export async function recordRunEnded(input: Record<string, unknown>): Promise<{ recorded: boolean }> {
   return hasTaskService() ? service.recordRunEnded(input) : { recorded: false };
@@ -411,8 +421,16 @@ export async function settleArchivedTasks(channelArn: string): Promise<string[] 
   return hasTaskService() ? service.settleArchivedTasks({ channelArn }) : null;
 }
 /** A run a settlement ended mid-way cancels its open work (`endsRun`): the ids cancelled, or null. Through the service only. */
-export async function endRunTasks(channelArn: string, runKey: string, opts: { keepAlongside?: boolean; keepTaskId?: string } = {}): Promise<string[] | null> {
-  return hasTaskService() ? service.endRunTasks({ channelArn, runKey, ...(opts.keepAlongside ? { keepAlongside: true } : {}), ...(opts.keepTaskId ? { keepTaskId: opts.keepTaskId } : {}) }) : null;
+export async function endRunTasks(channelArn: string, runKey: string, opts: { keepAlongside?: boolean; keepTaskId?: string; settledBy?: string } = {}): Promise<string[] | null> {
+  return hasTaskService() ? service.endRunTasks({ channelArn, runKey, ...(opts.keepAlongside ? { keepAlongside: true } : {}), ...(opts.keepTaskId ? { keepTaskId: opts.keepTaskId } : {}), ...(opts.settledBy ? { settledBy: opts.settledBy } : {}) }) : null;
+}
+/** A confirmed connector fact takes the edges its conversation's open tasks declared for its type (`movedBy`): the ids moved, or null. Through the service only. */
+export async function advanceByFact(input: { channelArn: string; detailType: string; connector: string; eventId: string }): Promise<string[] | null> {
+  return hasTaskService() ? service.advanceByFact(input) : null;
+}
+/** A fact that replaced a role's holder hands the tasks that role works to the new holder: the ids handed, or null. Through the service only. */
+export async function handRoleTasks(input: { channelArn: string; role: string; personId: string; detailType: string; connector: string; eventId: string }): Promise<string[] | null> {
+  return hasTaskService() ? service.handRoleTasks(input) : null;
 }
 /** Which of a run's step claims are held, with their outcomes, or null when they cannot be read. Through the service only. */
 export async function readEventSteps(input: { runKey: string; channelArn: string; steps: string[] }): Promise<Record<string, string> | null> {
@@ -431,6 +449,16 @@ export async function answerableTaskById(input: { channelArn: string; taskId: st
 export async function abandonRevision(input: Parameters<typeof service.abandonRevision>[0]): Promise<{ cleared: boolean }> {
   if (!hasTaskService()) return { cleared: false };
   return service.abandonRevision(input);
+}
+
+/** A delivered document's text, recorded by the task service for a later release. Nothing without the service. */
+export async function recordDocumentText(input: Parameters<typeof service.recordDocumentText>[0]): Promise<{ recorded: boolean }> {
+  return hasTaskService() ? service.recordDocumentText(input) : { recorded: false };
+}
+
+/** A person-approved release, written by the task service alone. Refused without the service. */
+export async function releaseApprovalThroughService(input: Parameters<typeof service.releaseApproval>[0]): Promise<{ id: string } | { refused: string }> {
+  return hasTaskService() ? service.releaseApproval(input) : { refused: 'no task service' };
 }
 
 /** The drafting assistant's revision lands as the task's next version, through the task service. */

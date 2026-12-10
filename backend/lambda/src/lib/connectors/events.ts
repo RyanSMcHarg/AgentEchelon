@@ -9,15 +9,16 @@
  * someone admission did not admit.
  *
  * A different source from `ae.alert`, so the rule that posts alerts into the admin channel never matches
- * one. The rule that opens a room for an event (an incident opening an incident room) is **NOT BUILT**:
- * which conversation type an event opens is a product decision the type registry has not made.
+ * one. A fact reaches a conversation through an attached trigger (`router/watch-events.ts`): a team
+ * conversation's rule, a watched key, a pattern or a conversation the fact names. A consumer takes a
+ * fact's person or named conversation only where the receiver's own record confirms it (`connector-fact-record.ts`).
  *
  * Throws when the bus refuses the entry, so the receiver releases its replay claim and throws in turn:
  * Lambda retries the invocation, and an event every retry fails lands in the receiver's dead-letter queue
  * instead of being lost.
  */
 import { EventBridgeClient, PutEventsCommand } from '@aws-sdk/client-eventbridge';
-import type { ExternalRef } from '../../../../lib/config/connectors.js';
+import type { ExternalRef } from '../../../../lib/config/connectors';
 
 type Sender = { send(command: unknown): Promise<any> };
 

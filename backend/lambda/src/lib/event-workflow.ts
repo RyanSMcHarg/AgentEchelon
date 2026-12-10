@@ -37,11 +37,17 @@
  * platform's `join-recap` (`personJoinedWorkflowOf`). An intent pack declares none: every event workflow is the
  * assistant's own, on its version. What each step says is a template the assistant can edit (ADR-062).
  */
-import { eventUnreachableReason, isLeafType, membershipSourceFor, opensWithARun, relationOf, CONVERSATION_TYPES } from '../../../lib/config/conversation-types.js';
+import { SCALAR_ID, VALUE_NAME, typedScalar } from './typed-scalar.js';
+import { ACTION_VALUE_PREFIX, eventValuesOf, fencedForSend, isFencedValue, withoutFencedValues, receivedGateValues, withReceivedValues, type EventValues } from './event-values.js';
+import { ADMIN_NOTICE_TYPES } from './admin-notice-types.js';
+import { isPersonArn, isPersonOf } from './person-arn.js';
+import { eventUnreachableReason, isLeafType, membershipSourceFor, opensWithARun, relationOf, CONVERSATION_TYPES, GUEST_VISITOR_TYPE } from '../../../lib/config/conversation-types';
+import { CLOUDWATCH_ALARM_NAME } from '../../../lib/config/connectors';
 import {
   PARTICIPANT_ROLE_AUDIENCE_CAP, PARTICIPANT_ROLE_NAME, isAudienceRole, participantRoleOf, participantRolesOf, sourceKindOf, typeIsMixedTrust,
-} from '../../../lib/config/participant-roles.js';
+} from '../../../lib/config/participant-roles';
 import { toolListErrors } from './step-fields.js';
+import { RELEASE_SOURCE_PREFIX, RELEASE_STORE } from './release-names.js';
 import { inertMention } from './message-markers.js';
 import {
   buildSourceTable, insertionErrors, sourceLookup, whenErrors, whenHolds, whenKeys,
@@ -53,11 +59,31 @@ import type { ParsedTemplate } from './document-template.js';
 import { openingStepErrors, type WelcomeOpeningStep } from './welcome-orientation.js';
 import { MIN_RING_SECONDS, MAX_RING_SECONDS } from './meeting-ring.js';
 import {
-  TASK_OUTCOME_SOURCE, TASK_STATE_SOURCE, TASK_STEP_ALONGSIDE, TASK_STEP_FAILURES, TASK_STEP_OUTCOMES, type TaskStepFailure, machinesAStepMayOpen, taskFailureOf, taskOutcomeOf, taskOutcomeSource, taskStateSource, taskStepErrors, workerAssistantRole, type TaskStep,
+  FACT_DETAIL_TYPE, TASK_OUTCOME_SOURCE, TASK_STATE_SOURCE, TASK_STEP_ALONGSIDE, TASK_STEP_FAILURES, TASK_STEP_OUTCOMES, type TaskStepFailure, machinesAStepMayOpen, taskFailureOf, taskOutcomeOf, taskOutcomeSource, taskStateSource, taskStepErrors, workerAssistantRole, type TaskStep,
 } from './task-step.js';
 import { TASK_VALUE_SOURCE_PREFIX, machineRecords, taskSourceLookup, typedRunValue, type TaskStateMachine } from './task-state-machines.js';
+import { RELAY_FILE_NAME } from './relay-file-name.js';
+import type { RunTriggerFact } from './archive-facts.js';
+import { NOTIFY_REFUSED, NOTIFY_SENT, notifyEventOf, notifyStepErrors, sendThenErrors, type NotifyOutcome, type NotifyResult, type NotifyStep } from './notify-step.js';
 
-export const EVENT_WORKFLOW_EVENTS = ['assistant-joined', 'conversation-opened', 'person-joined', 'invitation-sent', 'invitation-unredeemed', 'alarm-state-changed', 'task-reopened', 'event-received', 'subject-changed', 'meeting-started', 'meeting-ended'] as const;
+
+export const EVENT_WORKFLOW_EVENTS = ['assistant-joined', 'conversation-opened', 'person-joined', 'invitation-sent', 'invitation-unredeemed', 'alarm-state-changed', 'task-reopened', 'task-pressed', 'event-received', 'subject-changed', 'meeting-started', 'meeting-ended', 'registered', 'visit-became-person'] as const;
+/**
+ * A VISIT'S TWO EVENTS (DESIGN-PROCESSES section 14.2), each named by the visitor classification's creator to its own router, in the
+ * visitor's conversation alone: `registered` when the visitor registers, and `visit-became-person` where the visit became a new
+ * account (a bind, or a claim whose account the claim link made). Each carries platform values only: the person (`event:person`,
+ * the visitor at `registered`, the new account at `visit-became-person`), the path (`event:path`: `registered` or `signed-up`), when
+ * the visit started (`event:visitStartedAt`) and how many messages it holds (`event:messages`). Nothing a person typed.
+ */
+export const VISIT_EVENTS: readonly WorkflowEvent[] = ['registered', 'visit-became-person'];
+export const isVisitEvent = (event: WorkflowEvent): boolean => VISIT_EVENTS.includes(event);
+/** The path a visit became a person by: registered and claimed from the emailed link, or signed up from the widget (a bind). */
+export const VISIT_PATHS = ['registered', 'signed-up'] as const;
+export type VisitPath = typeof VISIT_PATHS[number];
+/** The most messages a visit's count names: a bound the creator counts up to, never the whole history. */
+export const MAX_VISIT_MESSAGES_COUNTED = 1000;
+/** The steps a `visit-became-person` run may take: each completes within the call that named it, since the conversation does not outlive it. */
+const VISIT_BECAME_PERSON_STEPS = ['send', 'opening', 'handoff'] as const;
 /** A conversation's meeting started, or ended (the `meetings` capability), raised once per meeting by the router. */
 export const MEETING_EVENTS: readonly WorkflowEvent[] = ['meeting-started', 'meeting-ended'];
 export const isMeetingEvent = (event: WorkflowEvent): boolean => MEETING_EVENTS.includes(event);
@@ -67,7 +93,13 @@ export const isMeetingEvent = (event: WorkflowEvent): boolean => MEETING_EVENTS.
  * `EVENT_WORKFLOW_EVENTS`): an intent's workflow lives in `intentWorkflows`, keyed by the intent, and runs on this trigger.
  */
 export const INTENT_TRIGGER = 'intent' as const;
-export type WorkflowEvent = typeof EVENT_WORKFLOW_EVENTS[number] | typeof INTENT_TRIGGER;
+/**
+ * A PLATFORM NOTICE (DESIGN-EVENT-TARGETS section 13): the event an admin notice workflow runs on, in the admin notifications
+ * conversation, by the admin notice run alone. It is not among `EVENT_WORKFLOW_EVENTS`, so no member version may declare it
+ * and no router selects a workflow on it.
+ */
+export const ADMIN_NOTICE_EVENT = 'admin-notice' as const;
+export type WorkflowEvent = typeof EVENT_WORKFLOW_EVENTS[number] | typeof INTENT_TRIGGER | typeof ADMIN_NOTICE_EVENT;
 
 /**
  * THE INCIDENT WATCH (ADR-061 slice 5): `alarm-state-changed`, whose one source is the CloudWatch alarm state change on the
@@ -79,8 +111,8 @@ export type WorkflowEvent = typeof EVENT_WORKFLOW_EVENTS[number] | typeof INTENT
 export const ALARM_STATES = ['ALARM', 'OK', 'INSUFFICIENT_DATA'] as const;
 export type AlarmState = typeof ALARM_STATES[number];
 export const isAlarmState = (v: unknown): v is AlarmState => (ALARM_STATES as readonly unknown[]).includes(v);
-/** A CloudWatch alarm name: printable, at most 255 characters. */
-export const ALARM_NAME = /^[A-Za-z0-9 ._:/#+()-]{1,255}$/;
+/** A CloudWatch alarm name as the platform reads one (`CLOUDWATCH_ALARM_NAME`, `lib/config/connectors.ts`): the one set every reader shares. */
+export const ALARM_NAME = CLOUDWATCH_ALARM_NAME;
 /** The key of the record that names the conversation watching an alarm, in the channel-context table. */
 export const alarmWatchKey = (alarmName: string): string => `watch#alarm#${alarmName}`;
 /** The key of a watched key's item (DESIGN-EVENT-TARGETS section 3): per classification, so one cannot read or evict another's. */
@@ -109,7 +141,7 @@ export const isInvitationEvent = (event: WorkflowEvent): boolean => INVITATION_E
  * The events that name a person, which `event:person` holds (ADR-061 decision 1, "What it names"). At `invitation-sent`
  * it is the invitee the invitation's record names.
  */
-export const EVENTS_NAMING_A_PERSON: readonly WorkflowEvent[] = ['conversation-opened', 'person-joined', 'invitation-sent', 'invitation-unredeemed', 'task-reopened', 'subject-changed'];
+export const EVENTS_NAMING_A_PERSON: readonly WorkflowEvent[] = ['conversation-opened', 'person-joined', 'invitation-sent', 'invitation-unredeemed', 'task-reopened', 'subject-changed', 'registered', 'visit-became-person'];
 const namesAPerson = (event: WorkflowEvent): boolean => EVENTS_NAMING_A_PERSON.includes(event);
 
 /**
@@ -123,7 +155,7 @@ const isArrival = (event: WorkflowEvent): boolean => ARRIVAL_EVENTS.includes(eve
  * THE EVENTS THAT SELECT THEIR OWN WORKFLOW (decision 1, "one workflow per event per version"): no welcome names a
  * workflow on them, so a version declares at most one on each, and the event runs it (`declaredWorkflowOn`).
  */
-export const EVENTS_SELECTING_THEIR_WORKFLOW: readonly WorkflowEvent[] = ['person-joined', 'invitation-sent', 'invitation-unredeemed', 'alarm-state-changed', 'task-reopened', 'meeting-started', 'meeting-ended'];
+export const EVENTS_SELECTING_THEIR_WORKFLOW: readonly WorkflowEvent[] = ['person-joined', 'invitation-sent', 'invitation-unredeemed', 'alarm-state-changed', 'task-reopened', 'task-pressed', 'meeting-started', 'meeting-ended', 'registered', 'visit-became-person'];
 
 /**
  * A TASK THAT REOPENS (ADR-067 decision 2, WT104): a finished task taken back into one of its `reopens` states. The steps a
@@ -132,6 +164,18 @@ export const EVENTS_SELECTING_THEIR_WORKFLOW: readonly WorkflowEvent[] = ['perso
  * task's requester, and the run takes the task's visibility (WT111): a private task's run reaches no one but them.
  */
 export const TASK_REOPENED: WorkflowEvent = 'task-reopened';
+
+/**
+ * A PERSON PRESSED A TASK INTO A STATE (`presses`, `<machine>:<state>`): a workflow that does something beside the run that holds the
+ * task, without moving that run, when a person's own press (a card, the pinned band, a surface's button) takes a task of that
+ * machine into that state. A move a connector's fact made (`movedBy`), a deadline's or an assistant's runs nothing: what a vendor
+ * already did is never sent back to it. It runs once per entry, in the task's conversation, with the values of the run that opened the
+ * task, so a step names what that run names (an incident's watched key). The state declares a notice, which is how the router hears
+ * it was entered, and is not the machine's first state, which a task is opened into rather than pressed into.
+ */
+export const TASK_PRESSED: WorkflowEvent = 'task-pressed';
+/** A `presses` value: a machine and one of its states. */
+export const PRESSES_SHAPE = /^([a-z0-9_]{1,64}):([a-z0-9_]{1,64})$/;
 
 /**
  * THE EVENTS WHOSE WORKFLOW THE ROOM'S CONVERSATION TYPE SELECTS (W1): the welcome on `assistant-joined`, the room an
@@ -159,6 +203,33 @@ export interface IntakeAction {
   tool: 'start_intake';
   to: 'subject' | 'joined' | { people: 'event:person' };
 }
+/**
+ * A STEP THAT CALLS THE DEPLOYMENT'S OWN FUNCTION (DESIGN-EVENT-TARGETS section 14.3, WT138): one function the deployment declares
+ * (`workflowFunctions`), invoked by the router of a classification it names, with no model call. Its arguments bind to the run's
+ * values; its answer's declared fields become the run's values, read by a condition as `action:<name>`. The router keeps only the
+ * arguments and answer fields the deployment's declaration and the step's name alike.
+ */
+export interface FunctionAction {
+  function: string;
+  /** Each argument, bound to a run value (`event:<name>`, `action:<name>`) or a fixed one (`value:<text>`). */
+  args?: Record<string, string>;
+  /** The answer fields this step reads, each typed as an event value. */
+  answer?: EventValues;
+}
+export const isFunctionAction = (action: unknown): action is FunctionAction => isObject(action) && typeof action.function === 'string';
+
+/**
+ * A RUN NAMES ITS OWN CONVERSATION (DESIGN-EVENT-TARGETS section 14.4, WT140): a registered action, `rename_conversation`, whose name
+ * is a template over the run's values (`{{position}} at {{company}}`), said as the room's primary.
+ */
+export interface RenameAction { tool: 'rename_conversation'; name: string }
+export const isRenameAction = (action: unknown): action is RenameAction => isObject(action) && action.tool === 'rename_conversation';
+/** The longest name template a step declares. */
+const MAX_RENAME_TEMPLATE = 200;
+/** The longest fixed argument (`value:<text>`) a step names. */
+const MAX_FIXED_ARGUMENT = 200;
+const FUNCTION_NAME = /^[a-z][a-z0-9-]{0,47}$/;
+
 /** Where an intake may be offered: the events that name its one person. */
 export const INTAKE_EVENTS: readonly WorkflowEvent[] = ['assistant-joined', 'conversation-opened', 'person-joined'];
 
@@ -185,6 +256,13 @@ export interface MeetingAction {
 export { MIN_RING_SECONDS, MAX_RING_SECONDS };
 /** The run value holding the started meeting's link, which a following send names. */
 export const MEETING_LINK_VALUE = 'meeting_link';
+/** The run value holding the vendor's own link to a confirmed fact's record, as the receiver recorded it, which a status message links to. */
+export const RECORD_LINK_VALUE = 'record_link';
+/**
+ * The run value holding the vendor's own number for that record (`recordNumber` on the receiver's record, PagerDuty's incident
+ * number), as its decimal digits: what a surface's bookmark to the record is titled by.
+ */
+export const RECORD_NUMBER_VALUE = 'record_number';
 /** The run value holding how long an ended meeting ran, in whole minutes, as the shipped `meeting-ended` template reads it. */
 export const MEETING_DURATION_VALUE = 'duration_minutes';
 /**
@@ -208,11 +286,21 @@ export const MEETING_STEP_REFUSED_EVENTS: readonly WorkflowEvent[] = ['meeting-e
 /** The platform machine a meeting is offered on before a meeting step, and the ending that starts the meeting. */
 export const MEETING_OFFER_MACHINE = 'meeting_offer';
 export const MEETING_OFFER_START = 'start';
-/** Whether an offer's success edge goes on to a meeting step when the person asked chose to start it. */
-function meetingOfferStartsMeeting(edge: unknown, states: Readonly<Record<string, unknown>>): boolean {
+/**
+ * Whether a step creates a meeting at a connector's vendor (`notify` of an event that `creates`, Zoom's `create_meeting`), which an
+ * offer may go on to instead of the conversation's own meeting; its link is the run value `meeting_link`, as a meeting step's is.
+ */
+const createsMeeting = (def: unknown): boolean => isObject(def) && isObject(def.notify) && notifyEventOf(def.notify.event)?.decl.creates === true;
+/** The step an offer's success edge goes on to when the person asked chose to start it, where it starts or creates a meeting. */
+function offerStartStep(edge: unknown, states: Readonly<Record<string, unknown>>): unknown {
   const isStart = (v: unknown) => v === MEETING_OFFER_START || (isObject(v) && v.op === 'eq' && v.value === MEETING_OFFER_START);
-  return Array.isArray(edge) && edge.some((alt) => isObject(alt) && isObject(alt.when)
-    && isStart(alt.when['task:state']) && typeof alt.to === 'string' && startsMeeting(states[alt.to]));
+  const alt = Array.isArray(edge) ? edge.find((a) => isObject(a) && isObject(a.when) && isStart(a.when['task:state']) && typeof a.to === 'string'
+    && (startsMeeting(states[a.to]) || createsMeeting(states[a.to]))) : undefined;
+  return alt ? states[(alt as { to: string }).to] : undefined;
+}
+/** Whether an offer's success edge goes on to a meeting step, or a step that creates a meeting, when the person chose to start it. */
+function meetingOfferStartsMeeting(edge: unknown, states: Readonly<Record<string, unknown>>): boolean {
+  return offerStartStep(edge, states) !== undefined;
 }
 
 /**
@@ -228,8 +316,13 @@ export interface OpenStep {
    * The child's lead: its member and moderator, one person. A person this run names, or `{ typeRole }`, a group-sourced role
    * of the opened type with one holder (`on-call:ops`), whose holder the creator reads when it opens the room, for an event
    * that names nobody.
+   *
+   * `prefer: 'event:person'` (ADR-069 decision 3): on `event-received` alone, the one person a connector fact admitted, as the
+   * router confirmed against the receiver's record, leads instead, so an outside tool that pages someone names the lead; a
+   * fact naming nobody, or several people, falls back to the role's holder. The person is still admitted by the creator
+   * against the classification, as any lead is.
    */
-  for: EventAudience | { typeRole: string };
+  for: EventAudience | { typeRole: string; prefer?: 'event:person' };
   /**
    * MOVE: the subject a person's message changed leaves this room for a conversation of `type` (WT90), on `subject-changed`
    * only. The platform's drift creator opens it at this room's classification, with the triggering message's audience
@@ -238,6 +331,13 @@ export interface OpenStep {
    * again: a `type` with drift off is how a workflow stops that.
    */
   mode?: 'move';
+  /**
+   * `fact` (ADR-069 decision 4): on `event-received` alone, the child watches the external record of the connector fact that
+   * started the run, as a key of the connector's own kind, recorded by the platform from the receiver's record and never from
+   * a caller. The first live conversation keeps the key, so a later fact about the same record opens no second conversation
+   * and reaches this one through a watch trigger. A run no confirmed fact started records nothing.
+   */
+  watches?: 'fact';
 }
 /** The events a step never opens a conversation at: each already runs in a room just opened, so one would open the next. */
 export const OPEN_STEP_REFUSED_EVENTS: readonly WorkflowEvent[] = ['assistant-joined', 'conversation-opened'];
@@ -330,6 +430,9 @@ const ONE_PERSON_AUDIENCES: readonly unknown[] = ['joined', 'subject', { people:
 /** The most holders a role mention names before it closes with a count of the rest (ADR-061 decision 2). */
 export const MAX_MENTIONED_HOLDERS = 5;
 
+/** What a send may ask its one addressee for, which their surface offers beside the message. */
+export const SEND_ASKS = ['photo'] as const;
+
 export interface SendStep {
   to: EventAudience;
   /** A message template (ADR-062), selected assistant first, then the classification's, then the shipped one. */
@@ -350,7 +453,73 @@ export interface SendStep {
    * where the run opened none, nothing is said and `refused` is the outcome.
    */
   in?: typeof SEND_IN_VALUES[number];
+  /**
+   * A PERSON-APPROVED RELEASE, POSTED VERBATIM (DESIGN-PROCESSES section 13): `event:<field>`, a field of the received hand-off
+   * declared `ref` on the release store. The template is said first, as the attribution; then the released text is posted
+   * as its own message, unchanged, with no model call. Where the release cannot be read, or is not addressed to this
+   * classification and this conversation, nothing is posted and the step fails. A send to the room, on `event-received`.
+   */
+  release?: string;
+  /**
+   * THE CONVERSATION'S STATUS MESSAGE (integrated edition PLAN, Phase 4b step 7): this send is the conversation's one status message.
+   * The first such send posts it; every later one rewrites it in place, so a surface it is mirrored to edits its one copy, which the
+   * surface pins. The value names the stage, a section of the template (chat.<stage>), or is keep, which says the stage recorded
+   * last. The links a run holds (the incident's record, its call) are kept from one status send to the next. A send to the room of
+   * this conversation alone.
+   */
+  status?: string;
+  /**
+   * AND THE CONVERSATION'S STATUS MESSAGE, REWRITTEN AFTER IT: once this send is said, the status message is said at this stage (or
+   * `keep`) from its own template, with its own mentions, exactly as a send step that names `status` says it. One step tells the
+   * room what happened and moves the status with it. Not on a send that is itself a status send, or one said in another conversation.
+   */
+  restatus?: { template: string; status: string; mention?: Record<string, MentionSource> };
+  /**
+   * AND THE VENDOR IS TOLD: once this send is said, each of these events is sent to its connector's vendor in order, as a `notify`
+   * step sends it and checked as one at this step's place, so a confirmed one follows the same person's press this send follows.
+   * At most `MAX_SEND_THEN`; none creates a record.
+   */
+  then?: NotifyStep[];
+  /**
+   * AND THESE PEOPLE ARE PINGED (ADR-060 decision 7 and ADR-061 decision 6, for this field alone): the people
+   * each source names (a role's holders, or the run's subject or event person) are addressed ahead of the message by mentions the
+   * platform builds from their member ids, `@<Name|id>`, which a surface turns into its own notification (Slack's `<@U...>`). Nothing
+   * a person or a model wrote becomes an address: a name in a template stays inert. A send to this conversation's room alone, never a
+   * status send (rewritten in place, it would ping again), at most `MAX_PING_SOURCES` sources and `MAX_PINGED` people.
+   */
+  ping?: MentionSource[];
+  /**
+   * THIS SEND STARTS A CALL, JOINED AT THE RUN'S CALL LINK (`meeting_link`, as the step before it handed it on): the link is carried as
+   * the message's join link only where it is of a vendor's join-link shape (`VENDOR_JOIN_LINKS`) and names a record this conversation
+   * watches, so a surface renders the message as a card with one join button. With `email`, the conversation's people are emailed it,
+   * its button the join link and its words the template's `email.subject` and `email.body`. With `ring`, each human member with a linked
+   * account on the conversation's surface is sent the join button in their direct messages with the app. A send to this conversation's
+   * room alone, never its status message or a release.
+   */
+  join?: SendJoin;
+  /**
+   * THE ADDRESSEE IS ASKED FOR A PHOTO (`asks: 'photo'`): the message carries `asks` in its Metadata, and the addressee's surface
+   * offers its camera beside it, the photo posted as their own attachment. On a send to one person only, never the room, a status
+   * message or a release, and carried only when the send reaches exactly one person. A hint to a surface: it grants nothing.
+   */
+  asks?: typeof SEND_ASKS[number];
 }
+
+/** What a call's start carries beyond its message (`SendStep.join`): an email to the room, and a ring on its surfaces. */
+export interface SendJoin {
+  email?: true;
+  ring?: true;
+}
+
+/** The most sources a send pings, and the most people it addresses. */
+export const MAX_PING_SOURCES = 4;
+export const MAX_PINGED = 10;
+
+/** A status send's stage: a template section's form, or keep, the stage recorded last. */
+export const SEND_STATUS = /^(keep|[a-z][A-Za-z0-9]{0,31})$/;
+
+/** A send's release source: a received hand-off's field. */
+export const SEND_RELEASE = /^event:[A-Za-z][A-Za-z0-9]{0,31}$/;
 
 /**
  * The conversations a send step may post in beside its run's own: the one that opened it (`opener`, O24), and the one its own
@@ -406,6 +575,12 @@ export interface AgentStep {
    * reaches a person outside the room never does (rule 6).
    */
   reads?: 'messages';
+  /**
+   * A RELAY FILE OF THE STEP'S OWN CONVERSATION, BY ITS DECLARED NAME (`'zoom-transcript'`): the latest copy the platform kept in
+   * the relay's own key family (`relay-file-read.ts`), never a member's upload, read bounded and given to the turn wrapped as
+   * untrusted vendor content (C13). Only a step whose draft reaches the room's members, as `reads` is.
+   */
+  relayFile?: string;
 }
 
 /** Whether a step is a join recap: an agent step that reads the room's recent messages, written for the person who joined. */
@@ -444,11 +619,20 @@ export function agentStepDelivered(def: Pick<EventStepDef, 'agent'> | undefined,
  *    the meeting's host or a moderator (`lib/meeting-invites.ts`). A request's turn proposes it through its tool
  *    (`propose_meeting_invites`), so no event's step does. What it drafts (each person's arrival brief) reaches people
  *    who are not reading the room.
+ *  - `request_person`: a person brought into this conversation by its type's `escalation` role, confirmed by the person the
+ *    turn answered. A request's turn proposes it through its tool (`propose_person`), so no event's step does. Its confirm
+ *    is that person's own `/person` message (WT28), so it adds no path that brings anyone in (`lib/person-request-offer.ts`).
+ *  - `request_call`: a call from this conversation between the person the turn answered and one other member, confirmed by
+ *    that person (SPEC-TELEPHONY FR9). A request's turn proposes it through its tool (`propose_call`). Its confirm is that
+ *    person's own message with a `notify.call` directive mentioning the member, so it adds no path that dials anyone
+ *    (`lib/call-request-offer.ts`).
  */
 export const PROPOSAL_OPS = {
   send_nudge: { events: ['invitation-unredeemed'] as readonly WorkflowEvent[], addressee: { people: 'invitation:inviter' } as EventAudience, reachesOutside: true },
   open_conversation: { events: EVENT_WORKFLOW_EVENTS as readonly WorkflowEvent[], addressee: undefined, reachesOutside: false },
   add_to_meeting: { events: [] as readonly WorkflowEvent[], addressee: undefined, reachesOutside: true },
+  request_person: { events: [] as readonly WorkflowEvent[], addressee: undefined, reachesOutside: false },
+  request_call: { events: [] as readonly WorkflowEvent[], addressee: undefined, reachesOutside: false },
 } as const;
 export type ProposalOp = keyof typeof PROPOSAL_OPS;
 export const isProposalOp = (v: unknown): v is ProposalOp => typeof v === 'string' && Object.prototype.hasOwnProperty.call(PROPOSAL_OPS, v);
@@ -511,6 +695,14 @@ export interface WaitStep {
    */
   child?: typeof WAIT_CHILD_VALUES[number];
   /**
+   * A CONNECTOR FACT OF THIS TYPE REACHES THE CONVERSATION (`<vendor>.<event type>`, ADR-069 decision 5): the run holds on one record
+   * of the conversation for that type until a fact the receiver's record confirmed reaches the conversation through the key it
+   * watches, then goes on `onSuccess`, once, however often the fact is delivered. With `minutes`, a deadline that far out goes on
+   * `onFailure` instead. Declared by the version, never chosen by the event: a fact of a type no wait of the version names moves
+   * no run.
+   */
+  event?: string;
+  /**
    * THE TASKS THE RUN WENT ON ALONGSIDE HAVE SETTLED (`settled`, WT129): the run holds until each of its `continue: alongside`
    * tasks still open has settled, on the same held record its end holds on, then goes on `onSuccess` where each settled in a
    * success, else `onFailure`, whose conditions read how (`task:outcome`). A post-incident review follows a resolve this way,
@@ -522,7 +714,21 @@ export interface WaitStep {
    * key of its wait.
    */
   join?: WaitJoin;
+  /**
+   * THIS CONVERSATION'S RUNS OF THESE WORKFLOWS HAVE EACH REACHED THIS STEP (`stages`): two to eight event workflows of the version,
+   * this one among them, each declaring the same step with the same list. Each run records its arrival on one record of the
+   * conversation, in one atomic update; the run whose arrival completes the list goes on `onSuccess`, and every earlier one ends
+   * on its success terminal, its stage recorded. So what follows runs once, after every stage, in whichever order their events
+   * came, and nothing polls. `onFailure` where the arrival could not be recorded.
+   */
+  stages?: string[];
 }
+
+/** The fewest and the most workflows a `stages` wait names. */
+export const MIN_WAIT_STAGES = 2;
+export const MAX_WAIT_STAGES = 8;
+/** What a `stages` wait records on a run whose arrival did not complete the list: its stage is in, and a later run goes on. */
+export const STAGE_RECORDED = 'stage-recorded';
 
 /**
  * A JOIN (`wait: { join: { of, when, minutes? } }`): the run holds until the parts it names have ended, then goes on.
@@ -657,6 +863,43 @@ export const WAIT_CHILD_VALUES = ['ended'] as const;
 export const WAIT_ALONGSIDE_VALUES = ['settled'] as const;
 /** The outcome a wait goes on with when what it waits for came: its time, or the opened conversation's run ending. */
 export const WAIT_CAME = 'waited';
+/**
+ * WHETHER THE PERSON A CONNECTOR FACT PAGED HAS NO LINKED ACCOUNT (`event:personUnlinked`, ADR-069 decision 3): `unlinked` where the receiver's
+ * record admitted nobody and counted at least one person the vendor named that no `Identities` row names, else `linked`. Set by the
+ * router on a team conversation's run from the record alone.
+ */
+export const PERSON_UNLINKED_VALUE = 'personUnlinked';
+export const PERSON_UNLINKED_STATES = ['unlinked', 'linked'] as const;
+export function personUnlinkedOf(record: { admitted: readonly unknown[]; unlinked: number }): typeof PERSON_UNLINKED_STATES[number] {
+  return record.admitted.length === 0 && record.unlinked > 0 ? 'unlinked' : 'linked';
+}
+/**
+ * EVERY ASSIGNEE A CONNECTOR FACT'S RECORD ADMITTED, where it admitted several (`event:assignees`, ADR-069 decision 9): their
+ * AppInstanceUser ARNs, comma-joined, set by the router from the receiver's record alone and forwarded by the creator to the
+ * conversation the run opens. An add step names it (`add: { role, person: 'event:assignees' }`) to add each of them; each is still
+ * admitted against the conversation's classification before they are added.
+ */
+export const FACT_ASSIGNEES_VALUE = 'assignees';
+/** The most people one fact's add names, so no vendor event fans out into an unbounded add. */
+export const MAX_FACT_PEOPLE = 10;
+/**
+ * The people a run value or a naming holds, as AppInstanceUser ARNs of this instance: a comma-joined list or an array, deduplicated,
+ * or undefined where any entry is not a person of this instance or there are more than `MAX_FACT_PEOPLE`. Empty where it holds none.
+ */
+export function factPeopleOf(raw: unknown, appInstanceArn: string): string[] | undefined {
+  if (raw === undefined || raw === null || raw === '') return [];
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : undefined;
+  if (!list) return undefined;
+  const out = [...new Set(list.map((p) => (typeof p === 'string' ? p.trim() : '')))];
+  if (out.length > MAX_FACT_PEOPLE || out.some((p) => !isPersonOf(p, appInstanceArn))) return undefined;
+  return out;
+}
+/** A connector fact's type as a wait names it: one shape for a wait and a step's `movedBy` (`./task-step.ts`). */
+export { FACT_DETAIL_TYPE };
+/** Whether any workflow of a version holds a run on a connector fact of this type (`wait: { event }`), so only a declared type is recorded. */
+export function declaresEventWait(workflows: Readonly<Record<string, EventWorkflow>> | undefined, detailType: string): boolean {
+  return Object.values(workflows ?? {}).some((wf) => Object.values(wf?.states ?? {}).some((s) => s?.wait?.event === detailType));
+}
 
 /**
  * HOW AN OPENED CONVERSATION'S RUN ENDED, as the wait of the run that opened it reads it: `success` where its run ended as it
@@ -702,6 +945,9 @@ export function runEnding(disposition: 'success' | 'failure', alongsideOutcomes:
   return disposition === 'success' ? 'success' : 'failed';
 }
 
+/** The keys that name what a step does, each one kind of step (`EventStepDef`). */
+const STEP_KIND_KEYS = ['send', 'agent', 'wait', 'opening', 'prompt', 'action', 'open', 'handoff', 'add', 'notify', 'task'];
+
 export interface EventStepDef {
   send?: SendStep;
   agent?: AgentStep;
@@ -714,12 +960,27 @@ export interface EventStepDef {
   opening?: WelcomeOpeningStep;
   /** THE WELCOME'S PROMPT STEP: one model turn after the opening (`PromptWelcomeStep`). */
   prompt?: PromptWelcomeStep;
-  /** A platform action the router runs with no model call: the intake (`start_intake`) or a meeting (`start_meeting`). */
-  action?: IntakeAction | MeetingAction;
+  /**
+   * An action the router runs with no model call: the intake (`start_intake`), a meeting (`start_meeting`), or one of the
+   * deployment's own declared functions (`function`, WT138).
+   */
+  action?: IntakeAction | MeetingAction | FunctionAction | RenameAction;
   /** A CHILD CONVERSATION THE STEP OPENS (WT120): the run waits for it, and goes on knowing the child's link (`OpenStep`). */
   open?: OpenStep;
   /** A HAND-OFF TO ANOTHER TEAM (SPEC-PROCESSES P4): one typed event on this classification's own process source (`HandoffStep`). */
   handoff?: HandoffStep;
+  /**
+   * ADD A PARTICIPANT ROLE'S HOLDERS TO THIS CONVERSATION (WT127, `AddStep`): only this run's own conversation, at its own
+   * classification, by its classification's creator, each holder admitted against the classification. The run waits for the
+   * creator's answer: `onSuccess` once at least one holder is a member, `onFailure` otherwise.
+   */
+  add?: AddStep;
+  /**
+   * ONE DECLARED, TYPED EVENT SENT TO A CONNECTOR'S VENDOR (SPEC-CONNECTORS FR14, `NotifyStep`): through the connector's own sender,
+   * for the record the conversation's watched key names, after a person's decision where the event changes the record. The run
+   * goes on by `onSuccess` once it is sent, and `onFailure` otherwise.
+   */
+  notify?: NotifyStep;
   /**
    * A TASK THE STEP ASSIGNS (ADR-063 decision 1): one task of a declared machine, for a person and worked by a person, a
    * participant role's one holder or an assistant. The run waits on it and continues when it settles: `onSuccess` for a
@@ -753,6 +1014,8 @@ export interface EventStepDef {
 
 export interface EventWorkflow {
   on: WorkflowEvent;
+  /** On `admin-notice` only, and required there: the notice type's key (`ADMIN_NOTICE_TYPES`) whose notices it says. */
+  notice?: string;
   /** The conversation types it runs in. Required on `conversation-opened`, each declaring `openedBy`. */
   types?: string[];
   initial: string;
@@ -767,6 +1030,14 @@ export interface EventWorkflow {
    * the one that names none, so each kind of task a version reopens has its own steps.
    */
   reopens?: string;
+  /** On `task-pressed` only, and required there: the machine and the state a person's press takes a task into (`<machine>:<state>`). */
+  presses?: string;
+  /**
+   * THE VALUES ITS EVENT CARRIES (DESIGN-EVENT-TARGETS section 14.2, WT136): on `event-received` and `conversation-opened` only, each a
+   * name and a type its trigger must declare alike. A deciding type (`DECIDING_VALUE_TYPES`) may be read by a condition as
+   * `event:<name>`; an `email`, `url` or `text` value is fenced (WT137) and never decides.
+   */
+  receives?: EventValues;
 }
 
 /** The longest an `agent` step may wait on its model before its fallback is posted. */
@@ -1063,7 +1334,8 @@ export const SHIPPED_EVENT_WORKFLOWS: Readonly<Record<string, EventWorkflow>> = 
       // AN INCIDENT THAT COULD NOT OPEN IS NEVER SILENT: the team is told it did not open and why, and the run ends failed.
       open: { open: { type: 'ops', for: { typeRole: 'on-call:ops' } }, onSuccess: 'tell', onFailure: 'tell-not-opened' },
       // THE WHOLE TEAM IS TOLD WHY THE INCIDENT CONVERSATION WAS OPENED, with the on-call mentioned and a link to it.
-      tell: { send: { template: 'incident-declared', to: 'room', mention: { lead: 'participantRole:on-call:ops' } }, onSuccess: 'hold', onFailure: 'hold' },
+      // THE ON-CALL IS PINGED, so the surface the team reads notifies them, not the room alone.
+      tell: { send: { template: 'incident-declared', to: 'room', mention: { lead: 'participantRole:on-call:ops' }, ping: ['participantRole:on-call:ops'] }, onSuccess: 'hold', onFailure: 'hold' },
       hold: {
         wait: { child: 'ended' }, onSuccess: 'done',
         onFailure: [{ to: 'report-timed-out', when: { 'task:outcome': 'timed-out' } }, { to: 'report-ended', when: { 'task:outcome': 'ended' } }, { to: 'done' }],
@@ -1207,6 +1479,11 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
  */
 export interface WorkflowValidation {
   lookup?: SourceLookup;
+  /**
+   * The version is an admin-plane assistant's (DESIGN-EVENT-TARGETS 13.1): its event workflows are notice workflows alone, checked
+   * by `adminWorkflowErrors`, and no member event or step reaches them.
+   */
+  adminPlane?: boolean;
   template?: (name: string) => ParsedTemplate | undefined;
   /**
    * The task machines a task step may open (ADR-063 decision 1): the version's selection merged over the platform's.
@@ -1218,6 +1495,13 @@ export interface WorkflowValidation {
    * intent's machine, is the canonical step: its deadline is optional, as today's intent tasks have none.
    */
   intent?: string;
+  /**
+   * A VERSION'S OWN WORKFLOW: the templates its task steps name are the assistant's and its classification's as well as the
+   * shipped ones, and `eventWorkflowTemplateErrors` reads the store for each (`templatesNamedBy`) before the version is
+   * imported, validated or activated. Set by `versionEventWorkflowsErrors`; absent, as for the platform's shipped
+   * workflows, a task step's template is one the platform ships.
+   */
+  templatesInStore?: boolean;
 }
 
 let fixedLookup: SourceLookup | undefined;
@@ -1302,11 +1586,56 @@ function sendErrors(send: unknown, at: string, event: WorkflowEvent, opts: Workf
     else if (send.in === 'opened' && (types ?? []).some((t) => isLeafType(t))) errs.push(`${at}.in is opened: a workflow of a leaf conversation type opens no conversation`);
     else if (send.to !== 'room' || send.mention !== undefined || send.fromRole !== undefined) errs.push(`${at}.in says it to the room of the other conversation, with no mention and no role's template`);
   }
+  if (send.release !== undefined) {
+    if (!step || typeof send.release !== 'string' || !SEND_RELEASE.test(send.release)) errs.push(`${at}.release is event:<field>, a received hand-off's release field, on a send step`);
+    else if (event !== 'event-received' || send.to !== 'room' || send.in !== undefined || send.fromRole !== undefined) errs.push(`${at}.release posts the released text to this conversation's room, on an event-received workflow`);
+  }
+  if (send.status !== undefined) {
+    if (!step || typeof send.status !== 'string' || !SEND_STATUS.test(send.status)) errs.push(`${at}.status is keep or a stage, a form of the template's chat section, on a send step`);
+    else if (send.to !== 'room' || send.in !== undefined || send.release !== undefined || send.fromRole !== undefined) errs.push(`${at}.status rewrites this conversation's one status message, said to its room`);
+  }
+  if (send.restatus !== undefined) {
+    const r = send.restatus;
+    if (!step || !isObject(r)) errs.push(`${at}.restatus is { template, status, mention? }, on a send step`);
+    else if (send.status !== undefined || send.in !== undefined) errs.push(`${at}.restatus rewrites this conversation's status message after a send said here, which is not itself a status send`);
+    else {
+      for (const k of Object.keys(r)) if (!['template', 'status', 'mention'].includes(k)) errs.push(`${at}.restatus.${k} is not a restatus field`);
+      errs.push(...sendErrors({ to: 'room', template: r.template, status: r.status, ...(r.mention !== undefined ? { mention: r.mention } : {}) }, `${at}.restatus`, event, opts, types, step));
+    }
+  }
+  // A SEND'S VENDOR EVENTS (`then`) ARE A STEP'S OWN, checked and sent with the step (`sendThenErrors`); a send that is not a step's
+  // (an agent step's fallback) carries none.
+  if (send.then !== undefined && !step) errs.push(`${at}.then sends vendor events after a send step, on a send step`);
   if (send.fromRole !== undefined) {
     if (send.fromRole !== 'template') errs.push(`${at}.fromRole is template`);
     else if (send.to === 'room') errs.push(`${at}.fromRole says the template a person's role confers, so it is on a send to people, never the conversation`);
   }
   if (typeof send.template !== 'string' || !NAME.test(send.template)) errs.push(`${at}.template names a message template`);
+  // WHO IS PINGED: declared sources only, on a send to this room that is not its status message.
+  if (send.ping !== undefined) {
+    if (!Array.isArray(send.ping) || !send.ping.length || send.ping.length > MAX_PING_SOURCES) errs.push(`${at}.ping lists 1 to ${MAX_PING_SOURCES} of ${MENTION_SOURCES.join(', ')}`);
+    else if (send.to !== 'room' || send.in !== undefined || send.status !== undefined || send.release !== undefined) errs.push(`${at}.ping is on a send to this conversation's room that is not its status message or a release`);
+    else {
+      for (const [i, source] of send.ping.entries()) {
+        const role = mentionedRole(source);
+        if (role) errs.push(...roleErrors(role, `${at}.ping[${i}]`, types, true));
+        else if (!(MENTION_SOURCES as readonly unknown[]).includes(source) || source === 'participantRole:<name>') errs.push(`${at}.ping[${i}] is one of ${MENTION_SOURCES.join(', ')}`);
+        else if (source === 'event:person' && !namesAPerson(event)) errs.push(`${at}.ping[${i}] is event:person, which only ${EVENTS_NAMING_A_PERSON.join(', ')} carry`);
+        else if (source === 'invitation:inviter' && !isInvitationEvent(event)) errs.push(`${at}.ping[${i}] is invitation:inviter, which only ${INVITATION_EVENTS.join(' and ')} carry`);
+      }
+    }
+  }
+  // A PHOTO ASKED OF ONE PERSON: on a send to a person, never the room, a status message, a release, or another conversation.
+  if (send.asks !== undefined) {
+    if (!(SEND_ASKS as readonly unknown[]).includes(send.asks)) errs.push(`${at}.asks is one of ${SEND_ASKS.join(', ')}`);
+    else if (send.to === 'room' || send.in !== undefined || send.status !== undefined || send.release !== undefined) errs.push(`${at}.asks is on a send to one person in this conversation, not its room, status message or a release`);
+  }
+  // A CALL'S START: on a send step to this room that is not its status message or a release, declaring only its email and its ring.
+  if (send.join !== undefined) {
+    const j = send.join as unknown;
+    if (!step || !isObject(j) || Object.entries(j).some(([k, v]) => !['email', 'ring'].includes(k) || v !== true)) errs.push(`${at}.join is { email?: true, ring?: true }, on a send step`);
+    else if (send.to !== 'room' || send.in !== undefined || send.status !== undefined || send.release !== undefined) errs.push(`${at}.join is on a send to this conversation's room that is not its status message or a release`);
+  }
   if (send.mention !== undefined) {
     if (!isObject(send.mention)) errs.push(`${at}.mention maps a template field to ${MENTION_SOURCES.join(', ')}`);
     else {
@@ -1428,6 +1757,12 @@ function agentErrors(agent: unknown, at: string, event: WorkflowEvent, opts: Wor
     else if (agentStepIsNarrowed(agent as Pick<AgentStep, 'propose'>)) errs.push(`${at}.reads: a step whose draft reaches a person outside the conversation reads only its declared values (ADR-061 decision 8, rule 6)`);
     else if (isInvitationEvent(event)) errs.push(`${at}.reads: at ${event} the step's reader is not reading the conversation's messages`);
   }
+  // A RELAY FILE (C13): a declared name of the relay's own family, read only where what the step writes reaches the room's members.
+  if (agent.relayFile !== undefined) {
+    if (typeof agent.relayFile !== 'string' || !RELAY_FILE_NAME.test(agent.relayFile)) errs.push(`${at}.relayFile names a relay file: lowercase letters, digits and hyphens`);
+    else if (agentStepIsNarrowed(agent as Pick<AgentStep, 'propose'>)) errs.push(`${at}.relayFile: a step whose draft reaches a person outside the conversation reads no conversation file`);
+    else if (isInvitationEvent(event)) errs.push(`${at}.relayFile: at ${event} the step's reader is not reading the conversation`);
+  }
   return errs;
 }
 
@@ -1452,12 +1787,24 @@ function openStepErrors(open: unknown, at: string, event: WorkflowEvent, declare
   const type = typeof open.type === 'string' ? CONVERSATION_TYPES[open.type] : undefined;
   if (!type) errs.push(`${at}.type names a declared conversation type`);
   else if (type.initiation === 'system') errs.push(`${at}.type names ${open.type as string}, which the platform opens on its own (initiation: system)`);
+  // A TYPE ANOTHER TYPE'S WORKFLOW OPENS (`openedByWorkflow`) is opened from those types alone, recording the key it is reached by.
+  const byWorkflow = type?.openedByWorkflow;
+  if (byWorkflow) {
+    if (!(declaredTypes ?? []).some((t) => byWorkflow.from.includes(t))) errs.push(`${at}.type names ${open.type as string}, which a workflow of ${byWorkflow.from.join(', ')} alone opens`);
+    if (byWorkflow.watches && open.watches === undefined) errs.push(`${at}.watches: ${open.type as string} is reached through the key its opening records, so the open step records one`);
+  }
   if (open.for === undefined || open.for === 'room') errs.push(`${at}.for names the one person who leads the child`);
   else if (isObject(open.for) && 'typeRole' in open.for) {
     const role = typeof open.for.typeRole === 'string' ? open.for.typeRole : '';
     const decl = typeof open.type === 'string' ? participantRoleOf(open.type, role) : undefined;
     if (type && (!decl || decl.holders !== 'one' || !decl.from.some((s) => sourceKindOf(s) === 'group'))) {
       errs.push(`${at}.for.typeRole names a role of ${open.type as string} sourced from a group, with one holder`);
+    }
+    const extra = Object.keys(open.for).filter((k) => k !== 'typeRole' && k !== 'prefer');
+    if (extra.length) errs.push(`${at}.for takes typeRole and prefer alone`);
+    if (open.for.prefer !== undefined) {
+      if (open.for.prefer !== 'event:person') errs.push(`${at}.for.prefer is event:person`);
+      else if (event !== 'event-received') errs.push(`${at}.for.prefer is event:person only on event-received, where a connector fact's confirmed person leads`);
     }
   } else errs.push(...audienceErrors(open.for, `${at}.for`, event, declaredTypes));
   if (open.mode !== undefined) {
@@ -1472,8 +1819,13 @@ function openStepErrors(open: unknown, at: string, event: WorkflowEvent, declare
       if (typeof open.type === 'string' && relationOf(open.type) === 'thread') errs.push(`${at}.type names ${open.type}, which threads with its parent; a moved subject shares nothing with the conversation it left`);
     }
   }
-  const unknown = Object.keys(open).filter((k) => k !== 'type' && k !== 'for' && k !== 'mode');
-  if (unknown.length) errs.push(`${at} is { type, for, mode }; it does not declare ${unknown.join(', ')}`);
+  if (open.watches !== undefined) {
+    if (open.watches !== 'fact') errs.push(`${at}.watches is fact`);
+    else if (event !== 'event-received') errs.push(`${at}.watches is fact only on event-received, where a connector fact's confirmed record is the key`);
+    else if (typeof open.type === 'string' && isLeafType(open.type)) errs.push(`${at}.watches: a leaf conversation watches no key`);
+  }
+  const unknown = Object.keys(open).filter((k) => k !== 'type' && k !== 'for' && k !== 'mode' && k !== 'watches');
+  if (unknown.length) errs.push(`${at} is { type, for, mode, watches }; it does not declare ${unknown.join(', ')}`);
   return errs;
 }
 
@@ -1494,8 +1846,32 @@ function meetingActionErrors(action: Record<string, unknown>, at: string): strin
   return errs;
 }
 
-/** Why an action step is refused: `start_intake`, addressed to the one person its event names, or `start_meeting`. */
+/** Why a step's call of a declared function is refused (WT138). Whether the deployment declares it is the router's to check, with IAM. */
+function functionActionErrors(action: Record<string, unknown>, at: string): string[] {
+  const errs: string[] = [];
+  for (const k of Object.keys(action)) if (!['function', 'args', 'answer'].includes(k)) errs.push(`${at}.${k} is not a field of a function call; it is { function, args, answer }`);
+  if (typeof action.function !== 'string' || !FUNCTION_NAME.test(action.function)) errs.push(`${at}.function names a function the deployment declares (lowercase letters, digits and hyphens)`);
+  if (action.args !== undefined) {
+    if (!isObject(action.args)) errs.push(`${at}.args maps each argument to the value it takes`);
+    else for (const [name, src] of Object.entries(action.args)) {
+      if (!HANDOFF_FIELD_NAME.test(name)) errs.push(`${at}.args.${name} is not an argument name`);
+      const ok = typeof src === 'string' && (/^(event|action):[A-Za-z][A-Za-z0-9]{0,31}$/.test(src) || (src.startsWith('value:') && src.length <= 'value:'.length + MAX_FIXED_ARGUMENT));
+      if (!ok) errs.push(`${at}.args.${name} is event:<name>, action:<name> or value:<text>`);
+    }
+  }
+  const answer = eventValuesOf(action.answer);
+  if ('error' in answer) errs.push(`${at}.answer: ${answer.error}`);
+  return errs;
+}
+
+/** Why an action step is refused: `start_intake`, addressed to the one person its event names, `start_meeting`, or a declared function. */
 function actionErrors(action: unknown, at: string, event: WorkflowEvent): string[] {
+  if (isObject(action) && 'function' in action) return functionActionErrors(action, at);
+  if (isObject(action) && action.tool === 'rename_conversation') {
+    const errs = Object.keys(action).filter((k) => k !== 'tool' && k !== 'name').map((k) => `${at}.${k} is not a field of a rename; it is { tool: rename_conversation, name }`);
+    if (typeof action.name !== 'string' || !action.name.trim() || action.name.length > MAX_RENAME_TEMPLATE) errs.push(`${at}.name is the conversation's name, a template of at most ${MAX_RENAME_TEMPLATE} characters`);
+    return errs;
+  }
   if (isObject(action) && action.tool === 'start_meeting') {
     if (MEETING_STEP_REFUSED_EVENTS.includes(event)) return [`${at}: a meeting is not started at ${event}, which a meeting's end raises, so each start would end and start again`];
     return meetingActionErrors(action, at);
@@ -1530,11 +1906,25 @@ export function edgeTargets(edge: unknown): string[] {
   return edge.flatMap((alt) => (isObject(alt) && typeof alt.to === 'string' ? [alt.to] : []));
 }
 
-/** Whether a step posts only to the person the event names: `joined` or `{ people: event:person }`. */
+/**
+ * WHETHER A STEP REACHES PAST ITS SEND'S ADDRESSEES (ADR-060 decision 7, ADR-069 decision 6): a status rewrite (`restatus`) is said to
+ * the room whoever the send is to, and a vendor event (a `notify` step, or a send's `then`) is read by everyone who sees the vendor's
+ * record. Such a step is a room step, so whatever selects it is something the room learns.
+ */
+function reachesPastItsAddressees(def: unknown): boolean {
+  if (!isObject(def)) return false;
+  if (def.notify !== undefined) return true;
+  const send = isObject(def.send) ? def.send : undefined;
+  return !!send && (send.restatus !== undefined || send.then !== undefined);
+}
+
+/** Whether a step posts only to the person the event names: `joined` or `{ people: event:person }`, with nothing said past them. */
 function addressesEventPerson(def: unknown): boolean {
   if (!isObject(def)) return false;
   // A MEETING STEP RINGS, TELLS AND CAN EMAIL THE WHOLE ROOM, so it is addressed to nobody alone.
   if (startsMeeting(def)) return false;
+  // A STATUS REWRITE OR A VENDOR EVENT reaches the room or the vendor's record, so the step is addressed to nobody alone.
+  if (reachesPastItsAddressees(def)) return false;
   const step = (isObject(def.send) ? def.send : isObject(def.agent) ? def.agent : undefined) as Record<string, unknown> | undefined;
   if (!step) return true;
   return step.to === 'joined' || (isObject(step.to) && step.to.people === 'event:person' && Object.keys(step.to).length === 1);
@@ -1547,6 +1937,8 @@ function stepAudience(def: unknown): 'room' | 'addressed' {
   if (def.opening !== undefined || def.prompt !== undefined) return 'room';
   // A meeting step rings, tells and can email the whole room (ADR-060: the room learns whatever selected it).
   if (startsMeeting(def)) return 'room';
+  // A status rewrite is said to the room, and a vendor event is read by everyone who sees the vendor's record.
+  if (reachesPastItsAddressees(def)) return 'room';
   // A task step says what it asks of a person to that person alone (ADR-063 decision 2).
   if (def.task !== undefined) return 'addressed';
   const step = (isObject(def.send) ? def.send : isObject(def.agent) ? def.agent : undefined) as Record<string, unknown> | undefined;
@@ -1629,6 +2021,69 @@ export const PLATFORM_RUN_NAMES: readonly string[] = Object.freeze(['meeting-sum
  * WHY A WORKFLOW IS REFUSED, or nothing. Every rule here is one ADR-061 states for what is built; a rule a later
  * slice relaxes is refused with that slice named.
  */
+/**
+ * WHY A WORKFLOW'S `presses` IS REFUSED: it is declared on `task-pressed` alone, where it is required, and names a machine a step may
+ * open and one of its states that some state declares an edge to, that is not its first and that declares a notice (how the router
+ * hears it was entered).
+ */
+function pressesErrors(at: string, event: unknown, presses: unknown, machines?: Readonly<Record<string, TaskStateMachine>>): string[] {
+  if (event !== TASK_PRESSED) return presses === undefined ? [] : [`${at}.presses is declared only on a workflow that runs on ${TASK_PRESSED}`];
+  const m = typeof presses === 'string' ? PRESSES_SHAPE.exec(presses) : null;
+  if (!m) return [`${at}.presses names the machine and the state a person's press enters (<machine>:<state>), on ${TASK_PRESSED}`];
+  const machine = machinesAStepMayOpen(machines)[m[1]];
+  if (!machine) return [`${at}.presses names ${m[1]}, which is not a machine a step may open`];
+  const state = machine.states[m[2]];
+  if (!state || m[2] === machine.initial || !Object.values(machine.states).some((s) => s.transitions.includes(m[2]))) {
+    return [`${at}.presses names ${m[2]}, which is not a state of ${m[1]} a press can enter`];
+  }
+  if (!state.notice) return [`${at}.presses names ${m[2]}, which declares no notice, so its entry is never heard`];
+  return [];
+}
+
+/**
+ * AN ADMIN NOTICE WORKFLOW'S REFUSALS (DESIGN-EVENT-TARGETS 13.1, 13.5): on an admin-plane version, a workflow runs on `admin-notice`
+ * for one operational notice type, names no conversation type, and is one `send` to the room of a named template, with the run's
+ * end states; nothing else the interpreter builds is reachable from a notice. A security type's workflow is the platform's alone.
+ */
+export function adminWorkflowErrors(name: string, wf: unknown): string[] {
+  const at = `eventWorkflows.${name}`;
+  if (!isObject(wf)) return [`${at} must be a workflow`];
+  if (wf.on !== ADMIN_NOTICE_EVENT) return [`${at}.on is ${ADMIN_NOTICE_EVENT}: an admin assistant's workflows run on its notices alone`];
+  const type = ADMIN_NOTICE_TYPES.find((t) => t.key === wf.notice);
+  if (!type) return [`${at}.notice names a notice type (${ADMIN_NOTICE_TYPES.map((t) => t.key).join(', ')})`];
+  if (type.security) return [`${at}.notice: ${type.key} is a security notice, whose workflow is the platform's and is never replaced`];
+  const errs: string[] = [];
+  const allowed = new Set(['on', 'notice', 'initial', 'states']);
+  for (const k of Object.keys(wf)) if (!allowed.has(k)) errs.push(`${at}.${k}: an admin notice workflow declares on, notice, initial and states alone`);
+  if (!isObject(wf.states)) return [...errs, `${at}.states must be the workflow's steps`];
+  const states = wf.states as Record<string, unknown>;
+  if (typeof wf.initial !== 'string' || !(wf.initial in states)) errs.push(`${at}.initial names one of its steps`);
+  let sends = 0;
+  for (const [key, step] of Object.entries(states)) {
+    const sat = `${at}.states.${key}`;
+    if (!isObject(step)) { errs.push(`${sat} must be a step`); continue; }
+    if ('disposition' in step) {
+      if (step.disposition !== 'success' && step.disposition !== 'failure') errs.push(`${sat}.disposition is success or failure`);
+      if (Object.keys(step).some((k) => k !== 'disposition')) errs.push(`${sat}: an end step declares its disposition alone`);
+      continue;
+    }
+    if (!isObject(step.send)) { errs.push(`${sat}: an admin notice workflow's step is a send or an end`); continue; }
+    sends += 1;
+    for (const k of Object.keys(step)) if (!['send', 'onSuccess', 'onFailure'].includes(k)) errs.push(`${sat}.${k}: a notice's send declares its send and its two edges alone`);
+    const send = step.send as Record<string, unknown>;
+    if (send.to !== 'room') errs.push(`${sat}.send.to is room: a notice is said in the admin notifications conversation`);
+    if (typeof send.template !== 'string' || !type.templates.includes(send.template)) errs.push(`${sat}.send.template names one of the ${type.key} notice's templates (${type.templates.join(', ')})`);
+    for (const k of Object.keys(send)) if (k !== 'to' && k !== 'template') errs.push(`${sat}.send.${k}: a notice's send names its room and its template alone`);
+    for (const edge of ['onSuccess', 'onFailure'] as const) {
+      // EACH EDGE ENDS THE RUN: a send that leads back to a send would say the notice again, and email the roster again.
+      const next = typeof step[edge] === 'string' ? states[step[edge] as string] : undefined;
+      if (!isObject(next) || !('disposition' in next)) errs.push(`${sat}.${edge} names one of its end steps`);
+    }
+  }
+  if (sends !== 1) errs.push(`${at} says its notice once: one send step`);
+  return errs;
+}
+
 export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowValidation = {}): string[] {
   const at = opts.intent !== undefined ? `intentWorkflows.${name}` : `eventWorkflows.${name}`;
   if (PLATFORM_RUN_NAMES.includes(name)) return [`${at}: ${name} names a run the platform makes itself, so a workflow takes another name`];
@@ -1664,6 +2119,21 @@ export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowVal
       if (CONVERSATION_TYPES[t] && !opensWithARun(t)) errs.push(`${at}.types names ${t}, which no event opens (no openedBy) and no workflow opens (not a leaf)`);
     }
   }
+  // A VISIT'S EVENTS RUN IN THE VISITOR'S CONVERSATION ALONE (DESIGN-PROCESSES section 14.2), and `visit-became-person` takes only
+  // steps that complete within the call that named it: the claim or the bind deletes the conversation once the call returns.
+  if (isVisitEvent(event)) {
+    if (!Array.isArray(types) || types.length !== 1 || types[0] !== GUEST_VISITOR_TYPE) errs.push(`${at} runs on ${event}, so it declares the one type a visit is, ${GUEST_VISITOR_TYPE}`);
+    if (event === 'visit-became-person') {
+      for (const [k, st] of Object.entries(isObject(wf.states) ? wf.states as Record<string, unknown> : {})) {
+        const kinds = isObject(st) ? Object.keys(st).filter((key) => STEP_KIND_KEYS.includes(key)) : [];
+        if (kinds.some((kind) => !(VISIT_BECAME_PERSON_STEPS as readonly string[]).includes(kind))) errs.push(`${at}.states.${k} waits (${kinds.join(', ')}); a run on visit-became-person takes only ${VISIT_BECAME_PERSON_STEPS.join(', ')} steps, which complete before its conversation is deleted`);
+        // THE PERSON A VISIT HANDS OFF IS THE ONE IT BECAME: a hand-off field named `person` reads the platform's `event:person`,
+        // never a value the run recorded or named, so the hand-off names the new account alone (section 14.3).
+        const handoffFields = isObject(st) && isObject(st.handoff) && isObject(st.handoff.fields) ? st.handoff.fields as Record<string, unknown> : undefined;
+        if (handoffFields && 'person' in handoffFields && handoffFields.person !== 'event:person') errs.push(`${at}.states.${k}.handoff.fields.person reads event:person: a visit hands off the person it became, and no other`);
+      }
+    }
+  }
   // A DEADLINE EVENT DECLARES ITS DEADLINE, and no other event does: the router times the schedule from it.
   if (isDeadlineEvent(event)) {
     const after = isObject(wf.deadline) ? wf.deadline.afterMinutes : undefined;
@@ -1676,6 +2146,7 @@ export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowVal
   if (wf.reopens !== undefined && (event !== TASK_REOPENED || typeof wf.reopens !== 'string' || !wf.reopens.trim())) {
     errs.push(`${at}.reopens names a machine, on a workflow that runs on ${TASK_REOPENED}`);
   }
+  errs.push(...pressesErrors(at, event, (wf as { presses?: unknown }).presses, opts.machines));
   // A STEP TAKES A REOPENED TASK only on a reopen.
   for (const [k, st] of Object.entries(isObject(wf.states) ? wf.states as Record<string, unknown> : {})) {
     const task = isObject(st) && isObject((st as { task?: unknown }).task) ? (st as { task: { takes?: unknown } }).task : undefined;
@@ -1684,6 +2155,20 @@ export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowVal
   const declaredTypes = Array.isArray(types) && types.every((t) => typeof t === 'string' && CONVERSATION_TYPES[t]) && types.length ? types as string[] : undefined;
   // A CONDITION ON A PARTICIPANT ROLE IS CHECKED AGAINST THE TYPES THE WORKFLOW RUNS IN (ADR-060, participant:role).
   opts = { ...opts, lookup: rolesOfTypes(opts.lookup ?? defaultLookup(), declaredTypes) };
+  // WHAT ITS EVENT CARRIES (WT136): declared on the two events a trigger delivers values to, and read by its conditions by that declaration.
+  if (wf.receives !== undefined) {
+    const received = eventValuesOf(wf.receives);
+    if (event !== 'event-received' && event !== 'conversation-opened') errs.push(`${at}.receives is on a workflow that runs on event-received or conversation-opened`);
+    else if ('error' in received) errs.push(`${at}.receives: ${received.error}`);
+    else opts = { ...opts, lookup: withReceivedValues(opts.lookup!, received.values, event) };
+  }
+  // WHAT ITS FUNCTIONS ANSWER (WT138): read by its conditions as `action:<name>`, never under a name the event's values take.
+  const answers = isObject(wf.states) ? workflowAnswers({ states: wf.states as Record<string, EventStepDef> }) : {};
+  if (Object.keys(answers).length) {
+    const receivedNames = isObject(wf.receives) ? Object.keys(wf.receives) : [];
+    for (const name of Object.keys(answers)) if (receivedNames.includes(name)) errs.push(`${at}: ${name} is both a value the event carries and a function's answer`);
+    opts = { ...opts, lookup: withReceivedValues(opts.lookup!, answers, event, ACTION_VALUE_PREFIX) };
+  }
   const states = isObject(wf.states) ? wf.states as Record<string, unknown> : {};
   if (!isObject(wf.states) || !Object.keys(states).length) return [...errs, `${at}.states declares its steps`];
   if (typeof wf.initial !== 'string' || !states[wf.initial]) errs.push(`${at}.initial names a declared step`);
@@ -1699,9 +2184,12 @@ export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowVal
   for (const [key, raw] of Object.entries(states)) {
     const sat = `${at}.states.${key}`;
     if (!isObject(raw)) { errs.push(`${sat} must be a step`); continue; }
-    const kinds = ['send', 'agent', 'action', 'opening', 'prompt', 'task', 'wait', 'open', 'handoff', 'disposition'].filter((k) => raw[k] !== undefined);
-    if (kinds.length !== 1) { errs.push(`${sat} is exactly one of a send, an agent step, an action, an opening, a prompt, a task, a wait, an open, a hand-off, or a terminal disposition`); continue; }
+    const kinds = ['send', 'agent', 'action', 'opening', 'prompt', 'task', 'wait', 'open', 'handoff', 'add', 'notify', 'disposition'].filter((k) => raw[k] !== undefined);
+    if (kinds.length !== 1) { errs.push(`${sat} is exactly one of a send, an agent step, an action, an opening, a prompt, a task, a wait, an open, a hand-off, an add, a notify, or a terminal disposition`); continue; }
+    if (raw.notify !== undefined) errs.push(...notifyStepErrors(raw.notify, `${sat}.notify`, states, key, wf.initial, { pressedStart: event === TASK_PRESSED }));
+    if (isObject(raw.send) && raw.send.then !== undefined) errs.push(...sendThenErrors(raw.send.then, `${sat}.send.then`, states, key, wf.initial));
     if (raw.handoff !== undefined) errs.push(...handoffStepErrors(raw.handoff, `${sat}.handoff`));
+    if (raw.add !== undefined) errs.push(...addStepErrors(raw.add, `${sat}.add`, event));
     // A RESOLVE THAT MOVES THE RUN ON (O15) names a step of this workflow.
     const movesTo = isObject(raw.task) ? raw.task.movesTo : undefined;
     if (typeof movesTo === 'string' && !Object.prototype.hasOwnProperty.call(states, movesTo)) errs.push(`${sat}.task.movesTo names a step of this workflow`);
@@ -1715,12 +2203,26 @@ export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowVal
         // A WAIT ON THE OPENED CONVERSATION follows an open step of this run that opens one (a move opens no run to wait on).
         if (Object.keys(w).some((k) => k !== 'child') || !(WAIT_CHILD_VALUES as readonly unknown[]).includes(w.child)) errs.push(`${sat}.wait is { child: ${WAIT_CHILD_VALUES.join(' or ')} } where it waits on the conversation the run opened`);
         if (!Object.values(states).some((s) => isObject(s) && isObject(s.open) && s.open.mode !== 'move')) errs.push(`${sat}.wait.child waits on the conversation this run opens, so the workflow has an open step that opens one`);
+      } else if (isObject(w) && w.event !== undefined) {
+        // A WAIT ON A CONNECTOR FACT (ADR-069 decision 5): one fact type, reached only through a watched key, with an optional deadline.
+        const dm = w.minutes;
+        if (Object.keys(w).some((k) => k !== 'event' && k !== 'minutes') || typeof w.event !== 'string' || !FACT_DETAIL_TYPE.test(w.event)) {
+          errs.push(`${sat}.wait is { event, minutes? } where it waits on a connector fact of one type (<vendor>.<event type>)`);
+        }
+        if (dm !== undefined && (typeof dm !== 'number' || !Number.isInteger(dm) || dm < 1 || dm > MAX_WAIT_MINUTES)) errs.push(`${sat}.wait.minutes is its deadline, a whole number of minutes from 1 to ${MAX_WAIT_MINUTES}`);
       } else if (isObject(w) && w.join !== undefined) {
         errs.push(...joinErrors(w, sat, states));
       } else if (isObject(w) && w.alongside !== undefined) {
         // A WAIT ON THE TASKS THE RUN WENT ON ALONGSIDE (WT129) needs a step that goes on alongside its task.
         if (Object.keys(w).some((k) => k !== 'alongside') || !(WAIT_ALONGSIDE_VALUES as readonly unknown[]).includes(w.alongside)) errs.push(`${sat}.wait is { alongside: ${WAIT_ALONGSIDE_VALUES.join(' or ')} } where it waits on the tasks the run went on alongside`);
         if (!Object.values(states).some((s) => isObject(s) && isObject(s.task) && s.task.continue === TASK_STEP_ALONGSIDE)) errs.push(`${sat}.wait.alongside waits on the tasks this run goes on alongside, so the workflow has a task step that declares continue: ${TASK_STEP_ALONGSIDE}`);
+      } else if (isObject(w) && w.stages !== undefined) {
+        // A WAIT ON SEVERAL STAGES OF ONE CONVERSATION names this workflow's siblings by name; the version checks each declares it.
+        const st = w.stages;
+        if (Object.keys(w).some((k) => k !== 'stages') || !Array.isArray(st) || st.length < MIN_WAIT_STAGES || st.length > MAX_WAIT_STAGES
+          || st.some((x) => typeof x !== 'string' || !NAME.test(x)) || new Set(st).size !== st.length) {
+          errs.push(`${sat}.wait is { stages }, ${MIN_WAIT_STAGES} to ${MAX_WAIT_STAGES} distinct workflow names, where it waits until each has reached it`);
+        } else if (raw.when !== undefined) errs.push(`${sat}.wait.stages is reached unconditionally, so every stage records its arrival`);
       } else if (isObject(w) && w.until !== undefined) {
         // A WAIT UNTIL A RECORDED TIME (WT20): a time an earlier task of this run records, and nothing else.
         if (Object.keys(w).some((k) => k !== 'until')) errs.push(`${sat}.wait is { until } where it waits until a recorded time`);
@@ -1757,18 +2259,24 @@ export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowVal
     if (isObject(raw.task) && raw.task.machine === MEETING_OFFER_MACHINE && !meetingOfferStartsMeeting(raw.onSuccess, states)) {
       errs.push(`${sat} offers a meeting, so its onSuccess goes to a start_meeting step when task:state is ${MEETING_OFFER_START}`);
     }
+    // A TASK STEP'S TEMPLATE IS A MESSAGE TEMPLATE THIS ASSISTANT HAS. A shipped name of the wrong kind is refused here. In a
+    // version's own workflow (`templatesInStore`), a name the shipped set does not hold is the store check's
+    // (`eventWorkflowTemplateErrors`), which reads the assistant's own and its classification's templates.
+    const saysMessage = (name: unknown): boolean => {
+      if (typeof name !== 'string') return false;
+      const t = (opts.template ?? shippedTemplate)(name);
+      return t ? t.kind === 'message' : (opts.templatesInStore === true && !opts.template);
+    };
     // AN ASK SAYS WHAT IS NEEDED in one of this assistant's message templates (WT118), so one it cannot say is refused here.
     if (isObject(raw.task) && isObject(raw.task.ask) && typeof raw.task.ask.template === 'string') {
-      const askTemplate = (opts.template ?? shippedTemplate)(raw.task.ask.template);
-      if (!askTemplate || askTemplate.kind !== 'message') errs.push(`${sat}.task.ask.template names ${raw.task.ask.template}, which is not a message template this assistant has`);
+      if (!saysMessage(raw.task.ask.template)) errs.push(`${sat}.task.ask.template names ${raw.task.ask.template}, which is not a message template this assistant has`);
     }
     // WHAT THE HOLDER IS TOLD names a message template this assistant has, as a send does.
     if (isObject(raw.task) && isObject(raw.task.assigned)) {
       for (const field of ['template', 'withoutMeetings'] as const) {
         const named = raw.task.assigned[field];
         if (typeof named !== 'string') continue;
-        const assignedTemplate = (opts.template ?? shippedTemplate)(named);
-        if (!assignedTemplate || assignedTemplate.kind !== 'message') errs.push(`${sat}.task.assigned.${field} names ${named}, which is not a message template this assistant has`);
+        if (!saysMessage(named)) errs.push(`${sat}.task.assigned.${field} names ${named}, which is not a message template this assistant has`);
       }
     }
     // A TASK STEP'S OWN NOTICE (WT89) names a message template this assistant has, as a send does. It replaces the holder's
@@ -1777,11 +2285,10 @@ export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowVal
       if (event !== 'subject-changed') errs.push(`${sat}.task.notice is an offer's, said on subject-changed`);
       if (!(isObject(raw.task.by) && raw.task.by.people === 'event:person' && Object.keys(raw.task.by).length === 1)) errs.push(`${sat}.task.notice is said to the person who holds the offer: by is { people: event:person }`);
       const notice = raw.task.notice as Record<string, unknown> | null;
-      const says = (name: unknown) => { const t = typeof name === 'string' ? (opts.template ?? shippedTemplate)(name) : undefined; return !!t && t.kind === 'message'; };
       if (!isObject(notice) || Object.keys(notice).some((k) => k !== 'template' && k !== 'redirect')) errs.push(`${sat}.task.notice is { template, redirect }`);
       else {
-        if (!says(notice.template)) errs.push(`${sat}.task.notice.template names ${String(notice.template)}, which is not a message template this assistant has`);
-        if (notice.redirect !== undefined && !says(notice.redirect)) errs.push(`${sat}.task.notice.redirect names ${String(notice.redirect)}, which is not a message template this assistant has`);
+        if (!saysMessage(notice.template)) errs.push(`${sat}.task.notice.template names ${String(notice.template)}, which is not a message template this assistant has`);
+        if (notice.redirect !== undefined && !saysMessage(notice.redirect)) errs.push(`${sat}.task.notice.redirect names ${String(notice.redirect)}, which is not a message template this assistant has`);
       }
     }
     if (raw.task !== undefined) {
@@ -1831,7 +2338,7 @@ export function eventWorkflowErrors(name: string, wf: unknown, opts: WorkflowVal
       for (const edge of ['onSuccess', 'onFailure'] as const) {
         const e = raw[edge];
         if (!Array.isArray(e) || !e.some((alt) => isObject(alt) && alt.when !== undefined && readsPerson(alt.when))) continue;
-        if (!edgeTargets(e).every((to) => addressesEventPerson(states[to]) || !(isObject(states[to]) && ((states[to] as Record<string, unknown>).send || (states[to] as Record<string, unknown>).agent || startsMeeting(states[to]))))) {
+        if (!edgeTargets(e).every((to) => addressesEventPerson(states[to]) || !(isObject(states[to]) && ((states[to] as Record<string, unknown>).send || (states[to] as Record<string, unknown>).agent || (states[to] as Record<string, unknown>).notify || startsMeeting(states[to]))))) {
           errs.push(`${sat}.${edge} chooses on a fact about the person the event names, so each step it may take is addressed to that person alone`);
         }
       }
@@ -1933,11 +2440,23 @@ export function conversationKey(channelArn: string): string {
 export const INVITATION_ID = /^[A-Za-z0-9-]{1,64}$/;
 
 /** What started an `event-received` run: the rule, its window, and for a watched conversation the kind and key it watches. */
-export interface RuleEventRef { rule: string; window: number; watch?: { kind: string; key: string } }
+export interface RuleEventRef {
+  rule: string;
+  window: number;
+  watch?: { kind: string; key: string };
+  /**
+   * A run on a connector fact: the connector and the external record the receiver's record confirmed. A watched conversation's run
+   * also carries the vendor's event id, which its key includes, so each vendor event is a run of its own and a replay of one is the
+   * run it started, and the time the receiver published the fact (`at`), which orders what a later fact may replace.
+   */
+  fact?: { connector: string; record: string; eventId?: string; at?: string };
+}
 
 /** The alarm an `alarm-state-changed` run is for: its name, the state it entered, and when, as CloudWatch reports them. */
 export interface AlarmChange {
   name: string;
+  /** The alarm's ARN, as CloudWatch answered the router's read of it: the id the conversation watches it by (ADR-069 decision 13). */
+  arn?: string;
   state: AlarmState;
   /** Epoch milliseconds of the state's update, read from CloudWatch: one run per state the alarm entered. */
   changedAt: number;
@@ -1945,6 +2464,12 @@ export interface AlarmChange {
 
 /** A display name as an inert mention (decision 6), the one the variable resolver renders (`message-markers.ts`). */
 export { inertMention };
+
+/**
+ * A RUN A PLATFORM EVENT STARTED (WT118), as `EventRunContext.trigger` records it. A run's starter, recorded in analytics as
+ * `workflow_trigger`, and not an interaction kind (`interaction-kinds.ts`), which names why a turn ran.
+ */
+export const RUN_STARTED_BY_EVENT = 'event' as const;
 
 /** What a run knows about its event: the people it names, and the conversation's fields. */
 export interface EventRunContext {
@@ -1956,6 +2481,12 @@ export interface EventRunContext {
   askChain?: string[];
   /** The person `conversation-opened` or `person-joined` names, or the invitee `invitation-sent` names, as an AppInstanceUser ARN. */
   eventPerson?: string;
+  /**
+   * THE NAME A CONVERSATION THIS RUN OPENS IS CREATED WITH, where a confirmed connector fact's record carries its title (ADR-069
+   * decision 13): text someone wrote in the vendor, so it is never one of the run's `values` and no template or prompt inserts it.
+   * Set only on the arrival's own run and never stored on it, so an `open` step reached later names its conversation by its label.
+   */
+  roomName?: string;
   /**
    * An intent's run only: the person whose request started it, as an AppInstanceUser ARN, read from the task the run
    * opened (its `userArn`), never from a hand-back.
@@ -1973,7 +2504,7 @@ export interface EventRunContext {
    * keyed and whether it is private. Every later record of the run names it, so a continuation reads that row.
    */
   runTaskId?: string;
-  /** `task-reopened` only: the task, and which of its reopens this is. */
+  /** `task-reopened` and `task-pressed` only: the task, and which of its reopens, or which entry of the pressed state, this is. */
   reopened?: { taskId: string; n: number };
   /** `event-received` only: the rule that matched, and the window its event fell in. */
   /** The rule that started the run, its window, and for a watched conversation the key it came through (DESIGN-EVENT-TARGETS). */
@@ -2001,6 +2532,11 @@ export interface EventRunContext {
   decidingRoles?: Readonly<Record<string, readonly string[]>>;
   /** `alarm-state-changed` only: the alarm and the state it entered, as the router read them back from CloudWatch. */
   alarm?: AlarmChange;
+  /**
+   * A CONNECTOR FACT'S RUN ONLY: the fact's ids as the receiver's record confirmed them, which the run's start records in the archive
+   * (`RunTriggerFact`, ADR-069 decision 13). References only, never a value of the run, and never what the run is keyed by.
+   */
+  triggerFact?: RunTriggerFact;
   /** The conversation's fields a template may name. */
   values: Record<string, string>;
   /** What the run's conditions read (ADR-060 decision 6). Absent, no condition holds and every edge is unconditioned. */
@@ -2131,6 +2667,32 @@ function withWaitEnding(ctx: EventRunContext, why: TaskStepFailure | undefined):
   };
 }
 
+/** Every answer field a workflow's function steps read, by name: what its conditions may read as `action:<name>`. */
+export function workflowAnswers(wf: Pick<EventWorkflow, 'states'>): EventValues {
+  const out: EventValues = {};
+  for (const def of Object.values(wf.states ?? {})) {
+    if (!isFunctionAction(def?.action)) continue;
+    const declared = eventValuesOf(def.action.answer);
+    if (!('error' in declared)) Object.assign(out, declared.values ?? {});
+  }
+  return out;
+}
+
+/** A run context after a function's answer: its conditions read each deciding field as `action:<name>`. */
+function withFunctionAnswer(ctx: EventRunContext, action: FunctionAction): EventRunContext {
+  if (!ctx.gate) return ctx;
+  const declared = eventValuesOf(action.answer);
+  if ('error' in declared || !declared.values) return ctx;
+  return {
+    ...ctx,
+    gate: {
+      ...ctx.gate,
+      lookup: withReceivedValues(ctx.gate.lookup, declared.values, ctx.event, ACTION_VALUE_PREFIX),
+      values: { ...ctx.gate.values, ...receivedGateValues(declared.values, ctx.values, ACTION_VALUE_PREFIX) },
+    },
+  };
+}
+
 /** A task step's run context with what its edges read: `task:state` when it ended in a state, `task:outcome` when it failed. */
 function withTaskOutcome(ctx: EventRunContext, machine: TaskStateMachine | undefined, outcome: string): EventRunContext {
   // Every run the router starts or continues carries a gate (`routerGate`); a run without one holds no condition at all,
@@ -2174,7 +2736,7 @@ export interface EventTransition { step: string; outcome: string }
 
 /** `gated`: the step's own `when` did not hold, so it posted nothing and the run took its `onSuccess`. */
 /** `withheld`: a private request's step that would have reached someone other than the person who asked (decision 8). */
-export type StepOutcome = 'posted' | 'skipped' | 'gated' | 'failed' | 'dispatched' | 'not-dispatched' | 'no-role-assistant' | 'already-claimed' | 'opened' | 'no-worker' | 'withheld' | 'waiting' | 'refused' | HandoffOutcome;
+export type StepOutcome = 'posted' | 'skipped' | 'gated' | 'failed' | 'dispatched' | 'not-dispatched' | 'no-role-assistant' | 'already-claimed' | 'opened' | 'no-worker' | 'withheld' | 'waiting' | 'refused' | typeof STAGE_RECORDED | typeof WAIT_CAME | HandoffOutcome | NotifyOutcome;
 
 export interface EventRunDeps {
   /** The run's exactly-once claim. False when this run already started. */
@@ -2192,7 +2754,7 @@ export interface EventRunDeps {
   /** `mentions` are the fields the step renders as inert mentions, which the template's insertions are checked against. */
   /** `fallback`: an agent step's fallback, which is said with no model call even where its template is `fill: voice` (ADR-062 decision 5). */
   /** `in`: said in the conversation that opened this one (O24), `refused` where the assistant is not a member there. */
-  send: (args: { template: string; values: Record<string, string>; to: string[]; step: string; transitions: EventTransition[]; mentions?: string[]; fallback?: boolean; in?: SendStep['in'] }) => Promise<boolean | 'refused'>;
+  send: (args: { template: string; values: Record<string, string>; to: string[]; step: string; transitions: EventTransition[]; mentions?: string[]; fallback?: boolean; in?: SendStep['in']; release?: string; status?: string; ping?: string[]; join?: SendJoin; asks?: SendStep['asks'] }) => Promise<boolean | 'refused'>;
   /**
    * Hand an agent step to the processor: true when it was handed over, false when it could not be, and `absent` when the
    * step names `as` and no assistant holding that role is in the room, so nothing was handed to anyone.
@@ -2221,10 +2783,25 @@ export interface EventRunDeps {
    */
   openChild?: (step: string, def: OpenStep, transitions: EventTransition[]) => Promise<'requested' | 'no-person' | 'nested' | 'failed' | { opened: string }>;
   /**
+   * Ask this classification's creator to add the step's role holders to this run's conversation (`AddStep`). `requested`: the
+   * creator adds them and hands the run back with `added` or why not. Anything else: nothing was asked, and the step fails now.
+   */
+  addRole?: (step: string, def: AddStep, transitions: EventTransition[]) => Promise<'requested' | 'failed' | 'no-holder'>;
+  /**
    * Put the step's hand-off on this classification's own process source (SPEC-PROCESSES P4): `sent` once it is on the bus,
    * `refused` where a value is outside its declared type or the put was refused. Absent, a hand-off step takes its failure edge.
    */
   handoff?: (step: string, def: HandoffStep) => Promise<HandoffOutcome>;
+  /** Call a declared function (WT138): the run's values with its answer added, or `failed`. Absent: no function is declared here. */
+  callFunction?: (step: string, def: FunctionAction, values: Record<string, string>) => Promise<{ values: Record<string, string> } | 'failed'>;
+  /** Name the conversation from the run's values (WT140): `skipped` where the template names a value the run does not hold. */
+  renameConversation?: (step: string, def: RenameAction, values: Record<string, string>) => Promise<'renamed' | 'skipped' | 'failed'>;
+  /**
+   * Send the step's declared event through its connector's sender (`NotifyStep`): `sent` once the vendor took it, `unconfirmed`
+   * where the event needs a person's decision and the task before it was not moved by one, `refused` otherwise. Absent, a notify
+   * step takes its failure edge. The workflow's states are given, so a confirmed event finds the step before it by its kind.
+   */
+  notify?: (step: string, def: NotifyStep, transitions: EventTransition[], states: Readonly<Record<string, unknown>>) => Promise<NotifyResult>;
   /** Post the welcome's opening to the room (`opening`), composed as `WelcomeIntent` composes it. True when it posted. */
   opening?: (step: string, def: WelcomeOpeningStep, transitions: EventTransition[]) => Promise<boolean>;
   /** Dispatch the welcome's prompt turn (`prompt`). True when it was handed to the processor. */
@@ -2247,6 +2824,12 @@ export interface EventRunDeps {
    */
   wait?: (step: string, def: WaitStep, transitions: EventTransition[]) => Promise<'waiting' | 'came' | 'failed' | { came: string }>;
   /**
+   * RECORD THIS RUN'S ARRIVAL AT A `stages` WAIT (`WaitStep.stages`), on the conversation's one record for the step and its list,
+   * in one atomic update: `last` where this arrival completes the list, `earlier` where a stage is still to come or this
+   * workflow's arrival was already in, else `failed`.
+   */
+  arriveAtStages?: (step: string, stages: readonly string[]) => Promise<'last' | 'earlier' | 'failed'>;
+  /**
    * THE RUN'S END WAITS ON THE TASK IT OPENED ALONGSIDE (`continue: 'alongside'`): handed the steps whose tasks may still be
    * open, `held` where one is, so the run stops at its end and ends when that task settles; `free` where none is, with how
    * each that settled ended (`{ free }`), and by its step where it says (`by`), which the run's ending reads.
@@ -2267,6 +2850,12 @@ export interface EventRunDeps {
    * arrives after, a cancelled task's settlement among them, goes on with nothing. Absent, or a read that fails, it has not.
    */
   hasEnded?: () => Promise<boolean>;
+  /**
+   * The run claimed its key, once: its one archive fact of what started it (ADR-069 decision 13), put alongside the run's first step
+   * and awaited before the run returns (`runEventWorkflow`). Best-effort:
+   * a start that cannot be recorded never holds up the run (tenet D5).
+   */
+  started?: () => Promise<void>;
   /** The run reached its end, once (its end claim won): its one archive fact (WT62), and how it ended (`runEnding`). */
   ended?: (disposition: 'success' | 'failure', steps: EventTransition[], ending: ChildEnding) => Promise<void>;
   /**
@@ -2289,14 +2878,23 @@ export function reachesBeyondRequester(def: EventStepDef, ctx: EventRunContext):
     const who = audienceOf(to, ctx);
     return who === 'room' || who.some((p) => p !== ctx.requester);
   };
-  if (def.send) return others(def.send.to);
+  // A STATUS REWRITE IS SAID TO THE ROOM and a send's vendor events reach the vendor's record, whoever the send is to.
+  if (def.send) return others(def.send.to) || def.send.restatus !== undefined || def.send.then !== undefined;
   if (def.agent) return others(def.agent.to as EventAudience);
   // A MEETING RINGS AND TELLS THE ROOM, so a private run starts none.
   if (isMeetingAction(def.action)) return true;
+  // A DECLARED FUNCTION IS OUTSIDE THE PLATFORM, so a private run hands it nothing.
+  if (isFunctionAction(def.action)) return true;
+  // A NAME IS READ BY EVERYONE IN THE ROOM.
+  if (isRenameAction(def.action)) return true;
   if (def.action) return others(def.action.to as EventAudience);
   // A child conversation is seen by everyone its type admits, whoever the run is private to. A move takes the audience of
   // the message that changed the subject (WT92), so a private message's move holds its sender alone.
   if (def.open) return def.open.mode !== 'move';
+  // A SEND TO A VENDOR IS READ BY EVERYONE WHO SEES THE VENDOR RECORD, so a private run sends nothing (ADR-069 decision 6).
+  if (def.notify) return true;
+  // AN ADD BRINGS A ROLE'S HOLDERS INTO THE CONVERSATION, where they read what a private run is about, so a private run adds no one.
+  if (def.add) return true;
   if (def.task) {
     const person = (ref: unknown) => ref !== undefined && !(typeof ref === 'object' && ref !== null && 'assistantRole' in ref) && others(ref as EventAudience);
     return person(def.task.for) || person(def.task.by);
@@ -2337,9 +2935,25 @@ export function workflowSendEmailKind(event: WorkflowEvent, to: readonly string[
   return to.length && isArrival(event) && namesAPerson(event) ? 'conversation-shared' : undefined;
 }
 
+/**
+ * THE PEOPLE A SEND PINGS (`ping`): each source's people in this run, in order, each once, at most `MAX_PINGED`. A role is read as a
+ * mention of it is: its holders, and none where the room is one a guest reads and the role is not said there.
+ */
+export function pingedPeople(send: SendStep, ctx: EventRunContext): string[] {
+  const out: string[] = [];
+  for (const source of send.ping ?? []) {
+    const role = mentionedRole(source);
+    const people = role ? (!ctx.roleSaidInRoom || ctx.roleSaidInRoom(role) ? [...(ctx.roles?.[role] ?? [])] : []) : [mentionedPerson(source, ctx)];
+    for (const arn of people) if (arn && !out.includes(arn)) out.push(arn);
+  }
+  return out.slice(0, MAX_PINGED);
+}
+
 /** The values a send renders: the conversation's fields, then each mention field as an inert display name. */
 export async function sendValues(send: SendStep, ctx: EventRunContext, deps: Pick<EventRunDeps, 'mentionName' | 'listLanguage'>, to: readonly string[] = []): Promise<Record<string, string>> {
-  const values = { ...ctx.values };
+  // A VISITOR'S WORDS ARE SAID ONLY TO THEM (WT137): a fenced value reaches this send only where `fencedForSend` allows it, and
+  // never a send said in another conversation (`in: 'opened'` or `in: 'opener'`), which is not their own room whoever is in it.
+  const values = send.in ? withoutFencedValues({ ...ctx.values }) : fencedForSend({ ...ctx.values }, { to });
   let language: string | undefined | null = null;
   for (const [field, source] of Object.entries(send.mention ?? {})) {
     const role = mentionedRole(source);
@@ -2431,6 +3045,7 @@ export function eventWorkflowSubjectWarnings(name: string, wf: EventWorkflow): s
     if (!isObject(send)) return;
     if (send.to === 'subject') said(`${where}.to`, 'addresses');
     if (isObject(send.mention)) for (const [field, source] of Object.entries(send.mention)) if (source === 'subject') said(`${where}.mention.${field}`, 'mentions');
+    if (isObject(send.restatus) && isObject(send.restatus.mention)) for (const [field, source] of Object.entries(send.restatus.mention)) if (source === 'subject') said(`${where}.restatus.mention.${field}`, 'mentions');
   };
   for (const [key, raw] of Object.entries(wf.states)) {
     if (!isObject(raw)) continue;
@@ -2457,7 +3072,7 @@ export function participantRoleReferences(wf: EventWorkflow, variables?: Readonl
       if (!send) continue;
       const r = audienceRole(send.to);
       if (r) roles.add(r);
-      for (const source of Object.values(send.mention ?? {})) { const m = mentionedRole(source); if (m) roles.add(m); }
+      for (const source of [...Object.values(send.mention ?? {}), ...Object.values(send.restatus?.mention ?? {})]) { const m = mentionedRole(source); if (m) roles.add(m); }
     }
   }
   const sources = conditionSources(wf, variables);
@@ -2536,14 +3151,14 @@ export function endingTerminal(wf: EventWorkflow): string | undefined {
 }
 
 /**
- * THE STEPS A HAND-BACK MAY CONTINUE A RUN FROM: an agent step, a task step, a wait or an open step, and a terminal whose end
- * a task opened alongside held, so a workflow with no such task offers no terminal to continue.
+ * THE STEPS A HAND-BACK MAY CONTINUE A RUN FROM: an agent step, a task step, a wait, an open step, an add step (its creator's
+ * answer), and a terminal whose end a task opened alongside held, so a workflow with no such task offers no terminal to continue.
  */
 export function continuableStep(wf: EventWorkflow, step: string): boolean {
   const def = wf.states[step];
   if (!def) return false;
   if (def.disposition) return alongsideSteps(wf).length > 0;
-  return !!(def.agent || def.task || def.wait || def.open);
+  return !!(def.agent || def.task || def.wait || def.open || def.add);
 }
 
 /** Whether a send reaches anyone: the room, or at least one person. */
@@ -2590,13 +3205,29 @@ export async function runEventWorkflow(
     released?: boolean | string;
   },
 ): Promise<{ ran: boolean; steps: Array<{ step: string; outcome: StepOutcome }>; ended?: 'success' | 'failure' }> {
-  const steps: Array<{ step: string; outcome: StepOutcome }> = [];
-  const transitions: EventTransition[] = [...(resume?.transitions ?? [])];
   const log = deps.log ?? (() => undefined);
   if (!resume && !(await deps.claimRun().catch(() => false))) {
     log({ workflow: name, event: ctx.event, outcome: 'run-already-claimed' });
-    return { ran: false, steps };
+    return { ran: false, steps: [] };
   }
+  // A RUN THAT CLAIMED ITS KEY RECORDS WHAT STARTED IT, once: a resumed run started earlier. The record is put alongside the run's
+  // first step rather than before it, so the run's first step waits on nothing it does not need; the run awaits it before it
+  // returns, so the invocation that ran the run also lands its start, and a run that ends is traceable to it. It never fails the run.
+  const started = !resume && deps.started ? deps.started().catch(() => undefined) : undefined;
+  try {
+    return await runClaimedEventWorkflow(name, wf, ctx, deps, resume);
+  } finally {
+    await started;
+  }
+}
+
+/** The steps of a run whose key is claimed (`runEventWorkflow`): from its initial step, or from where it resumes. */
+async function runClaimedEventWorkflow(
+  name: string, wf: EventWorkflow, ctx: EventRunContext, deps: EventRunDeps, resume: Parameters<typeof runEventWorkflow>[4],
+): Promise<{ ran: boolean; steps: Array<{ step: string; outcome: StepOutcome }>; ended?: 'success' | 'failure' }> {
+  const steps: Array<{ step: string; outcome: StepOutcome }> = [];
+  const transitions: EventTransition[] = [...(resume?.transitions ?? [])];
+  const log = deps.log ?? (() => undefined);
   const record = (step: string, outcome: StepOutcome) => { steps.push({ step, outcome }); transitions.push({ step, outcome }); };
   let at: string | undefined = resume ? resume.from : wf.initial;
   // One step more than a version may declare: the join recap a `person-joined` workflow is given (`withJoinRecap`).
@@ -2661,16 +3292,39 @@ export async function runEventWorkflow(
         } else {
           const to = audience === 'room' ? [] : audience;
           const values = await sendValues(def.send, ctx, deps, to);
+          const ping = audience === 'room' ? pingedPeople(def.send, ctx) : [];
           ok = true;
           let refused = false;
           for (const group of to.length ? templatesForPeople(def.send, ctx, to) : [{ template: def.send.template, to }]) {
             const posted = await deps.send({
               template: group.template, values, to: group.to, step: at, transitions: [...transitions, { step: at, outcome: 'posted' }], mentions: Object.keys(def.send.mention ?? {}),
               ...(def.send.in ? { in: def.send.in } : {}),
+              ...(def.send.release ? { release: def.send.release.slice('event:'.length) } : {}),
+              ...(def.send.status ? { status: def.send.status } : {}),
+              ...(ping.length ? { ping } : {}),
+              ...(def.send.join ? { join: def.send.join } : {}),
+              ...(def.send.asks && group.to.length === 1 ? { asks: def.send.asks } : {}),
             });
             // REFUSED BY THE CONVERSATION IT IS SAID IN (O24): the assistant is not a member there, and the step records so.
             if (posted === 'refused') refused = true;
             ok = ok && posted === true;
+          }
+          // THE STATUS MESSAGE MOVES WITH IT (`restatus`): said once the send is, under the same claimed step, as a status send says it.
+          // Its outcome is logged and never changes the step's: the status is the room's summary, and the send is what the step did.
+          if (def.send.restatus) {
+            const r = def.send.restatus;
+            const statusValues = await sendValues({ to: 'room', template: r.template, ...(r.mention ? { mention: r.mention } : {}) }, ctx, deps, []);
+            const said = await deps.send({
+              template: r.template, values: statusValues, to: [], step: at, transitions: [...transitions, { step: at, outcome: 'posted' }],
+              mentions: Object.keys(r.mention ?? {}), status: r.status,
+            }).catch(() => false);
+            if (said !== true) log({ workflow: name, event: ctx.event, step: at, outcome: 'status-not-said' });
+          }
+          // AND THE VENDOR IS TOLD (`then`): each event in order, under the same claimed step, as a notify step sends it, each tried
+          // whatever the one before it answered. Each outcome is logged and none changes the step's: the send is what the step did.
+          for (const further of def.send.then ?? []) {
+            const out = deps.notify ? await deps.notify(at, further, transitions, wf.states).catch((): NotifyResult => NOTIFY_REFUSED) : 'not-dispatched';
+            log({ workflow: name, event: ctx.event, step: at, notify: further.event, outcome: typeof out === 'object' ? out.outcome : out });
           }
           record(at, ok ? 'posted' : refused ? 'refused' : 'failed');
           // A GREETING BY NAME IS RECORDED ON ARRIVAL ONLY: naming an invitee or an inviter in the room greets neither.
@@ -2725,6 +3379,41 @@ export async function runEventWorkflow(
             ok = true;
           }
         }
+      } else if (isFunctionAction(def.action)) {
+        // A DECLARED FUNCTION, CALLED ONCE: claimed before it is called, so a redelivered event calls nothing twice. Its answer is the
+        // run's to read on, so a run that did not call it stops here, as a meeting step's does.
+        if (!deps.callFunction) {
+          record(at, 'not-dispatched');
+          ok = false;
+        } else if (!(await deps.claimStep(at, 'posted').catch(() => false))) {
+          record(at, 'already-claimed');
+          break;
+        } else {
+          const out = await deps.callFunction(at, def.action, ctx.values ?? {}).catch(() => 'failed' as const);
+          if (out === 'failed') {
+            record(at, 'failed');
+            ok = false;
+          } else {
+            ctx = withFunctionAnswer({ ...ctx, values: out.values }, def.action);
+            edgeCtx = ctx;
+            record(at, 'posted');
+            ok = true;
+          }
+        }
+      } else if (isRenameAction(def.action)) {
+        // THE CONVERSATION'S NAME, SET ONCE: claimed, so a redelivered event renames nothing twice. A name with a value the run does
+        // not hold is not given, and the run goes on as a send to nobody does.
+        if (!deps.renameConversation) {
+          record(at, 'not-dispatched');
+          ok = false;
+        } else if (!(await deps.claimStep(at, 'posted').catch(() => false))) {
+          record(at, 'already-claimed');
+          ok = true;
+        } else {
+          const out = await deps.renameConversation(at, def.action, ctx.values ?? {}).catch(() => 'failed' as const);
+          record(at, out === 'renamed' ? 'posted' : out);
+          ok = out !== 'failed';
+        }
       } else if (def.action) {
         // THE INTAKE, OFFERED ONCE: claimed before it is asked, so a redelivered event asks nobody twice. A person with
         // nothing to be asked takes the success edge, as a send to nobody does.
@@ -2753,6 +3442,53 @@ export async function runEventWorkflow(
           const out = await deps.handoff(at, def.handoff).catch((): HandoffOutcome => HANDOFF_REFUSED);
           record(at, out);
           ok = out === HANDOFF_SENT;
+        }
+      } else if (def.notify) {
+        // ONE SEND PER RUN'S STEP: claimed before the sender is asked, so a redelivered event sends nothing twice (the sender's own
+        // record, keyed by the run and the step, holds the same line). Its outcome is recorded on the run, and the run goes on by its
+        // edge either way.
+        if (!deps.notify) {
+          record(at, 'not-dispatched');
+          ok = false;
+        } else if (!(await deps.claimStep(at, NOTIFY_SENT).catch(() => false))) {
+          record(at, 'already-claimed');
+          // A CREATE THIS RUN DID NOT MAKE HAS NO LINK TO HAND ON, so the run stops here, as a meeting step's does.
+          if (createsMeeting(def)) {
+            log({ workflow: name, event: ctx.event, step: at, outcome: 'meeting-not-created-here' });
+            break;
+          }
+          ok = true;
+        } else {
+          const out = await deps.notify(at, def.notify, transitions, wf.states).catch((): NotifyResult => NOTIFY_REFUSED);
+          if (typeof out === 'object') {
+            // WHAT THE VENDOR MADE: its link, of its shape, handed on to the run as a meeting step's is.
+            ctx = { ...ctx, values: { ...(ctx.values ?? {}), [MEETING_LINK_VALUE]: out.link } };
+            edgeCtx = ctx;
+            record(at, out.outcome);
+            ok = true;
+          } else {
+            record(at, out);
+            ok = out === NOTIFY_SENT;
+          }
+        }
+      } else if (def.add) {
+        // ONE ADD PER RUN'S STEP: claimed before it is asked for, so a redelivered event asks nothing twice. The creator hands the
+        // run back once the holders are added or could not be.
+        if (!deps.addRole) {
+          record(at, 'not-dispatched');
+          ok = false;
+        } else if (!(await deps.claimStep(at, ADD_STEP_ASKED))) {
+          record(at, 'already-claimed');
+          break;
+        } else {
+          const out = await deps.addRole(at, def.add, [...transitions, { step: at, outcome: ADD_STEP_ASKED }]).catch(() => 'failed' as const);
+          if (out === 'requested') { record(at, 'waiting'); break; }
+          // A PERSON VALUE THE RUN DOES NOT HOLD names nobody to add: the step is recorded `skipped`, not as a fault, and goes on its
+          // failure edge as `no-holder`, as the creator's own answer would.
+          record(at, out === 'no-holder' ? 'skipped' : 'failed');
+          // Nothing was asked for, so nothing will hand the run back: it goes on now, under the claim the hand-back would take.
+          if (!(await deps.claimStep(continuationClaim(at), out).catch(() => false))) break;
+          ok = false;
         }
       } else if (def.open) {
         // ONE CHILD PER RUN'S STEP: claimed before it is asked for, so a redelivered event opens nothing twice and, finding the
@@ -2786,7 +3522,7 @@ export async function runEventWorkflow(
         if (!deps.openTask) {
           record(at, 'not-dispatched');
           ok = false;
-        } else if (def.task.machine === MEETING_OFFER_MACHINE && !deps.startMeeting) {
+        } else if (def.task.machine === MEETING_OFFER_MACHINE && !(createsMeeting(offerStartStep(def.onSuccess, wf.states)) ? deps.notify : deps.startMeeting)) {
           // NO MEETING TO OFFER WHERE THE DEPLOYMENT DECLARES NONE: the offer is skipped, nobody is asked, and the run takes its
           // success edge with no `task:state`, so its edge to the meeting step is never taken.
           record(at, 'skipped');
@@ -2857,6 +3593,27 @@ export async function runEventWorkflow(
           ok = outcome === WAIT_CAME;
           edgeCtx = withChildEnding(ctx, outcome);
         }
+      } else if (def.wait?.stages) {
+        // A WAIT ON THE CONVERSATION'S STAGES: claimed, then this run's arrival recorded in one atomic update. The arrival that
+        // completes the list goes on; an earlier one ends here on the success terminal, its stage in, for a later run to complete.
+        if (!deps.arriveAtStages) {
+          record(at, 'not-dispatched');
+          ok = false;
+        } else if (!(await deps.claimStep(at, 'waiting').catch(() => false))) {
+          record(at, 'already-claimed');
+          break;
+        } else {
+          const arrived = await deps.arriveAtStages(at, def.wait.stages).catch(() => 'failed' as const);
+          if (arrived === 'earlier') {
+            record(at, STAGE_RECORDED);
+            const end = endingTerminal(wf);
+            if (!end) break;
+            at = end;
+            continue;
+          }
+          record(at, arrived === 'last' ? WAIT_CAME : 'failed');
+          ok = arrived === 'last';
+        }
       } else if (def.wait) {
         // A WAIT HOLDS THE RUN ON ITS ONE-SHOT SCHEDULE (WT20), claimed before it is scheduled so a redelivered run schedules
         // nothing twice; it goes on when the schedule fires. One that could not be scheduled goes on its failure edge now.
@@ -2880,7 +3637,9 @@ export async function runEventWorkflow(
       } else if (def.agent) {
         // THE PROCESSOR COMPLETES IT: one conditional write on the step's claim decides between the turn's output
         // and the fallback, and the processor then names the continuation back to this router (`continueAfter`).
-        const dispatched = await deps.dispatchAgent(at, def.agent, ctx.values, [...transitions]);
+        // ITS ANSWER REACHES ITS AUDIENCE, so the values a person typed reach its prompt only where a send to that audience may say them (WT137).
+        const agentAudience = audienceOf(def.agent.to as EventAudience, ctx);
+        const dispatched = await deps.dispatchAgent(at, def.agent, fencedForSend(ctx.values ?? {}, { to: agentAudience === 'room' ? [] : agentAudience }), [...transitions]);
         // NOBODY HOLDING THE STEP'S ROLE IS IN THE ROOM: no turn runs, so nothing the step names is called, and the room
         // is told so in the step's `absent` message.
         const absent = dispatched === 'absent';
@@ -2983,6 +3742,13 @@ export async function continueAfter(
     // the task ended is how the run ended.
     return runEventWorkflow(name, wf, ctx, deps, {
       from: after.step, transitions: [...(after.transitions ?? [])], released: after.outcome.startsWith('task:') ? after.outcome : true,
+    });
+  }
+  if (def.add) {
+    // HOLDERS ADDED TAKE THE SUCCESS EDGE; nobody admitted, or an add refused, the failure edge.
+    return runEventWorkflow(name, wf, ctx, deps, {
+      from: nextStep(wf, after.outcome === ADD_STEP_ADDED ? def.onSuccess : def.onFailure, ctx),
+      transitions: [...(after.transitions ?? []), { step: after.step, outcome: after.outcome }],
     });
   }
   if (def.open) {
@@ -3098,8 +3864,12 @@ async function continueJoin(
  * task machine rides the version's pack the same way (ADR-066); an event workflow is the assistant's own greeting and
  * follow-up, so it rides the version, is hashed into its `configId`, travels with its export and is served by an experiment
  * arm like any other behavior.
+ *
+ * TWELVE, IN 32,000 CHARACTERS: the count keeps a version readable in the console; the bytes bound what it stores. An edition that
+ * tells a vendor its stages and its people's presses (the integrated incident edition: the welcomes, the incident's own, the vendor's
+ * stages, a press sent on) needs more than eight.
  */
-export const MAX_VERSION_EVENT_WORKFLOWS = 8;
+export const MAX_VERSION_EVENT_WORKFLOWS = 12;
 export const MAX_EVENT_WORKFLOW_STEPS = 32;
 export const MAX_VERSION_EVENT_WORKFLOWS_BYTES = 32_000;
 
@@ -3150,7 +3920,38 @@ export function versionEventWorkflowsErrors(raw: unknown, opts: WorkflowValidati
     if (isObject(wf) && isObject(wf.states)) {
       for (const key of Object.keys(wf.states)) if (key.startsWith(JOIN_RECAP_STEP_PREFIX)) errs.push(`eventWorkflows.${name}.states.${key}: a step name starting ${JOIN_RECAP_STEP_PREFIX} is the join recap's`);
     }
-    errs.push(...eventWorkflowErrors(name, wf, opts));
+    errs.push(...(opts.adminPlane ? adminWorkflowErrors(name, wf) : eventWorkflowErrors(name, wf, { templatesInStore: true, ...opts })));
+  }
+  if (!opts.adminPlane) errs.push(...stagesWaitErrors(raw));
+  return errs;
+}
+
+/**
+ * WHY A VERSION'S `stages` WAITS ARE REFUSED (`WaitStep.stages`): a wait names its own workflow among its stages, and every
+ * workflow it names is an `event-received` workflow of this version declaring a step of the same name with the same list, so
+ * each stage records its arrival on the one record the step and list name, and the last of them goes on.
+ */
+function stagesWaitErrors(raw: Record<string, unknown>): string[] {
+  const errs: string[] = [];
+  const stagesOf = (wf: unknown, step: string): string | undefined => {
+    const def = isObject(wf) && isObject(wf.states) ? wf.states[step] : undefined;
+    const st = isObject(def) && isObject(def.wait) ? def.wait.stages : undefined;
+    return Array.isArray(st) ? [...st].map(String).sort().join(',') : undefined;
+  };
+  for (const [name, wf] of Object.entries(raw)) {
+    if (!isObject(wf) || !isObject(wf.states)) continue;
+    for (const [step, def] of Object.entries(wf.states)) {
+      const st = isObject(def) && isObject(def.wait) && Array.isArray(def.wait.stages) ? def.wait.stages as unknown[] : undefined;
+      if (!st) continue;
+      const at = `eventWorkflows.${name}.states.${step}.wait.stages`;
+      if (wf.on !== 'event-received') errs.push(`${at} joins the stages of a watched conversation, so its workflow runs on event-received`);
+      if (!st.includes(name)) errs.push(`${at} names its own workflow, ${name}, among the stages`);
+      const mine = stagesOf(wf, step);
+      for (const other of st) {
+        if (other === name || typeof other !== 'string') continue;
+        if (!isObject(raw[other]) || stagesOf(raw[other], step) !== mine) errs.push(`${at}: ${String(other)} is an event workflow of this version declaring the step ${step} with the same stages`);
+      }
+    }
   }
   return errs;
 }
@@ -3171,33 +3972,54 @@ export interface VersionProcess {
   /** What the process is for and who owns it end to end, in the owner team's words, shown above its stages. */
   description?: string;
   workflows: string[];
+  /**
+   * The workflows of the same version this process joins without linking (DESIGN-PROCESSES section 14.1): a run of one joins
+   * this process where it is the one recorded on the run's conversation, and never starts it.
+   */
+  joins?: string[];
   /** The hand-offs its workflows send to another team (DESIGN-PROCESSES section 2), each a set of typed fields. */
   handoffs?: Record<string, ProcessHandoff>;
   metrics?: ProcessMetric[];
+  /**
+   * THE STAGE THAT ENDS THE PROCESS (DESIGN-PROCESSES section 6): a step of one of its linked workflows. A process has ended once
+   * the run that reached this step has ended, so a process waiting between its workflows reads as open, not as done. Without
+   * one, a process has ended when every run of it seen so far has.
+   */
+  finalStage?: ProcessStageRef;
 }
+
+/** A step of a process's linked workflow, by the workflow's name and the step's. */
+export interface ProcessStageRef { workflow: string; step: string }
 
 /**
  * What a run carries of its process: the id across its runs, the edition its first run started on (absent on a run a
  * received hand-off started, whose edition the query reads from the run that started the process), its run's team, and
  * for a run a hand-off started, the hand-off (`<process>.<handoff>`), which its run-end record names as its trigger.
  */
-export interface RunProcess { id: string; name: string; edition?: string; ownerTeam?: string; received?: string }
+export interface RunProcess {
+  id: string; name: string; edition?: string; ownerTeam?: string; received?: string; finalStage?: ProcessStageRef;
+  /**
+   * THE RUN REOPENED THE PROCESS: a reopened task's run (`reopens`), carrying the process of the run it supersedes. Set by the router
+   * on that run alone, never read from a stored record, so its records say the process ends where this run ends.
+   */
+  reopen?: true;
+}
 
 /** A process id and an edition: twelve hex characters, as `contentHash12` writes them. */
 export const PROCESS_ID = /^[a-f0-9]{12}$/;
-export const HANDOFF_FIELD_NAME = /^[A-Za-z][A-Za-z0-9]{0,31}$/;
+export const HANDOFF_FIELD_NAME = VALUE_NAME;
 export const MAX_VERSION_PROCESSES = 4;
 export const MAX_HANDOFF_FIELDS = 16;
 const MAX_ENUM_VALUES = 32;
 const MAX_PROCESS_METRICS = 8;
-const PROCESS_KEYS = ['label', 'description', 'workflows', 'handoffs', 'metrics'];
+const PROCESS_KEYS = ['label', 'description', 'workflows', 'joins', 'handoffs', 'metrics', 'finalStage'];
 const ISO_DURATION = /^P(?=\d|T\d)(?:\d{1,4}D)?(?:T(?=\d)(?:\d{1,4}H)?(?:\d{1,5}M)?)?$/;
 
 /** Each refusal a `processes` entry is given, as a code the console says from its locale bundle (D11). */
 export const PROCESS_REFUSALS = [
   'PROCESSES_SHAPE', 'PROCESSES_TOO_MANY', 'PROCESS_NAME', 'PROCESS_LABEL', 'PROCESS_DESCRIPTION', 'PROCESS_NO_WORKFLOWS', 'PROCESS_WORKFLOW_UNDECLARED',
   'PROCESS_WORKFLOW_LINKED_TWICE', 'HANDOFF_NAME', 'HANDOFF_FIELDS', 'HANDOFF_FIELD_TYPE', 'HANDOFF_ENUM_EMPTY', 'HANDOFF_REF_STORE',
-  'HANDOFF_UNDECLARED', 'METRIC_SHAPE', 'METRIC_WORKFLOW', 'METRIC_STEP',
+  'HANDOFF_UNDECLARED', 'HANDOFF_RELEASE', 'METRIC_SHAPE', 'METRIC_WORKFLOW', 'METRIC_STEP', 'PROCESS_FINAL_STAGE',
 ] as const;
 export type ProcessRefusal = typeof PROCESS_REFUSALS[number];
 const refusal = (at: string, code: ProcessRefusal): string => `${at}: ${code}`;
@@ -3234,6 +4056,15 @@ export function versionProcessesErrors(raw: unknown, eventWorkflows: unknown, in
       if (other && other !== name) errs.push(refusal(`${at}.workflows.${wf}`, 'PROCESS_WORKFLOW_LINKED_TWICE'));
       else linkedBy.set(wf, name);
     }
+    // A JOINED WORKFLOW IS ONE OF THE VERSION'S OWN, joined by a process that does not also link it, so one process links each
+    // workflow (P15) and the others that serve it join it.
+    if (p.joins !== undefined) {
+      if (!Array.isArray(p.joins) || !p.joins.length || p.joins.length > MAX_VERSION_EVENT_WORKFLOWS) errs.push(refusal(`${at}.joins`, 'PROCESSES_SHAPE'));
+      else for (const wf of p.joins) {
+        if (typeof wf !== 'string' || !Object.prototype.hasOwnProperty.call(own, wf)) errs.push(refusal(`${at}.joins.${String(wf)}`, 'PROCESS_WORKFLOW_UNDECLARED'));
+        else if (workflows.includes(wf) || p.joins.indexOf(wf) !== p.joins.lastIndexOf(wf)) errs.push(refusal(`${at}.joins.${wf}`, 'PROCESS_WORKFLOW_LINKED_TWICE'));
+      }
+    }
     if (p.handoffs !== undefined) {
       if (!isObject(p.handoffs)) errs.push(refusal(`${at}.handoffs`, 'PROCESSES_SHAPE'));
       else for (const [h, decl] of Object.entries(p.handoffs)) errs.push(...handoffErrors(`${at}.handoffs.${h}`, h, decl, opts.connectors));
@@ -3241,6 +4072,13 @@ export function versionProcessesErrors(raw: unknown, eventWorkflows: unknown, in
     if (p.metrics !== undefined) {
       if (!Array.isArray(p.metrics) || p.metrics.length > MAX_PROCESS_METRICS) errs.push(refusal(`${at}.metrics`, 'METRIC_SHAPE'));
       else p.metrics.forEach((m, i) => errs.push(...metricErrors(`${at}.metrics.${i}`, m, workflows, own)));
+    }
+    // THE FINAL STAGE IS A STEP THE PROCESS RUNS: one its own linked workflows declare, never a joined workflow's or a guess.
+    if (p.finalStage !== undefined) {
+      const f = p.finalStage;
+      const wf = isObject(f) && Object.keys(f).every((k) => k === 'workflow' || k === 'step') && typeof f.workflow === 'string' && typeof f.step === 'string' ? own[f.workflow] : undefined;
+      const states = isObject(wf) && isObject(wf.states) ? wf.states : undefined;
+      if (!isObject(f) || !workflows.includes(f.workflow) || !states || !Object.prototype.hasOwnProperty.call(states, f.step as string)) errs.push(refusal(`${at}.finalStage`, 'PROCESS_FINAL_STAGE'));
     }
   }
   // A `handoff` STEP NAMES A HAND-OFF ITS WORKFLOW'S PROCESS DECLARES, and reads exactly the declared fields (P4, P5). A version
@@ -3253,7 +4091,30 @@ export function versionProcessesErrors(raw: unknown, eventWorkflows: unknown, in
       const handoffs = proc && h.process === proc && isObject(declared[proc]) ? (declared[proc] as { handoffs?: unknown }).handoffs : undefined;
       const decl = isObject(handoffs) && typeof h.name === 'string' && isObject(handoffs[h.name]) ? (handoffs[h.name] as { fields?: unknown }).fields : undefined;
       const read = isObject(h.fields) ? Object.keys(h.fields).sort().join(',') : '';
-      if (!isObject(decl) || Object.keys(decl).sort().join(',') !== read) errs.push(refusal(`${isObject(eventWorkflows) && Object.prototype.hasOwnProperty.call(eventWorkflows, wfName) ? 'eventWorkflows' : 'intentWorkflows'}.${wfName}.states.${step}.handoff`, 'HANDOFF_UNDECLARED'));
+      const hat = `${isObject(eventWorkflows) && Object.prototype.hasOwnProperty.call(eventWorkflows, wfName) ? 'eventWorkflows' : 'intentWorkflows'}.${wfName}.states.${step}.handoff`;
+      if (!isObject(decl) || Object.keys(decl).sort().join(',') !== read) { errs.push(refusal(hat, 'HANDOFF_UNDECLARED')); continue; }
+      errs.push(...releaseFieldErrors(hat, h.fields as Record<string, unknown>, decl as Record<string, unknown>, isObject(wf) && isObject(wf.states) ? wf.states : {}));
+    }
+  }
+  return errs;
+}
+
+/**
+ * A RELEASE FIELD (section 13) READS ITS OWN WORKFLOW'S APPROVAL, and only a release field does: a field declared `ref` on the
+ * release store reads `release:<step>`, where the step is a task step of the same workflow on the `approval` machine that names
+ * who decides it (`decidedBy`), so a press alone settles it; any other field reads no `release:` source.
+ */
+function releaseFieldErrors(at: string, fields: Record<string, unknown>, decl: Record<string, unknown>, states: Record<string, unknown>): string[] {
+  const errs: string[] = [];
+  for (const [f, src] of Object.entries(fields)) {
+    const spec = decl[f] as { type?: unknown; store?: unknown } | undefined;
+    const isRelease = spec?.type === 'ref' && spec.store === RELEASE_STORE;
+    const reads = typeof src === 'string' && src.startsWith(RELEASE_SOURCE_PREFIX) ? src.slice(RELEASE_SOURCE_PREFIX.length) : undefined;
+    if (isRelease !== (reads !== undefined)) { errs.push(refusal(`${at}.fields.${f}`, 'HANDOFF_RELEASE')); continue; }
+    if (reads === undefined) continue;
+    const approval = states[reads] as { task?: { machine?: unknown; decidedBy?: unknown } } | undefined;
+    if (!isObject(approval) || !isObject(approval.task) || approval.task.machine !== 'approval' || !Array.isArray(approval.task.decidedBy) || !approval.task.decidedBy.length) {
+      errs.push(refusal(`${at}.fields.${f}`, 'HANDOFF_RELEASE'));
     }
   }
   return errs;
@@ -3274,7 +4135,8 @@ function handoffErrors(at: string, name: string, decl: unknown, connectors: read
     if (type === 'enum' && !(Array.isArray(s.values) && s.values.length && s.values.length <= MAX_ENUM_VALUES && s.values.every((v) => typeof v === 'string' && NAME.test(v)))) {
       errs.push(refusal(fat, 'HANDOFF_ENUM_EMPTY'));
     }
-    if (type === 'ref' && !(typeof s.store === 'string' && NAME.test(s.store) && (!connectors || connectors.includes(s.store)))) errs.push(refusal(fat, 'HANDOFF_REF_STORE'));
+    // A REFERENCE NAMES A DECLARED CONNECTOR, or the platform's release store, whose items a person approved (section 13).
+    if (type === 'ref' && !(typeof s.store === 'string' && NAME.test(s.store) && (s.store === RELEASE_STORE || !connectors || connectors.includes(s.store)))) errs.push(refusal(fat, 'HANDOFF_REF_STORE'));
   }
   return errs;
 }
@@ -3309,7 +4171,7 @@ export interface HandoffStep { process: string; name: string; fields: Record<str
 export const HANDOFF_SENT = 'sent' as const;
 export const HANDOFF_REFUSED = 'refused' as const;
 export type HandoffOutcome = typeof HANDOFF_SENT | typeof HANDOFF_REFUSED;
-const HANDOFF_VALUE_SOURCE = /^(?:event:[A-Za-z0-9_-]{1,64}|task:value:[A-Za-z0-9_-]{1,64}|value:[a-z0-9][a-z0-9-]{0,62})$/;
+const HANDOFF_VALUE_SOURCE = /^(?:event:[A-Za-z0-9_-]{1,64}|task:value:[A-Za-z0-9_-]{1,64}|value:[a-z0-9][a-z0-9-]{0,62}|release:[a-z0-9][a-z0-9-]{0,62})$/;
 /** Every process source starts so: an event on one is a hand-off, attached and received only as one. */
 export const PROCESS_SOURCE_PREFIX = 'ae.process.';
 /** The source a process hand-off is put on: the sending classification's own, which the default bus admits from its router's role alone. */
@@ -3317,27 +4179,63 @@ export const processSource = (classification: string): string => `${PROCESS_SOUR
 /** The `detail-type` of a hand-off: the process and the hand-off, which the receiving rule matches exactly. */
 export const handoffDetailType = (process: string, name: string): string => `${process}.${name}`;
 
+/**
+ * AN ADD STEP (WT127): the participant role whose holders join this run's own conversation, and, for a role whose holder an
+ * event names, the run value naming that person (`event:<value>`, a connector fact's admitted person). Nothing else: the
+ * conversation is the run's own and the classification its router's, so a step can name no other.
+ *
+ * `during: 'meeting'` ADDS THEM FOR THE CALL ALONE (`call-holdings.ts`): the conversation's meeting must be running, each
+ * holding is time-bound on the row, the router schedules its backstop before it asks, and the meeting's end revokes it.
+ *
+ * `replaces: true` MAKES THE ONE PERSON A CONFIRMED FACT ADMITTED ALONE THE ROLE'S ONE HOLDER IN PLACE OF ITS HOLDER (ADR-069
+ * decision 10): only on `event-received`, only `person: 'event:person'`, and only for the role the conversation was opened for
+ * (`holders: 'one'`, sourced `{ event: 'forPerson' }`), never a fact-sourced role. The creator decides it (`role-replacement.ts`),
+ * and the open tasks that role works are handed to the new holder by the task service, the fact recorded.
+ */
+export interface AddStep { role: string; person?: string; during?: 'meeting'; replaces?: true }
+/** What an add step records when it asks, and what the creator hands back once at least one holder is a member. */
+export const ADD_STEP_ASKED = 'add-asked';
+export const ADD_STEP_ADDED = 'added';
+/** The creator's answers when nobody was added: no holder, none cleared, or the add refused. */
+export const ADD_STEP_REFUSALS = ['no-holder', 'not-cleared', 'refused'] as const;
+/**
+ * THE RUN VALUES AN ADD STEP MAY NAME A PERSON FROM: the one person a confirmed connector fact admitted (`event:person`) and every
+ * person its record admitted (`event:assignees`), each set by the router from the receiver's record alone, last, so no other value of
+ * the run can stand in for them. Any other run value names nobody.
+ */
+const ADD_PERSON = /^event:(person|assignees)$/;
+
+function addStepErrors(raw: unknown, at: string, event?: string): string[] {
+  if (!isObject(raw) || typeof raw.role !== 'string' || !NAME.test(raw.role)) return [`${at} names the participant role whose holders are added`];
+  const errs: string[] = [];
+  for (const k of Object.keys(raw)) if (k !== 'role' && k !== 'person' && k !== 'during' && k !== 'replaces') errs.push(`${at}.${k} is not part of an add: it names a role, a person only where an event names the holder, during: meeting for a call, and replaces: true for the role the conversation was opened for`);
+  if (raw.replaces !== undefined) {
+    if (raw.replaces !== true) errs.push(`${at}.replaces is true: the person takes the role in place of its one holder`);
+    else if (raw.person !== 'event:person' || raw.during !== undefined) errs.push(`${at}.replaces names person: event:person alone, the one person a confirmed fact admitted, and never a call`);
+    else if (event !== undefined && event !== 'event-received') errs.push(`${at}.replaces is taken only on event-received, from a confirmed connector fact`);
+  }
+  if (raw.during !== undefined && raw.during !== 'meeting') errs.push(`${at}.during is 'meeting': the holders are added for the conversation's running call alone`);
+  if (raw.during !== undefined && raw.person !== undefined) errs.push(`${at}: a call's add names a group-sourced role, never a person`);
+  if (raw.person !== undefined && (typeof raw.person !== 'string' || !ADD_PERSON.test(raw.person))) errs.push(`${at}.person names the holder a confirmed connector fact admitted: event:person, or event:assignees for every person its record admitted`);
+  return errs;
+}
+
 function handoffStepErrors(raw: unknown, at: string): string[] {
   if (!isObject(raw) || typeof raw.process !== 'string' || !NAME.test(raw.process) || typeof raw.name !== 'string' || !NAME.test(raw.name) || !isObject(raw.fields)
     || Object.keys(raw).some((k) => !['process', 'name', 'fields'].includes(k))) {
     return [`${at} is { process, name, fields }: the process and the hand-off it declares, and where each field's value is read`];
   }
   return Object.entries(raw.fields).filter(([f, src]) => !HANDOFF_FIELD_NAME.test(f) || typeof src !== 'string' || !HANDOFF_VALUE_SOURCE.test(src))
-    .map(([f]) => `${at}.fields.${f} reads a value of the run (event:<value> or task:value:<need>) or names one (value:<enum value>)`);
+    .map(([f]) => `${at}.fields.${f} reads a value of the run (event:<value> or task:value:<need>), names one (value:<enum value>), or releases an approval (release:<approval step>)`);
 }
 
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
-const HANDOFF_ID = /^[A-Za-z0-9._:/-]{1,256}$/;
+const HANDOFF_ID = SCALAR_ID;
 export type HandoffValue = string | number | boolean | { store: string; id: string };
 
 /** One value as its declared type, or undefined where it is outside it (DESIGN-PROCESSES section 4.1). */
 export function typedHandoffValue(raw: unknown, field: HandoffField): HandoffValue | undefined {
   switch (field.type) {
-    case 'enum': return typeof raw === 'string' && (field.values ?? []).includes(raw) ? raw : undefined;
-    case 'number': { const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() ? Number(raw) : NaN; return Number.isFinite(n) ? n : undefined; }
-    case 'boolean': return raw === true || raw === 'true' ? true : raw === false || raw === 'false' ? false : undefined;
-    case 'time': return typeof raw === 'string' && ISO_TIME.test(raw) && Number.isFinite(Date.parse(raw)) ? raw : undefined;
-    case 'id': return typeof raw === 'string' && HANDOFF_ID.test(raw) ? raw : undefined;
+    case 'enum': case 'number': case 'boolean': case 'time': case 'id': return typedScalar(raw, field.type, field.values);
     case 'ref': {
       const id = isObject(raw) ? raw.id : raw;
       const store = isObject(raw) ? raw.store : field.store;
@@ -3366,7 +4264,10 @@ export function handoffDetail(args: {
   for (const n of names) {
     const src = step.fields[n];
     // A NAMED VALUE (`value:<enum value>`) is the step's own, chosen by the edge that reached it; every other is the run's.
-    const raw = src.startsWith('value:') ? src.slice('value:'.length) : values[src.startsWith('event:') ? src.slice('event:'.length) : src];
+    // A FENCED VALUE NEVER LEAVES FOR ANOTHER TEAM (WT137): a visitor's words, a link or an address is refused as a field.
+    const name = src.startsWith('event:') ? src.slice('event:'.length) : src;
+    if (!src.startsWith('value:') && isFencedValue(args.values, name)) return { refused: `the field ${n} names a value a person typed, which never leaves the conversation` };
+    const raw = src.startsWith('value:') ? src.slice('value:'.length) : values[name];
     const v = typedHandoffValue(raw, declared.fields[n]);
     if (v === undefined) return { refused: `the field ${n} is outside its declared type` };
     fields[n] = v;
@@ -3408,6 +4309,24 @@ export function receivedHandoffValues(fields: Record<string, unknown>, attached:
   }));
 }
 
+/**
+ * WHETHER A PROCESS SERVES A WORKFLOW: it links it, or joins it (`joins`). A run of a workflow a process serves joins that
+ * process where it is the one recorded on the run's conversation (DESIGN-PROCESSES section 14.1).
+ */
+export function processServesWorkflow(process: Pick<VersionProcess, 'workflows' | 'joins'> | undefined, workflow: string): boolean {
+  return !!process && ((Array.isArray(process.workflows) && process.workflows.includes(workflow)) || (Array.isArray(process.joins) && process.joins.includes(workflow)));
+}
+
+/** Whether the version declares a process named so that links or joins the workflow. */
+export function versionProcessServes(processes: Readonly<Record<string, VersionProcess>> | undefined, name: string, workflow: string): boolean {
+  return !!processes && Object.prototype.hasOwnProperty.call(processes, name) && processServesWorkflow(processes[name], workflow);
+}
+
+/** Whether any process of the version links or joins the workflow. */
+export function anyProcessServes(processes: Readonly<Record<string, VersionProcess>> | undefined, workflow: string): boolean {
+  return Object.values(processes ?? {}).some((p) => processServesWorkflow(p, workflow));
+}
+
 /** The process a version links a workflow into, by the workflow's name, or undefined. One process links a workflow at most. */
 export function processOfWorkflow(processes: Readonly<Record<string, VersionProcess>> | undefined, workflow: string): { name: string; process: VersionProcess } | undefined {
   for (const [name, process] of Object.entries(processes ?? {})) if (Array.isArray(process?.workflows) && process.workflows.includes(workflow)) return { name, process };
@@ -3422,8 +4341,15 @@ export function runProcessOf(raw: unknown): RunProcess | undefined {
     id: raw.id, name: raw.name, ...(typeof raw.edition === 'string' ? { edition: raw.edition } : {}),
     ...(typeof raw.ownerTeam === 'string' && TEAM_NAME.test(raw.ownerTeam) ? { ownerTeam: raw.ownerTeam } : {}),
     ...(typeof raw.received === 'string' && RECEIVED.test(raw.received) ? { received: raw.received } : {}),
+    ...(stageRefOf(raw.finalStage) ? { finalStage: stageRefOf(raw.finalStage)! } : {}),
   };
 }
+/** A stage reference a record carries, kept only where both names have their shape. */
+export function stageRefOf(raw: unknown): ProcessStageRef | undefined {
+  return isObject(raw) && typeof raw.workflow === 'string' && NAME.test(raw.workflow) && typeof raw.step === 'string' && STAGE_STEP.test(raw.step)
+    ? { workflow: raw.workflow, step: raw.step } : undefined;
+}
+const STAGE_STEP = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
 /** A received hand-off as a run names it: `<process>.<handoff>`. */
 const RECEIVED = /^[a-z0-9][a-z0-9-]{0,62}\.[a-z0-9][a-z0-9-]{0,62}$/;
 const TEAM_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -3474,7 +4400,7 @@ export function withJoinRecap(wf: EventWorkflow): EventWorkflow {
  */
 export function verifiedJoiners(named: readonly string[], roster: ReadonlyArray<{ arn: string; isBot?: boolean }>): string[] {
   const people = new Set(roster.filter((m) => !m.isBot).map((m) => m.arn));
-  return [...new Set(named)].filter((p) => p.includes('/user/') && people.has(p));
+  return [...new Set(named)].filter((p) => isPersonArn(p) && people.has(p));
 }
 
 /**
@@ -3489,8 +4415,10 @@ export function declaredWorkflowOn(
 ): { name: string; workflow: EventWorkflow } | undefined {
   if (!EVENTS_SELECTING_THEIR_WORKFLOW.includes(event)) return undefined;
   const on = Object.entries(own ?? {}).filter(([, wf]) => wf?.on === event);
+  // A PRESS RUNS ONLY THE WORKFLOW NAMING ITS MACHINE AND STATE (`machine` is `<machine>:<state>` here): none answers for every press.
   const found = event === TASK_REOPENED
     ? on.find(([, wf]) => !!machine && wf.reopens === machine) ?? on.find(([, wf]) => wf.reopens === undefined)
+    : event === TASK_PRESSED ? on.find(([, wf]) => !!machine && wf.presses === machine)
     : on[0];
   return found ? { name: found[0], workflow: found[1] } : undefined;
 }
@@ -3626,6 +4554,7 @@ export function templatesNamedBy(wf: EventWorkflow): Array<{ name: string; kind:
   const out: Array<{ name: string; kind: 'message' | 'prompt'; at: string }> = [];
   for (const [key, def] of Object.entries(wf.states)) {
     if (def.send) out.push({ name: def.send.template, kind: 'message', at: `${key}.send.template` });
+    if (def.send?.restatus) out.push({ name: def.send.restatus.template, kind: 'message', at: `${key}.send.restatus.template` });
     if (def.prompt) out.push({ name: def.prompt.template, kind: 'prompt', at: `${key}.prompt.template` });
     // A meeting step's notice is said to the room after the meeting starts, so it must exist before the step runs.
     if (isMeetingAction(def.action) && def.action.notice) out.push({ name: def.action.notice, kind: 'message', at: `${key}.action.notice` });
@@ -3640,6 +4569,16 @@ export function templatesNamedBy(wf: EventWorkflow): Array<{ name: string; kind:
       for (const t of wf.types ?? []) for (const [role, decl] of Object.entries(participantRolesOf(t))) {
         if (decl.confers?.brief) out.push({ name: decl.confers.brief, kind: 'prompt', at: `${key}.agent.fromRole (${t} ${role})` });
       }
+    }
+    // A TASK STEP'S TEMPLATES: what is asked, what the holder is told, and an offer's own notice.
+    if (def.task?.ask) out.push({ name: def.task.ask.template, kind: 'message', at: `${key}.task.ask.template` });
+    if (def.task?.assigned) {
+      out.push({ name: def.task.assigned.template, kind: 'message', at: `${key}.task.assigned.template` });
+      if (def.task.assigned.withoutMeetings) out.push({ name: def.task.assigned.withoutMeetings, kind: 'message', at: `${key}.task.assigned.withoutMeetings` });
+    }
+    if (def.task?.notice) {
+      out.push({ name: def.task.notice.template, kind: 'message', at: `${key}.task.notice.template` });
+      if (def.task.notice.redirect) out.push({ name: def.task.notice.redirect, kind: 'message', at: `${key}.task.notice.redirect` });
     }
     if (def.agent) {
       out.push({ name: def.agent.prompt, kind: 'prompt', at: `${key}.agent.prompt` });

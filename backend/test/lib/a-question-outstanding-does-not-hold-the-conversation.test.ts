@@ -14,6 +14,8 @@
  * The queue being EMPTY is what makes releasing safe here, and it is asserted rather than assumed:
  * with nothing unread there is no work a second turn could race for.
  */
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '../..');
@@ -124,11 +126,10 @@ describe('a question outstanding does not hold the conversation', () => {
  */
 describe('a pass still reading keeps the lock it runs under', () => {
   const fs = require('fs');
-  const CORE = path.resolve(ROOT, 'lambda/src/lib/async-processor-core.ts');
   const PROCESSOR = path.resolve(ROOT, 'lambda/src/assistant-async-processor.ts');
 
   it('the finalizer reports whether something still runs on this correlation', () => {
-    const src: string = fs.readFileSync(CORE, 'utf8');
+    const src: string = processorSource();
     expect(src).toContain('}): Promise<{ redispatched: boolean }> {');
     // The re-dispatch exit is the one that must say true.
     expect(src).toContain('return { redispatched: true };');
@@ -152,12 +153,11 @@ describe('a pass still reading keeps the lock it runs under', () => {
  */
 describe('nothing holds a claim it will not release', () => {
   const fs = require('fs');
-  const ROUTER = path.resolve(ROOT, 'lambda/src/router-agent-handler.ts');
   const LOCK = path.resolve(ROOT, 'lambda/src/lib/turn-lock.ts');
 
   it('releases the notice claim when nothing was posted', () => {
     const lock: string = fs.readFileSync(LOCK, 'utf8');
-    const router: string = fs.readFileSync(ROUTER, 'utf8');
+    const router: string = routerSource();
     expect(lock).toContain('export async function releaseNoticeClaim');
     // Only when THIS turn claimed it: mayPost is also true when a notice already exists, and that
     // id belongs to another turn.
@@ -168,7 +168,7 @@ describe('nothing holds a claim it will not release', () => {
     // Drift RETURNS before the claim and the dispatch, so a triage turn that tripped it left the
     // reading undelivered, the queue uncleared, and the triage claim held for a drain that would
     // never happen - while the person watched their messages sit there as waiting.
-    const router: string = fs.readFileSync(ROUTER, 'utf8');
+    const router: string = routerSource();
     expect(router).toContain(
       // WIDENED to every machine-written turn, not only triage. A stop evaluation has the same shape -
       // a machine-written `userMessage` with a real person as sender - and was excluded from nothing,

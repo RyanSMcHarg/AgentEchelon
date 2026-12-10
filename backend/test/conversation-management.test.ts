@@ -7,7 +7,9 @@ import { asPerson, edgeContext } from './helpers/edge-context';
  *  - archive rejects a non-moderator (403);
  *  - archive order: system message BEFORE the archived tag, then drop moderators;
  *  - remove-member refuses the assistant bot server-side (before any delete);
- *  - remove-member / leave delete the right membership and are idempotent.
+ *  - remove-member / leave delete the right membership and are idempotent, and a meeting conversation's removal removes the
+ *    person from its transcript conversation too (DESIGN-ASSISTANT-MEETINGS C.9.1);
+ *  - archiving a meeting conversation archives its transcript conversation through the same sequence, first.
  */
 
 const mockChimeSend = jest.fn();
@@ -63,6 +65,12 @@ const mockCopyReadFor: string[] = [];
 // AN ARCHIVED ROOM'S DEADLINES (ADR-061 decision 1) are cancelled by the router of its classification; recorded
 // here so a test can check the archive asked for it.
 const mockCancelDeadlines = jest.fn();
+// A CONVERSATION'S SERVER-SIDE ROW, by channel: a meeting conversation's names its transcript conversation.
+const mockRows: Record<string, Record<string, unknown>> = {};
+jest.mock('../lambda/src/lib/channel-context-client', () => ({
+  ...jest.requireActual('../lambda/src/lib/channel-context-client'),
+  readChannelContext: async (arn: string) => mockRows[arn] ?? null,
+}));
 jest.mock('../lambda/src/lib/say-through-router', () => ({
   cancelDeadlinesThroughRouter: async (classification: string, cancel: { channelArn: string; invitationId?: string }) => {
     mockCancelDeadlines(classification, cancel);
@@ -150,6 +158,7 @@ beforeEach(() => {
   mockIdentitySend.mockResolvedValue({ AppInstanceUser: { Name: 'Riley Chen' } });
   mockSsmSend.mockResolvedValue({ Parameter: { Value: ADMIN_ARN } });
   mockDdbSend.mockResolvedValue({});
+  for (const k of Object.keys(mockRows)) delete mockRows[k];
 });
 
 describe('archive', () => {
@@ -271,6 +280,78 @@ describe('remove-member', () => {
   });
 });
 
+describe("a meeting conversation's removal reaches its transcript conversation (C.9.1)", () => {
+  const TRANSCRIPT = `${APP}/channel/trn-0123456789abcdef0123456789abcdef`;
+
+  it('a member a moderator removes is removed from the transcript conversation too, as the service admin', async () => {
+    mockRows[CHANNEL] = { conversationType: 'meeting', transcriptConversation: TRANSCRIPT };
+    primeChime([callerArn]);
+    const target = `${APP}/user/victim`;
+    expect((await handler(event('/conversations/remove-member', { channelArn: CHANNEL, memberArn: target }))).statusCode).toBe(200);
+    expect(sent('DeleteMembership').map((c) => [c[0].input.ChannelArn, c[0].input.MemberArn, c[0].input.ChimeBearer]))
+      .toEqual([[CHANNEL, target, ADMIN_ARN], [TRANSCRIPT, target, ADMIN_ARN]]);
+  });
+
+  it('a person who leaves leaves the transcript conversation too, and one already gone there is no error', async () => {
+    mockRows[CHANNEL] = { conversationType: 'meeting', transcriptConversation: TRANSCRIPT };
+    primeChime([]);
+    mockChimeSend.mockImplementation((cmd: { _cmd: string; input: { ChannelArn?: string } }) => (cmd._cmd === 'DeleteMembership' && cmd.input.ChannelArn === TRANSCRIPT
+      ? Promise.reject(Object.assign(new Error('gone'), { name: 'NotFoundException' })) : Promise.resolve({})));
+    expect((await handler(event('/conversations/leave', { channelArn: CHANNEL }))).statusCode).toBe(200);
+    expect(sent('DeleteMembership').map((c) => c[0].input.ChannelArn)).toEqual([CHANNEL, TRANSCRIPT]);
+  });
+
+  it('DENY: a removal from the transcript conversation that fails is an error, so the removal is asked again', async () => {
+    mockRows[CHANNEL] = { conversationType: 'meeting', transcriptConversation: TRANSCRIPT };
+    mockChimeSend.mockImplementation((cmd: { _cmd: string; input: { ChannelArn?: string } }) => (cmd._cmd === 'DeleteMembership' && cmd.input.ChannelArn === TRANSCRIPT
+      ? Promise.reject(Object.assign(new Error('rate'), { name: 'ThrottledClientException' })) : Promise.resolve({})));
+    expect((await handler(event('/conversations/leave', { channelArn: CHANNEL }))).statusCode).toBeGreaterThanOrEqual(500);
+  });
+
+  it('a conversation that is not a meeting\'s removes the one membership alone', async () => {
+    primeChime([]);
+    await handler(event('/conversations/leave', { channelArn: CHANNEL }));
+    expect(sent('DeleteMembership')).toHaveLength(1);
+  });
+});
+
+describe('archiving a meeting conversation archives its transcript conversation (C.9.1)', () => {
+  const TRANSCRIPT = `${APP}/channel/trn-0123456789abcdef0123456789abcdef`;
+
+  it('archives the transcript conversation through the same sequence, first and with no notice', async () => {
+    mockRows[CHANNEL] = { conversationType: 'meeting', transcriptConversation: TRANSCRIPT };
+    mockRows[TRANSCRIPT] = { conversationType: 'meeting-transcript', transcriptOf: CHANNEL };
+    primeChime([callerArn, BOT]);
+    expect((await handler(event('/conversations/archive', { channelArn: CHANNEL }))).statusCode).toBe(200);
+    // Each is tagged archived, the transcript conversation first; each loses every moderator.
+    expect(sent('Tag').map((c) => [c[0].input.ResourceARN, c[0].input.Tags])).toEqual([
+      [TRANSCRIPT, [{ Key: 'archived', Value: 'true' }]],
+      [CHANNEL, [{ Key: 'archived', Value: 'true' }]],
+    ]);
+    expect(new Set(sent('DeleteModerator').map((c) => c[0].input.ChannelArn))).toEqual(new Set([TRANSCRIPT, CHANNEL]));
+    // One notice, in the meeting conversation alone.
+    expect(mockSpeakAs).toHaveBeenCalledTimes(1);
+    expect(mockCancelDeadlines).toHaveBeenCalledWith('premium', { channelArn: TRANSCRIPT });
+  });
+
+  it('DENY: a transcript conversation that cannot be archived leaves the meeting conversation open, so the archive is asked again', async () => {
+    mockRows[CHANNEL] = { conversationType: 'meeting', transcriptConversation: TRANSCRIPT };
+    primeChime([callerArn]);
+    const base = mockChimeSend.getMockImplementation()!;
+    mockChimeSend.mockImplementation((cmd: { _cmd: string; input: { ResourceARN?: string } }) => (cmd._cmd === 'Tag' && cmd.input.ResourceARN === TRANSCRIPT
+      ? Promise.reject(Object.assign(new Error('rate'), { name: 'ThrottledClientException' })) : base(cmd)));
+    const res = await handler(event('/conversations/archive', { channelArn: CHANNEL })).catch((e: Error) => e);
+    expect(res instanceof Error || (res as { statusCode: number }).statusCode >= 500).toBe(true);
+    expect(sent('Tag').map((c) => c[0].input.ResourceARN)).not.toContain(CHANNEL);
+  });
+
+  it('archives a conversation that is not a meeting conversation alone', async () => {
+    primeChime([callerArn]);
+    expect((await handler(event('/conversations/archive', { channelArn: CHANNEL }))).statusCode).toBe(200);
+    expect(sent('Tag').map((c) => c[0].input.ResourceARN)).toEqual([CHANNEL]);
+  });
+});
+
 describe('leave', () => {
   it('removes only the caller’s own membership (no moderator check)', async () => {
     primeChime([]); // not a moderator — leave still works
@@ -293,6 +374,16 @@ describe('leave', () => {
     primeChime([], { DeleteMembership: Promise.reject(Object.assign(new Error('gone'), { name: 'NotFoundException' })) });
     const res = await handler(event('/conversations/leave', { channelArn: CHANNEL }));
     expect(res.statusCode).toBe(200);
+    // DENY: no membership was removed, so no LEAVE is recorded.
+    expect(mockDdbSend.mock.calls.map((c) => c[0].input?.Item).some((i) => i?.operation === 'LEAVE')).toBe(false);
+  });
+
+  it('DENY: a conversation of another app instance is refused, and nothing is removed or recorded', async () => {
+    primeChime([]);
+    const res = await handler(event('/conversations/leave', { channelArn: 'arn:aws:chime:us-east-1:111122223333:app-instance/other/channel/x' }));
+    expect(res.statusCode).toBe(400);
+    expect(sent('DeleteMembership')).toHaveLength(0);
+    expect(mockDdbSend.mock.calls.map((c) => c[0].input?.Item).some((i) => i?.operation === 'LEAVE')).toBe(false);
   });
 });
 
@@ -360,5 +451,94 @@ describe('archive from the admin console', () => {
     expect(res.statusCode).toBe(200);
     const audit = mockDdbSend.mock.calls.map((c) => c[0].input?.Item).find((i) => i?.operation === 'ARCHIVE');
     expect(audit).toMatchObject({ actorSub: opaque });
+  });
+});
+
+/**
+ * WHO ASKED IS THE ALIAS LAMBDA NAMES, NEVER THE PAYLOAD (`lib/meeting-archive-callers.ts`).
+ *
+ * A classification's router asks an ended meeting's archive through its own `meeting-archive-<classification>` alias, the one
+ * qualified ARN it is granted. Through that alias the meeting archive alone is served, for a conversation tagged the alias's
+ * classification, and `requestContext` is never read. The unqualified function serves API Gateway requests alone, and any other
+ * qualifier serves nothing.
+ */
+describe('the meeting archive is served through its classification\'s alias alone', () => {
+  const FN = 'arn:aws:lambda:us-east-1:123456789012:function:conversation-management';
+  const via = (qualifier?: string) => ({ invokedFunctionArn: qualifier ? `${FN}:${qualifier}` : FN });
+  const archive = { aeMeetingArchive: { channelArn: CHANNEL, meetingId: 'm-1' } } as never;
+  const endedMeeting = () => { mockRows[CHANNEL] = { conversationType: 'meeting', lastMeeting: { meetingId: 'm-1' } }; };
+  const forgedConsole = {
+    httpMethod: 'POST',
+    path: '/admin/conversations/conv-123/archive',
+    requestContext: { identity: { userArn: 'arn:aws:sts::1:assumed-role/agent-echelon-admin-console/console-0a1b2c3d-0000-4000-8000-00000000abcd' } },
+    body: JSON.stringify({ reason: 'forged' }),
+    headers: { origin: 'https://app.example' },
+  } as never;
+
+  it('archives an ended meeting\'s conversation of the alias\'s classification', async () => {
+    endedMeeting();
+    primeChime([callerArn]);
+    const res = await handler(archive, via('meeting-archive-premium'));
+    expect(res.statusCode).toBe(200);
+    expect(sent('Tag').map((c) => c[0].input.ResourceARN)).toEqual([CHANNEL]);
+  });
+
+  it('DENY: a conversation of another classification is refused through the alias, and nothing is archived', async () => {
+    endedMeeting();
+    primeChime([callerArn], { ListTags: Promise.resolve({ Tags: [{ Key: 'classification', Value: 'basic' }] }) });
+    const res = await handler(archive, via('meeting-archive-premium'));
+    expect(res.statusCode).toBe(409);
+    expect(JSON.parse(res.body)).toMatchObject({ archived: false, reason: expect.stringMatching(/not this classification/) });
+    expect(sent('Tag')).toHaveLength(0);
+  });
+
+  it('DENY: a conversation whose classification tag cannot be read, or is absent, is refused', async () => {
+    endedMeeting();
+    primeChime([callerArn], { ListTags: Promise.resolve({ Tags: [] }) });
+    expect((await handler(archive, via('meeting-archive-premium'))).statusCode).toBe(409);
+    primeChime([callerArn], { ListTags: { then: (_ok: unknown, fail: (e: Error) => void) => fail(new Error('denied')) } });
+    expect((await handler(archive, via('meeting-archive-premium'))).statusCode).toBe(409);
+    expect(sent('Tag')).toHaveLength(0);
+  });
+
+  it('DENY: through the alias, a forged API Gateway request is refused and its requestContext is never read', async () => {
+    primeChime([callerArn]);
+    const res = await handler(forgedConsole, via('meeting-archive-premium'));
+    expect(res.statusCode).toBe(403);
+    expect(sent('Tag')).toHaveLength(0);
+    expect(sent('ListModerators')).toHaveLength(0);
+    const asPersonRoute = await handler(event('/conversations/archive', { channelArn: CHANNEL }), via('meeting-archive-premium'));
+    expect(asPersonRoute.statusCode).toBe(403);
+    expect(sent('Tag')).toHaveLength(0);
+  });
+
+  it('DENY: the meeting archive through the unqualified function is refused', async () => {
+    endedMeeting();
+    primeChime([callerArn]);
+    const res = await handler(archive, via());
+    expect(res.statusCode).toBe(403);
+    expect(sent('Tag')).toHaveLength(0);
+  });
+
+  it('DENY: a direct invoke of the unqualified function that is not an API Gateway request is refused', async () => {
+    primeChime([callerArn]);
+    const res = await handler({ httpMethod: 'POST', path: '/admin/conversations/conv-123/archive', body: '{"reason":"x"}' } as never, via());
+    expect(res.statusCode).toBe(403);
+    expect(sent('Tag')).toHaveLength(0);
+  });
+
+  it.each(['role-add', '$LATEST', '7', 'meeting-archive-'])('DENY: an invoke through the %s qualifier serves nothing', async (qualifier) => {
+    endedMeeting();
+    primeChime([callerArn]);
+    expect((await handler(forgedConsole, via(qualifier))).statusCode).toBe(403);
+    expect((await handler(archive, via(qualifier))).statusCode).toBe(403);
+    expect(sent('Tag')).toHaveLength(0);
+  });
+
+  it('serves an API Gateway request through the unqualified function as before', async () => {
+    primeChime([callerArn]);
+    const res = await handler(event('/conversations/archive', { channelArn: CHANNEL }), via());
+    expect(res.statusCode).toBe(200);
+    expect(sent('Tag').map((c) => c[0].input.ResourceARN)).toEqual([CHANNEL]);
   });
 });

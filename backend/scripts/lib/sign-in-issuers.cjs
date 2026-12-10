@@ -3,16 +3,18 @@
  * registry (`lib/config/issuers.ts`) by `gen-frontend-env.mjs`.
  *
  * Only the redirect kinds become a button: a provider on this deployment's own pool (`cognito-federated`,
- * through Cognito managed login) and a foreign OpenID Connect issuer (`oidc`, `oidc-entra`). The pool's
- * own people sign in with the password form, so `cognito-pool` is not listed. A `guest` and a
+ * through Cognito managed login), a foreign OpenID Connect issuer (`oidc`, `oidc-entra`), and another
+ * Cognito pool (`cognito-pool` other than `self`, such as a customer pool), signed in through that pool's
+ * own managed login under its one app client exactly as an OIDC issuer is. The deployment's own pool's
+ * people sign in with the password form, so it is not listed. A `guest` and a
  * `host-assertion` issuer have no sign-in screen of their own (guest start, and an assertion the host
  * posts), so neither is listed either, and an `invitation-link` issuer has no sign-in at all: its person
  * joins from an invitation's landing page.
  *
  * PUBLIC FIELDS ONLY. The projection is an allowlist, because the result is baked into a bundle anyone
  * can download: the id, the kind, the display names, the discovery URL, the exact issuer, the OAuth
- * client id (the token audience, which every ID token carries in the clear), the provider name and the
- * admin flag. Clearance, mappings, classifications, tenants, groups and origins never travel.
+ * client id (the token audience, which every ID token carries in the clear), the provider name, another pool's `signIn` (its
+ * providers' names and whether its people use the email form), the admin flag, and the token endpoint's origin from the public discovery document (`withTokenOrigins`). Clearance, mappings, classifications, tenants, groups and origins never travel.
  */
 
 /** The issuer a Cognito pool's tokens carry. Mirrors `cognitoPoolIssuer` in `lib/config/issuers.ts`. */
@@ -33,6 +35,22 @@ function displayNameOf(e) {
 function oneAudience(e) {
   const aud = typeof e.audience === 'string' ? [e.audience] : Array.isArray(e.audience) ? e.audience : [];
   return aud.length === 1 && typeof aud[0] === 'string' && aud[0] ? aud[0] : null;
+}
+
+/**
+ * HOW ANOTHER POOL'S PEOPLE SIGN IN (`signIn`): its providers by name and display name, and whether the email form reaches
+ * its people. The email form signs in under the entry's one client id, which names its pool, so nothing else travels.
+ */
+function signInOf(e) {
+  const s = e.signIn && typeof e.signIn === 'object' ? e.signIn : null;
+  if (!s) return {};
+  const providers = (Array.isArray(s.providers) ? s.providers : [])
+    .filter((p) => p && typeof p.name === 'string' && p.name)
+    .map((p) => ({ name: p.name, displayName: p.displayName && typeof p.displayName === 'object' ? p.displayName : { en: p.name } }));
+  return {
+    ...(providers.length ? { providers } : {}),
+    ...(s.password === true ? { password: true } : {}),
+  };
 }
 
 /**
@@ -59,6 +77,15 @@ function signInIssuers(issuers, { selfPoolId, region } = {}) {
       }
       const issuer = cognitoPoolIssuer(selfPoolId, region);
       entries.push({ ...base, discoveryUrl: discoveryOf(issuer), issuer, providerName: e.providerName });
+    } else if (e.kind === 'cognito-pool') {
+      if (e.pool === 'self' || e.pool === selfPoolId) continue;
+      const clientId = oneAudience(e);
+      if (typeof e.pool !== 'string' || !e.pool || !clientId) {
+        skipped.push({ id: e.id, reason: 'another pool signs in under its one app client, and the entry declares no pool or no single audience' });
+        continue;
+      }
+      const issuer = cognitoPoolIssuer(e.pool, region);
+      entries.push({ ...base, discoveryUrl: discoveryOf(issuer), issuer, clientId, ...signInOf(e) });
     } else if (e.kind === 'oidc' || e.kind === 'oidc-entra') {
       const clientId = oneAudience(e);
       if (!clientId) {
@@ -87,4 +114,43 @@ function viteIssuersLine(entries) {
   return `VITE_ISSUERS='${json}'`;
 }
 
-module.exports = { signInIssuers, viteIssuersLine, cognitoPoolIssuer };
+/** The kinds whose people sign in and hold a token a host page can post. */
+const SIGN_IN_KINDS = new Set(['cognito-pool', 'cognito-federated', 'oidc', 'oidc-entra']);
+
+/**
+ * The origins that may post a signed-in person's token into the widget: every `allowedOrigins` of an issuer
+ * whose people sign in. A guest or host-assertion issuer's hosts are not among them, because those hosts
+ * hold no sign-in token.
+ */
+function widgetSignInHosts(issuers) {
+  const declared = (Array.isArray(issuers) ? issuers : [])
+    .filter((e) => e && SIGN_IN_KINDS.has(e.kind))
+    .flatMap((e) => e.allowedOrigins || []);
+  return [...new Set(declared)];
+}
+
+/**
+ * EACH ENTRY'S TOKEN ENDPOINT ORIGIN, from its discovery document, as `tokenOrigin`. The browser posts the authorization code
+ * there, and the page's policy must name it (`signInOrigins.ts`). For an OpenID Connect issuer it is usually the issuer's own
+ * host; for another Cognito pool it is that pool's managed login domain (`<domain>.auth.<region>.amazoncognito.com`), which
+ * neither the discovery URL nor the issuer names, so without it a customer pool's sign-in is refused by the page on its way
+ * back (dev, 2026-12-04). Only an exact https origin is kept. An entry whose document cannot be read keeps no `tokenOrigin`,
+ * and `onMissing` is told why.
+ */
+async function withTokenOrigins(entries, readDiscovery, onMissing = () => {}) {
+  const out = [];
+  for (const e of entries) {
+    try {
+      const doc = await readDiscovery(e.discoveryUrl);
+      const origin = new URL(String(doc && doc.token_endpoint)).origin;
+      if (!/^https:\/\/[a-z0-9][a-z0-9.-]{0,250}(:\d{1,5})?$/.test(origin)) throw new Error(`token_endpoint origin ${origin} is not one exact https host`);
+      out.push({ ...e, tokenOrigin: origin });
+    } catch (err) {
+      onMissing(e.id, err && err.message ? err.message : String(err));
+      out.push(e);
+    }
+  }
+  return out;
+}
+
+module.exports = { signInIssuers, viteIssuersLine, cognitoPoolIssuer, widgetSignInHosts, withTokenOrigins };

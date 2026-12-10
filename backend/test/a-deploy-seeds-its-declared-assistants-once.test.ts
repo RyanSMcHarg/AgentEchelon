@@ -56,7 +56,7 @@ const ssm = {
 
 const cfg = (classification = 'premium') => ({
   ssm,
-  clients: { identity: { send: jest.fn() }, lex: {} as never },
+  clients: { identity: { send: jest.fn() }, lex: {} as never, lambda: { send: jest.fn() } },
   invokeOwnership: jest.fn(async () => undefined),
   ssmRoot: ROOT, region: 'us-east-1', account: '123456789012',
   appInstanceArn: 'arn:aws:chime:us-east-1:123456789012:app-instance/ai',

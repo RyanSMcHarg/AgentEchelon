@@ -14,37 +14,26 @@
  * `classification` tag and its own `audience` tag, and its ARN is published under the classification's own key
  * (`conversationCreatorArnKey`). A caller reads the key at call time and is granted the invoke by the name
  * pattern, this instance's `Instance` tag and the tag the caller is bounded to (`conversationCreatorInvoke`):
- * the create-conversation API any member classification's, guest start the visitor classification's alone, and a
- * path A bind only a creator tagged `bindTarget`, which a classification's own stack sets when its classification is
- * where a visit continues (`bindTargetOf`).
+ * the create-conversation API any member classification's, and guest start, the registration writer and the bind the
+ * visitor classification's alone.
  */
 import * as cdk from 'aws-cdk-lib';
+import { grantLiveClearance } from './directory-access';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaNodeJs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import { Construct } from 'constructs';
+import { DIRECT_OPEN_ALIAS } from '../../lambda/src/lib/creator-callers';
 import {
-  CHANNEL_FLOW_ARN_SSM_KEY, INSTANCE_NAME, INSTANCE_SSM, RES_PREFIX, SSM_ROOT, STACK_PREFIX, driftChannelCreateStatements, modelArnsForClassification,
-  roomPrimaryReadStatements, messageTemplateReadStatements, type Classification,
+  CHANNEL_FLOW_ARN_SSM_KEY, INSTANCE_NAME, INSTANCE_SSM, RES_PREFIX, SSM_ROOT, STACK_PREFIX, driftChannelCreateStatements, channelTypeIsSetOnlyAtCreation,
+  roomPrimaryReadStatements, messageTemplateReadStatements, sayThroughRouterWiring, surfaceRowDenies, type Classification,
 } from '../stacks/agent-classification-common';
-import { getModelCatalog } from '../config/model-strategy';
 import { INSTANCE_TAG } from '../tagging';
 import { AUDIENCE_TAG } from '../../lambda/src/lib/channel-classification';
 import { defaultProfileRegistry as profiles } from '../profile-registry';
 import { issuersOf } from './trusted-issuers';
-import { bindTargetOf, CONVERSATION_TYPES, GUEST_VISITOR_TYPE, PATTERN_ROOM_TAG_KEY, classificationAllowedForType, isPatternType } from '../config/conversation-types';
-
-/**
- * The tag a creator carries when its classification is where a path A bind continues a visit (`bindTargetOf`).
- * Set by the classification's own stack, so a bind target added or removed changes no caller's grant.
- */
-export const BIND_TARGET_TAG = 'bindTarget';
-
-/** A caller bounded to the creators a visit can continue at: those tagged `bindTarget`. */
-export function bindTargetCreatorsOnly(): Record<string, Record<string, unknown>> {
-  return { StringEquals: { [`aws:ResourceTag/${BIND_TARGET_TAG}`]: 'true' }, Null: { 'aws:ResourceTag/classification': 'false' } };
-}
+import { CONVERSATION_TYPES, PATTERN_ROOM_TAG_KEY, classificationAllowedForType, isPatternType } from '../config/conversation-types';
 
 /** The SSM key a classification's creator ARN is published under, beside its router's. */
 export function conversationCreatorArnKey(classification: string): string {
@@ -119,9 +108,12 @@ export function conversationCreatorInvoke(stack: cdk.Stack, sid: string, bound: 
   ];
 }
 
-/** A caller bounded to the deployment's own people's creators: a member classification's, by its `audience` tag. */
+/**
+ * A caller bounded to the creators of the conversations a signed-in person opens: a member classification's or a shared
+ * one's, by its `audience` tag. Never an outside one's: a visitor's conversation is opened by guest start alone.
+ */
 export function memberCreatorsOnly(): Record<string, Record<string, unknown>> {
-  return { StringEquals: { [`aws:ResourceTag/${AUDIENCE_TAG}`]: 'members' }, Null: { 'aws:ResourceTag/classification': 'false' } };
+  return { StringEquals: { [`aws:ResourceTag/${AUDIENCE_TAG}`]: ['members', 'shared'] }, Null: { 'aws:ResourceTag/classification': 'false' } };
 }
 
 export interface ConversationCreatorProps {
@@ -140,6 +132,15 @@ export interface ConversationCreatorProps {
 
 export class ConversationCreator extends Construct {
   public readonly function: lambda.IFunction;
+  private readonly fn: lambda.Function;
+  /** The alias a person vend opens a 1:1 through (`DIRECT_OPEN_ALIAS`), and the only one that serves it. */
+  public readonly directOpenAlias: lambda.Alias;
+
+  /** The person a direct open admits is read live against the classification (`personReaches`) before the conversation exists. */
+  public grantLiveClearance(appInstanceArn: string, userPoolId: string, additionalPoolIds: string[]): void {
+    // AS ONE MANAGED POLICY: the creator's inline policy is near IAM's per-role bound already.
+    grantLiveClearance(this.fn, { appInstanceArn, userPoolId, additionalPoolIds, managed: true });
+  }
 
   constructor(scope: Construct, id: string, props: ConversationCreatorProps) {
     super(scope, id);
@@ -150,9 +151,9 @@ export class ConversationCreator extends Construct {
     const serviceAdminArn = `${appInstanceArn}/user/${RES_PREFIX}-admin`;
     const issuers = issuersOf(this);
 
-    // THE VISITORS' CLASSIFICATION, whose creator also assesses and retires a visitor's conversation when its
-    // visit carries over (FR26, P-12): it reads the visit's messages and deletes the channel as the service
-    // admin, on a channel of its own classification only, and asks the visitor's assistant's model.
+    // THE VISITORS' CLASSIFICATION, whose creator also names a visit's events and retires a visitor's conversation when its
+    // visit carries over (DESIGN-PROCESSES section 14.2): it reads when the visit started and counts its messages, and deletes the
+    // channel, as the service admin, on a channel of its own classification only, and names the event to its own router.
     const visitorClassification = (issuers.guest()?.clearance as { fixed?: string[] } | undefined)?.fixed?.[0];
     const servesVisits = classification === visitorClassification;
     const ownClassification = { StringEquals: { 'aws:ResourceTag/classification': classification } };
@@ -182,33 +183,11 @@ export class ConversationCreator extends Construct {
             ...(servesVisits ? [
               new iam.PolicyStatement({
                 sid: 'VisitReadAndRetireOwnClassificationChannel',
-                actions: ['chime:ListChannelMessages', 'chime:DeleteChannel'],
+                actions: ['chime:DescribeChannel', 'chime:ListChannelMessages', 'chime:DeleteChannel'],
                 resources: [`${appInstanceArn}/channel/*`],
                 conditions: ownClassification,
               }),
-              new iam.PolicyStatement({ sid: 'VisitReadAndRetireAsTheServiceAdmin', actions: ['chime:ListChannelMessages', 'chime:DeleteChannel'], resources: [serviceAdminArn] }),
-              new iam.PolicyStatement({
-                sid: 'VisitAssessedOnTheAssistantsModel',
-                actions: ['bedrock:InvokeModel'],
-                resources: modelArnsForClassification(classification as Classification, getModelCatalog(stack.region, stack.account)),
-              }),
-              new iam.PolicyStatement({
-                sid: 'VisitAssessedWithTheAssistantsVersion',
-                actions: ['ssm:GetParameter'],
-                resources: [
-                  `arn:aws:ssm:${stack.region}:${stack.account}:parameter${SSM_ROOT}/assistant/*/definition`,
-                  // THE CLASSIFICATION'S GUARDRAIL CATALOG, which this stack publishes.
-                  `arn:aws:ssm:${stack.region}:${stack.account}:parameter${SSM_ROOT}/assistant/${classification}/guardrails`,
-                ],
-              }),
-              // WHAT THE MODEL WROTE PASSES THE CLASSIFICATION'S OWN GUARDRAIL before it is stored or shown, by the
-              // classification tag this stack puts on everything it holds: this classification's, and no other's.
-              new iam.PolicyStatement({
-                sid: 'VisitAssessmentPassesTheClassificationsGuardrail',
-                actions: ['bedrock:ApplyGuardrail'],
-                resources: [`arn:aws:bedrock:${stack.region}:${stack.account}:guardrail/*`],
-                conditions: ownClassification,
-              }),
+              new iam.PolicyStatement({ sid: 'VisitReadAndRetireAsTheServiceAdmin', actions: ['chime:DescribeChannel', 'chime:ListChannelMessages', 'chime:DeleteChannel'], resources: [serviceAdminArn] }),
             ] : []),
           ],
         }),
@@ -224,6 +203,7 @@ export class ConversationCreator extends Construct {
       },
       managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole')],
     });
+    channelTypeIsSetOnlyAtCreation(this, role);
     // WHO will be in the conversation, written before the assistant is added (SPEC-USER-PROFILE-AND-ONBOARDING
     // §2), so the welcome reads it. UpdateItem only.
     role.addToPolicy(new iam.PolicyStatement({
@@ -231,16 +211,16 @@ export class ConversationCreator extends Construct {
       actions: ['dynamodb:UpdateItem'],
       resources: [props.channelContextTableArn],
     }));
+    // NO SURFACE ROW AND NO STATUS MESSAGE INDEX (`surfaceRowDenies`): the write above reaches conversation rows, never a surface's.
+    for (const stmt of surfaceRowDenies(props.channelContextTableArn, classification, { ownStatusMessage: false })) role.addToPolicy(stmt);
     // A room is created for its classification's primary and tagged with it (§3.8).
     for (const stmt of roomPrimaryReadStatements(stack, [classification])) role.addToPolicy(stmt);
     // THE ROOM IS NAMED FROM ITS ASSISTANT'S conversation-name TEMPLATE (`conversation-name.ts`): a visitor's and a
     // customer's room are created with that name, so the creator reads this classification's message templates.
     for (const stmt of messageTemplateReadStatements(stack, props.templateBucketArn, classification)) role.addToPolicy(stmt);
-    // THE VISITOR'S ASSISTANT'S VERSION IS READ WHOLE, its persona and pack bodies included: an assessment runs on
-    // the version that was approved or does not run (`resolveActiveProfile`), so its bodies must be readable here.
-    if (servesVisits) {
-      role.addToPolicy(new iam.PolicyStatement({ actions: ['s3:GetObject'], resources: [`${props.templateBucketArn}/profiles/*`] }));
-    }
+    // A VISIT'S EVENTS ARE NAMED TO THIS CLASSIFICATION'S OWN ROUTER, which runs the visitor assistant's workflow on them.
+    const visitNaming = servesVisits ? sayThroughRouterWiring(this, [classification], ['workflows'], { resolvesPrimary: false }) : undefined;
+    for (const stmt of visitNaming?.statements ?? []) role.addToPolicy(stmt);
 
     const fn = new lambdaNodeJs.NodejsFunction(this, 'Function', {
       functionName: conversationCreatorName(classification),
@@ -263,17 +243,16 @@ export class ConversationCreator extends Construct {
         // THE CLASSIFICATION THIS FUNCTION CREATES, and the only one.
         CREATOR_CLASSIFICATION: classification,
         TEMPLATE_BUCKET: props.templateBucketName,
-        // The visitor's assistant's model is named by catalog key and resolved to its id per account.
-        ...(servesVisits ? { AWS_ACCOUNT_ID: stack.account, PROFILE_BODY_BUCKET: props.templateBucketName } : {}),
+        ...(visitNaming?.env ?? {}),
       },
       role,
     });
     // WHO THE CREATOR IS FOR, which a caller's invoke is bounded by (`memberCreatorsOnly`).
     cdk.Tags.of(fn).add(AUDIENCE_TAG, profiles.audienceOf(classification));
-    // WHETHER A VISIT MAY CONTINUE HERE, which the credential exchange's bind invoke is bounded by
-    // (`bindTargetCreatorsOnly`). The handler still refuses any other (`bindTargetOf`).
-    if (bindTargetOf(GUEST_VISITOR_TYPE, classification)) cdk.Tags.of(fn).add(BIND_TARGET_TAG, 'true');
     this.function = fn;
+    this.fn = fn;
+    // A PERSON VEND OPENS A 1:1 THROUGH THIS ALIAS ALONE, and the function serves nothing else through it (`creator-callers.ts`).
+    this.directOpenAlias = new lambda.Alias(this, 'DirectOpen', { aliasName: DIRECT_OPEN_ALIAS, version: fn.currentVersion });
 
     new ssm.StringParameter(this, 'Arn', {
       parameterName: conversationCreatorArnKey(classification),
@@ -281,23 +260,37 @@ export class ConversationCreator extends Construct {
       description: `The ${classification} classification's conversation creator, which a caller finds by name at call time`,
     });
   }
+
+  /**
+   * A VISITOR'S PATH WARMED (`lambda/src/lib/warm-up.ts`): a warm-up that reaches this creator goes on to `target`, the
+   * classification's assistant's handler, which this creator may invoke for nothing else.
+   */
+  warmsUp(target: lambda.IFunction): void {
+    this.fn.addEnvironment('WARM_UP_TARGET', target.functionName);
+    // Its own managed policy: the visitors' creator's inline policy is at its bound (lib/constructs/inline-policy-budget.ts).
+    this.fn.role!.addManagedPolicy(new iam.ManagedPolicy(this, 'WarmUpPolicy', {
+      statements: [new iam.PolicyStatement({ sid: 'WarmUpTheAssistantsHandler', actions: ['lambda:InvokeFunction'], resources: [target.functionArn] })],
+    }));
+  }
 }
 
 /**
  * WHAT IAM REFUSES THE CREATOR WHATEVER ITS CODE ASKS: a conversation of a type its classification does not permit, and a
- * pattern conversation tagged with anything but a declared pattern type. Denies, so no allow elsewhere outweighs them.
+ * pattern conversation tagged with anything but a declared pattern type. Denies, so no allow elsewhere outweighs them. Each is on the
+ * one call that stamps a conversation's tags, `TagResource` on the new channel (every creator creates untagged and then tags it,
+ * `createConversationCore`), so a tag write that names no type or another type is refused.
  */
 export function creatorTypeBounds(classification: string, appInstanceArn: string): iam.PolicyStatement[] {
   const permitted = Object.keys(CONVERSATION_TYPES).filter((k) => classificationAllowedForType(k, classification)).sort();
   const patterns = permitted.filter((k) => isPatternType(k));
-  const resources = [appInstanceArn, `${appInstanceArn}/channel/*`];
+  const resources = [`${appInstanceArn}/channel/*`];
   return [
     new iam.PolicyStatement({
-      sid: 'NeverCreateATypeTheClassificationDoesNotPermit', effect: iam.Effect.DENY, actions: ['chime:CreateChannel'], resources,
+      sid: 'NeverCreateATypeTheClassificationDoesNotPermit', effect: iam.Effect.DENY, actions: ['chime:TagResource'], resources,
       conditions: { StringNotEquals: { 'aws:RequestTag/conversationType': permitted } },
     }),
     new iam.PolicyStatement({
-      sid: 'NeverTagAPatternConversationOfAnotherType', effect: iam.Effect.DENY, actions: ['chime:CreateChannel'], resources,
+      sid: 'NeverTagAPatternConversationOfAnotherType', effect: iam.Effect.DENY, actions: ['chime:TagResource'], resources,
       conditions: patterns.length
         ? { StringNotEquals: { [`aws:RequestTag/${PATTERN_ROOM_TAG_KEY}`]: patterns }, Null: { [`aws:RequestTag/${PATTERN_ROOM_TAG_KEY}`]: 'false' } }
         : { Null: { [`aws:RequestTag/${PATTERN_ROOM_TAG_KEY}`]: 'false' } },

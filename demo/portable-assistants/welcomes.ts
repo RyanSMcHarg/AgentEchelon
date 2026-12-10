@@ -25,6 +25,7 @@
  */
 import type { EventWorkflow } from '../../backend/lambda/src/lib/event-workflow.js';
 import type { WelcomeOpeningStep } from '../../backend/lambda/src/lib/welcome-orientation.js';
+import { INTEGRATED_SERVICE_TEAM, SERVICE_TEAM } from './service-team.js';
 
 /** A welcome that says one opening, in the rooms `types` names (none: every room no other welcome names). */
 function opens(opening: WelcomeOpeningStep, types?: string[]): EventWorkflow {
@@ -46,7 +47,8 @@ function opens(opening: WelcomeOpeningStep, types?: string[]): EventWorkflow {
  * the room is the same company's, and what distinguishes this assistant is what it reaches, so the difference is carried
  * by `accessBlurb` and `examples`.
  *
- * AND A DIFFERENT OPENING ENTIRELY IN AN ALERT ROOM. In an `ops` conversation the clause assembly says nothing useful:
+ * AND A DIFFERENT OPENING ENTIRELY IN AN INCIDENT CONVERSATION. In the service team's incident conversation (`SERVICE_TEAM`,
+ * service-team.ts) the clause assembly says nothing useful:
  * the room is spawned, so the assembly suppresses the introduction (correctly - nobody arrived cold) and prints only the
  * continuity line, which is the ROOM's and therefore identical for every assistant in it. The text below replaces it with
  * what this assistant is actually for, and names the event. `{{eventSummary}}` sits on its own line because a line whose
@@ -69,26 +71,27 @@ export const OPS_WELCOME: Record<string, EventWorkflow> = {
       'I also know the AgentEchelon platform that powers this demo - ask me "how does AgentEchelon work?" '
       + 'or "how do I customize it?"',
   }),
-  'welcome-ops': opens({
+  'welcome-incident': opens({
     text:
       '{{eventSummary}}\n'
       + 'Ask me what\'s happening; I\'ll start from the metrics and alarm state.',
-  }, ['ops']),
-  // THE OPERATIONS TEAM'S STANDING ROOM, whose workflows this assistant runs (`workflowOwner` on `ops-team`). The platform
+  }, [SERVICE_TEAM.incidentType]),
+  // THE SERVICE TEAM'S STANDING CONVERSATION, whose workflows this assistant runs (`workflowOwner` on its type). The platform
   // opens it with no event behind it, so the classification's orientation (a company introduction and leadership examples)
-  // answers a question nobody in this room is asking. It says what the room is, who is in it and why that changes on its
-  // own. `{{topic}}` is the label the room was opened with; its line drops if the room carries none.
-  'welcome-ops-team': opens({
+  // answers a question nobody in this conversation is asking. It says what the conversation is, who is in it and why that
+  // changes on its own. `{{topic}}` is the label the conversation was opened with; its line drops if it carries none.
+  'welcome-team': opens({
     text:
-      'This is the ops team\'s conversation.\n'
+      `This is the ${SERVICE_TEAM.service} team's conversation.\n`
       + 'It\'s for {{topic}}.\n'
-      + 'Members follow the ops group. Ask me about the deployment; alerts open their own conversations.',
-  }, ['ops-team']),
+      + `Members follow the ${SERVICE_TEAM.group} group. Ask me about the deployment; alerts open their own conversations.`,
+  }, [SERVICE_TEAM.teamType]),
 };
 
 /**
- * The premium PRIMARY, the Advisor, in an alert room and the operations team's standing room only. It is a member of both
- * and the primary of both; the ops assistant owns their workflows (`workflowOwner`).
+ * The premium PRIMARY, the Advisor, in the service team's incident conversation and its standing conversation only, in both editions
+ * (the Advisor's version is the same whichever Ops version is active). It is a
+ * member of both and the primary of both; the ops assistant owns their workflows (`workflowOwner`).
  *
  * NO WELCOME FOR EVERY OTHER ROOM, AND THAT IS THE DESIGN RATHER THAN AN OMISSION. This assistant's ordinary opening is
  * the platform's `welcome`, which says the premium classification's configured orientation, written for it and seeded
@@ -96,17 +99,17 @@ export const OPS_WELCOME: Record<string, EventWorkflow> = {
  * deployment reads.
  *
  * IT SAYS WHAT IT IS THERE FOR, AND RE-TELLS NEITHER THE EVENT NOR THE ROOM. The ops assistant reads the telemetry and runs
- * the runbook; the Advisor is the room's customer side: which customer accounts an incident reaches, what they are worth
+ * the runbook; the Advisor is the conversation's customer side: which customer accounts an incident reaches, what they are worth
  * and when they renew, and who their account contacts are, whom it can bring into the call.
  */
 export const ADVISOR_WELCOME: Record<string, EventWorkflow> = {
-  'welcome-ops': opens({
+  'welcome-incident': opens({
     text: 'I\'m Advisor, here for the customer side of this incident. Ask me which customers are affected, what their accounts '
       + 'are worth and when they renew, and who their account contacts are; once the call is running I can bring their '
       + 'account teams in.',
-  }, ['ops']),
-  'welcome-ops-team': opens({
+  }, [SERVICE_TEAM.incidentType, INTEGRATED_SERVICE_TEAM.incidentType]),
+  'welcome-team': opens({
     text: 'I\'m Advisor, here for the customer side. When something breaks, ask me which customers it reaches and who their '
       + 'account contacts are.',
-  }, ['ops-team']),
+  }, [SERVICE_TEAM.teamType, INTEGRATED_SERVICE_TEAM.teamType]),
 };

@@ -94,7 +94,7 @@ function stacksThatGrantInvoke(): Array<{ name: string; template: Template }> {
   return out;
 }
 
-interface Statement { Action?: unknown; Resource?: unknown; Condition?: Record<string, Record<string, unknown>> }
+interface Statement { Effect?: string; Action?: unknown; Resource?: unknown; Condition?: Record<string, Record<string, unknown>> }
 
 /** Conditioned on this instance's tag and a classification (`ownInstanceFunctions`). */
 function boundToThisInstance(s: Statement): boolean {
@@ -189,13 +189,14 @@ describe('invoke grants name this deployment', () => {
     // id on this instance's classification functions (Battle deploys before the classification stacks,
     // so their ARNs cannot be named), and no vend.
     const battle = stacks.find((s) => s.name === 'Battle')!.template;
-    const invokes = invokeStatements(battle).filter((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]).includes('lambda:InvokeFunction'));
+    // The Allows: each pattern's Deny on its qualified ARNs (`invokeByPattern`) narrows it and needs no bound.
+    const invokes = invokeStatements(battle).filter((s) => s.Effect !== 'Deny' && (Array.isArray(s.Action) ? s.Action : [s.Action]).includes('lambda:InvokeFunction'));
     expect(invokes.length).toBeGreaterThan(0);
     for (const s of invokes) {
       const resources = (Array.isArray(s.Resource) ? s.Resource : [s.Resource]).map((r) => JSON.stringify(r));
       const reachesAFunction = resources.some((r) => /:function:/.test(r));
       if (!reachesAFunction) continue;
-      expect(resources.every((r) => r.includes(`:function:${STACK_PREFIX}*-AgentHandler*`))).toBe(true);
+      expect(resources.every((r) => r.includes(`:function:${STACK_PREFIX}*-AgentHandler*`) || r.includes(`:function:${STACK_PREFIX}*-RouterNotices*`))).toBe(true);
       expect(boundToThisInstance(s)).toBe(true);
     }
   });

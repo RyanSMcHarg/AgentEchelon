@@ -14,6 +14,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { NOTHING_TO_POST, isNothingToPost } from '../../lambda/src/lib/lex-envelope';
+import { routerSource } from '../helpers/router-source';
 
 const mockMessagingSend = jest.fn();
 const mockLambdaSend = jest.fn();
@@ -63,7 +64,7 @@ const callbackFor = (messageId: string) => mockMessagingSend.mock.calls
   .find((cmd) => cmd?.__type === 'Callback' && cmd?.input?.ChannelMessage?.MessageId === messageId);
 
 describe('the join returns NOTHING_TO_POST wherever a run greets the room', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
   const join = router.slice(router.indexOf("if (lexIntentName === 'WelcomeIntent'"), router.indexOf('// A PERSON OF ANOTHER ISSUER'));
 
   it('no return of the join is a silent close, which Amazon Chime SDK turns into {"Code":500}', () => {
@@ -73,11 +74,14 @@ describe('the join returns NOTHING_TO_POST wherever a run greets the room', () =
 
   it('a conversation-opened owner and a finished welcome run each return it', () => {
     expect(join).toContain("if (channelArn && arrivals === 'conversation-opened') return formatLexNothingToPost(event);");
-    expect(join).toMatch(/await runWorkflowFor\(loaded\.welcome\.name, loaded\.welcome\.workflow, \{\n\s+event: 'assistant-joined'[\s\S]*?\n\s+return formatLexNothingToPost\(event\);/);
+    // The welcome run is the workflows function's (DESIGN-ROUTER-DECOMPOSITION section 5): the join hands it off and posts nothing.
+    expect(join).toMatch(/await handOffAsync\('aeTurnWelcome', \{[\s\S]*?\n\s+\}\);\n\s+return formatLexNothingToPost\(event\);/);
+    expect(router).toMatch(/await runWorkflowFor\(loaded\.welcome\.name, loaded\.welcome\.workflow, \{\n\s+event: 'assistant-joined'/);
   });
 
   it('what it returns is the one marker message the flow recognizes', () => {
-    const fn = router.slice(router.indexOf('export function formatLexNothingToPost('));
+    const envelope = read('lib/lex-envelope.ts');
+    const fn = envelope.slice(envelope.indexOf('export function formatLexNothingToPost('));
     expect(fn).toMatch(/^export function formatLexNothingToPost\(event: LexEvent\): LexResponse \{\n\s+return formatLexResponse\(event, \[\{ contentType: 'PlainText', content: NOTHING_TO_POST \}\]\);\n\}/);
     expect(isNothingToPost(materialized(NOTHING_TO_POST))).toBe(true);
   });
@@ -129,5 +133,28 @@ describe('the channel flow denies it, and only it', () => {
     const cb = callbackFor('m-welcome');
     expect(cb).toBeTruthy();
     expect(cb?.input?.DeleteResource).toBeFalsy();
+  });
+});
+
+describe('a join never closes silent, whatever ended it', () => {
+  const { formatLexSilentResponse } = jest.requireActual('../../lambda/src/lib/lex-envelope') as typeof import('../../lambda/src/lib/lex-envelope');
+  const lex = (name: string, inputTranscript = '') => ({
+    sessionState: { intent: { name }, sessionAttributes: { keep: 'me' } }, inputTranscript,
+  }) as never;
+
+  it('a silent reply to a join posts the one message the channel flow denies, so Amazon Chime SDK posts no status code', () => {
+    const out = formatLexSilentResponse(lex('WelcomeIntent'));
+    expect(out.messages).toEqual([{ contentType: 'PlainText', content: NOTHING_TO_POST }]);
+    expect(out.sessionState.sessionAttributes).toEqual({ keep: 'me' });
+  });
+
+  it('a silent reply to anything else stays an empty envelope, including a WelcomeIntent someone typed into', () => {
+    expect(formatLexSilentResponse(lex('FallbackIntent')).messages).toEqual([]);
+    expect(formatLexSilentResponse(lex('WelcomeIntent', 'yes')).messages).toEqual([]);
+  });
+
+  it('a refused first read logs which assistant and which error, so the next one names its cause', () => {
+    const src = fs.readFileSync(path.join(__dirname, '../../lambda/src/lib/router/channel-lookup.ts'), 'utf8');
+    expect(src).toContain("channelArn, assistant: STATIC_CLASSIFICATION, bot: botArn.split('/').pop(), error: (err as { name?: string })?.name,");
   });
 });

@@ -7,12 +7,15 @@
  *  - attaching an alarm in the console's API makes one rule, named by convention, whose one target is the relay, and tags the
  *    team room, whose ARN is the convention's;
  *  - the alarm entering ALARM starts `incident-triage` in that room, which asks the on-call to triage it on the incident card;
- *    confirming opens an `ops` child at its classification, led by the on-call, its own first look runs, and the team's room is
+ *    confirming opens the service team's incident conversation (`SERVICE_TEAM`) at its classification, led by the on-call, its own first look runs, and the team's room is
  *    told where it is, and nothing else;
  *  - a second state change inside the window opens no second child, and detaching removes the rule and the tag;
  *  - resolving moves the incident's run on: its runbook tasks are cancelled, the root-cause investigation stays open, and the
  *    team's room is told "resolved" once; the post-incident review starts only once the investigation is complete, and the
  *    team's room hears nothing more when the run ends after it.
+ *
+ * THE INCIDENT IS THE CLIENT EDITION'S: the Ops version's own `incident-triage` and `ops-room` (`opsEventWorkflows`), on the service
+ * team's two conversation types, which the deployment declares.
  *
  * THE RUN OWNS WHAT IT TOUCHES: one alarm, the rule, the child, the on-call group's one member, and the ops assistant's version, each
  * returned. The team room stands, as it always does.
@@ -33,7 +36,9 @@ import { pollFor } from './helpers/task-backend';
 import { noteProgress } from './helpers/watchdog/current';
 import { SSM_ROOT, STACK_PREFIX } from './helpers/stack-prefix';
 import { awsv } from './helpers/aws';
-import { SHIPPED_EVENT_WORKFLOWS } from '../../backend/lambda/src/lib/event-workflow';
+import { opsEventWorkflows } from '../../demo/portable-assistants/ops-assistant-manifest';
+import { SERVICE_TEAM, SERVICE_TEAM_CONVERSATION_TYPES } from '../../demo/portable-assistants/service-team';
+import { installDeploymentConversationTypes } from '../../backend/lib/config/conversation-types';
 import { withWorkflowFor } from './helpers/version-under-test';
 import { replacingDraft, draftIdOf } from './helpers/profile-draft';
 import { pressCard } from './helpers/workflow-task';
@@ -41,16 +46,22 @@ import { joinMembershipGroup } from './helpers/team-group';
 import { acknowledge, press, forgetChild, isLive, liveTaskAt, opsRoomsOf as opsRoomsFor, posts, postsUntil, removeTasksHeldBy, runTasksIn, saysTemplate, ssmValue } from './helpers/ops-incident';
 
 const RUN = process.env.INCIDENT_TRIAGE_E2E === '1';
+// THE DEPLOYMENT DECLARES THE SERVICE TEAM'S TYPES (`npm run demo:team-room -- config`), as every handler installs them from its
+// registry rows, so this run reads them the same way: the team's membership group, its on-call and the incident type.
+installDeploymentConversationTypes(SERVICE_TEAM_CONVERSATION_TYPES);
+
 const haveCreds = () => Boolean(process.env.AWS_PROFILE || process.env.AWS_ACCESS_KEY_ID || process.env.AWS_SESSION_TOKEN);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const STAMP = Date.now().toString(36);
 const ALARM = `${STACK_PREFIX}-e2e-incident-${STAMP}`;
-const ON_CALL_GROUP = 'ops-on-call';
+const ON_CALL_GROUP = SERVICE_TEAM.onCallGroup;
 /** The team room's type and classification, which the trigger routes name. */
-const TEAM = 'ops-team';
+const TEAM = SERVICE_TEAM.teamType;
 const AT = 'premium';
 /** The child conversations this run's alarm opened for the on-call. */
-const opsRoomsOf = (leadArn: string) => opsRoomsFor(leadArn, ALARM);
+const opsRoomsOf = (leadArn: string) => opsRoomsFor(leadArn, ALARM, SERVICE_TEAM.incidentType);
+/** The client edition's incident workflows, as the Ops version imports them. */
+const CLIENT = opsEventWorkflows();
 
 test.describe.serial('an AWS event opens an incident from the team\'s room (incident-triage)', () => {
   guardBackendErrors('an-aws-event-opens-an-incident-from-the-team-room');
@@ -89,7 +100,7 @@ test.describe.serial('an AWS event opens an incident from the team\'s room (inci
     lead = opsLead;
     test.skip(!ssmValue(`${SSM_ROOT}/assistant-assignments/premium/ops/assistants/ops-premium`), 'premium has no ops assistant on this deployment (npm run add-assistant-role)');
     leadArn = await personArnOf(opsLead!);
-    // THE ASSISTANT THAT OWNS THE OPS ROOMS' WORKFLOWS (`workflowOwner` on `ops` and `ops-team`), whose version the incident runs on.
+    // THE ASSISTANT THAT OWNS THE SERVICE TEAM'S WORKFLOWS (`workflowOwner` on both of its types), whose version the incident runs on.
     owner = liveAssistantFor('premium', 'ops');
     bearer = ssmValue(`${SSM_ROOT}/app-instance-admin-arn`) || leadArn;
     const creds = await getTestCredentials();
@@ -142,8 +153,8 @@ test.describe.serial('an AWS event opens an incident from the team\'s room (inci
     const exported = await signedCall(adminUrl('assistant-admin', '/admin/profiles/export'), admin!, 'POST', { profileName: owner, draft: true });
     const body = (exported.body?.manifest?.body ?? {}) as { eventWorkflows?: Record<string, any>; workflows?: string[] };
     const patch: Record<string, unknown> = {
-      eventWorkflows: withWorkflowFor({ eventWorkflows: { ...(body.eventWorkflows ?? {}), 'incident-triage': JSON.parse(JSON.stringify(SHIPPED_EVENT_WORKFLOWS['incident-triage'])) } },
-        'ops-room', JSON.parse(JSON.stringify(SHIPPED_EVENT_WORKFLOWS['ops-room']))),
+      eventWorkflows: withWorkflowFor({ eventWorkflows: { ...(body.eventWorkflows ?? {}), 'incident-triage': JSON.parse(JSON.stringify(CLIENT['incident-triage'])) } },
+        'ops-room', JSON.parse(JSON.stringify(CLIENT['ops-room']))),
       ...(Array.isArray(body.workflows) && body.workflows.length && !body.workflows.includes('incident_first_look') ? { workflows: [...body.workflows, 'incident_first_look'] } : {}),
     };
     const edited = await signedCall(adminUrl('assistant-admin', '/admin/profiles/draft'), admin!, 'POST', { profileName: owner, patch, configId: draftIdOf(created) });
@@ -168,7 +179,7 @@ test.describe.serial('an AWS event opens an incident from the team\'s room (inci
     expect(attached.status, JSON.stringify(attached.body).slice(0, 400)).toBe(200);
     ruleId = attached.body.id;
     teamRoom = attached.body.channelArn;
-    expect(teamRoom).toMatch(/\/channel\/team-ops-team-premium$/);
+    expect(teamRoom.endsWith(`/channel/team-${TEAM}-${AT}`), teamRoom).toBe(true);
     ruleName = String(attached.body.ruleArn).split('rule/')[1];
     expect(ruleName).toContain(`premium-trigger-${ruleId}`);
 
@@ -179,7 +190,7 @@ test.describe.serial('an AWS event opens an incident from the team\'s room (inci
     expect(targets[0].Arn).toContain('EventTriggerRelay');
     const tags = awsv(['chime-sdk-messaging', 'list-tags-for-resource', '--resource-arn', teamRoom]);
     const tagOf = (k: string) => ((tags?.Tags ?? []) as Array<{ Key: string; Value: string }>).find((t) => t.Key === k)?.Value;
-    expect(tagOf('team-room')).toBe('ops-team');
+    expect(tagOf('team-room')).toBe(TEAM);
     expect(tagOf(`event-rule:${ruleId}`)).toBe('incident-triage');
   });
 
@@ -332,7 +343,7 @@ test.describe.serial('an AWS event opens an incident from the team\'s room (inci
 
     // THE CONFIRMATION, TO THE ON-CALL ALONE, naming the steps still open by their declared labels, with its card.
     const confirming = saysTemplate('incident-resolve-confirm');
-    const labels = Object.values(SHIPPED_EVENT_WORKFLOWS['ops-room'].states).map((st) => st.label).filter((l): l is string => !!l);
+    const labels = Object.values(CLIENT['ops-room'].states).map((st) => st.label).filter((l): l is string => !!l);
     noteProgress('harness', 'waiting for the confirmation');
     const asked = (await postsUntil(child, leadArn, (p) => p.some((m) => confirming(m.text)), { timeoutMs: 60_000 })).filter((m) => confirming(m.text));
     console.log(`[what the on-call reads] the confirmation:\n--- ${asked[0]?.text}`);
@@ -360,7 +371,7 @@ test.describe.serial('an AWS event opens an incident from the team\'s room (inci
 
     // THE TEAM'S ROOM IS TOLD IT RESOLVED, once, by the incident conversation's run at the resolve (DESIGN-PROCESSES O24), the
     // path this spec drives, and neither of the other endings.
-    expect(SHIPPED_EVENT_WORKFLOWS['ops-room'].states['tell-team']?.send).toMatchObject({ template: 'incident-resolved-team', in: 'opener' });
+    expect(CLIENT['ops-room'].states['tell-team']?.send).toMatchObject({ template: 'incident-resolved-team', in: 'opener' });
     const told = (await postsUntil(teamRoom, leadArn, (p) => p.some((m) => aboutRoom(child)(m) && resolved(m.text)), { timeoutMs: 90_000 })).filter(aboutRoom(child));
     console.log(`[what the room reads] the team's room, after the resolve:\n${told.map((m) => m.text).join('\n')}`);
     expect(told.filter((m) => resolved(m.text)), "the team's room is told the incident is resolved, once").toHaveLength(1);

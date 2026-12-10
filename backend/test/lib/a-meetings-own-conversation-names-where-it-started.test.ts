@@ -16,8 +16,9 @@ import * as path from 'path';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 import { renderMessageTemplate } from '../../lambda/src/lib/message-template';
 import { SHIPPED_EVENT_WORKFLOWS, continuationClaim, runStanding, stepLabel } from '../../lambda/src/lib/event-workflow';
+import { routerSource } from '../helpers/router-source';
 
-const router = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const fnOf = (name: string): string => {
   const start = router.search(new RegExp(`\\n(export )?(async )?function ${name}[(<]`));
   expect(start).toBeGreaterThan(-1);
@@ -41,13 +42,13 @@ describe('the started card in a meeting\'s own conversation', () => {
     });
     const card = say({
       room_name: 'Customer API errors', room_link: '?conversation=conv-ops-1', about: 'Customer API errors', lead: 'Jordan',
-      status: label(at.current), next_steps: label(at.next), dashboard_link: '?conversation=conv-ops-1',
+      status: label(at.current), next_steps: label(at.next), dashboard_link: '?conversation=conv-ops-1&view=dashboard',
     });
     expect(card).toContain('started from another conversation, Customer API errors: [open it](?conversation=conv-ops-1)');
     expect(card).toContain('- Now: Customer impact');
     expect(card).toContain('- Next: Cause and recommended action, Mitigation decision, Mitigation change, Recovery check');
     expect(card).toContain('- Lead: Jordan');
-    expect(card).toContain('- [Dashboard](?conversation=conv-ops-1)');
+    expect(card).toContain('- [Dashboard](?conversation=conv-ops-1&view=dashboard)');
     expect(card).not.toMatch(/this conversation/i);
   });
 
@@ -73,5 +74,8 @@ describe('the started card in a meeting\'s own conversation', () => {
     const standing = fnOf('meetingRoomStanding');
     expect(standing).toContain('const standing = await standingOf(opened.workflow, runKey, room);');
     expect(standing).toContain("if (!standing || standing.ended || (!standing.current.length && !standing.next.length)) return {};");
+    // ITS DASHBOARD LINK OPENS THE ROOM'S DASHBOARD VIEW, through the one helper the status message and a surface link through.
+    expect(standing).toContain('conversationDashboardLink(room)');
+    expect(standing).not.toMatch(/conversationRef\(/);
   });
 });

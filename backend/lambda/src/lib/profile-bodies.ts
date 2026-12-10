@@ -34,6 +34,7 @@
  * deploy-time writer, on its own prefix only.
  */
 import { roleTasksOf } from './intent-workflow.js';
+import { delegationReachOf } from './fan-out-delegation.js';
 import { createHash } from 'crypto';
 import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import type { ProfileDefinition } from './active-profile.js';
@@ -45,7 +46,7 @@ import { writesAsTeam } from './team-scoped-writer.js';
 import { canonicalize } from './canonical-json.js';
 
 /** The body fields large enough to warrant indirection. Both are prose/JSON authored per version. */
-export type ProfileBodyField = 'persona' | 'intentPack' | 'intentWorkflows' | 'eventWorkflows';
+export type ProfileBodyField = 'persona' | 'intentPack' | 'intentWorkflows' | 'eventWorkflows' | 'delegation' | 'processes';
 
 /** Where a body lives. Stored in the definition in place of the body itself. */
 export interface ProfileBodyRef {
@@ -416,6 +417,27 @@ export async function offloadBodies(def: ProfileDefinition, deps?: BodyStoreDeps
     const eventRoleTasks = roleTasksOf(def.eventWorkflows as never);
     out = { ...rest, eventWorkflowsRef, eventWorkflowsListed, ...(eventRoleTasks.length ? { eventRoleTasks } : {}) };
   }
+  // A VERSION'S FAN-OUTS ARE A BODY TOO: each block carries its leaf briefing, and the ops assistant's first look with its
+  // incident process passed the 4096-character definition by the block alone. What the vend decides a leaf from, each
+  // intent's leaf model and tools, stays on the definition (`delegationReach`), so the vend reads no body to scope a leaf.
+  if (def.delegation && Object.keys(def.delegation).length) {
+    const delegationRef = await putBody(
+      def.profileName, def.configId, 'delegation', JSON.stringify(def.delegation), { ...deps, bucket },
+    );
+    const { delegation: _movedDelegation, delegationReach: _staleReach, ...rest } = out;
+    out = { ...rest, delegationRef, delegationReach: delegationReachOf(def.delegation) };
+  }
+  // A VERSION'S PROCESSES ARE A BODY TOO (DESIGN-PROCESSES section 4.2): they grow with what a team declares, and the ops
+  // assistant's incident process is what took its version over the 4096-character definition. Nothing stays beside the pointer:
+  // the router reads them hydrated, and the console listing and the trigger panel read the body under a grant on
+  // `profiles/*/*/processes` alone (`storedProcessesOf`).
+  if (def.processes && Object.keys(def.processes).length) {
+    const processesRef = await putBody(
+      def.profileName, def.configId, 'processes', JSON.stringify(def.processes), { ...deps, bucket },
+    );
+    const { processes: _movedProcesses, ...rest } = out;
+    out = { ...rest, processesRef };
+  }
   // THE CANVAS LAYOUT IS A BODY TOO (ADR-061 decision 7), and never stays inline: written under this version's key with its
   // own content id, and the definition keeps the pointer. A definition handed in with a pointer and no layout keeps
   // the pointer it has.
@@ -453,16 +475,20 @@ export async function hydrateBodies(def: ProfileDefinition, deps?: BodyStoreDeps
   const needsPack = !!def.intentPackRef && def.intentPack === undefined;
   const needsWorkflows = !!def.intentWorkflowsRef && def.intentWorkflows === undefined;
   const needsEvents = !!def.eventWorkflowsRef && def.eventWorkflows === undefined;
-  if (!needsPersona && !needsPack && !needsWorkflows && !needsEvents) return def;
+  const needsDelegation = !!def.delegationRef && def.delegation === undefined;
+  const needsProcesses = !!def.processesRef && def.processes === undefined;
+  if (!needsPersona && !needsPack && !needsWorkflows && !needsEvents && !needsDelegation && !needsProcesses) return def;
 
   // FETCHED TOGETHER, not one after the other. This sits on the per-turn cold path (the profile cache
   // misses every 30 seconds, and on a cold container), so two serial S3 round trips would be two
   // round trips of added first-turn latency where one will do.
-  const [persona, packRaw, workflowsRaw, eventsRaw] = await Promise.all([
+  const [persona, packRaw, workflowsRaw, eventsRaw, delegationRaw, processesRaw] = await Promise.all([
     needsPersona ? getBody(def.personaRef!, def.configId, deps) : Promise.resolve(undefined),
     needsPack ? getBody(def.intentPackRef!, def.configId, deps) : Promise.resolve(undefined),
     needsWorkflows ? getBody(def.intentWorkflowsRef!, def.configId, deps) : Promise.resolve(undefined),
     needsEvents ? getBody(def.eventWorkflowsRef!, def.configId, deps) : Promise.resolve(undefined),
+    needsDelegation ? getBody(def.delegationRef!, def.configId, deps) : Promise.resolve(undefined),
+    needsProcesses ? getBody(def.processesRef!, def.configId, deps) : Promise.resolve(undefined),
   ]);
 
   let out = def;
@@ -540,5 +566,66 @@ export async function hydrateBodies(def: ProfileDefinition, deps?: BodyStoreDeps
     const { eventWorkflowsRef: _followedEvents, ...rest } = out;
     out = { ...rest, eventWorkflows: events };
   }
+  if (needsDelegation) {
+    // Fail closed: a version whose fan-outs could not be read would answer each fanning intent alone while reporting this
+    // version's configId.
+    if (delegationRaw === undefined) {
+      throw new Error(
+        `[ProfileBodies] '${def.profileName}' version ${def.configId} points at ${def.delegationRef!.key}, `
+        + 'which could not be read (absent object, or no body bucket configured on this deployment). '
+        + 'Refusing to resolve the version without the fan-outs it declares.',
+      );
+    }
+    let delegation: ProfileDefinition['delegation'];
+    try {
+      delegation = JSON.parse(delegationRaw) as ProfileDefinition['delegation'];
+    } catch (err) {
+      throw new Error(`[ProfileBodies] '${def.profileName}' version ${def.configId} has a delegation body at ${def.delegationRef!.key} that is not valid JSON (${(err as Error).message}).`);
+    }
+    const { delegationRef: _followedDelegation, delegationReach: _reach, ...rest } = out;
+    out = { ...rest, delegation };
+  }
+  if (needsProcesses) {
+    // Fail closed: a version whose processes could not be read would start every linked run with no process id while
+    // reporting this version's configId, and its runs would be counted in no process.
+    if (processesRaw === undefined) {
+      throw new Error(
+        `[ProfileBodies] '${def.profileName}' version ${def.configId} points at ${def.processesRef!.key}, `
+        + 'which could not be read (absent object, or no body bucket configured on this deployment). '
+        + 'Refusing to resolve the version without the processes it declares.',
+      );
+    }
+    let processes: ProfileDefinition['processes'];
+    try {
+      processes = JSON.parse(processesRaw) as ProfileDefinition['processes'];
+    } catch (err) {
+      throw new Error(`[ProfileBodies] '${def.profileName}' version ${def.configId} has a processes body at ${def.processesRef!.key} that is not valid JSON (${(err as Error).message}).`);
+    }
+    const { processesRef: _followedProcesses, ...rest } = out;
+    out = { ...rest, processes };
+  }
   return out;
+}
+
+/**
+ * A STORED DEFINITION'S PROCESSES, for the two readers that take the parameter as it stands rather than a served version: the
+ * console listing and the trigger panel's hand-off list (DESIGN-PROCESSES section 4.2). Inline where an older definition holds
+ * them; otherwise the processes body its pointer names, which must be this version's own processes key, the one kind of
+ * key those readers' grant names. A definition with neither declares none. A pointer that names another
+ * key, or a body that cannot be read or parsed, throws: an unread process is never listed as absent.
+ */
+export async function storedProcessesOf(
+  def: Pick<ProfileDefinition, 'profileName' | 'configId' | 'processes' | 'processesRef'>, deps?: BodyStoreDeps,
+): Promise<NonNullable<ProfileDefinition['processes']>> {
+  if (def.processes) return def.processes;
+  const ref = def.processesRef;
+  if (!ref) return {};
+  if (ref.key !== bodyKey(def.profileName, def.configId, 'processes')) {
+    throw new Error(`[ProfileBodies] '${def.profileName}' version ${def.configId} has a processes pointer that is not its own processes key`);
+  }
+  const raw = await getBody(ref, def.configId, deps);
+  if (raw === undefined) throw new Error(`[ProfileBodies] '${def.profileName}' version ${def.configId} points at ${ref.key}, which could not be read`);
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`[ProfileBodies] the processes body at ${ref.key} is not an object`);
+  return parsed as NonNullable<ProfileDefinition['processes']>;
 }

@@ -12,6 +12,9 @@ import {
   beginRedirectSignIn,
   completeRedirectSignIn,
   RedirectSignInError,
+  safeReturnTo,
+  passwordPools,
+  providerDisplayName,
   type SignInIssuer,
 } from './redirectSignIn';
 
@@ -157,5 +160,85 @@ describe('finishing a sign-in', () => {
     token = { id_token: jwt({ iss: `https://login.microsoftonline.com/${tid}/v2.0`, tid, aud: 'partner-client', nonce }), access_token: 'a' };
     const tokens = await completeRedirectSignIn(callback({ code: 'c', state }), [entra], { fetchImpl });
     expect(tokens.issuerId).toBe('entra');
+  });
+});
+
+describe('a sign-in returns to the link it started from', () => {
+  afterEach(() => window.history.replaceState(null, '', '/'));
+
+  it('a link into the app (a conversation\x27s dashboard, a message) is where the finished sign-in returns', async () => {
+    window.history.replaceState(null, '', '/?conversation=conv-checkout-incident-1&view=dashboard#message=m-1');
+    const { state, nonce } = await begin();
+    token = { id_token: jwt({ iss: ISS, aud: 'partner-client', nonce }), access_token: 'a' };
+    const tokens = await completeRedirectSignIn(callback({ code: 'c', state }), [partner], { fetchImpl });
+    expect(tokens.returnTo).toBe('/?conversation=conv-checkout-incident-1&view=dashboard#message=m-1');
+  });
+
+  it('the app\x27s home names nothing to return to', async () => {
+    const { state, nonce } = await begin();
+    token = { id_token: jwt({ iss: ISS, aud: 'partner-client', nonce }), access_token: 'a' };
+    expect((await completeRedirectSignIn(callback({ code: 'c', state }), [partner], { fetchImpl })).returnTo).toBeUndefined();
+  });
+
+  it.each([
+    ['another origin', '//evil.example/x'],
+    ['a backslash a browser reads as another origin', '/\\evil.example'],
+    ['an absolute URL', 'https://evil.example/'],
+    ['the callback route itself', '/callback?code=c'],
+    ['whitespace', '/?conversation=a b'],
+    ['an over-long address', `/?q=${'a'.repeat(1001)}`],
+  ])('DENY: %s is never returned to', (_why, value) => {
+    expect(safeReturnTo(value)).toBeUndefined();
+  });
+
+  it('DENY: a stored return address that was changed is checked again when the sign-in finishes', async () => {
+    const { state, nonce } = await begin();
+    const pending = JSON.parse(sessionStorage.getItem('ae.signin.pending')!);
+    sessionStorage.setItem('ae.signin.pending', JSON.stringify({ ...pending, returnTo: '//evil.example' }));
+    token = { id_token: jwt({ iss: ISS, aud: 'partner-client', nonce }), access_token: 'a' };
+    expect((await completeRedirectSignIn(callback({ code: 'c', state }), [partner], { fetchImpl })).returnTo).toBeUndefined();
+  });
+});
+
+describe('another pool, signed in by the way its people signed up', () => {
+  const POOL_ISS = 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_site';
+  const site = {
+    id: 'site-pool',
+    kind: 'cognito-pool',
+    displayName: { en: 'site-pool' },
+    discoveryUrl: `${POOL_ISS}/.well-known/openid-configuration`,
+    issuer: POOL_ISS,
+    clientId: 'site-client',
+    providers: [{ name: 'LinkedIn', displayName: { en: 'LinkedIn' } }, { name: 'bad name!', displayName: {} }],
+    password: true,
+  };
+
+  it('keeps its providers and password sign-in, each only when it is what it says', () => {
+    const [parsed] = parseSignInIssuers(JSON.stringify([site]));
+    expect(parsed.providers).toEqual([{ name: 'LinkedIn', displayName: { en: 'LinkedIn' } }]);
+    expect(parsed.password).toBe(true);
+    expect(providerDisplayName(parsed.providers![0], 'fr')).toBe('LinkedIn');
+    // An OIDC issuer declares neither: its people sign in at the issuer.
+    const [oidc] = parseSignInIssuers(JSON.stringify([{ ...partner, providers: site.providers, password: true }]));
+    expect(oidc).not.toHaveProperty('providers');
+    expect(oidc).not.toHaveProperty('password');
+  });
+
+  it('the email form signs in the deployment\'s pool, then each other pool that declares password sign-in', () => {
+    const issuers = parseSignInIssuers(JSON.stringify([partner, site, { ...site, id: 'no-password', password: false, clientId: 'other' }]));
+    expect(passwordPools(issuers)).toEqual([{ issuerId: 'site-pool', clientId: 'site-client' }]);
+  });
+
+  it('a provider button reaches the provider straight through the pool\'s managed login', async () => {
+    discovery = { issuer: POOL_ISS, authorization_endpoint: 'https://site.auth.example/oauth2/authorize', token_endpoint: 'https://site.auth.example/oauth2/token' };
+    const [parsed] = parseSignInIssuers(JSON.stringify([site]));
+    await beginRedirectSignIn(parsed, { fetchImpl, assign }, 'LinkedIn');
+    expect(sent.searchParams.get('identity_provider')).toBe('LinkedIn');
+    expect(sent.searchParams.get('client_id')).toBe('site-client');
+    // DENY: a provider the issuer does not declare is refused before the tab leaves.
+    expect(await refusal(beginRedirectSignIn(parsed, { fetchImpl, assign }, 'Google'))).toBe('undeclared-issuer');
+    // Without a provider, the pool's own sign-in page, as before.
+    await beginRedirectSignIn(parsed, { fetchImpl, assign });
+    expect(sent.searchParams.get('identity_provider')).toBeNull();
   });
 });

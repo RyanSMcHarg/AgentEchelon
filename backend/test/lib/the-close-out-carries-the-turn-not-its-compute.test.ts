@@ -1,3 +1,4 @@
+import { processorSource } from '../helpers/processor-source';
 /**
  * THE TURN'S ATTRIBUTION RIDES THE CLOSE-OUT, AND ITS COMPUTE DOES NOT.
  *
@@ -24,7 +25,7 @@ const fs = require('fs') as typeof import('fs');
 const path = require('path') as typeof import('path');
 const read = (rel: string) => fs.readFileSync(path.resolve(__dirname, '../..', rel), 'utf8');
 
-const core = read('lambda/src/lib/async-processor-core.ts');
+const core = processorSource();
 const processor = read('lambda/src/assistant-async-processor.ts');
 const notice = read('lambda/src/lib/turn-queue-notice.ts');
 const archival = read('lambda/src/analytics-aurora/kinesis-archival.ts');

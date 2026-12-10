@@ -30,22 +30,20 @@
  *  3. The refresh credential is unconsumed and unexpired, its visit has not ended, its family is active,
  *     and its subject's guest row is active and names the same AppInstanceUser.
  *  4. The AppInstanceUser's expiration is removed (`PutAppInstanceUserExpirationSettings` with no
- *     `ExpirationSettings`): a visitor expires a day after creation, and a customer must not.
+ *     `ExpirationSettings`): a visitor expires `GUEST_LIFETIME_DAYS` after creation, and a customer must not.
  *  5. ONE TRANSACTION: the refresh credential is consumed, the family is revoked (so every credential in
  *     it, the latest included, is refused at its next refresh), the signing-in subject's row is written
  *     naming the guest AppInstanceUser, and the guest issuer's row is deleted, so the guest credential
  *     ends. Any condition failing cancels all four, and the expiration is put back.
  *  6. The bind is written to the access log (actor, issuer, AppInstanceUser ARN, time).
- *  7. THE VISIT CONTINUES IN A NEW CONVERSATION (`continueBoundVisit`). The account is vended at its own
- *     classification, which never includes the visitor's, so the visitor's conversation is out of its
- *     reach and stays so. The exchange opens a conversation at the account's classification through that
- *     classification's creator (`bindTargetOf`), tagged `upgradedFrom` and `upgradedFromPerson` and seeded
- *     from the visit exactly as a claim's is (`lib/upgrade.ts`), and answers with it. Its channel id is
- *     deterministic from the visitor's conversation, so the same call retried after a failure here
- *     (`boundVisitOf` recognizes it) opens the same one. Erasure follows the tags (`lib/offboarding.ts`).
- *     The seed is the visitor's assistant's assessment of the visit and the visit's registered fields, if
- *     any (FR26); without an assessment, the fields alone. Once it is open, the visitor's conversation is
- *     deleted (`retireVisit`).
+ *  7. THE VISIT BECAME A NEW PERSON (`continueBoundVisit`, DESIGN-PROCESSES section 14.2). The account is vended at its own
+ *     classification, which never includes the visitor's, so the visitor's conversation is out of its reach and stays so. The
+ *     person's record names the visit (`recordVisit`), then the visitor classification's creator names `visit-became-person` to
+ *     its router, whose `chat-onboarding` workflow hands the onboarding off, as typed fields, into the person's own conversation
+ *     at that classification (`bindTargetOf`), and the visitor's conversation is deleted (`retireVisit`). The exchange answers
+ *     with the person's own conversation, which the hand-off opens. A hand-off refused or not put is logged, and the sign-in goes
+ *     on. The same call retried (`boundVisitOf` recognizes it) writes and names nothing again. Erasure and export follow the
+ *     record (`lib/offboarding.ts`, `lib/person-export.ts`).
  *
  * The visitor's guest-session AWS credential, vended before the bind, lasts out its own 15 minutes; it
  * reaches the one conversation it always did, as the same AppInstanceUser.
@@ -57,17 +55,20 @@
  * without an expiration and sweep the unbound ones; that fallback is **NOT BUILT**.
  */
 import { TransactWriteCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
+import { GUEST_LIFETIME_DAYS } from '../../../lib/config/issuers';
 import { PutAppInstanceUserExpirationSettingsCommand } from '@aws-sdk/client-chime-sdk-identity';
-import { bindTargetOf, upgradePathsOf, GUEST_VISITOR_TYPE } from '../../../lib/config/conversation-types.js';
+import { bindTargetOf, upgradePathsOf, GUEST_VISITOR_TYPE } from '../../../lib/config/conversation-types';
 import { identityStateOf, issuerSubjectKey, revokedMarkerKey, type IdentityRow, type MintedPerson } from './person-identity.js';
 import { personIdFromArn } from './person-arn.js';
 import { readTokenRecord, tokenKey, type TokenRecord } from './tokens.js';
 import { createHash, timingSafeEqual } from 'crypto';
 import { recordAccess, type AccessAuditLine } from './access-log.js';
 import { recordFunnelStage, type FunnelSink } from './funnel.js';
-import { familyKey, guestBindCreatorOf, guestConfigFromEnv, guestCreatorOf, guestTokensTable, type GuestConfig } from '../guest-session.js';
+import { familyKey, guestConfigFromEnv, guestCreatorOf, guestProfileTable, type GuestConfig, guestTokensTable } from '../guest-session.js';
 import { LambdaClient } from '@aws-sdk/client-lambda';
-import { assessVisit, openUpgradeConversation, readVisitRegistration, retireVisit, visitSeedOf, type RegistrationFields } from './upgrade.js';
+import { visitEventOutcome, retireVisit } from './upgrade.js';
+import { recordVisit } from './user-profile-client.js';
+import { ownConversationArnOf } from './visit-landing.js';
 
 type Sender = { send(command: unknown): Promise<any> };
 
@@ -175,7 +176,12 @@ export async function bindGuestPerson(
   // 2. AN EXISTING ACCOUNT IS PATH B. Read consistently, whatever the edge's cached answer said.
   const key = issuerSubjectKey(input.issuer, input.subject);
   const readItem = async (k: string) => (await doc.send(new GetCommand({ TableName: identitiesTable, Key: { issuerSubject: k }, ConsistentRead: true })))?.Item as IdentityRow | undefined;
-  if (await readItem(key)) throw new BindRefused('SUBJECT_ALREADY_BOUND', 'this sign-in already has an account; a registration claim carries the visit into it');
+  // A PERSON MADE KNOWN BEFORE THEY SIGNED IN (`awaitingFirstSignIn`, written by the deployment's own app) IS STILL NEW: this sign-in
+  // is their first, so the visit carries over as it would for a subject with no row. The visitor's AppInstanceUser becomes the account
+  // and the row is taken over in the same transaction, only while it still awaits its first sign-in and names the person read here.
+  const existing = await readItem(key);
+  const early = existing && existing.status === 'active' && existing.awaitingFirstSignIn === true ? existing.personArn : null;
+  if (existing && !early) throw new BindRefused('SUBJECT_ALREADY_BOUND', 'this sign-in already has an account; a registration claim carries the visit into it');
   if (await readItem(revokedMarkerKey(input.issuer, input.subject))) throw new BindRefused('SUBJECT_ALREADY_BOUND', 'this sign-in was offboarded');
 
   // 3. THE GUEST SESSION IS LIVE.
@@ -238,7 +244,10 @@ export async function bindGuestPerson(
           ExpressionAttributeNames: { '#s': 'status' },
           ExpressionAttributeValues: { ':revoked': 'revoked', ':active': 'active', ':now': now, ':bind': 'bind' },
         } },
-        { Put: { TableName: identitiesTable, Item: row, ConditionExpression: 'attribute_not_exists(issuerSubject)' } },
+        { Put: early
+          ? { TableName: identitiesTable, Item: row, ConditionExpression: 'awaitingFirstSignIn = :t AND personArn = :early',
+              ExpressionAttributeValues: { ':t': true, ':early': early } }
+          : { TableName: identitiesTable, Item: row, ConditionExpression: 'attribute_not_exists(issuerSubject)' } },
         { Delete: {
           TableName: identitiesTable,
           Key: { issuerSubject: issuerSubjectKey(c.issuerId, guestSubject) },
@@ -265,7 +274,7 @@ export async function bindGuestPerson(
       const guestRow = await readItem(issuerSubjectKey(c.issuerId, guestSubject));
       if (guestRow && guestRow.personArn === personArn && guestRow.status === 'active') {
         await deps.chime.send(new PutAppInstanceUserExpirationSettingsCommand({
-          AppInstanceUserArn: personArn, ExpirationSettings: { ExpirationDays: 1, ExpirationCriterion: 'CREATED_TIMESTAMP' },
+          AppInstanceUserArn: personArn, ExpirationSettings: { ExpirationDays: GUEST_LIFETIME_DAYS, ExpirationCriterion: 'CREATED_TIMESTAMP' },
         }));
       }
     } catch (restoreErr) {
@@ -288,6 +297,17 @@ export async function bindGuestPerson(
     await (deps.audit ?? ((l: AccessAuditLine) => recordAccess(l)))(line);
   } catch (err) {
     console.error('[GuestBind][SecurityEvent] the bind could not be written to the access log', { personArn, err: nameOf(err) });
+  }
+  // THE PERSON THE APP MADE KNOWN IS NO ONE'S NOW: no row names them, so nothing signs in as them, and they lapse in a day rather than
+  // stand. Best-effort: a failure leaves an AppInstanceUser that reaches nothing.
+  if (early) {
+    try {
+      await deps.chime.send(new PutAppInstanceUserExpirationSettingsCommand({
+        AppInstanceUserArn: early, ExpirationSettings: { ExpirationDays: 1, ExpirationCriterion: 'CREATED_TIMESTAMP' },
+      }));
+    } catch (err) {
+      console.warn('[GuestBind] the person made known before this sign-in could not be set to lapse', { err: nameOf(err) });
+    }
   }
   // THE FUNNEL (B12): under path A the visitor's AppInstanceUser is the account, so the journey is theirs.
   await recordFunnelStage({ stage: 'guest_bound', personArn, journeyChannelArn: refresh.channelArn }, deps.funnel);
@@ -325,49 +345,74 @@ export async function boundVisitOf(
 let defaultLambda: Sender | null = null;
 
 /**
- * 7. THE VISIT CONTINUES: open (or re-open) the bound person's conversation at their own classification,
- * through that classification's creator, tagged with the visitor's conversation and AppInstanceUser, and
- * seeded from the visit. The new conversation, or why there is none. Never the visitor's classification:
- * `bindTargetOf` refuses it, and so does the creator.
+ * A BIND REFUSED AS AN EXISTING ACCOUNT'S (`SUBJECT_ALREADY_BOUND`, DESIGN-PROCESSES section 14.2): an existing person's visit is dropped,
+ * so the visitor's conversation is deleted at once and nothing of it carries over. Only the conversation the presented hand-off names,
+ * its own secret proving it the visitor's. Best effort (tenet D5): the refusal stands either way, and the conversation lapses on its own.
+ */
+export async function dropRefusedVisit(
+  request: BindRequest,
+  deps: { config?: GuestConfig | null; doc: Sender; tokensTable?: string; lambda?: Sender; guestCreator?: string; now?: () => number },
+): Promise<boolean> {
+  const now = Math.floor((deps.now ?? Date.now)() / 1000);
+  const c = deps.config === undefined ? guestConfigFromEnv() : deps.config;
+  if (!c) return false;
+  try {
+    const tokensTable = deps.tokensTable ?? await guestTokensTable(c);
+    const handOff = await handOffOf(deps.doc, tokensTable, c.issuerId, request);
+    // ONLY A LIVE, UNUSED HAND-OFF DROPS ITS VISIT, as only one binds (`bindGuestPerson`): a hand-off a new person already bound keeps
+    // the visit its carry-over retries, whoever signs in with it next.
+    if (!handOff || typeof handOff.channelArn !== 'string' || handOff.consumedAt !== undefined || !(handOff.expiresAt > now)) return false;
+    const guestCreator = deps.guestCreator ?? await guestCreatorOf(c);
+    if (!guestCreator) return false;
+    const retired = await retireVisit(deps.lambda ?? (defaultLambda ??= new LambdaClient({})), guestCreator, { classification: c.classification, channelArn: handOff.channelArn });
+    console.log(JSON.stringify({ _auditEvent: 'guest_bind_refused_visit_dropped', sourceChannelArn: handOff.channelArn, retired }));
+    return retired;
+  } catch (err) {
+    console.error('[GuestBind] the visit of a refused bind could not be dropped; it lapses on its own', { err: nameOf(err) });
+    return false;
+  }
+}
+
+/**
+ * 7. THE VISIT BECAME A NEW PERSON: the record names the visit, the visitor classification's creator names `visit-became-person`, and
+ * the visitor's conversation is deleted. The answer names the person's own conversation at their classification, which the
+ * hand-off opens, where the classification declares one. Never the visitor's classification: `bindTargetOf` refuses it. A retried
+ * bind (`replay`) writes and names nothing again: the visit was carried over by the call it retries.
  */
 export async function continueBoundVisit(
-  input: { personArn: string; guestChannelArn: string; classification: string },
-  deps: { config?: GuestConfig | null; doc: Sender; lambda?: Sender; tokensTable?: string; creators?: Record<string, string>; guestCreator?: string },
-): Promise<{ ok: true; conversationArn: string } | { ok: false; why: string }> {
+  input: { personArn: string; guestChannelArn: string; classification: string; replay?: boolean },
+  deps: { config?: GuestConfig | null; lambda?: Sender; guestCreator?: string; appInstanceArn?: string; recordVisit?: typeof recordVisit; now?: () => number },
+): Promise<{ ok: true; conversationArn?: string; handedOff: boolean } | { ok: false; why: string }> {
   const c = deps.config === undefined ? guestConfigFromEnv() : deps.config;
   if (!c) return { ok: false, why: 'this deployment binds no visitor' };
   const target = bindTargetOf(GUEST_VISITOR_TYPE, input.classification);
-  if (!target) return { ok: false, why: `no conversation continues a visit at "${input.classification}"` };
-  try {
-    const [creator, tokensTable, guestCreator] = await Promise.all([
-      deps.creators ? deps.creators[input.classification] : guestBindCreatorOf(c, input.classification),
-      deps.tokensTable ?? guestTokensTable(c),
-      deps.guestCreator ?? guestCreatorOf(c),
-    ]);
-    if (!creator) return { ok: false, why: `no creator continues a visit at "${input.classification}"` };
-    const lambda = deps.lambda ?? (defaultLambda ??= new LambdaClient({}));
-    const registration = await readVisitRegistration(deps.doc, tokensTable, input.guestChannelArn);
-    // THE ASSISTANT'S ACCOUNT OF THE VISIT, or none: the carry-over goes ahead either way (tenet D5).
-    const assessment = await assessVisit(lambda, guestCreator, {
-      classification: c.classification,
-      channelArn: input.guestChannelArn,
-      fields: (registration?.fields as RegistrationFields | undefined) ?? null,
-    });
-    const seed = visitSeedOf(registration, assessment);
-    const created = await openUpgradeConversation(lambda, creator, {
-      kind: 'bind',
-      classification: input.classification,
-      userArn: input.personArn,
-      sourceChannelArn: input.guestChannelArn,
-      sourcePersonArn: input.personArn,
-      seed,
-    });
-    if (!created?.ok || !created.channelArn) return { ok: false, why: created?.error || 'the creator did not answer' };
-    console.log(JSON.stringify({ _auditEvent: 'guest_bind_continued', personArn: input.personArn, channelArn: created.channelArn, sourceChannelArn: input.guestChannelArn, assessed: !!assessment }));
-    // THE SEED IS WRITTEN, SO THE VISITOR'S CONVERSATION GOES. Best-effort: it lapses on its own otherwise.
-    await retireVisit(lambda, guestCreator, { classification: c.classification, channelArn: input.guestChannelArn });
-    return { ok: true, conversationArn: created.channelArn };
-  } catch (err) {
-    return { ok: false, why: `the conversation could not be opened: ${nameOf(err) || 'error'}` };
+  if (!target) return { ok: false, why: `no visit continues at "${input.classification}"` };
+  const personId = personIdFromArn(input.personArn);
+  if (!personId) return { ok: false, why: 'the bind names no AppInstanceUser' };
+  const appInstanceArn = deps.appInstanceArn ?? process.env.APP_INSTANCE_ARN ?? '';
+  const conversationArn = ownConversationArnOf(appInstanceArn, input.classification, personId);
+  const lambda = deps.lambda ?? (defaultLambda ??= new LambdaClient({}));
+  const guestCreator = await Promise.resolve(deps.guestCreator ?? guestCreatorOf(c)).catch(() => '');
+  let handedOff = false;
+  let gone = false;
+  if (guestCreator) {
+    // THE RECORD FIRST, so the hand-off never arrives before the reference it is checked against. On a bind the visitor's
+    // AppInstanceUser is the account, so the record names the same person twice. A replay records and names again: the record
+    // never rewrites a visit a router has claimed (`recordVisit`), and a visit already carried over answers `gone`.
+    const table = deps.recordVisit ? '' : await guestProfileTable(c).catch(() => '');
+    const recorded = await (deps.recordVisit ?? recordVisit)(personId, { conversation: input.guestChannelArn, visitor: input.personArn, classification: input.classification }, new Date((deps.now ?? Date.now)()), table ? { table } : {})
+      .catch((err: unknown) => { console.error('[GuestBind] the visit could not be recorded on the person', { err: nameOf(err) }); return false; });
+    const outcome = recorded
+      ? await visitEventOutcome(lambda, guestCreator, { kind: 'became-person', classification: c.classification, channelArn: input.guestChannelArn, personArn: input.personArn, path: 'signed-up' })
+      : 'failed';
+    console.log(JSON.stringify({ _auditEvent: 'guest_bind_continued', personArn: input.personArn, sourceChannelArn: input.guestChannelArn, outcome, replay: !!input.replay }));
+    // A CARRY-OVER THAT FAILED KEEPS THE VISIT: the conversation is not deleted, and the exchange asks for the same call again.
+    if (outcome === 'failed') return { ok: false, why: 'the visit could not be carried over just now' };
+    handedOff = outcome === 'ran';
+    gone = outcome === 'gone';
+    // THE VISITOR'S CONVERSATION GOES once the router has answered. Best-effort: it lapses on its own otherwise.
+    if (outcome !== 'gone') await retireVisit(lambda, guestCreator, { classification: c.classification, channelArn: input.guestChannelArn });
   }
+  // THE PERSON'S OWN CONVERSATION IS NAMED ONLY WHERE THE HAND-OFF OPENS IT, or opened it on the call this one replays.
+  return { ok: true, ...(conversationArn && (handedOff || (input.replay && gone)) ? { conversationArn } : {}), handedOff };
 }

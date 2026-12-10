@@ -20,6 +20,7 @@ jest.mock('@aws-sdk/lib-dynamodb', () => {
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const CHANNEL = 'arn:aws:chime:us-east-1:111:app-instance/i/channel/c1';
 const BATTLE = 'b1';
@@ -126,7 +127,7 @@ describe('reports read an ended duel\'s work as abandoned', () => {
 
 describe('the router closes the work only for a duel proven ended in that conversation', () => {
   it('closes after every check, and declares the ending on the marker edit', () => {
-    const src = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const src = routerSource();
     const at = src.indexOf('export async function clearDuelMarkers(');
     const body = src.slice(at, src.indexOf('\n}\n', at));
     const close = body.indexOf('await endDuelTasks(channelArn, battleId)');

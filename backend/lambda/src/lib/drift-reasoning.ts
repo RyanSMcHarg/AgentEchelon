@@ -32,7 +32,7 @@
  */
 
 import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
-import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy.js';
+import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy';
 import { sessionClient } from './assistant-session.js';
 
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';

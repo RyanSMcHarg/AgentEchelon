@@ -17,11 +17,8 @@
  * remains the behavioral check; this is the cheap ratchet that fails in the same commit that
  * reintroduces the omission.
  */
-import * as fs from 'fs';
-import * as path from 'path';
 import { stripComments } from './helpers/strip-comments';
-
-const ROUTER = path.join(__dirname, '../lambda/src/router-agent-handler.ts');
+import { routerSource } from './helpers/router-source';
 
 /** Each `createTask(...)` call's argument text, brace-balanced from the call to its close. */
 function createTaskCalls(src: string): string[] {
@@ -43,13 +40,14 @@ function createTaskCalls(src: string): string[] {
 }
 
 describe('every task the router opens carries its assistant', () => {
-  const src = stripComments(fs.readFileSync(ROUTER, 'utf8'));
+  const src = stripComments(routerSource());
   const calls = createTaskCalls(src);
 
   it('finds the call sites, so the sweep cannot pass vacuously', () => {
-    // Two today: the duel branch and the ordinary branch. A third task-opening path is a new entry in
-    // this count, not a silent omission - update it WITH the assistant stated.
-    expect(calls.length).toBe(2);
+    // Three today: the duel branch, the ordinary branch, and the request's task a workflow's run opens on the workflows
+    // function (`handleTurnIntent`, DESIGN-ROUTER-DECOMPOSITION section 5), which states the verified bot's assistant. A
+    // fourth task-opening path is a new entry in this count, not a silent omission - update it WITH the assistant stated.
+    expect(calls.length).toBe(3);
   });
 
   it.each(calls.map((c, n) => [n, c] as const))(

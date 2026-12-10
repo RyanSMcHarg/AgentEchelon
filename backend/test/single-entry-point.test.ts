@@ -105,8 +105,6 @@ const CONTROLLED: Record<string, Controlled> = {
     fixture: '      notify: { email: true },',
     sites: {
       'backend/lambda/src/lib/notify-directive.ts': 'THE directive builder.',
-      'backend/lambda/src/lib/channel-notify.ts':
-        'The directive PARSER, which normalizes what it read to the same shape; it builds no Metadata.',
     },
   },
 
@@ -119,7 +117,11 @@ const CONTROLLED: Record<string, Controlled> = {
     pattern: /`[^`\n]*\?conversation=\$\{/,
     fixture: 'const conversationLink = `${APP_URL}?conversation=${conversationId}`;',
     scanRoots: ['backend/lambda'],
-    sites: {},
+    sites: {
+      'backend/lambda/src/lib/client-surface/surface.ts':
+        'Builds no link: `CONVERSATION_REF` is the pattern that reads one, so a link in an assistant\'s text is taken only where it is '
+        + 'exactly the relative link `conversationRef` writes, with an id of the platform\'s rule (`CONVERSATION_ID`). A builder cannot match.',
+    },
   },
 
   SendEmailCommand: {
@@ -211,14 +213,18 @@ const CONTROLLED: Record<string, Controlled> = {
   PutEventsCommand: {
     canonical: 'backend/lambda/src/lib/admin-notice.ts',
     why:
-      'A platform alert is an `ae.alert` event on the default bus, carrying the instance that raised it, '
-      + 'and the one rule that posts alerts into the admin channel (AdminServices) matches both. A second '
+      'A platform alert is an `ae.alert` event on the admin notice bus, carrying the instance that raised it, '
+      + 'and the rules that post alerts into the admin channel (AdminServices) match both. A second '
       + 'PutEvents copy raises an alert that rule may never match - another source, no instance - and an '
       + 'alert nobody receives reads exactly like nothing having gone wrong. Every caller uses '
       + '`postAdminNotice`.',
     sites: {
       'backend/lambda/src/lib/admin-notice.ts': 'THE alert raiser.',
-      'backend/lambda/src/router-agent-handler.ts':
+      'backend/lambda/src/lib/router/watch-events.ts':
+        'NOT AN ALERT: a manual stage\'s put (`manualStageDeps`), on the own bus its conversation type declares and under the '
+        + 'source it declares, which the router role holds only where this classification serves a type that takes manual '
+        + 'stages and no alert rule matches.',
+      'backend/lambda/src/lib/router/workflow-runs.ts':
         'NOT AN ALERT: the one publisher of a process hand-off (`putHandoff`, DESIGN-PROCESSES section 12), on the process '
         + 'event bus under this classification\'s own `ae.process.<classification>` source, which the bus policy admits from '
         + 'this classification\'s router role alone and no alert rule matches.',
@@ -230,6 +236,14 @@ const CONTROLLED: Record<string, Controlled> = {
         'NOT AN ALERT: the one publisher of a meeting\'s lifecycle events for its conversation\'s router (`agentechelon.meetings`, '
         + '`meeting-lifecycle.ts`): its start and end, a change of transcription mode and a recording\'s finish. A source the '
         + 'alert rule never matches, granted `events:PutEvents` for that source alone.',
+      'backend/lambda/src/location-bridge.ts':
+        'NOT AN ALERT: the one publisher of a tracked device\'s stage events (the location tracking\'s declared `source`), on '
+        + 'the bus that tracking declares, granted `events:PutEvents` on that bus for that source alone '
+        + '(`PutTheDeclaredSourceOnItsBus`, LocationTracking stack); no alert rule matches it.',
+      'backend/lambda/src/lib/scim/endpoint.ts':
+        'NOT AN ALERT: the one publisher of a directory change (`ae.directory`, `DIRECTORY_GROUPS_CHANGED`) a provider\'s SCIM '
+        + 'push reports, on the default bus for the readers that re-evaluate clearance; a source no notice rule matches, '
+        + 'granted `events:PutEvents` for that source alone (`ScimTellsDirectoryChanges`).',
     },
   },
 
@@ -248,6 +262,9 @@ const CONTROLLED: Record<string, Controlled> = {
       'backend/lambda/src/create-app-instance-admin.ts':
         'The service app-instance-admin, created by a custom resource at deploy time. A service principal, '
         + 'not a person: it has no issuer and no subject.',
+      'backend/lambda/src/create-transcriber-identity.ts':
+        'A classification\'s transcriber (`ae-transcriber-<classification>`), created by a custom resource at deploy time. '
+        + 'A service principal, not a person: it has no issuer and no subject, and only posts a meeting\'s transcript lines.',
       'backend/lambda/src/lib/vend.ts':
         'The admin-plane twin `<personId>-admin` only, created by the admin credential exchange '
         + '(admin-credential-exchange.ts, ensureAdminIdentity) beside the person it belongs to (the one '
@@ -441,8 +458,11 @@ const CONTROLLED: Record<string, Controlled> = {
       'A deployment serves two HTTP APIs, `PersonApi` and `AdminApi` (D11), built from the route table each '
       + 'stack declares (`RouteSpec`); a vendor reaches neither, its events arriving through its EventBridge partner '
       + 'event source. A REST API of its own would be another surface with its own URL, CORS, authorizer and grants, '
-      + 'which is the drift eleven of them had.',
-    sites: {},
+      + 'which is the drift eleven of them had. The one REST API is the person pages, built from the same route table '
+      + '(`api: \'pages\'`), because AWS WAF attaches to a REST API stage and not to an HTTP API (ADR-056 decision 5).',
+    sites: {
+      'backend/lib/constructs/person-pages-api.ts': 'THE person pages: the route table\'s unauthenticated pages behind AWS WAF\'s per-address limit.',
+    },
     scanRoots: ['backend/lib', 'backend/bin'],
     pattern: /new\s+(apigateway\.)?(RestApi|LambdaRestApi|SpecRestApi)\s*\(/,
     fixture: "const api = new apigateway.RestApi(this, 'AddBotApi', {",

@@ -4,8 +4,10 @@
  * `--accent-500`, the `--radius-*` scale, `--font-sans`, and light or dark.
  */
 
-/* A host that asks for light gets light even when the person's system prefers dark. */
+/* A host that asks for light gets light even when the person's system prefers dark, in the browser's own controls and its
+   frame backdrop too (embed.ts sets the frame element to the same scheme). */
 [data-theme="light"] {
+  color-scheme: light;
   --surface-0: #FFFFFF;
   --surface-50: #FAFAFA;
   --surface-100: #F4F4F5;
@@ -181,7 +183,6 @@ html, body, #root {
   padding: 0 var(--space-1);
   border-radius: var(--radius-sm);
 }
-.aeaw__msg .aeaw__img { max-width: 100%; border-radius: var(--radius-md); }
 
 .aeaw__status {
   min-height: 1.25em;
@@ -228,10 +229,40 @@ html, body, #root {
 }
 .aeaw__notice-title, .aeaw__refusal-title { margin: 0 0 var(--space-2); font-size: var(--text-md, 14px); }
 .aeaw__notice-body, .aeaw__refusal-body { margin: 0 0 var(--space-3); color: var(--text-secondary); }
-.aeaw__notice-version { margin: 0 0 var(--space-3); font-size: var(--text-xs); color: var(--text-tertiary); }
 .aeaw__hint { color: var(--text-secondary); }
 .aeaw__captcha:empty { display: none; }
 .aeaw__captcha { padding: 0 var(--space-3) var(--space-3); }
+/* WHILE A START WAITS ON THE CHECK, the check sits directly under the button that started it, not at the panel's foot, where a
+   visitor (on a phone, below the fold) did not see it and the start waited for ever. */
+.aeaw__notice:has(+ .aeaw__captcha:not(:empty)) { margin-bottom: 0; padding-bottom: var(--space-2); }
+.aeaw__notice + .aeaw__captcha:not(:empty) { margin: 0 var(--space-4) auto; padding: 0; }
+.aeaw__notice-check { margin: var(--space-2) 0 0; font-size: var(--text-xs); color: var(--text-secondary); }
+
+/* THE START CARD: centered in the panel, its text centered, and its one action the card's full width. */
+.aeaw__notice {
+  align-self: center;
+  width: calc(100% - 2 * var(--space-4));
+  max-width: 340px;
+  padding: var(--space-6) var(--space-2);
+  text-align: center;
+}
+.aeaw__notice .aeaw__notice-title { margin: 0 0 var(--space-2); font-size: var(--text-lg, 16px); }
+.aeaw__notice .aeaw__notice-body { margin: 0 0 var(--space-5, 20px); font-size: var(--text-sm, 13px); line-height: var(--leading-relaxed, 1.6); }
+.aeaw__notice .aeaw__action { width: 100%; padding: var(--space-3) var(--space-4); }
+/* A declared notice's points read as a short list, left-aligned inside the centered card so their lines start together. */
+.aeaw__notice .aeaw__notice-points {
+  margin: 0 0 var(--space-5, 20px);
+  padding: 0 0 0 var(--space-5, 20px);
+  text-align: left;
+  font-size: var(--text-sm, 13px);
+  line-height: var(--leading-relaxed, 1.6);
+  color: var(--text-secondary);
+}
+.aeaw__notice .aeaw__notice-points li + li { margin-top: var(--space-2); }
+.aeaw__notice .aeaw__notice-links { margin: var(--space-3) 0 0; font-size: var(--text-xs); }
+.aeaw__notice .aeaw__notice-links a { color: var(--text-secondary); text-decoration: underline; }
+.aeaw__notice .aeaw__notice-links a + a { margin-left: var(--space-3); }
+.aeaw__notice + .aeaw__captcha:not(:empty) { align-self: center; }
 
 /* ── the invitation landing page (invite.html) ────────────────────────────────────────────── */
 body:has(.aeinv) { background: var(--surface-50); }
@@ -330,3 +361,250 @@ body:has(.aeinv) { background: var(--surface-50); }
 }
 .aeaw__field input:focus, .aeaw__field textarea:focus { border-color: var(--accent-500); box-shadow: var(--shadow-glow); outline: none; }
 .aeaw__field-error { margin: 0; color: var(--error); font-size: var(--text-sm); }
+
+/* ── the launcher's unread dot, the window controls ───────────────────────────────────────── */
+.aeaw__launcher { position: relative; transition: background var(--duration-fast, 120ms) var(--ease-out, ease-out), transform var(--duration-fast, 120ms) var(--ease-out, ease-out); }
+.aeaw__launcher:hover { transform: scale(1.06); }
+.aeaw__unread-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 16px;
+  height: 16px;
+  background: var(--error);
+  border: 2px solid var(--surface-0);
+  border-radius: var(--radius-full);
+  pointer-events: none;
+  animation: aeaw-unread 2s ease-in-out 3;
+}
+@keyframes aeaw-unread { 50% { transform: scale(1.25); } }
+.aeaw__window[hidden] { display: none; }
+.aeaw--popout { padding: 0; }
+.aeaw__window--popout { border: none; border-radius: 0; box-shadow: none; }
+.aeaw__controls { display: flex; align-items: center; gap: var(--space-1); }
+
+/* ── the home: tabs, list and one conversation ────────────────────────────────────────────── */
+.aeaw__home, .aeaw__conversation { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.aeaw__tabs { display: flex; gap: var(--space-1); padding: var(--space-1) var(--space-2) 0; border-bottom: 1px solid var(--surface-200); }
+.aeaw__tab {
+  padding: var(--space-1) var(--space-3);
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+.aeaw__tab--active { color: var(--text-primary); border-bottom-color: var(--accent-500); }
+.aeaw__conversation-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--surface-200);
+}
+.aeaw__conversation-name { font-size: var(--text-sm); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aeaw__back { display: inline-flex; padding: var(--space-1); color: var(--text-secondary); background: transparent; border: none; border-radius: var(--radius-md); cursor: pointer; }
+.aeaw__back:hover { color: var(--text-primary); background: var(--surface-100); }
+
+.aeaw__list { flex: 1 1 auto; overflow-y: auto; padding-bottom: var(--space-3); }
+.aeaw__section-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  background: var(--surface-50);
+  border: none;
+  cursor: pointer;
+}
+.aeaw__section-meta { display: inline-flex; align-items: center; gap: var(--space-1); }
+.aeaw__chevron { transition: transform var(--duration-fast, 120ms) var(--ease-out, ease-out); }
+.aeaw__chevron--open { transform: rotate(180deg); }
+.aeaw__section-note { margin: 0; padding: var(--space-2) var(--space-3); font-size: var(--text-xs); color: var(--text-secondary); }
+.aeaw__list-items { list-style: none; margin: 0; padding: 0; }
+.aeaw__list-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-3);
+  font: inherit;
+  text-align: left;
+  color: var(--text-primary);
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--surface-200);
+  cursor: pointer;
+}
+.aeaw__list-item:hover { background: var(--surface-100); }
+.aeaw__list-item--unread { background: var(--accent-50); border-left: 3px solid var(--accent-500); }
+.aeaw__list-item--unread .aeaw__list-name { font-weight: 700; }
+.aeaw__list-name { display: inline-flex; align-items: center; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.aeaw__unread-dot { flex: 0 0 auto; width: 8px; height: 8px; margin-right: var(--space-2); background: var(--accent-500); border-radius: var(--radius-full); }
+.aeaw__row-time { flex: 0 0 auto; font-size: var(--text-xs); color: var(--text-secondary); white-space: nowrap; }
+.aeaw__row-id { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aeaw__empty { margin: auto; padding: var(--space-4); display: flex; flex-direction: column; align-items: center; gap: var(--space-2); text-align: center; color: var(--text-secondary); }
+
+/* ── a message ────────────────────────────────────────────────────────────────────────────── */
+.aeaw__group { display: flex; flex-direction: column; }
+.aeaw__row { position: relative; }
+.aeaw__row--targeted .aeaw__msg { outline: 1px dashed var(--accent-400); outline-offset: -1px; }
+.aeaw__sender { font-weight: 600; color: var(--text-primary); }
+.aeaw__sender--assistant { color: var(--accent-600); }
+.aeaw__time { margin-left: var(--space-2); }
+.aeaw__private { margin-left: var(--space-2); color: var(--accent-600); }
+.aeaw__day { align-self: center; margin: var(--space-2) 0; font-size: var(--text-xs); font-weight: 600; color: var(--text-secondary); }
+.aeaw__new-line { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-1) 0; font-size: var(--text-xs); color: var(--accent-600); }
+.aeaw__new-line::before, .aeaw__new-line::after { content: ''; flex: 1; border-top: 1px solid var(--accent-400); }
+.aeaw__older { align-self: center; padding: var(--space-1) var(--space-3); font: inherit; font-size: var(--text-xs); color: var(--text-secondary); background: transparent; border: 1px solid var(--surface-200); border-radius: var(--radius-lg); cursor: pointer; }
+.aeaw__older:disabled { cursor: default; opacity: 0.6; }
+.aeaw__msg { position: relative; }
+.aeaw__msg .aeaw__pre {
+  margin: var(--space-2) 0;
+  padding: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  white-space: pre;
+  overflow-x: auto;
+  background: var(--surface-200);
+  border-radius: var(--radius-md);
+}
+.aeaw__msg .aeaw__table-wrap { margin: var(--space-2) 0; overflow-x: auto; }
+.aeaw__msg .aeaw__table { border-collapse: collapse; font-size: var(--text-sm); }
+.aeaw__msg .aeaw__table th, .aeaw__msg .aeaw__table td { padding: var(--space-1) var(--space-2); border: 1px solid var(--surface-300); text-align: left; }
+.aeaw__msg .aeaw__table th { font-weight: 600; background: var(--surface-200); }
+.aeaw__msg .aeaw__quote { margin: var(--space-2) 0; padding-left: var(--space-2); border-left: 3px solid var(--surface-300); color: var(--text-secondary); }
+.aeaw__inflight { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--accent-600); }
+.aeaw__task { margin-top: var(--space-2); font-size: var(--text-xs); color: var(--accent-600); }
+.aeaw__task[data-status="submitted"] { color: var(--success); }
+.aeaw__delivery { font-size: var(--text-xs); color: var(--text-tertiary); }
+.aeaw__delivery--failed { color: var(--error); display: flex; gap: var(--space-2); }
+.aeaw__link-button { padding: 0; font: inherit; color: inherit; text-decoration: underline; background: transparent; border: none; cursor: pointer; }
+.aeaw__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 22px;
+  opacity: 0;
+  transition: opacity var(--duration-fast, 120ms) var(--ease-out, ease-out);
+}
+.aeaw__row:hover .aeaw__actions, .aeaw__row:focus-within .aeaw__actions { opacity: 1; }
+.aeaw__voted { font-size: var(--text-xs); color: var(--text-secondary); }
+.aeaw__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-1);
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+.aeaw__icon-btn:hover { color: var(--text-primary); background: var(--surface-100); }
+.aeaw__icon-btn:disabled { opacity: 0.5; cursor: default; }
+.aeaw__edit { display: flex; flex-direction: column; gap: var(--space-2); }
+.aeaw__edit-actions { display: flex; gap: var(--space-2); }
+.aeaw__edit .aeaw__input { color: var(--text-primary); }
+
+/* ── the typing indicator, and a message still being written ──────────────────────────────── */
+.aeaw__typing { display: flex; flex-direction: column; gap: var(--space-1); pointer-events: none; }
+.aeaw__typing-name { font-size: var(--text-xs); font-weight: 600; color: var(--accent-600); }
+.aeaw__dots { display: inline-flex; align-items: center; gap: 5px; }
+.aeaw__dot {
+  display: block;
+  width: 7px;
+  height: 7px;
+  background: var(--accent-500);
+  border-radius: var(--radius-full);
+  opacity: 0.25;
+  animation: aeaw-typing 1.4s ease-in-out infinite;
+}
+.aeaw__dot:nth-child(2) { animation-delay: 0.15s; }
+.aeaw__dot:nth-child(3) { animation-delay: 0.3s; }
+@keyframes aeaw-typing { 35% { opacity: 1; transform: scale(1.15); } }
+@media (prefers-reduced-motion: reduce) {
+  .aeaw__dot, .aeaw__unread-badge { animation: none; opacity: 0.7; }
+}
+
+/* ── attachments, the contact form, approval ──────────────────────────────────────────────── */
+.aeaw__attachment { margin-top: var(--space-2); }
+.aeaw__attachment-chip { display: inline-flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-2); font: inherit; color: var(--text-primary); background: var(--surface-0); border: 1px solid var(--surface-200); border-radius: var(--radius-md); cursor: pointer; }
+.aeaw__attachment-image { padding: 0; background: transparent; border: none; cursor: pointer; }
+.aeaw__attachment-image img { max-width: 100%; max-height: 240px; border-radius: var(--radius-md); display: block; }
+.aeaw__attachment-name { font-size: var(--text-sm); overflow-wrap: anywhere; }
+.aeaw__attachment-size { font-size: var(--text-xs); color: var(--text-secondary); }
+.aeaw__contact { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-3); padding: var(--space-3); background: var(--surface-0); border: 1px solid var(--surface-200); border-radius: var(--radius-lg); white-space: normal; }
+.aeaw__contact-done, .aeaw__approval-done { margin: var(--space-2) 0 0; font-weight: 600; color: var(--accent-600); }
+.aeaw__task-card { display: flex; flex-direction: column; gap: var(--space-1); margin-top: var(--space-3); }
+.aeaw__task-card-choices { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.aeaw__task-card-help { margin: var(--space-1) 0 0; font-size: 0.875em; }
+.aeaw__task-card-done { margin: var(--space-2) 0 0; font-weight: 600; color: var(--accent-600); }
+.aeaw__approval { display: flex; flex-direction: column; gap: var(--space-1); margin-top: var(--space-3); align-items: flex-start; }
+
+/* ── the composer's address picker, sticky target, staged file and counter ────────────────── */
+.aeaw__composer { position: relative; flex-direction: column; gap: var(--space-1); }
+.aeaw__composer-row { display: flex; align-items: flex-end; gap: var(--space-2); }
+.aeaw__composer .aeaw__input { field-sizing: content; min-height: 2.25em; }
+.aeaw__input--over { border-color: var(--error); }
+.aeaw__send { display: inline-flex; align-items: center; justify-content: center; height: 2.25em; }
+.aeaw__picker {
+  position: absolute;
+  left: var(--space-3);
+  right: var(--space-3);
+  bottom: 100%;
+  margin: 0 0 var(--space-1);
+  padding: var(--space-1);
+  list-style: none;
+  max-height: 180px;
+  overflow-y: auto;
+  background: var(--surface-0);
+  border: 1px solid var(--surface-200);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+}
+.aeaw__picker-option { display: flex; justify-content: space-between; align-items: center; padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); cursor: pointer; }
+.aeaw__picker-option--active { background: var(--accent-50); }
+.aeaw__badge { font-size: var(--text-xs); color: var(--text-secondary); }
+.aeaw__sticky { display: flex; align-items: center; gap: var(--space-1); font-size: var(--text-xs); color: var(--text-secondary); }
+.aeaw__sticky-chip, .aeaw__staged { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0 var(--space-1); background: var(--surface-100); border-radius: var(--radius-sm); }
+.aeaw__sticky-clear { padding: 0 var(--space-1); font: inherit; color: var(--text-secondary); background: transparent; border: none; cursor: pointer; }
+.aeaw__private-note { margin: 0; font-size: var(--text-xs); color: var(--accent-600); }
+.aeaw__counter { align-self: flex-end; font-size: var(--text-xs); color: var(--text-secondary); }
+.aeaw__counter--over { color: var(--error); }
+
+/* A phone's panel fills the screen, and the launcher gives way to it. The frame's own width is the viewport here, and the
+   closed frame is only the launcher's size, so the rule applies while the panel is open: closed, the launcher keeps its inset. */
+@media (max-width: 768px) {
+  .aeaw:has(.aeaw__window:not([hidden])) { padding: 0; }
+  .aeaw__window { border: none; border-radius: 0; }
+  .aeaw__window:not([hidden]) + .aeaw__launcher { display: none; }
+}
+
+/* A CONVERSATION'S MEETING in the panel (meeting/WidgetMeeting.tsx): the shared room fills the panel's body, not the viewport. */
+.aeaw__meeting-view { display: flex; flex: 1; min-height: 0; }
+.aeaw__meeting-view[hidden] { display: none; }
+.aeaw .ae-meeting-window.aeaw__meeting { display: flex; flex-direction: column; flex: 1; min-height: 0; height: auto; }
+.aeaw__meeting-bar-top { display: flex; justify-content: space-between; gap: var(--space-2); margin: 0 0 var(--space-1); }
+.aeaw__meeting-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--accent-50, var(--surface-100)); border-radius: var(--radius-md, 8px); font-size: 0.875em; }
+.aeaw__meeting-open { margin-left: auto; }
+/* IN A MEETING while the panel is closed: the launcher says so, in place of the unread mark. */
+.aeaw__meeting-badge { position: absolute; top: -2px; right: -2px; width: 12px; height: 12px; border-radius: 50%; background: var(--success-500, #16a34a); box-shadow: 0 0 0 2px var(--surface-0); }
+/* A MEETING CALLING THE PERSON (meeting/useWidgetRing.ts): a card at the top of the panel, and a pulsing launcher. */
+.aeaw__ring { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); margin: 0 0 var(--space-2); background: var(--accent-50, var(--surface-100)); border: 1px solid var(--accent-200, var(--surface-200)); border-radius: var(--radius-md, 8px); }
+.aeaw__ring-text { font-weight: 600; }
+.aeaw__ring-actions { display: flex; align-items: center; gap: var(--space-3); }
+.aeaw__launcher--ringing { animation: aeaw-ring-pulse 1.2s ease-in-out infinite; }
+@keyframes aeaw-ring-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0.5); } 50% { box-shadow: 0 0 0 10px rgba(22, 163, 74, 0); } }
+@media (prefers-reduced-motion: reduce) { .aeaw__launcher--ringing { animation: none; outline: 3px solid var(--success-500, #16a34a); } }
+/* A MEETING CARD'S JOIN, under the platform's "meeting started" message. */
+.aeaw__meeting-card { margin-top: var(--space-2); }

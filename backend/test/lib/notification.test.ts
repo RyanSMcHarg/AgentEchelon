@@ -115,6 +115,19 @@ describe('sendEmailNotifications', () => {
     expect(mockSesSend).toHaveBeenCalledTimes(2);
   });
 
+  it('DENY: an SES error that quotes the recipient is logged by its name alone, and returned with the address replaced', async () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockSesSend
+      .mockRejectedValueOnce(Object.assign(new Error('Email address is not verified: a@example.com'), { name: 'MessageRejected' }))
+      .mockResolvedValueOnce({});
+    const { sendEmailNotifications } = await import('../../lambda/src/lib/notification');
+    const res = await sendEmailNotifications(RECIPIENTS, { subject: 'S', bodyText: 'B' });
+    expect(res.failed).toEqual([{ email: 'a@example.com', error: 'Email address is not verified: <address>' }]);
+    expect(JSON.stringify(errors.mock.calls)).not.toContain('a@example.com');
+    expect(JSON.stringify(errors.mock.calls)).toContain('MessageRejected');
+    errors.mockRestore();
+  });
+
   it('skips entirely (no SES calls) when SENDER_EMAIL is the placeholder', async () => {
     process.env.SENDER_EMAIL = 'noreply@example.com';
     const { sendEmailNotifications } = await import('../../lambda/src/lib/notification');

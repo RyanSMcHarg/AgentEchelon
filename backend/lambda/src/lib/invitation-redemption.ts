@@ -54,8 +54,8 @@ import { GetParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { AssumeRoleCommand } from '@aws-sdk/client-sts';
 import { PutAppInstanceUserExpirationSettingsCommand } from '@aws-sdk/client-chime-sdk-identity';
-import { TURNSTILE_TEST_SECRET_PASS, type ResolvedInvitationLinkSettings } from '../../../lib/config/issuers.js';
-import { invitationPolicyOf, typeAdmitsIssuers } from '../../../lib/config/conversation-types.js';
+import { TURNSTILE_TEST_SECRET_PASS, type ResolvedInvitationLinkSettings } from '../../../lib/config/issuers';
+import { invitationPolicyOf, typeAdmitsIssuers } from '../../../lib/config/conversation-types';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
 import {
   issuerSubjectKey, mintInvitee, revokedMarkerKey, subjectsOfPerson, type IdentityRow, type MintedPerson,

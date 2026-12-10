@@ -21,6 +21,7 @@ import {
   PROFILE_DEFINITION_SCHEMA_VERSION,
   __clearActiveProfileCache,
 } from '../../lambda/src/lib/active-profile';
+import { processorSource } from '../helpers/processor-source';
 
 const SSM_ROOT = '/agent-echelon';
 const throttled = () => Object.assign(new Error('Rate exceeded'), { name: 'ThrottlingException' });
@@ -159,7 +160,7 @@ describe('the turn processor answers a refused resolution with its degraded repl
     expect(catchAt).toBeGreaterThan(resolveAt);
     // No catch in between swallows it into a wider profile.
     expect(code.slice(resolveAt, resolveAt + 300)).not.toMatch(/\.catch\(/);
-    const core = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'lib', 'async-processor-core.ts'), 'utf8');
+    const core = processorSource();
     const errorPath = core.slice(core.indexOf('export async function handleProcessingError'), core.indexOf('export async function sendProcessorErrorAlert'));
     expect(errorPath).toContain("noticeLine(copy, 'turnFailed')");
   });

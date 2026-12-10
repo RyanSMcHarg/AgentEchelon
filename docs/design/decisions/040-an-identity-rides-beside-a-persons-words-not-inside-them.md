@@ -26,7 +26,7 @@ related:
   - "../../../backend/lib/stacks/identity-stack.ts"
   - "../../../backend/lambda/src/analytics-aurora/kinesis-archival.ts"
   - "../../../backend/lambda/src/analytics-aurora/admin-conversations-aurora.ts"
-  - "../../../frontend/packages/chat/src/utils/mentionParser.ts"
+  - "../../../frontend/packages/shared/src/utils/mentionParser.ts"
   - "../../../frontend/packages/chat/src/components/MessageInput.tsx"
   - "../../../frontend/packages/chat/src/services/chimeService.ts"
   - "../../../frontend/packages/admin/src/components/admin/MessageInspectDrawer.tsx"
@@ -76,7 +76,7 @@ They are asked together because both are about making identity precise rather th
 | The mention `@<member>` | which member the channel flow routes the turn to, which assistant must answer, and whether the handler stands down | `backend/lambda/src/lib/flow-bypass.ts:294-321`, `:346`, `:416` |
 | Stripping the mention before the model sees it | what text the turn is actually asked about | `backend/lambda/src/lib/flow-bypass.ts:482-500` |
 | The composer's picker and its private chip | which member the person is offered, and which one the chip names | `frontend/packages/chat/src/components/MessageInput.tsx:124`, `:243-248`, `:748` |
-| The client's own parse before send | which ARN goes in `Target` and in `CHIME.mentions` | `frontend/packages/chat/src/utils/mentionParser.ts:246`, `:253`, `:275-277` |
+| The client's own parse before send | which ARN goes in `Target` and in `CHIME.mentions` | `frontend/packages/shared/src/utils/mentionParser.ts:246`, `:253`, `:275-277` |
 | A `/stop` that names somebody | whether the stop targets this responder outright, decided from the PRESENCE of an `@` token and never resolved against the roster | `backend/lambda/src/lib/stop-target.ts:38`, `:63-64`, `:88` |
 | The speaker label in the model's transcript | who the model is told said a line, in a label it is instructed to trust | `backend/lambda/src/lib/transcript-attribution.ts:47-50` |
 | Whether the transcript is labeled at all | a set membership that falls back to the name when a speaker has no id | `backend/lambda/src/lib/transcript-attribution.ts:149` |
@@ -214,7 +214,7 @@ The proposal changes how messages are stored, so it is priced rather than assert
 
 **Carry the resolved ids in message metadata beside the human text, rather than in place of it.**
 
-This is not a new idea here. It is the shape `CHIME.mentions` already has: a message attribute listing every resolved member's ARN, written beside the words, while the body keeps what the person typed (`frontend/packages/chat/src/services/chimeService.ts:392-402`, populated from `mentionedArns` at `frontend/packages/chat/src/utils/mentionParser.ts:305`). ADR-034 records the correction that made it carry every resolved member rather than only an assistant.
+This is not a new idea here. It is the shape `CHIME.mentions` already has: a message attribute listing every resolved member's ARN, written beside the words, while the body keeps what the person typed (`frontend/packages/chat/src/services/chimeService.ts:392-402`, populated from `mentionedArns` at `frontend/packages/shared/src/utils/mentionParser.ts:305`). ADR-034 records the correction that made it carry every resolved member rather than only an assistant.
 
 **So for `@`, the middle option is already the shipped design**, and what it buys is exactly what proposal (B) was reaching for: the body says `@Alice` and the message carries Alice's ARN, so a rename does not rewrite history and an unresolvable id never reaches a reader's eye.
 

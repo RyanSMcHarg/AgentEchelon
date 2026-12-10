@@ -37,6 +37,7 @@ export const TABLES = {
   agentTasks: 'AgentTasks',
   channelContext: 'ChannelContext',
   battleConfig: 'ChannelBattleConfig',
+  meetingRequests: 'MeetingRequests',
 };
 
 const named = (name: string) => Object.assign(new Error(name), { name });
@@ -64,6 +65,8 @@ export function offboardingWorld() {
   const channelTags = new Map<string, Array<{ Key: string; Value: string }>>();
   const channelMessages = new Map<string, Array<{ MessageId: string; Sender: { Arn: string } }>>();
   const tokens = new Map<string, Record<string, any>>();
+  /** Meeting requests and open markers, by `pk`, where a test declares the table (`deps.meetingRequestsTable`). */
+  const meetingRequests = new Map<string, Record<string, any>>();
   const objects: Array<{ Key: string; VersionId: string }> = [];
   const pools = new Map<string, Map<string, Account>>([[POOL_ID, new Map()], [OTHER_POOL_ID, new Map()]]);
   const archived: Array<{ personId: string; properties: Record<string, string | number | boolean> }> = [];
@@ -78,6 +81,7 @@ export function offboardingWorld() {
       if (i?.TableName) tablesTouched.add(i.TableName);
       const store = (name: string) => ({
         [TABLES.identities]: identities, [TABLES.userProfile]: profiles, [TABLES.turnState]: turn, [TABLES.abuseControls]: abuse, [TABLES.tokens]: tokens,
+        [TABLES.meetingRequests]: meetingRequests,
       } as Record<string, Map<string, any>>)[name];
       if (k === 'GetCommand' && i.TableName === TABLES.channelContext) return { Item: structuredClone(channelContexts.get(i.Key.channelArn)) };
       if (k === 'GetCommand') {
@@ -92,6 +96,7 @@ export function offboardingWorld() {
         }
         if (i.TableName === TABLES.userTasks && i.IndexName === 'ownerPersonId-index') return { Items: tasks.filter((t) => t.ownerPersonId === i.ExpressionAttributeValues[':p']) };
         if (i.TableName === TABLES.userTasks) return { Items: tasks.filter((t) => t.principalId === i.ExpressionAttributeValues[':p']) };
+        if (i.TableName === TABLES.meetingRequests && i.IndexName === 'person') return { Items: [...meetingRequests.values()].filter((r) => r.personId === i.ExpressionAttributeValues[':p']) };
         throw new Error(`unexpected query on ${i.TableName}`);
       }
       if (k === 'ScanCommand') {
@@ -106,6 +111,12 @@ export function offboardingWorld() {
         if (i.TableName === TABLES.agentTasks) {
           return { Items: [...agentTasks.values()].filter((t) => t.userArn === v[':arn'] || t.ownerPersonId === v[':p'] || t.assigneePersonId === v[':p']
             || (t.ownerType === v[':user'] && t.ownerId === v[':p']) || (t.assigneeType === v[':user'] && t.assigneeId === v[':p'])) };
+        }
+        if (i.TableName === TABLES.channelContext && ':w' in v) {
+          // THE SURFACE INDEX, as the filter reads: a `surface-dm#<connector>#` key containing `#<user>`, or a Slack watch whose `user` is one.
+          const pairs = Object.keys(v).filter((x) => /^:dm\d+$/.test(x)).map((x) => x.slice(3));
+          return { Items: [...channelContexts.values()].filter((r) => pairs.some((j) => (r.channelArn.startsWith(v[`:dm${j}`]) && r.channelArn.includes(v[`:du${j}`]))
+            || (r.channelArn.startsWith(v[':w']) && r.user === v[`:u${j}`]))).map((r) => structuredClone(r)) };
         }
         if (i.TableName === TABLES.channelContext) {
           return { Items: [...channelContexts.values()].filter((r) => r.memberIdentities !== undefined || r.onboardingIntake?.subject === v[':p']).map((r) => structuredClone(r)) };
@@ -123,6 +134,7 @@ export function offboardingWorld() {
           if (at >= 0) tasks.splice(at, 1);
           return {};
         }
+        if (i.TableName === TABLES.channelContext) { channelContexts.delete(i.Key.channelArn); return {}; }
         const m = store(i.TableName);
         const key = i.Key.issuerSubject ?? i.Key.personId ?? i.Key.pk;
         const old = m.get(key);
@@ -133,6 +145,13 @@ export function offboardingWorld() {
         const row = channelContexts.get(i.Key.channelArn);
         const v = i.ExpressionAttributeValues;
         if (!row) throw named('ConditionalCheckFailedException');
+        if (':u' in v) {
+          // A SLACK WATCH LOSES THE ACCOUNT IT NAMED, and is marked ended.
+          if (row.user !== v[':u']) throw named('ConditionalCheckFailedException');
+          delete row.user;
+          row.ended = v[':at'];
+          return {};
+        }
         if (':read' in v && JSON.stringify(row.memberIdentities) !== JSON.stringify(v[':read'])) throw named('ConditionalCheckFailedException');
         if (':p' in v && row.onboardingIntake?.subject !== v[':p']) throw named('ConditionalCheckFailedException');
         if (':kept' in v) row.memberIdentities = v[':kept'];
@@ -352,7 +371,7 @@ export function offboardingWorld() {
   }
 
   return {
-    deps, doc, chime, messaging, s3, cognito, identities, agentTasks, channelContexts, battleConfigs, channelTags, channelMessages, tokens, profiles, tasks, turn, abuse, battleVotes, feedback, users, admins, memberships, objects, pools,
+    deps, doc, chime, messaging, s3, cognito, identities, meetingRequests, agentTasks, channelContexts, battleConfigs, channelTags, channelMessages, tokens, profiles, tasks, turn, abuse, battleVotes, feedback, users, admins, memberships, objects, pools,
     archived, audit, tablesTouched, cognitoCalls, primary, other, seedPerson, seedAccount, seedBystander,
   };
 }

@@ -20,6 +20,8 @@ const mockSendEmail = jest.fn();
 jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
   ChimeSDKMessagingClient: jest.fn().mockImplementation(() => ({ send: mockChimeSend })),
   CreateChannelCommand: jest.fn().mockImplementation((i) => ({ __t: 'CreateChannel', i })),
+  PutChannelExpirationSettingsCommand: jest.fn().mockImplementation((i) => ({ __t: 'PutChannelExpiration', i })),
+  TagResourceCommand: jest.fn().mockImplementation((i) => ({ __t: 'TagResource', i })),
   CreateChannelMembershipCommand: jest.fn().mockImplementation((i) => ({ __t: 'AddMember', i })),
   CreateChannelModeratorCommand: jest.fn().mockImplementation((i) => ({ __t: 'AddModerator', i })),
   DeleteChannelMembershipCommand: jest.fn().mockImplementation((i) => ({ __t: 'Leave', i })),
@@ -109,8 +111,11 @@ describe('proactive-briefing handler', () => {
   });
 
   it('creates a RESTRICTED/PRIVATE standard conversation as the service admin and adds every member', async () => {
+    // A deployment that carries email replies, so the type's relay is added.
+    process.env.RELAYED_TRANSPORTS = 'email:turn';
     const handler = await loadHandler();
     const res = await handler({ source: 'aws.events', 'detail-type': 'Scheduled Event' });
+    delete process.env.RELAYED_TRANSPORTS;
 
     expect(res.ok).toBe(true);
     expect(res.conversationArn).toBe('arn:channel/proactive-1');
@@ -121,14 +126,18 @@ describe('proactive-briefing handler', () => {
     // THE SHARED CREATOR, AS THE SERVICE ADMIN: never as the assistant.
     expect(create.i.ChimeBearer).toBe(ADMIN);
     expect(JSON.parse(create.i.Metadata)).toEqual(expect.objectContaining({ createdViaProactive: true, modelTier: 'standard' }));
-    expect(create.i.Tags).toEqual(expect.arrayContaining([
+    // Created untagged, then tagged on the new channel alone in one call.
+    expect(create.i.Tags).toBeUndefined();
+    const tag = mockChimeSend.mock.calls.find((c) => c[0].__t === 'TagResource')![0];
+    expect(tag.i.Tags).toEqual(expect.arrayContaining([
       { Key: 'classification', Value: 'standard' },
       { Key: 'conversationType', Value: 'general' },
     ]));
 
-    // The assistant and both recipients are added; every membership change bears the admin, which leaves.
+    // The assistant, both recipients and the classification's relay (the type relays email replies, which this deployment
+    // carries) are added; every membership change bears the admin, which leaves.
     const adds = mockChimeSend.mock.calls.filter((c) => c[0].__t === 'AddMember');
-    expect(adds.map((a) => a[0].i.MemberArn).sort()).toEqual(['arn:aws:chime:us-east-1:111:app-instance/i/user/a', 'arn:aws:chime:us-east-1:111:app-instance/i/user/b', 'arn:bot/default']);
+    expect(adds.map((a) => a[0].i.MemberArn).sort()).toEqual(['arn:aws:chime:us-east-1:111:app-instance/i/user/a', 'arn:aws:chime:us-east-1:111:app-instance/i/user/ae-transcriber-standard', 'arn:aws:chime:us-east-1:111:app-instance/i/user/b', 'arn:bot/default']);
     const writes = mockChimeSend.mock.calls.map((c) => c[0]).filter((c) => ['CreateChannel', 'AssocFlow', 'AddMember', 'AddModerator', 'Leave', 'DropModerator'].includes(c.__t));
     expect([...new Set(writes.map((c) => c.i.ChimeBearer))]).toEqual([ADMIN]);
     expect(mockChimeSend.mock.calls.some((c) => c[0].__t === 'Leave' && c[0].i.MemberArn === ADMIN)).toBe(true);
@@ -161,7 +170,9 @@ describe('proactive-briefing handler', () => {
     // A briefing is a mail a person can stop, so each carries its unsubscribe link.
     for (const r of recipients) expect(r.unsubscribeUrl).toMatch(/\/email\/preferences\?t=/);
     expect(content.subject).toMatch(/^Proactive briefing for \d{4}-\d{2}-\d{2}$/);
-    expect(content.bodyText).toContain('https://app.example?conversation=conv-proactive-');
+    // The link is the mail's `open` (its button and its line), which `composeEmail` renders; the body is the template's words alone.
+    expect(content.open.url).toContain('https://app.example?conversation=conv-proactive-');
+    expect(content.open.line).toContain(content.open.url);
     expect(JSON.stringify(content)).not.toMatch(/X-Amz-|s3\./);
   });
 
@@ -257,8 +268,8 @@ describe('the briefing classification is declared', () => {
     const handler = await loadHandler();
     const res = await handler({ source: 'aws.events' });
     expect(res.ok).toBe(true);
-    const create = mockChimeSend.mock.calls.find((c) => c[0].__t === 'CreateChannel')![0];
-    expect(create.i.Tags).toEqual(expect.arrayContaining([{ Key: 'classification', Value: 'partner' }]));
+    const tag = mockChimeSend.mock.calls.find((c) => c[0].__t === 'TagResource')![0];
+    expect(tag.i.Tags).toEqual(expect.arrayContaining([{ Key: 'classification', Value: 'partner' }]));
     expect(mockSay.mock.calls[mockSay.mock.calls.length - 1][0]).toBe('partner');
   });
 

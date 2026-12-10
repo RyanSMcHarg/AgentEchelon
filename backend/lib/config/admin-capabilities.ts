@@ -127,8 +127,12 @@ export const ADMIN_CAPABILITIES: Record<string, AdminCapability> = {
     ],
     roles: BOTH,
     teamScope: 'assistant',
-    // The handler lists only the rules tagged for the route's assistant, after re-checking that the caller's team owns it.
-    teamResources: [{ api: 'admin-conversations', method: 'GET', path: 'admin/assistants/{assistant}/event-triggers/{typeKey}/{classification}' }],
+    // The handler lists only the rules tagged for the route's assistant, after re-checking that the caller's team owns it, and the
+    // declared conversation types that permit a classification that assistant serves, so the team's workflow editor offers them.
+    teamResources: [
+      { api: 'admin-conversations', method: 'GET', path: 'admin/assistants/{assistant}/event-triggers/{typeKey}/{classification}' },
+      { api: 'admin-conversations', method: 'GET', path: 'admin/assistants/{assistant}/conversation-types' },
+    ],
     teamScoped: true,
     wired: true,
   },
@@ -137,6 +141,8 @@ export const ADMIN_CAPABILITIES: Record<string, AdminCapability> = {
     enforcement: 'signOnRole',
     resources: [
       { api: 'admin-conversations', method: 'GET', path: 'admin/event-types' },
+      // The deployment's declared conversation types, which the console installs beside the core types its build carries.
+      { api: 'admin-conversations', method: 'GET', path: 'admin/conversation-types' },
       // What the trigger form chooses from: the account's rules and alarms, listed to an admin only.
       { api: 'admin-conversations', method: 'GET', path: 'admin/event-rules' },
       { api: 'admin-conversations', method: 'GET', path: 'admin/event-alarms' },
@@ -349,6 +355,9 @@ export const ADMIN_CAPABILITIES: Record<string, AdminCapability> = {
       // The native GET reads the console makes alongside the query POST. Each is listed so the grant
       // a role receives is exactly this capability, rather than the whole API.
       { api: 'analytics', method: 'GET', path: 'analytics/queue-health' },
+      // Each optional channel's view (SPEC-ADMIN-CONSOLE FR61), granted here and declared only where the channel is carried.
+      { api: 'analytics', method: 'GET', path: 'analytics/channels/email' },
+      { api: 'analytics', method: 'GET', path: 'analytics/channels/sms' },
       { api: 'analytics', method: 'GET', path: 'analytics/evaluation' },
       { api: 'analytics', method: 'GET', path: 'analytics/evaluation/flows' },
       { api: 'analytics', method: 'GET', path: 'analytics/drift' },
@@ -428,6 +437,22 @@ export const ADMIN_CAPABILITIES: Record<string, AdminCapability> = {
     // the access log with the stated reason first, and ends it through the meetings function's own end.
     enforcement: 'signOnRole',
     resources: [{ api: 'admin-conversations', method: 'POST', path: 'admin/meetings/{meetingId}/end' }],
+    roles: ADMINS,
+    wired: true,
+  },
+  'answer-meeting-requests': {
+    key: 'answer-meeting-requests',
+    // A CUSTOMER'S MEETING REQUEST, READ AND ANSWERED (DESIGN-MEETING-REQUESTS 3), served where `meeting-requests` is declared.
+    // The list carries the customer's purpose in their words; an accept or decline is a person's, at the revision shown.
+    enforcement: 'signOnRole',
+    resources: [
+      { api: 'admin-conversations', method: 'GET', path: 'admin/meeting-requests' },
+      { api: 'admin-conversations', method: 'POST', path: 'admin/meeting-requests/*/accept' },
+      { api: 'admin-conversations', method: 'POST', path: 'admin/meeting-requests/*/cancel' },
+      { api: 'admin-conversations', method: 'POST', path: 'admin/meeting-requests/*/move' },
+      { api: 'admin-conversations', method: 'GET', path: 'admin/meeting-requests/starts' },
+      { api: 'admin-conversations', method: 'POST', path: 'admin/meeting-requests/*/decline' },
+    ],
     roles: ADMINS,
     wired: true,
   },
@@ -739,6 +764,7 @@ export const ADMIN_CAPABILITIES: Record<string, AdminCapability> = {
     resources: [
       { api: 'user-management', method: 'GET', path: 'users/guest/registrations' },
       { api: 'user-management', method: 'POST', path: 'users/guest/registrations/*/approve' },
+      { api: 'user-management', method: 'POST', path: 'users/guest/registrations/*/reject' },
     ],
     roles: ADMINS,
     wired: true,

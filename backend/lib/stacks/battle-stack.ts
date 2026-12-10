@@ -57,6 +57,7 @@ import {
   membershipAsAssistantStatements, experimentsResourcesOf, battleResourcesOf,
   EVERY_CLASSIFICATION,
   anyClassificationTagged,
+  serviceAdminArnOf,
 } from './agent-classification-common';
 import { attachableRole } from './experiments-stack';
 
@@ -183,7 +184,7 @@ export class BattleStack extends cdk.Stack implements RouteSource {
     //
     // Each conversational classification's router, read by name at call time (`resolveRouterArn`): the
     // classification stacks that publish the `router-arn` parameters deploy after this one.
-    const orchestratorRouters = sayThroughRouterWiring(this, EVERY_CLASSIFICATION, { resolvesPrimary: false });
+    const orchestratorRouters = sayThroughRouterWiring(this, EVERY_CLASSIFICATION, ['turns', 'notices'], { resolvesPrimary: false });
     const battleOrchestratorRole = new iam.Role(this, 'BattleOrchestratorRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       inlinePolicies: {
@@ -309,7 +310,7 @@ export class BattleStack extends cdk.Stack implements RouteSource {
 
     // Battle Mode's lines are named to the router of the conversation's classification, read by name at
     // call time because the classification stacks that publish the router ARNs deploy after this one.
-    const battleNotices = sayThroughRouterWiring(this, EVERY_CLASSIFICATION);
+    const battleNotices = sayThroughRouterWiring(this, EVERY_CLASSIFICATION, ['turns', 'notices']);
     const channelBattleRole = new iam.Role(this, 'ChannelBattleRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       inlinePolicies: {
@@ -368,14 +369,14 @@ export class BattleStack extends cdk.Stack implements RouteSource {
             //
             // READS ONLY. Amazon Chime SDK does not bind the `ChimeBearer` to the caller, so this role
             // could once post as any user or assistant through this leg. The ON/OFF notices now go out on
-            // the room assistant's vended session, so no send is granted here at all. The caller's own
-            // `/user/*` leg serves the moderator check; the `/bot/*` leg is pinned to classified
-            // assistants by the identity tag every bot now carries.
+            // the room assistant's vended session, so no send is granted here at all. The moderator check
+            // bears the service admin by its exact ARN, never the caller (tenet D1); the `/bot/*` leg is
+            // pinned to classified assistants by the identity tag every bot now carries.
             new iam.PolicyStatement({
-              sid: 'BattleChannelReadsAsTheCaller',
+              sid: 'BattleModeratorsAsTheServiceAdmin',
               effect: iam.Effect.ALLOW,
-              actions: ['chime:ListTagsForResource', 'chime:ListChannelModerators'],
-              resources: [`${props.appInstanceArn}/user/*`],
+              actions: ['chime:ListChannelModerators'],
+              resources: [serviceAdminArnOf(props.appInstanceArn)],
             }),
             new iam.PolicyStatement({
               sid: 'BattleChannelReadsAsTheRoomAssistant',
@@ -393,12 +394,12 @@ export class BattleStack extends cdk.Stack implements RouteSource {
             // assistant joins is decided by `channel-battle.ts`'s experiment check against the room's alt
             // assignment record (read under `battleNotices`' assignment grant) and seen by the membership audit.
             ...membershipAsAssistantStatements('BattleAltMembership', props.appInstanceArn, EVERY_CLASSIFICATION),
-            // The caller's own membership, read as the caller to confirm they are in the room. A read,
-            // and the caller's `/user/*` bearer, so it keeps its app-instance scope.
+            // The caller's own membership, to confirm they are in the room (`lib/conversation-access.ts`): a read,
+            // bearing the service admin by its exact ARN, never the caller (tenet D1).
             new iam.PolicyStatement({
-              sid: 'BattleMembershipReadAsTheCaller',
+              sid: 'BattleMembershipReadAsTheServiceAdmin',
               actions: ['chime:DescribeChannelMembership'],
-              resources: [`${props.appInstanceArn}/*`],
+              resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
             }),
           ],
         }),
@@ -464,6 +465,7 @@ export class BattleStack extends cdk.Stack implements RouteSource {
       environment: {
         ...battleNotices.env,
         APP_INSTANCE_ARN: props.appInstanceArn,
+        SERVICE_ADMIN_ARN: serviceAdminArnOf(props.appInstanceArn),
         CHANNEL_BATTLE_CONFIG_TABLE: channelBattleConfigTable.tableName,
         // Turning Battle Mode off ends the duel that is running, and every helper that does so returns
         // early when this is unset. The disable would still report success while the duel it claimed to
@@ -512,9 +514,10 @@ export class BattleStack extends cdk.Stack implements RouteSource {
         }),
         BattleOutcomeChime: new iam.PolicyDocument({
           statements: [
+            // The picker's membership (`lib/conversation-access.ts`), bearing the service admin, never the picker (tenet D1).
             new iam.PolicyStatement({
               actions: ['chime:DescribeChannelMembership'],
-              resources: [`${props.appInstanceArn}/*`],
+              resources: [`${props.appInstanceArn}/channel/*`, serviceAdminArnOf(props.appInstanceArn)],
             }),
             // The conversation's `classification` tag, which the picker's clearance must reach (`lib/conversation-access.ts`).
             new iam.PolicyStatement({
@@ -548,6 +551,7 @@ export class BattleStack extends cdk.Stack implements RouteSource {
       role: battleOutcomeRole,
       environment: {
         APP_INSTANCE_ARN: props.appInstanceArn,
+        SERVICE_ADMIN_ARN: serviceAdminArnOf(props.appInstanceArn),
         BATTLE_OUTCOME_TABLE: battleOutcomeTable.tableName,
         CHANNEL_BATTLE_CONFIG_TABLE: channelBattleConfigTable.tableName,
         // The experiment row, for the configIds of the two versions a pick judges.
@@ -561,8 +565,8 @@ export class BattleStack extends cdk.Stack implements RouteSource {
     });
 
     // Who called is the edge authorizer's context, read through the registry (callerPersonId).
-    grantIssuerRegistry(channelBattleFn, props.selfPoolId);
-    grantIssuerRegistry(battleOutcomeFn, props.selfPoolId);
+    grantIssuerRegistry(channelBattleFn);
+    grantIssuerRegistry(battleOutcomeFn);
     // The live clearance recheck of the shared conversation check (DESIGN-REVOCATION-WINDOWS R4).
     grantLiveClearance(channelBattleFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });
     grantLiveClearance(battleOutcomeFn, { appInstanceArn: props.appInstanceArn, userPoolId: props.selfPoolId });

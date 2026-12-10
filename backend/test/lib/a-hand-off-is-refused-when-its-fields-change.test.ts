@@ -14,7 +14,12 @@
  *    `process:{key}`, keyed by the process id the trigger service fixes, opened for the type's one-holder lead role), and the
  *    conversation watching the process, keyed by the process and its id, so a hand-off of another process reaches none;
  *  - every hand-off rule is written on the process event bus, through one seam, and none is written where no bus is named; the
- *    router reads a hand-off's watch rule on that bus.
+ *    router reads a hand-off's watch rule on that bus;
+ *  - a fourth target, the person's own conversation (DESIGN-PROCESSES section 14.3): attached only for a hand-off that declares a
+ *    `person` field of type id, and reached only after the person's visit record is claimed for the hand-off's process; a hand-off
+ *    naming no person of this app instance, or one whose claim is refused (no record, a stale one, another process's), opens
+ *    nothing;
+ *  - a pattern conversation opened for an event names the event's process on its opening.
  */
 const mockRequireAdmin = jest.fn();
 const mockChimeSend = jest.fn();
@@ -49,8 +54,12 @@ import { LambdaClient } from '@aws-sdk/client-lambda';
 import { SSMClient } from '@aws-sdk/client-ssm';
 import { receivedHandoffRefusal, receivedHandoffValues, type AttachedHandoff } from '../../lambda/src/lib/event-workflow';
 import { attachedHandoffOf, handoffPattern, triggerTargetInput, watchTargetInput } from '../../lambda/src/lib/event-triggers';
-import { handleWatchEvent, receivedHandoff, watchBindingOf } from '../../lambda/src/router-agent-handler';
+// The model availability loads before the router's modules, as the router's entry loads it, so the registry mock above
+// resolves the real registry once.
+import '../../lib/config/model-availability';
+import { handleWatchEvent, receivedHandoff, watchBindingOf } from '../../lambda/src/lib/router/watch-events';
 import { CONVERSATION_TYPES, PROCESS_CONVERSATION_PATTERN, conversationPatternErrors } from '../../lib/config/conversation-types';
+import { routerSource } from '../helpers/router-source';
 
 const DECLARED = { accountId: { type: 'id' }, dueBy: { type: 'time' }, ticket: { type: 'ref', store: 'crm' } } as const;
 const attached: AttachedHandoff = attachedHandoffOf('standard', 'customer-request', 'security-review', DECLARED as never);
@@ -95,7 +104,7 @@ describe('the receiving check, before any run (P6, P7)', () => {
   });
 
   it('a team conversation\'s rule checks it after the policy and before the room\'s open work or any run', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('export async function handleRuleEvent('), router.indexOf('type WatchBinding'));
     const check = fn.indexOf('receivedHandoff(r.handoff, source, detailType)');
     expect(check).toBeGreaterThan(fn.indexOf('eventAgeRefusal('));
@@ -182,7 +191,7 @@ describe('a hand-off to a conversation per process (DESIGN-PROCESSES section 12)
     const asked: unknown[][] = [];
     const ev = watchEvent();
     const out = await handleWatchEvent(ev, { binding: async () => binding, roomTags: async () => null, patternRuns: async () => undefined, openPattern: async (...a) => { asked.push(a); return true; } });
-    expect(asked).toEqual([['test-review', `process:${PROCESS_ID}`, 25, undefined, ev]]);
+    expect(asked).toEqual([['test-review', `process:${PROCESS_ID}`, 25, undefined, ev, { id: PROCESS_ID, name: 'customer-request', received: 'customer-request.security-review' }]]);
     expect(out.reason).toBe('the pattern conversation is being opened; the event is handed back once it stands');
   });
 
@@ -194,13 +203,106 @@ describe('a hand-off to a conversation per process (DESIGN-PROCESSES section 12)
   });
 });
 
+
+describe('a hand-off to the person\'s own conversation (DESIGN-PROCESSES section 14.3)', () => {
+  const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/i';
+  const OWN_DECLARED = { person: { type: 'id' }, path: { type: 'enum', values: ['registered', 'signed-up'] } } as const;
+  const ownAttached: AttachedHandoff = attachedHandoffOf('standard', 'customer-request', 'security-review', OWN_DECLARED as never);
+  const binding = { workflow: 'welcome-new-person', type: 'test-own', kind: 'pattern', source: good.source, detailType: good.detailType };
+  const FROM = `${APP}/channel/visit-1`;
+  const ownEvent = (person: string, from: string | null = FROM) => ({
+    rule: 'abcdef012345', at: new Date().toISOString(), source: good.source, detailType: good.detailType, resource: '', key: PROCESS_ID,
+    handoff: { attached: ownAttached, processId: PROCESS_ID, process: good.process, handoff: good.handoff, fields: { person, path: 'registered' }, ...(from !== null ? { from } : {}) },
+  });
+  const opened = () => { const asked: unknown[][] = []; return { asked, openPattern: async (...a: unknown[]) => { asked.push(a); return true; } }; };
+  beforeAll(() => {
+    process.env.APP_INSTANCE_ARN = APP;
+    (CONVERSATION_TYPES as Record<string, unknown>)['test-own'] = { classifications: ['premium'], initiation: 'system', conversationPattern: 'main:{person}' };
+  });
+  afterAll(() => { delete (CONVERSATION_TYPES as Record<string, unknown>)['test-own']; });
+
+  it('claims the person\'s visit for the hand-off\'s process, then asks for their own conversation, naming the process', async () => {
+    const claims: unknown[][] = [];
+    const { asked, openPattern } = opened();
+    const out = await handleWatchEvent(ownEvent('person-7'), {
+      binding: async () => binding, roomTags: async () => null, patternRuns: async () => undefined, openPattern,
+      claim: async (person, processId, bound) => { claims.push([person, processId, bound]); return 'claimed'; },
+    });
+    // BOUND TO THE CONVERSATION THE SENDER PUT IT FROM AND TO THIS ROUTER'S OWN CLASSIFICATION, read from no field.
+    expect(claims).toEqual([['person-7', PROCESS_ID, { classification: expect.any(String), from: FROM }]]);
+    expect(asked).toHaveLength(1);
+    expect(asked[0].slice(0, 4)).toEqual(['test-own', 'main:person-7', 25, `${APP}/user/person-7`]);
+    expect(asked[0][5]).toEqual({ id: PROCESS_ID, name: 'customer-request', received: 'customer-request.security-review' });
+    expect(out.reason).toBe('the pattern conversation is being opened; the event is handed back once it stands');
+  });
+
+  it('DENY: a person whose visit cannot be claimed (no record, a stale one, or another process\'s) reaches nothing, before any lookup', async () => {
+    const { asked, openPattern } = opened();
+    let looked = false;
+    const out = await handleWatchEvent(ownEvent('person-7'), {
+      binding: async () => binding, roomTags: async () => { looked = true; return null; }, patternRuns: async () => undefined, openPattern, claim: async () => 'refused',
+    });
+    expect(out).toEqual({ ran: false, reason: 'the person holds no visit this hand-off\'s process may claim' });
+    expect(asked).toHaveLength(0);
+    expect(looked).toBe(false);
+  });
+
+  it('DENY: a person that is not an AppInstanceUser of this app instance is refused, and nothing is claimed', async () => {
+    const claim = jest.fn(async () => 'claimed' as const);
+    for (const person of ['../bot/b-1', 'x/channel/c', '']) {
+      const out = await handleWatchEvent(ownEvent(person), { binding: async () => binding, roomTags: async () => null, patternRuns: async () => undefined, openPattern: jest.fn(), claim });
+      expect(out.ran).toBe(false);
+    }
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it('DENY: a hand-off that names no conversation it was put from, or one of another app instance, claims nothing', async () => {
+    const claim = jest.fn(async () => 'claimed' as const);
+    for (const from of [null, '', 'not-an-arn', 'arn:aws:chime:us-east-1:111122223333:app-instance/other/channel/visit-1']) {
+      const out = await handleWatchEvent(ownEvent('person-7', from), { binding: async () => binding, roomTags: async () => null, patternRuns: async () => undefined, openPattern: jest.fn(), claim });
+      expect(out).toEqual({ ran: false, reason: 'the hand-off names no conversation it was put from' });
+    }
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it('DENY: a hand-off reaches no person through a type that is not a person\'s own', async () => {
+    const claim = jest.fn(async () => 'claimed' as const);
+    const out = await handleWatchEvent(ownEvent('person-7'), { binding: async () => ({ ...binding, type: 'test-review-own-x' }), claim, openPattern: jest.fn() });
+    expect(out.ran).toBe(false);
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it('DENY: a connector-fact person pattern still takes its person from a confirmed fact alone', async () => {
+    const { handoff: _h, ...bare } = ownEvent('person-7');
+    const out = await handleWatchEvent({ ...bare, source: 'ae.ops', detailType: 'Person signed up' }, { binding: async () => ({ ...binding, source: 'ae.ops', detailType: 'Person signed up' }), roomTags: async () => null, openPattern: jest.fn() });
+    expect(out.ran).toBe(false);
+  });
+});
+
+describe('a pattern conversation opened for an event names the event\'s process (DESIGN-PROCESSES section 14.1)', () => {
+  it('the router computes it under the run key the handed-back run computes, and passes it to the creator', () => {
+    const router = routerSource();
+    const fn = router.slice(router.indexOf('export async function patternEventProcess('), router.indexOf('async function patternOwnerOf('));
+    expect(fn).toContain("runNaturalKey('event-received', channelArn, { ruleEvent })");
+    expect(fn).toContain("startedProcess(owner.served?.version.processes, binding.workflow, eventRunKey('event-received', naturalKey, owner.assistant))");
+    const handle = router.slice(router.indexOf('export async function handleWatchEvent('));
+    expect(handle).toContain('const runRule = TRIGGER_RULE_ID.test(str(r.supersedes)) ? str(r.supersedes) : rule;');
+    expect(handle).toContain("rule: TRIGGER_RULE_ID.test(str(r.supersedes)) ? str(r.supersedes) : rule, window,");
+  });
+
+  it('the creator names it on the conversation\'s opening, only for a pattern open and only of a process\'s shape', () => {
+    const creator = readFileSync(resolve(__dirname, '../../lambda/src/typed-conversation-from-event.ts'), 'utf8');
+    expect(creator).toContain('...(!detail.continueRun && detail.patternRoom && runProcessOf(detail.patternRoom.process) ? { process: runProcessOf(detail.patternRoom.process) } : {}),');
+  });
+});
+
 describe('the process watch kind is reserved (DESIGN-PROCESSES section 12)', () => {
   it('DENY: no opener may record it', () => {
     expect(conversationPatternErrors({ reserved: { initiation: 'system', openedBy: [{ watches: { kind: 'process' } }] } }).join('\n')).toMatch(/reserved\.openedBy records a .*"process" key/);
   });
 
   it('is claimed by the runner of a conversation a process opened, or a hand-off\'s conversation per process, never a team conversation', () => {
-    const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     expect(router).toMatch(/if \(proc && \(ctx\.event === 'conversation-opened' \|\| \(proc\.received && isPatternType\(held\.conversationType\)\)\)\) await watchProcess\(ctx\.channelArn, proc\);/);
   });
 });
@@ -394,6 +496,36 @@ describe('attaching a hand-off to a conversation per process', () => {
     const res = await call('test-leaderless', { workflow: 'review-received', target: 'watched', handoff: HANDOFF });
     expect([res.statusCode, JSON.parse(res.body).code]).toEqual([409, 'HANDOFF_NO_LEAD_ROLE']);
     expect(inputs('PutRuleCommand')).toHaveLength(0);
+  });
+});
+
+
+describe('attaching a hand-off to the person\'s own conversation (DESIGN-PROCESSES section 14.3)', () => {
+  beforeAll(() => { (CONVERSATION_TYPES as Record<string, unknown>)['test-own-attach'] = { classifications: ['premium'], initiation: 'system', conversationPattern: 'main:{person}' }; });
+  afterAll(() => { delete (CONVERSATION_TYPES as Record<string, unknown>)['test-own-attach']; });
+
+  it('a {person} type, for a hand-off that declares the person, as a pattern rule on the process bus', async () => {
+    definitions = { accounts: withHandoffs({ 'security-review': { fields: { person: { type: 'id' }, path: { type: 'enum', values: ['registered'] } } } }) };
+    const res = await call('test-own-attach', { workflow: 'welcome-new-person', target: 'watched', handoff: HANDOFF });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toMatchObject({ kind: 'pattern' });
+    expect(inputs('PutRuleCommand')[0].EventBusName).toBe('ae-process');
+  });
+
+  it('DENY: a hand-off that declares no person field of type id is refused, and nothing is written', async () => {
+    for (const fields of [DECLARED, { person: { type: 'enum', values: ['a'] } }]) {
+      jest.clearAllMocks();
+      definitions = { accounts: withHandoffs({ 'security-review': { fields } }) };
+      const res = await call('test-own-attach', { workflow: 'welcome-new-person', target: 'watched', handoff: HANDOFF });
+      expect([res.statusCode, JSON.parse(res.body).code]).toEqual([409, 'HANDOFF_NO_PERSON_FIELD']);
+      expect(inputs('PutRuleCommand')).toHaveLength(0);
+    }
+  });
+
+  it('DENY: a plain event at a {person} type still needs a connector fact', async () => {
+    copied = JSON.stringify({ source: ['ae.ops'], 'detail-type': ['Person signed up'] });
+    const res = await call('test-own-attach', { workflow: 'welcome-new-person', target: 'watched', rule: 'a-rule' });
+    expect([res.statusCode, JSON.parse(res.body).code]).toEqual([409, 'NEEDS_A_CONNECTOR_FACT']);
   });
 });
 

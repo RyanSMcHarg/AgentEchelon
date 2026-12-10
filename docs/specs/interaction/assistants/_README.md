@@ -35,6 +35,7 @@ A `SPEC-` document states requirements and what is delivered against them. A `DE
 - [SPEC-TURN-QUEUE.md](../conversation/SPEC-TURN-QUEUE.md) - several requests arriving at one assistant in one conversation, and how the queue drains.
 - [SPEC-DRIFT-CONVERGENCE.md](./SPEC-DRIFT-CONVERGENCE.md) - detecting that a conversation has moved on, and the offer to continue it elsewhere.
 - [DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION.md](./DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION.md) - several separately owned assistants in one conversation, and how work reaches the right one.
+- [SPEC-AGENT-ASSIST.md](./SPEC-AGENT-ASSIST.md) and [DESIGN-AGENT-ASSIST.md](./DESIGN-AGENT-ASSIST.md) - a second assistant that reads every message while a support person is in a customer's conversation and gives that person alone options for their reply, from a companion conversation and a separate Assist view (Proposed, NOT BUILT).
 - [DESIGN-MULTI-ASSISTANT-TURN-ENGINE.md](./DESIGN-MULTI-ASSISTANT-TURN-ENGINE.md) - the turn engine that serves more than one assistant.
 - [DESIGN-MULTI-AGENT-ORCHESTRATION.md](./DESIGN-MULTI-AGENT-ORCHESTRATION.md) - an alignment document for sub-agent orchestration, with its open decisions named.
 - [DESIGN-TASK-ACCESS-AND-QUEUE-PROCESSING.md](../conversation/DESIGN-TASK-ACCESS-AND-QUEUE-PROCESSING.md) - the task-access seam and where the queue's work happens.

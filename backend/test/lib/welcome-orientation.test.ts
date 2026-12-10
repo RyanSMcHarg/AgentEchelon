@@ -291,7 +291,7 @@ describe('composeWelcome - orientation is assembled, so no source discards anoth
   //
   // REVERSED AGAIN 2026-08-06, and this line is the whole change: the greeting no longer keeps the
   // company line either. The first reversal dropped sections 3-5 but kept the identity lead, on the
-  // reasoning that "identity still renders". Seen live on `conv-drift-1786065899491-…`, that lead is
+  // reasoning that "identity still renders". Seen live on `conv-drift-1800000000111-…`, that lead is
   // the same padding for the same reason - the person is mid-conversation with THIS assistant, was
   // told who it is in the thread they came from, and arrived by accepting an offer to continue one
   // thought. A spawned conversation opens on its CONTINUITY, not on an introduction.
@@ -422,7 +422,7 @@ describe('composeWelcome - the parent reference is a URL, not prose', () => {
   // over the 200-char topic cap that used to be applied to it. Placeholder account and app-instance
   // ids (the repo convention, 123456789012) - only the LENGTH matters here, and a tracked file has no
   // business carrying a real account id.
-  const REAL_ARN = 'arn:aws:chime:us-east-1:123456789012:app-instance/a1b2c3d4-5e6f-7081-9234-5a6b7c8d9e01/channel/conv-1785790437782-b072703dc73f';
+  const REAL_ARN = 'arn:aws:chime:us-east-1:123456789012:app-instance/a1b2c3d4-5e6f-7081-9234-5a6b7c8d9e01/channel/conv-1800000000101-0000000000a1';
   const MSG_ID = '83ce694ede54992c669c9eb5f7afe38b44ecc777ec0fbb001710277eff3fb8a8';
   const REAL_REF = `?conversation=${encodeURIComponent(REAL_ARN)}#message=${MSG_ID}`;
 

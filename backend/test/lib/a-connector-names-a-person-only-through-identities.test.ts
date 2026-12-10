@@ -160,6 +160,38 @@ describe('resolveParticipant', () => {
     }
   });
 
+  // DESIGN-EVENT-TARGETS section 14.5: the deployment's own app's person is made known as their first sign-in would make them, then
+  // admitted as anyone is.
+  it('makes a person the app names known, for a createsPeople connector in its own issuer, and then admits them as anyone', async () => {
+    const ids = identities({});
+    const asked: string[] = [];
+    const admit = { namespaces: ['site-pool'], person: async (ns: string, subject: string, connectorId: string) => { asked.push(`${connectorId}:${ns}|${subject}`); return ARN(7); } };
+    const member = { role: 'member', subject: 'u-1' };
+    expect(await resolveParticipant({ id: 'site', namespace: 'site-pool', createsPeople: true }, member, 'standard', { resolve: ids.resolve, directory: held('standard'), admit }))
+      .toEqual({ role: 'member', state: 'admitted', personArn: ARN(7) });
+    expect(asked).toEqual(['site:site-pool|u-1']);
+    // Made known, they are still admitted only where their clearance reaches.
+    expect((await resolveParticipant({ id: 'site', namespace: 'site-pool', createsPeople: true }, member, 'premium', { resolve: ids.resolve, directory: held('standard'), admit })).state).toBe('refused');
+  });
+
+  it('makes nobody known for a connector that does not declare it, or in an issuer its provisioner does not serve', async () => {
+    const ids = identities({});
+    const person = jest.fn(async () => ARN(7));
+    const member = { role: 'member', subject: 'u-1' };
+    expect(await resolveParticipant({ id: 'site', namespace: 'site-pool' }, member, 'standard', { resolve: ids.resolve, directory: held('standard'), admit: { namespaces: ['site-pool'], person } }))
+      .toEqual({ role: 'member', state: 'unresolved' });
+    expect(await resolveParticipant({ id: 'site', namespace: 'other-pool', createsPeople: true }, member, 'standard', { resolve: ids.resolve, directory: held('standard'), admit: { namespaces: ['site-pool'], person } }))
+      .toEqual({ role: 'member', state: 'unresolved' });
+    expect(person).not.toHaveBeenCalled();
+  });
+
+  it('throws where the person could not be made known, so the event is retried rather than dropped', async () => {
+    const ids = identities({});
+    const admit = { namespaces: ['site-pool'], person: async (): Promise<string> => { throw new Error('throttled'); } };
+    await expect(resolveParticipant({ id: 'site', namespace: 'site-pool', createsPeople: true }, { role: 'member', subject: 'u-1' }, 'standard', { resolve: ids.resolve, directory: held('standard'), admit }))
+      .rejects.toThrow('throttled');
+  });
+
   it('resolves each distinct person once', async () => {
     const ids = identities({ 'pagerduty|PABC123': ARN(1) });
     const out = await resolveParticipants({ namespace: 'pagerduty' }, [{ role: 'assignee', subject: 'PABC123' }, { role: 'assignee', subject: 'PABC123' }, { role: 'assignee', subject: 'PZZZ999' }], 'standard', { resolve: ids.resolve, directory: held('standard') });

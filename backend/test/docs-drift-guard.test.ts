@@ -47,6 +47,11 @@ const SCAN_EXTENSIONS = new Set(['.md', '.ts']);
  * keyword-classified" notes) must not trip it.
  */
 const BANNED: Array<{ phrase: string; truth: string }> = [
+  // --- No role bears a person by membership alone. ---
+  {
+    phrase: 'exchangerolerestricted',
+    truth: 'Every vend role is pinned to the person its session names; no role bears any person (`backend/test/every-role-a-credential-is-minted-on-carries-a-boundary.test.ts`).',
+  },
   // --- A guardrail that cannot be applied withholds the turn. ---
   {
     phrase: 'guardrail outage never drops a reply',
@@ -638,7 +643,7 @@ const BANNED: Array<{ phrase: string; truth: string }> = [
   //
   // `classifierMode` is `'llm' | 'keyword'` and every profile this repo ships sets `'llm'`, basic
   // included and deliberately (`lib/config/profiles.ts:83`). The two modes are ALTERNATIVES chosen per
-  // profile, not a chain: `router-agent-handler.ts:1693` branches to `classifyIntent` OR
+  // profile, not a chain: `lambda/src/lib/router/run-turn.ts:2137` branches to `classifyIntent` OR
   // `classifyIntentByKeyword`. The only short-circuit on the default path is `fastPathIntent`, which
   // fires on an empty/under-3-character message or an EXACT greeting/acknowledgment token - not the
   // five-category substring table.
@@ -1649,12 +1654,32 @@ describe('every store is in the erasure inventory (SPEC-CREDENTIAL-EXCHANGE §5b
   });
 });
 
+/** Every non-binary file git would ship (`git ls-files --cached --others --exclude-standard`) outside `private/`. */
+const SHIPPED_BINARY = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.ico', '.webp', '.bmp', '.pdf', '.zip', '.gz',
+  '.woff', '.woff2', '.ttf', '.otf', '.eot', '.pem', '.mp3', '.mp4', '.wav',
+]);
+const shippedTextFiles = (): string[] =>
+  execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+    .split('\0')
+    .filter(Boolean)
+    .map((rel) => rel.replace(/\\/g, '/'))
+    .filter((rel) => !rel.startsWith('private/'))
+    .filter((rel) => !SHIPPED_BINARY.has(path.posix.extname(rel).toLowerCase()))
+    .filter((rel) => {
+      const abs = path.join(REPO_ROOT, rel);
+      return fs.existsSync(abs) && fs.statSync(abs).isFile();
+    });
+
 /**
  * THE OWNER'S PRIVATE SIBLING PROJECTS ARE NEVER NAMED HERE. This repository is public, and the owner's
  * other builds are not: a name, a source file or a commit of theirs in a comment or a doc describes code
- * nobody reading this repository can see. A comment states what this code guarantees, and a doc that needs
- * to say a design was proven elsewhere says "a sibling deployment". The owner's website, mcharg.site, may
- * appear as a link; its build may not.
+ * nobody reading this repository can see. A comment or a doc states what this code guarantees and why, in
+ * terms of this repository alone. The owner's website, mcharg.site, may appear as a link; its build may not.
  *
  * Scope is every file git would ship (`git ls-files --cached --others --exclude-standard`) outside
  * `private/`, the same authority the tracker-row guard uses, so a new file is checked before it is
@@ -1670,26 +1695,7 @@ describe('private sibling projects are never named', () => {
     'Y29tbS1odWI=', 'Q29tbUh1Yg==', 'Q09NTV9IVUI=', 'Q29tbXVuaWNhdGlvbiBIdWI=', 'bWNoYXJnLWFwcA==', 'bWNoYXJnLXNpdGU=',
   ].map(decode);
   const SIBLING_NAME = new RegExp(SIBLING_PATTERNS.join('|'), 'i');
-  const BINARY = new Set([
-    '.png', '.jpg', '.jpeg', '.gif', '.ico', '.webp', '.bmp', '.pdf', '.zip', '.gz',
-    '.woff', '.woff2', '.ttf', '.otf', '.eot', '.pem', '.mp3', '.mp4', '.wav',
-  ]);
-  const shipped = (): string[] =>
-    execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-    })
-      .split('\0')
-      .filter(Boolean)
-      .map((rel) => rel.replace(/\\/g, '/'))
-      .filter((rel) => !rel.startsWith('private/'))
-      .filter((rel) => !BINARY.has(path.posix.extname(rel).toLowerCase()))
-      .filter((rel) => {
-        const abs = path.join(REPO_ROOT, rel);
-        return fs.existsSync(abs) && fs.statSync(abs).isFile();
-      });
-  const files = shipped();
+  const files = shippedTextFiles();
 
   it('the detector fires on each name and spelling, and passes the owner\'s name and website', () => {
     // Every pattern is exercised by at least one sample, so a pattern that matches nothing is noticed.
@@ -1710,6 +1716,49 @@ describe('private sibling projects are never named', () => {
       if (text.includes('\0') || !SIBLING_NAME.test(text)) continue;
       text.split(/\r?\n/).forEach((line, i) => {
         if (SIBLING_NAME.test(line)) hits.push(`${rel}:${i + 1}: ${line.trim().slice(0, 160)}`);
+      });
+    }
+    expect(hits).toEqual([]);
+  });
+});
+
+/**
+ * NO SHIPPED FILE CARRIES A LIVE DEPLOYMENT'S IDENTIFIERS. A test fixture or a doc example built from a
+ * real run is copied whole, ids and all: an AWS account, a vendor account's subdomain, an app instance.
+ * Examples use the documentation account (`111122223333`), the fictional `stratum` vendor account and
+ * synthetic ids, so the public tree describes the shape of a record and never a particular deployment.
+ *
+ * Scope is the same as the sibling-name ban: every file git would ship outside `private/`, code and tests
+ * included. The patterns are encoded (base64) for the same reason: this file ships too.
+ */
+describe('no shipped file carries a live deployment\'s identifiers', () => {
+  const decode = (encoded: string): string => Buffer.from(encoded, 'base64').toString('utf8');
+  const LIVE_PATTERNS = ['XGIwOTQ5NzAzNzE0MTlcYg==', 'bWNoYXJnXC5wYWdlcmR1dHk=', 'cGFnZXJkdXR5XC5jb20vbWNoYXJn', 'XGI1ZDhmYjg4N1xi'].map(decode);
+  const LIVE_SAMPLES = [
+    'MDk0OTcwMzcxNDE5', 'aHR0cHM6Ly9tY2hhcmcucGFnZXJkdXR5LmNvbS9pbmNpZGVudHMv', 'YXdzLnBhcnRuZXIvcGFnZXJkdXR5LmNvbS9tY2hhcmctQ2hlY2tvdXQ=',
+    'YXBwLWluc3RhbmNlLzVkOGZiODg3L2NoYW5uZWwv', 'NWQ4ZmI4ODctMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAw',
+  ].map(decode);
+  const LIVE_ID = new RegExp(LIVE_PATTERNS.join('|'), 'i');
+  const files = shippedTextFiles();
+
+  it('the detector fires on each identifier and passes the synthetic examples that replace them', () => {
+    for (const pattern of LIVE_PATTERNS) {
+      expect([pattern, LIVE_SAMPLES.some((s) => new RegExp(pattern, 'i').test(s))]).toEqual([pattern, true]);
+    }
+    for (const ok of ['111122223333', 'https://stratum.pagerduty.com/incidents/QEXAMPLE0000014', 'aws.partner/pagerduty.com/stratum-Checkout',
+      'app-instance/11111111-2222-3333-4444-555555555555/channel/', 'mcharg.site']) {
+      expect([ok, LIVE_ID.test(ok)]).toEqual([ok, false]);
+    }
+    expect(files.length).toBeGreaterThan(500);
+  });
+
+  it('no shipped file names a live deployment\'s account, vendor account or app instance', () => {
+    const hits: string[] = [];
+    for (const rel of files) {
+      const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf-8');
+      if (text.includes('\0') || !LIVE_ID.test(text)) continue;
+      text.split(/\r?\n/).forEach((line, i) => {
+        if (LIVE_ID.test(line)) hits.push(`${rel}:${i + 1}: ${line.trim().slice(0, 160)}`);
       });
     }
     expect(hits).toEqual([]);

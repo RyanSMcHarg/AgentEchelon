@@ -40,7 +40,7 @@ import { classifyConfirmDeclineReply } from './routing-state.js';
 import {
   REPLY_PREFERENCES,
   resolvePreferenceAnswer,
-} from '../../../lib/config/reply-preferences.js';
+} from '../../../lib/config/reply-preferences';
 
 /** One field the intake collects. */
 export interface IntakeField {

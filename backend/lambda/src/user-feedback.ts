@@ -5,7 +5,8 @@ import { randomUUID } from 'crypto';
 import { parseJsonBody, callerIsAdmin, callerPersonId, isAdminConsoleSession, signedAsPerson, isServiceAdminCall } from './lib/auth.js';
 import { callerReachesConversation, refusalAnswer } from './lib/conversation-access.js';
 import { responder, originsFrom, DEV_ORIGIN } from './lib/http-response.js';
-import { chimeMessagingClient } from './lib/chime/clients.js';
+import { chimeMessagingClient, serviceAdminArn } from './lib/chime/clients.js';
+import { votedAssistantMessage } from './lib/vote-attribution.js';
 import { loadProfileRegistry } from '../../lib/profile-registry';
 
 const APP_INSTANCE_ARN_FB = process.env.APP_INSTANCE_ARN || '';
@@ -83,27 +84,21 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
 };
 
 async function submitFeedback(event: APIGatewayProxyEvent, origin?: string): Promise<APIGatewayProxyResult> {
-  const userSub = await callerPersonId(event);
+  // A GUEST RATES TOO (`GUEST_ROUTES`): every turn is measured, whoever started it. The conversation check below holds them
+  // to a conversation they are a member of, and the vote to an assistant's message in it.
+  const userSub = await callerPersonId(event, { guest: true });
   if (!userSub) {
     return respond(400, { error: 'Unable to determine user' }, origin);
   }
 
-  // 400 on malformed JSON instead of 500.
+  // 400 on malformed JSON instead of 500. The client names the message and the vote; what the vote counts toward
+  // is read from the message itself below, so no attribution the body carries is read.
   const parsed = parseJsonBody<{
     messageId?: string;
     channelArn?: string;
     feedback?: string;
-    modelId?: string;
-    intent?: string;
     reason?: string;
     note?: string;
-    // Feedback join: the experiment + variant this message was served by (from
-    // the bot message's analytics metadata),
-    // so thumbs aggregate per variant alongside the evaluator score.
-    // assignmentMode lets the rollup exclude battle traffic by default.
-    experimentId?: string;
-    variantId?: string;
-    assignmentMode?: string;
   }>(event, origin);
   if ('statusCode' in parsed) return parsed;
   const body = parsed.body;
@@ -117,11 +112,18 @@ async function submitFeedback(event: APIGatewayProxyEvent, origin?: string): Pro
   // A current member cleared for the conversation, before a vote is recorded (`lib/conversation-access.ts`):
   // a signed-in caller cannot ballot-stuff another conversation's responses and skew the effectiveness
   // rollup. Anything that cannot be answered, an unset app instance included, refuses.
-  const access = await callerReachesConversation(event, body.channelArn, { appInstanceArn: APP_INSTANCE_ARN_FB, client: messagingClientFb });
+  const access = await callerReachesConversation(event, body.channelArn, { appInstanceArn: APP_INSTANCE_ARN_FB, client: messagingClientFb, admit: { guest: true } });
   if (!access.ok) {
     const { statusCode, body } = refusalAnswer(access);
     return respond(statusCode, body, origin);
   }
+
+  // THE VOTED MESSAGE, IN THIS CONVERSATION, AS AN ASSISTANT'S TURN (`lib/vote-attribution.ts`). Its model, intent,
+  // experiment and variant are the ones the processor recorded on it, so a vote counts toward what actually served
+  // the message, and a message id from another conversation, or a person's own message, takes no vote.
+  const voted = await votedAssistantMessage(messagingClientFb, access.channelArn, String(body.messageId), serviceAdminArn());
+  if (!voted.ok) return respond(voted.status, { error: voted.error }, origin);
+  const served = voted.attribution;
 
   // APPEND every vote — including a change (up→down) or a CLEAR (feedback:'clear')
   // — so the full decision trail (indecision) is preserved for audit. Only the
@@ -139,14 +141,14 @@ async function submitFeedback(event: APIGatewayProxyEvent, origin?: string): Pro
     // Only a 'down' can carry a reason: there is nothing to attribute about approval, and a reason
     // riding an 'up' or a 'clear' would be a leftover from the picker the previous vote opened.
     reason: body.feedback === 'down' ? normalizeReason(body.reason) : null,
-    modelId: body.modelId || null,
-    intent: body.intent || null,
-    note: body.note || null,
-    // Feedback join — null when the message wasn't served by an experiment
-    // (the common case).
-    experimentId: body.experimentId || null,
-    variantId: body.variantId || null,
-    assignmentMode: body.assignmentMode || null,
+    // What served the message, as its own Metadata records it. Null when the message was not served by an
+    // experiment (the common case).
+    modelId: served.modelId,
+    intent: served.intent,
+    note: typeof body.note === 'string' ? body.note : null,
+    experimentId: served.experimentId,
+    variantId: served.variantId,
+    assignmentMode: served.assignmentMode,
   };
 
   await ddb.send(new PutCommand({

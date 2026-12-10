@@ -48,7 +48,7 @@ function routerInvokes(classification: string): string[] {
     ...CLASSIFICATION_TEST_PROPS, capabilities: ['meetings'], env: { account: ACCOUNT, region: REGION },
   } as never);
   const resources = (Template.fromStack(stack).toJSON() as { Resources: Record<string, Resource> }).Resources;
-  const [roleId] = Object.entries(resources).find(([id, r]) => r.Type === 'AWS::IAM::Role' && /^AgentHandlerRole/.test(id))!;
+  const [roleId] = Object.entries(resources).find(([id, r]) => r.Type === 'AWS::IAM::Role' && /^RouterWorkflowsRole/.test(id))!;
   const onRole = (r: Resource) => JSON.stringify(r.Properties?.Roles ?? []).includes(`"${roleId}"`);
   const statements: Statement[] = [
     ...(resources[roleId].Properties?.Policies ?? []).flatMap((p) => p.PolicyDocument.Statement),

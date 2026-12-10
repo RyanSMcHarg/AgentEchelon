@@ -132,7 +132,7 @@ describe('the email bridge', () => {
 
   it('runs the one rule, and post-processing no longer does', () => {
     const src = (f: string) => fs.readFileSync(path.join(__dirname, '..', 'lambda', 'src', f), 'utf8');
-    expect(src('notification-bridge.ts')).toMatch(/await notifyOnDelivery\(message\)/);
+    expect(src('notification-bridge.ts')).toMatch(/await notifyOnDelivery\(message(, surfaceLink \? \{ surfaceLink \} : \{\})?\)/);
     expect(src('message-post-processing.ts')).not.toMatch(/notifyOnDelivery/);
   });
 });

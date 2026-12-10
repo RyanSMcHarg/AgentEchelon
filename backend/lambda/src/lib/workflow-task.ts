@@ -18,6 +18,7 @@ import { createHash } from 'crypto';
 import { documentsOf } from './task-documents.js';
 import { actionRunKey, awaitedPartyOf, entrySequenceOf, terminalKindOf, type TaskStateMachine } from './task-state-machines.js';
 import type { Task, TaskPriority } from './task-tracking.js';
+import { isPrivateVisibility } from './task-visibility.js';
 
 /** The `error` a task's deadline writes when it cancels the task (decision 4), which the settlement reads back. */
 export const TASK_DEADLINE_ENDING = 'deadline';
@@ -42,6 +43,30 @@ export function settlementOutcome(task: Pick<Task, 'taskType' | 'taskState' | 's
   const kind = terminalKindOf(task.taskType, task.taskState, machines);
   if (kind) return `task:${kind}:${task.taskState}`;
   return ENDED_STATUSES.has(task.status) ? `task:failure:${task.taskState}` : undefined;
+}
+
+/**
+ * THE PRESS A `task-pressed` WORKFLOW RUNS ON, or undefined: the task's last entry is the move into the state it is in now, and it
+ * names the person who pressed it (`pressedBy`, which the task service's press path alone writes) and no connector fact. A fact's
+ * move, a deadline's, an assistant's or the runtime's is no press, so what a vendor already did is never sent back to it. The press is
+ * the machine and state it entered (`<machine>:<state>`, how a workflow names it), and which entry of that state it is.
+ */
+export function pressOf(task: Pick<Task, 'taskId' | 'taskType' | 'taskState' | 'stateHistory'>): { presses: string; taskId: string; n: number; by: string } | undefined {
+  const state = task.taskState;
+  if (!state || !task.taskType) return undefined;
+  const history = task.stateHistory ?? [];
+  const last = history[history.length - 1];
+  if (!last || last.to !== state || last.fact !== undefined || typeof last.pressedBy !== 'string' || !last.pressedBy) return undefined;
+  return { presses: `${task.taskType}:${state}`, taskId: task.taskId, n: entrySequenceOf(history, state), by: last.pressedBy };
+}
+
+/**
+ * WHETHER A PRESS'S RUN IS PRIVATE: as its task is (ADR-067 decision 8), except a PINNED task, which is decided in the band at the top
+ * of its conversation that everyone in it sees (an incident's owner card), so what its press starts is the room's, and a send to the
+ * vendor it declares is not withheld as a private request's would be.
+ */
+export function pressIsPrivate(task: Pick<Task, 'visibility' | 'workflowRun'>): boolean {
+  return isPrivateVisibility(task.visibility) && !task.workflowRun?.pinned;
 }
 
 /** What a task card carries on a message's Metadata (decision 2): ids and declared names only, never words. */

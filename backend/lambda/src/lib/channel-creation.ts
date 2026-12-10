@@ -16,7 +16,9 @@
  */
 
 import { TEAM_ROOM_TAG, teamRoomChannelId } from './event-triggers.js';
-import { PATTERN_ROOM_TAG_KEY } from '../../../lib/config/conversation-types.js';
+import { SURFACE_DIRECT_PERSON_TAG, SURFACE_DIRECT_TAG } from './client-surface/surface.js';
+export { SURFACE_DIRECT_PERSON_TAG, SURFACE_DIRECT_TAG };
+import { PATTERN_ROOM_TAG_KEY } from '../../../lib/config/conversation-types';
 import { withTurnDeclarationLine } from './turn-declaration.js';
 import { templateLine } from './message-lines.js';
 import { conversationNameFor, conversationNameText, PLACEHOLDER_TITLE } from './conversation-name.js';
@@ -25,6 +27,7 @@ import { stripMessageMarkers } from './message-markers.js';
 import {
   ChimeSDKMessagingClient,
   CreateChannelCommand,
+  PutChannelExpirationSettingsCommand,
   CreateChannelMembershipCommand,
   CreateChannelModeratorCommand,
   DeleteChannelMembershipCommand,
@@ -33,6 +36,7 @@ import {
   AssociateChannelFlowCommand,
   DescribeChannelCommand,
   ListTagsForResourceCommand,
+  TagResourceCommand,
   ChannelMessageType,
   ChannelMessagePersistenceType,
 } from '@aws-sdk/client-chime-sdk-messaging';
@@ -46,8 +50,12 @@ import {
   meetingSettingsOf,
   membershipSourceStamp,
   relationOf,
+  carriedRelaysOf,
+  manualStageLabels,
+  manualStagesOf,
   type ExpirationCriterion,
-} from '../../../lib/config/conversation-types.js';
+} from '../../../lib/config/conversation-types';
+import { relayArnFor } from './relayed-message.js';
 import {
   putChannelContext,
   getChannelContext,
@@ -60,7 +68,7 @@ import type { ParticipantRoleHoldings } from './participant-roles.js';
 import { resolvePerson } from './person-identity.js';
 import { issuerIdOf } from './trusted-issuers.js';
 import { derivedChannelArn, participantContextFor } from './participant-shape.js';
-import type { Classification } from '../../../lib/config/model-strategy.js';
+import type { Classification } from '../../../lib/config/model-strategy';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
 import { BOUNDED_REQUEST_HANDLER } from './bounded-request-handler.js';
 import { sessionClient } from './assistant-session.js';
@@ -70,7 +78,6 @@ import { timed, type PhaseTimer } from './cold-path.js';
 import { readChannelTags, audienceTagFor } from './channel-classification.js';
 import { sendInParts } from './chime/send.js';
 import { conversationRef } from './notify-directive.js';
-import { UPGRADE_SOURCE_PERSON_TAG, UPGRADE_SOURCE_TAG, visitWelcomeOf } from './upgrade.js';
 
 /** The AppInstanceUser id from a member ARN. '' when the ARN carries no `/user/` segment. */
 /**
@@ -80,8 +87,9 @@ import { UPGRADE_SOURCE_PERSON_TAG, UPGRADE_SOURCE_TAG, visitWelcomeOf } from '.
  * chat app carries as its `id` and what the app puts in `?conversation=` when reflecting its own URL.
  * A deep link naming anything else is a link the client cannot resolve.
  */
-/** The channel tag that labels a room with its type key (a label; the context store is the authority). */
-export const CONVERSATION_TYPE_TAG = 'conversationType';
+/** The channel tag that labels a room with its type key, declared beside the types (`lib/config/conversation-types.ts`). */
+import { CONVERSATION_TYPE_TAG } from '../../../lib/config/conversation-types';
+export { CONVERSATION_TYPE_TAG };
 
 function channelIdFromArn(channelArn: string): string {
   return channelArn.split('/').pop() || channelArn;
@@ -192,6 +200,11 @@ export interface CreateConversationFromEventInput {
    * generation where it recreates an archived one at the same id.
    */
   patternRoom?: { channelId: string; generation: number };
+  /**
+   * A MEETING'S TRANSCRIPT CONVERSATION (DESIGN-ASSISTANT-MEETINGS C.9.1): created at the id derived from its meeting
+   * conversation (`transcriptChannelIdOf`), create-or-get, so two first lines open one.
+   */
+  transcriptRoom?: { channelId: string };
   /** The assistant the conversation is created FOR. Never the `CreateChannel` bearer: it is added as a
    *  member and moderator after the flow is attached. */
   botArn: string;
@@ -267,6 +280,11 @@ export interface CreateConversationFromEventInput {
    * context row with the rest, so the router runs `alarm-state-changed` here.
    */
   watchedAlarm?: string;
+  /**
+   * The name a confirmed vendor record gave the conversation (ADR-069 decision 13), written once to its context row, where a channel
+   * created for it on a surface reads it (`recordName`).
+   */
+  recordName?: string;
   /** The keys the opening event names for the conversation to watch (DESIGN-EVENT-TARGETS section 3), each `<kind>#<id>`. */
   watchedRefs?: string[];
 }
@@ -289,7 +307,7 @@ export type CreateConversationResult = CreateConversationFromDriftResult;
  * they actually differ - the channel id, what goes in the context row, what goes in Metadata, and
  * whether a parent message is posted - and share everything else.
  */
-type CreationOrigin = 'drift' | 'event' | 'person' | 'context' | 'briefing' | 'guest' | 'upgrade';
+type CreationOrigin = 'drift' | 'event' | 'person' | 'context' | 'briefing' | 'guest';
 
 interface CoreInput {
   /**
@@ -744,66 +762,36 @@ export async function createConversationForGuest(input: CreateConversationForGue
   });
 }
 
-export interface CreateConversationForUpgradeInput {
-  appInstanceArn: string;
-  /** The target classification's primary assistant. Added after the flow, like every conversation's. */
-  botArn: string;
-  /** The account that redeemed the claim, resolved from its own session and never from a body. */
-  userArn: string;
-  classification: Classification;
-  /** The type the claim opens (`claimTargetOf`): `customer-engagement`. */
-  typeKey: string;
-  /** The visitor's conversation and AppInstanceUser, written as the channel's two upgrade tags. */
-  sourceChannelArn: string;
-  sourcePersonArn: string;
-  /** What the visit carries over, as the assistant's grounding (`visitSeedOf`). */
-  seed: Record<string, unknown>;
-  /**
-   * A DETERMINISTIC channel id (`boundChannelIdOf`), for a path A bind: creation is then create-or-get,
-   * and a `ConflictException` reaches the caller as the signal that the conversation exists. Absent (a
-   * claim), the id is fresh.
-   */
-  channelId?: string;
-  modelId: string;
-  channelFlowArn: string;
-  creatorBearerArn?: string;
-  /**
-   * The name the room is created with, which the creator words from the room's assistant's templates
-   * (`conversationNameFor`). Absent: the type's `name`, then the shipped `conversation-name` template's `label.customer`.
-   */
-  name?: string;
-  /** Records how long each step took. Optional. */
-  timer?: PhaseTimer;
+/** A 1:1's channel id, the same for every request about one surface direct conversation, so its creation is create-or-get. */
+export function surfaceDirectChannelIdOf(connectorId: string, teamId: string, channelId: string): string {
+  return `conv-dm-${createHash('sha256').update(`${connectorId}\n${teamId}\n${channelId}`).digest('hex').slice(0, 40)}`;
 }
 
 /**
- * A CUSTOMER'S CONVERSATION, OPENED BY A PATH B CLAIM (V5, P-12), OR A BOUND VISITOR'S CONTINUATION,
- * OPENED BY A PATH A BIND (P-11). The account is a member and its moderator, as an opener is; the channel carries `upgradedFrom` and `upgradedFromPerson` beside the
- * classification tag, set at creation and never by a member, which is the only relation between it and the
- * visitor's conversation (D13). The type must permit the classification and declare it is seeded from
- * the source's type.
+ * A PERSON'S 1:1 WITH AN ASSISTANT, OPENED BY THEIR FIRST TOP-LEVEL DIRECT MESSAGE TO ITS APP ON A CLIENT SURFACE (integrated edition
+ * PLAN, Phase 4b step 6). An ordinary `general` conversation of the person and the assistant, at the creator's classification, whose
+ * id is deterministic (create-or-get) and whose two tags name the surface conversation and the person: set at creation, never by a
+ * member, and the only thing that binds it to that surface conversation (the mirror reads them).
  */
-export async function createConversationForUpgrade(input: CreateConversationForUpgradeInput): Promise<CreateConversationResult> {
+export async function createConversationForSurfaceDirect(input: {
+  appInstanceArn: string; botArn: string; userArn: string; classification: Classification;
+  surface: { connectorId: string; teamId: string; channelId: string; userId: string };
+  title: string; modelId: string; channelFlowArn: string; creatorBearerArn?: string; timer?: PhaseTimer;
+}): Promise<CreateConversationResult> {
   if (!profiles.isConversational(input.classification)) {
     throw new Error(`a conversation cannot be created at classification "${input.classification}"`);
   }
-  if (!classificationAllowedForType(input.typeKey, input.classification)) {
-    throw new Error(`conversation type "${input.typeKey}" does not permit classification "${input.classification}"`);
-  }
-  const prefix = `${input.appInstanceArn}/`;
-  if (!input.sourceChannelArn.startsWith(`${prefix}channel/`) || !input.sourcePersonArn.startsWith(`${prefix}user/`)) {
-    throw new Error('an upgrade names the visitor\'s conversation and AppInstanceUser in this app instance');
-  }
+  const s = input.surface;
   return createConversationCore({
-    origin: 'upgrade',
+    origin: 'person',
     appInstanceArn: input.appInstanceArn,
     botArn: input.botArn,
     userArn: input.userArn,
     classification: input.classification,
-    typeKey: input.typeKey,
-    channelId: input.channelId ?? newTypedChannelId(input.typeKey),
-    createOrGet: input.channelId !== undefined,
-    title: conversationNameText(input.name) || conversationNameFor({ kind: 'customer', typeKey: input.typeKey }),
+    typeKey: DEFAULT_CONVERSATION_TYPE,
+    channelId: surfaceDirectChannelIdOf(s.connectorId, s.teamId, s.channelId),
+    createOrGet: true,
+    title: sanitizeTitle(input.title),
     modelId: input.modelId,
     modelName: '',
     channelFlowArn: input.channelFlowArn,
@@ -811,13 +799,11 @@ export async function createConversationForUpgrade(input: CreateConversationForU
     agents: [],
     creatorBearerArn: input.creatorBearerArn,
     timer: input.timer,
-    // THE SEED IS GROUNDING, AND ITS ONE LINE IS THE WELCOME'S (FR26): the assistant's own sentence about
-    // the visit, which the composer renders; absent when the visit was not assessed.
-    contextExtras: { domainContext: input.seed, ...(visitWelcomeOf(input.seed) ? { visitSummary: visitWelcomeOf(input.seed) } : {}) },
-    metadataExtras: { createdVia: 'upgrade' },
+    contextExtras: {},
+    metadataExtras: { createdVia: 'surface-direct' },
     tagExtras: [
-      { Key: UPGRADE_SOURCE_TAG, Value: input.sourceChannelArn },
-      { Key: UPGRADE_SOURCE_PERSON_TAG, Value: input.sourcePersonArn },
+      { Key: SURFACE_DIRECT_TAG, Value: `${s.connectorId}/${s.teamId}/${s.channelId}/${s.userId}` },
+      { Key: SURFACE_DIRECT_PERSON_TAG, Value: input.userArn },
     ],
   });
 }
@@ -843,10 +829,10 @@ export async function isVisitorConversation(
 
 /**
  * A VISITOR'S CONVERSATION, RETIRED ONCE ITS VISIT HAS CARRIED OVER (P-12, FR26): deleted as the service
- * admin, after the new conversation and its seed exist. The visitor's AppInstanceUser is not touched; it
- * lapses on its own expiration. Erasure needs nothing from the deleted channel: it follows the new
- * conversation's `upgradedFrom` tag, and a source that no longer exists has nothing left to remove
- * (`lib/offboarding.ts`). A channel already gone is done; anything else that refuses is a throw.
+ * admin, once a new person's record names the visit, or at once for a person who already had an account. The
+ * visitor's AppInstanceUser is not touched; it lapses on its own expiration. Erasure needs nothing from the deleted
+ * channel: it follows the person's `visit` record, and a conversation that no longer exists has nothing left to
+ * remove (`lib/offboarding.ts`). A channel already gone is done; anything else that refuses is a throw.
  */
 export async function retireVisitorConversation(
   messaging: { send(command: unknown): Promise<any> },
@@ -911,7 +897,8 @@ export async function createConversationFromEvent(
     // NOT `conv-drift-...`. The drift id is member-visible in every client that shows a conversation id,
     // and an `ops` conversation branded a drift child is a thing an audience reads on screen.
     // A TEAM ROOM'S ID IS ITS NAME, the same every time, and its tag says what it is: the room is found by its ARN, with no table.
-    channelId: input.patternRoom ? input.patternRoom.channelId : input.teamRoom ? teamRoomChannelId(input.typeKey, input.classification) : newTypedChannelId(input.typeKey),
+    channelId: input.transcriptRoom ? input.transcriptRoom.channelId : input.patternRoom ? input.patternRoom.channelId : input.teamRoom ? teamRoomChannelId(input.typeKey, input.classification) : newTypedChannelId(input.typeKey),
+    ...(input.transcriptRoom ? { createOrGet: true } : {}),
     ...(input.teamRoom ? { createOrGet: true, tagExtras: [{ Key: TEAM_ROOM_TAG, Value: input.typeKey }] } : {}),
     // A PATTERN CONVERSATION'S GENERATION is on its tags, so a reader of the archive tells one creation at this id from the next.
     ...(input.patternRoom ? { createOrGet: true, tagExtras: [{ Key: PATTERN_ROOM_TAG, Value: input.typeKey }, { Key: GENERATION_TAG, Value: String(input.patternRoom.generation) }] } : {}),
@@ -957,6 +944,7 @@ export async function createConversationFromEvent(
     contextExtras: {
       ...(input.participantRoles && Object.keys(input.participantRoles).length ? { participantRoles: input.participantRoles } : {}),
       ...(input.watchedAlarm ? { watchedAlarm: input.watchedAlarm } : {}),
+      ...(input.recordName ? { recordName: input.recordName } : {}),
       ...(input.watchedRefs?.length ? { watchedRefs: input.watchedRefs } : {}),
       // A PATTERN CONVERSATION RECORDS ITS GENERATION, which a later recreation's reset of this row is conditioned on.
       ...(input.patternRoom ? { generation: input.patternRoom.generation } : {}),
@@ -1286,14 +1274,20 @@ export async function deleteArchivedPatternRoom(channelArn: string, bearerArn: s
   await messagingClient.send(new DeleteChannelCommand({ ChannelArn: channelArn, ChimeBearer: bearerArn }));
 }
 
-/** Whether a channel stands, as the service admin reads it. A channel never created reads as refused, so both mean no. */
+/**
+ * Whether a channel stands, as the service admin reads it. A channel never created reads as refused, so both mean no: Amazon Chime
+ * SDK answers `ForbiddenException`, and where the caller's role admits the read only on a channel tagged with its classification,
+ * IAM refuses first with `AccessDeniedException`, since a channel never created carries no tag (a team room's first open on dev,
+ * 2026-12-01, which hid the lead's refusal behind it). Every id read here carries its classification, so the only channel it could
+ * name is this classification's own; and a create that then finds one standing answers a conflict, never a silent reuse.
+ */
 export async function channelStands(channelArn: string, bearerArn: string): Promise<boolean> {
   try {
     await messagingClient.send(new DescribeChannelCommand({ ChannelArn: channelArn, ChimeBearer: bearerArn }));
     return true;
   } catch (err) {
     const name = (err as { name?: string }).name;
-    if (name === 'NotFoundException' || name === 'ForbiddenException') return false;
+    if (name === 'NotFoundException' || name === 'ForbiddenException' || name === 'AccessDeniedException') return false;
     throw err;
   }
 }
@@ -1653,6 +1647,33 @@ async function createConversationCore(core: CoreInput): Promise<CreateConversati
   // THE ROOM'S PRIMARY, resolved BEFORE the room exists (DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION §3.8): the
   // assistant it is created for must be a live assistant of its classification, or no room is created.
   const primaryTag = await timed(timer, 'primaryTag', () => primaryTagFor(input.modelTier, input.botArn));
+  // SPEC-CONVERSATION-SECURITY Layer 1: the immutable `classification` tag
+  // the IAM channel-join boundary keys on (aws:ResourceTag/classification).
+  // MUST be set on every channel: the per-classification roles are fail-closed, so an
+  // untagged channel is unreachable by any classification identity.
+  const tags = [
+    { Key: 'classification', Value: input.modelTier },
+    // WHO THE CONVERSATION IS FOR, from the classification's declared audience and as immutable as it: a role
+    // serving the deployment's own people in every conversation is denied a channel whose audience is
+    // `outside` or absent (`neverAnOutsideConversation`), and the creator's grant requires it here.
+    audienceTagFor(input.modelTier),
+    // With the classification, so no room is ever its classification's without its primary.
+    primaryTag,
+    // THE ROOM'S TYPE KEY, as a label an operator filters on in the console and cost allocation
+    // reports by. The type that decides policy is the context store's (`conversationType` in
+    // `channel-context-client.ts`), which no member can write. One grant reads this tag: a classification's
+    // transcriber posts only into a channel it names `meeting-transcript` (`MeetingsStack`); no person's
+    // credential tags a channel.
+    // Not `private`: that is the channel's `Privacy`, which DescribeChannel already reports.
+    { Key: CONVERSATION_TYPE_TAG, Value: core.typeKey },
+    ...(core.tagExtras ?? []),
+  ];
+  // EVERY CONVERSATION IS TAGGED ON THE CHANNEL ALONE, right after it is created. `CreateChannel` with `Tags` also authorizes
+  // `chime:TagResource` on the app instance and on the bearer (the service admin), so a creator that tagged inside the create held a
+  // tag grant on both, and with it could write the service admin's `classification`. Every creator creates untagged (its create
+  // grant refuses one that carries a tag key) and then tags the new channel, so its tag grant reaches `channel/*` alone
+  // (`driftChannelCreateStatements`). Until the tag lands the channel carries no `classification`, and every classification's role
+  // refuses an untagged channel: nothing is added to it, read from it or sent into it.
   // THE BEARER FOR THE ADDS BELOW is the admin that created the room: it has been a moderator since
   // `CreateChannel`, whereas the assistant is made one a moment before, and acting on that grant at once
   // depends on the service having applied it.
@@ -1665,28 +1686,6 @@ async function createConversationCore(core: CoreInput): Promise<CreateConversati
       Mode: 'RESTRICTED',
       Privacy: 'PRIVATE',
       ChimeBearer: creatorBearer,
-      ...(exp
-        ? { ExpirationSettings: { ExpirationDays: exp.days, ExpirationCriterion: exp.criterion } }
-        : {}),
-      // SPEC-CONVERSATION-SECURITY Layer 1: the immutable `classification` tag
-      // the IAM channel-join boundary keys on (aws:ResourceTag/classification).
-      // MUST be set on every channel — the per-classification roles are fail-closed, so an
-      // untagged channel is unreachable by any classification identity.
-      Tags: [
-        { Key: 'classification', Value: input.modelTier },
-        // WHO THE CONVERSATION IS FOR, from the classification's declared audience and as immutable as it: a role
-        // serving the deployment's own people in every conversation is denied a channel whose audience is
-        // `outside` or absent (`neverAnOutsideConversation`), and the creator's grant requires it here.
-        audienceTagFor(input.modelTier),
-        // In the same call, so no room exists for an instant without its primary.
-        primaryTag,
-        // THE ROOM'S TYPE KEY, as a label an operator filters on in the console and cost allocation
-        // reports by. A label only: the type that decides policy is the context store's (`conversationType`
-        // in `channel-context-client.ts`), which no member can write, and nothing reads this tag to decide.
-        // Not `private`: that is the channel's `Privacy`, which DescribeChannel already reports.
-        { Key: CONVERSATION_TYPE_TAG, Value: core.typeKey },
-        ...(core.tagExtras ?? []),
-      ],
       Metadata: JSON.stringify({
         modelId: input.modelId,
         modelName: input.modelName,
@@ -1704,6 +1703,23 @@ async function createConversationCore(core: CoreInput): Promise<CreateConversati
         // the reason. Rewriting it changes nothing that matters - it can only re-enable a button whose
         // request the share Lambda still refuses from the server-side stamp in the context store.
         ...(membershipSourceStamp(core.typeKey) ? { membershipSource: membershipSourceStamp(core.typeKey) } : {}),
+        // WHAT THE CONVERSATION RELAYS (`carriedRelaysOf`: the type's `relays` this deployment carries), AS A DISPLAY HINT ONLY: it
+        // lets the client show the call button where the conversation relays `call`. Rewriting it changes nothing that matters: the
+        // notification bridge places a call only where the type in the context store relays `call` (`callChannelNotification`).
+        ...(carriedRelaysOf(core.typeKey).length ? { relays: carriedRelaysOf(core.typeKey) } : {}),
+        // WHICH MANUAL STAGES THE TYPE TAKES AND WHO MAY SEND THEM (`manualStagesOf`), AS A DISPLAY HINT ONLY: the stage names, the
+        // labels the declaration gives them (`manualStageLabels`) and the declared role's holders' AppInstanceUser ids, so the client
+        // shows a button per stage to them, in the deployment's words. Rewriting it changes nothing that matters: the router sends a
+        // stage only where the type in the context store declares it, for the holder its server-side row names (`sendManualStage`).
+        ...(manualStagesOf(core.typeKey) ? {
+          manualStages: Object.keys(manualStagesOf(core.typeKey)!.stages),
+          ...(Object.keys(manualStageLabels(manualStagesOf(core.typeKey))).length ? { manualStageLabels: manualStageLabels(manualStagesOf(core.typeKey)) } : {}),
+          manualStagesFor: Object.keys(core.contextExtras.participantRoles?.[manualStagesOf(core.typeKey)!.role] ?? {}),
+        } : {}),
+        // WHETHER A PERSON CAN BE BROUGHT IN (`escalation` on the type), AS A DISPLAY HINT ONLY: it lets the client show "Get a
+        // person". Rewriting it changes nothing that matters: the router brings the role in only where the type in the context
+        // store declares `escalation` (`/person`).
+        ...(getConversationTypeConfig(core.typeKey)?.escalation?.role ? { escalation: true } : {}),
         // Origin-specific fields follow. Everything in here is member-readable and member-writable, so
         // an origin may only place things a member seeing or rewriting would not matter.
         ...core.metadataExtras,
@@ -1713,6 +1729,42 @@ async function createConversationCore(core: CoreInput): Promise<CreateConversati
   const channelArn = createResp.ChannelArn;
   if (!channelArn) {
     throw new Error('create-channel returned no ARN');
+  }
+  // EVERY TAG IN ONE CALL, while the channel carries none (`ChannelTypeIsSetOnlyAtCreation` refuses the type key on a channel that
+  // already carries a `classification`). A tag that does not land ends the creation here: no flow is attached, nobody is added and
+  // no link is posted, and the untagged channel is deleted as the service admin, which every creator may do to a channel that
+  // carries no `classification` and to no other (`DeleteAnUntaggedChannel`), so no classification's creator can stamp it later.
+  try {
+    await timed(timer, 'tagChannel', () => messagingClient.send(new TagResourceCommand({ ResourceARN: channelArn, Tags: tags })));
+  } catch (err) {
+    const deleted = await messagingClient.send(new DeleteChannelCommand({ ChannelArn: channelArn, ChimeBearer: creatorBearer }))
+      .then(() => true, () => false);
+    console.error('[channel-creation] The new conversation could not be tagged; it is deleted, or left untagged where it could not be', {
+      channelArn,
+      deleted,
+      err: (err as { name?: string })?.name ?? err,
+    });
+    throw err;
+  }
+  // THE TYPE'S RETENTION, ON THE CHANNEL ITS TAG NOW NAMES. Not a `CreateChannel` field: Amazon Chime SDK authorizes a create's
+  // `ExpirationSettings` as `PutChannelExpirationSettings` on the new channel before any tag is on it, and a creator holds that
+  // action only on a channel of its own classification (`DriftConfigureOwnClassificationChannel`), so the create was refused
+  // whole. Set here, the grant stays narrowed to a tagged channel. A retention that does not land leaves the conversation
+  // usable and without its TTL, which is logged as an error naming it rather than abandoning a conversation that already exists.
+  if (exp) {
+    try {
+      await timed(timer, 'putExpiration', () => messagingClient.send(new PutChannelExpirationSettingsCommand({
+        ChannelArn: channelArn,
+        ChimeBearer: creatorBearer,
+        ExpirationSettings: { ExpirationDays: exp.days, ExpirationCriterion: exp.criterion },
+      })));
+    } catch (err) {
+      console.error('[channel-creation] The new conversation has no expiration: the retention of its type did not land', {
+        channelArn,
+        typeKey: core.typeKey,
+        err: (err as { name?: string })?.name ?? err,
+      });
+    }
   }
   // The channel is new, so the row is this conversation's to write. Still before the flow and before any
   // assistant is added, so a welcome fired by that membership reads it.
@@ -1853,6 +1905,25 @@ async function createConversationCore(core: CoreInput): Promise<CreateConversati
         console.error('[channel-creation] could not carry a member into the new conversation', {
           channelArn, memberArn, message: (err as Error)?.message,
         });
+      }
+    }
+
+    // 3b''. THE CLASSIFICATION'S RELAY, where the type relays a transport this deployment carries (`carriedRelaysOf`): a text, a
+    //       call's lines or an email reply is posted by the relay, which the Amazon Chime SDK requires to be a member. It is no
+    //       person: it is never counted, listed or a moderator, and it reads nothing. A deployment that carries no transport has
+    //       no relay identity and adds none. A relay that cannot be added is a conversation where nothing relayed lands, told
+    //       loudly; the conversation itself stands.
+    if (carriedRelaysOf(core.typeKey).length) {
+      try {
+        await messagingClient.send(new CreateChannelMembershipCommand({
+          ChannelArn: channelArn, MemberArn: relayArnFor(input.appInstanceArn, input.modelTier), Type: 'DEFAULT', ChimeBearer: addBearer,
+        }));
+      } catch (err) {
+        if ((err as { name?: string }).name !== 'ConflictException') {
+          console.error("[channel-creation] could not add the classification's relay; nothing relayed is posted into this conversation", {
+            channelArn, message: (err as Error)?.message,
+          });
+        }
       }
     }
 

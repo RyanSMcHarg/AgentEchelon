@@ -55,10 +55,12 @@ describe('the channel-search bearer', () => {
     expect(resources).toMatch(/\/bot\/\*/);
   });
 
-  it('keeps the human resource too, because a human bears the membership-limit retry', () => {
-    // Only the BEARER is limit-checked, and the assistant grows fastest. When the service refuses it for
-    // that limit a human asks the same question, so removing `user/*` would break the fallback silently.
-    expect(searchChannelsResources()).toMatch(/\/user\/\*/);
+  it('names the service admin, which bears the membership-limit retry, and no person', () => {
+    // Only the BEARER is limit-checked, and the assistant grows fastest. When the service refuses it for that limit the
+    // service admin asks the same question, by its exact ARN; no person's ARN is a resource (tenet D1).
+    expect(searchChannelsResources()).toMatch(/serviceAdminArnOf\(/);
+    expect(searchChannelsResources()).not.toMatch(/\/user\/\*/);
+    expect(code(SCOPED)).toMatch(/searchAs\(admin\)/);
   });
 
   it('still carries the app-instance resource the operation itself is scoped to', () => {

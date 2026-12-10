@@ -642,11 +642,13 @@ These bite any deployment. The one-command `npm run deploy` avoids all of them; 
 
 ### 18a. Stale Lambda bundle
 
-**Symptom.** You change a `.ts` module a Lambda imports, `cdk deploy`, and CloudFormation reports no change to that function (or it deploys but the old behavior persists).
+**Symptom.** A synth or deploy by hand stops with "N compiled file(s) are older than their source" and lists them.
 
 **Root cause.** CDK's `NodejsFunction` esbuild bundles the on-disk **compiled `.js`** of imported modules, not the `.ts` source. Without a fresh compile it bundles a stale `.js`, so the edit never ships and the bundle hash is unchanged.
 
-**Fix.** Deploy with `npm run deploy` or `npm run deploy:stack -- <prefix><Stack>` (in `backend/`), which both compile first. Verify by confirming the function's asset hash changed in the deploy output.
+**Fix.** Run `npm run build` in `backend/` and synthesize again, or deploy with `npm run deploy` or `npm run deploy:stack -- <prefix><Stack>`, which both compile first.
+
+**Why it refuses.** A synth that bundles functions checks first (`backend/lib/stale-build-guard.ts`) and refuses while any compiled file is older than its source, because the bundle would otherwise ship the previous build while CloudFormation reports success. A synth that bundles nothing, such as the API contract extraction, is not checked. The CDK app itself always runs from source: `ts-node` resolves a `.js` import to its `.ts` (`experimentalResolver` in `backend/tsconfig.json`).
 
 ### 18b. Single-stack context loss
 
@@ -1186,3 +1188,13 @@ git config --global core.longpaths true
 ```
 
 **Prevention** - Keep `core.longpaths` set on every Windows machine that clones the repository, and clone into a short parent directory.
+
+## 36. Every sign-in refused after a deploy
+
+**Symptom** - A function that keys a person refuses every caller, and its log holds `[trusted-issuers][SecurityEvent] the issuer registry is read from its parameter and has not been; no issuer is trusted`, or its load fails with `ParameterNotFound` for `<ssm root>/registry/issuers`.
+
+**Root Cause** - Every function that keys a person reads the trusted-issuer registry from one parameter, which `Identity` publishes, together with the classification rows (`loadProfileRegistry`). Its `TRUSTED_ISSUERS` holds only `parameter:` and a hash of the registry. The first message means a handler read an issuer before awaiting `loadProfileRegistry`; the second means the parameter is not there, usually because a stack was deployed on its own before `Identity` published it.
+
+**Solution** - For a missing parameter, deploy `Identity` (`cd backend && npm run deploy:stack -- AgentEchelonIdentity`), or the whole deployment with `npm run deploy`, which deploys `Identity` first. For a handler that reads issuers before the load, wrap it in `withProfileRegistry` or await `loadProfileRegistry()` at its entry.
+
+**Prevention** - `the-issuer-registry-is-read-from-its-parameter.test.ts` checks that `Identity` publishes the parameter and that every reading function is told to read it, and `a-function-environment-fits-lambdas-limit.test.ts` keeps every environment within Lambda's 4 KB.

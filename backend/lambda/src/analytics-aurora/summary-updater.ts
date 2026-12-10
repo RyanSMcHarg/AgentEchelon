@@ -30,7 +30,7 @@ import {
 import { query, ensureSchema } from './db-client.js';
 import { writeSummaryEmbedding } from './embedding-writer.js';
 import { emitDriftCounter, emitDriftTiming, newCorrelationId } from '../lib/emf-metrics.js';
-import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy.js';
+import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy';
 import { loadProfileRegistry } from '../../../lib/profile-registry';
 import { supersededUpdateSql } from './update-events.js';
 import { movedMessageIds } from '../lib/moved-subject.js';

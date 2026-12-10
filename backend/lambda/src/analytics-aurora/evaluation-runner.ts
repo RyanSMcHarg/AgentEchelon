@@ -43,9 +43,9 @@ import {
   deterministicBreaches,
   judgedRules,
   validateComplianceRules,
-} from '../../../lib/config/compliance-rules.js';
-import { INTERNAL_MARKER_FINDING_IDS } from '../../../lib/config/guardrail-masks.js';
-import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy.js';
+} from '../../../lib/config/compliance-rules';
+import { INTERNAL_MARKER_FINDING_IDS } from '../../../lib/config/guardrail-masks';
+import { UTILITY_MODEL_ID } from '../../../lib/config/model-strategy';
 import { componentVersion } from '../lib/config-identity.js';
 import { loadProfileRegistry } from '../../../lib/profile-registry';
 import {
@@ -77,7 +77,7 @@ const EVALUATOR_MODEL = process.env.EVALUATOR_MODEL || UTILITY_MODEL_ID;
 // EVALUATOR_MODEL when it can read images, else an operator-set VISION_EVALUATOR_MODEL; if neither is
 // vision-capable, image turns are skipped (never scored on the caption). See resolveVisionJudgeModel.
 const VISION_EVALUATOR_MODEL = process.env.VISION_EVALUATOR_MODEL || '';
-// Generated images live in the attachments bucket under battle-images/<channelId>/...png
+// Generated images live in the attachments bucket under battle-images/<classification>/<channelId>/...png
 // (image-gen-output persists them there and rides the fileKey on the agent message Metadata).
 const ATTACHMENTS_BUCKET = process.env.ATTACHMENTS_BUCKET || '';
 // A delivered document is read from the archive's own copy (`delivered-documents/...`, written by
@@ -513,6 +513,17 @@ async function scoreExchange(ex: UnscoredExchange, artifact?: { text: string; fr
  * THE RELEVANCE RUBRIC, ON TEXT THE CALLER ALREADY HOLDS: the live judge above, and a draft's run against the golden
  * set (ADR-065), so a run's quality figure is the one the console reports for live turns.
  */
+/** One call to the evaluator model at temperature 0, its text reply: the reference comparison asks through it (`lib/reference-judge.ts`). */
+export async function askJudge(prompt: string): Promise<string> {
+  const response = await bedrockClient.send(new InvokeModelCommand({
+    modelId: EVALUATOR_MODEL,
+    contentType: 'application/json',
+    accept: 'application/json',
+    body: JSON.stringify({ anthropic_version: 'bedrock-2023-05-31', max_tokens: 300, temperature: 0, messages: [{ role: 'user', content: prompt }] }),
+  }));
+  return String(JSON.parse(new TextDecoder().decode(response.body)).content?.[0]?.text ?? '');
+}
+
 export async function judgeRelevance(fields: {
   agentType: string;
   conversationClassification: string;

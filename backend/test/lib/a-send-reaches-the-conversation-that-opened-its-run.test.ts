@@ -16,9 +16,10 @@ import {
   type EventRunContext, type EventRunDeps, type EventWorkflow,
 } from '../../lambda/src/lib/event-workflow';
 import { openedConversation, openerConversation } from '../../lambda/src/lib/held-run';
+import { routerSource } from '../helpers/router-source';
 
 const ROOM = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst/channel/conv-ops-1';
-const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 const opened = (states: EventWorkflow['states']): EventWorkflow => ({ on: 'conversation-opened', types: ['ops'], initial: 'tell', states } as EventWorkflow);
 const TELL = opened({
   tell: { send: { to: 'room', in: 'opener', template: 'incident-resolved-team' }, onSuccess: 'ok', onFailure: 'not-told' },
@@ -126,13 +127,13 @@ describe('the router finds the opener by its stored link, and membership decides
 
   it('posts there as the assistant itself, to the room, written, and a refusal by the service is the step\'s `refused`', () => {
     expect(fn).toMatch(/sayWorkflowSendOutcome\(\{\n\s+\.\.\.args, channelArn: parent, to: \[\], mentions: \[\], fallback: true,/);
-    const say = router.slice(router.indexOf('async function sayWorkflowSendOutcome('), router.indexOf('async function sendLanguages('));
+    const say = router.slice(router.indexOf('async function sayWorkflowSendOutcome('), router.indexOf('async function dispatchVoiceSend('));
     expect(say).toMatch(/speakingAs\(\{ botArn: args\.botArn, channelArn: args\.channelArn, purpose: 'event' \}/);
     expect(say).toMatch(/return \(err as Error\)\?\.name === 'ForbiddenException' \? 'refused' : 'failed';/);
   });
 
   it('the run\'s send names where it is said, and only an opener or an opened send leaves the run\'s own conversation', () => {
-    const d = router.slice(router.indexOf('function eventRunDeps('), router.indexOf('async function offerIntakeStep('));
+    const d = router.slice(router.indexOf('function eventRunDeps('), router.indexOf('\n}\n', router.indexOf('function eventRunDeps(')));
     expect(d).toMatch(/if \(where !== 'opened'\) return where === 'opener' \? sayInOpener\(said\) : sayWorkflowSend\(said\);[\s\S]*?return sayInOpened\(\{ \.\.\.said, openTypes:/);
   });
 });

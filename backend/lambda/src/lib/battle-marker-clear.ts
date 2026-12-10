@@ -38,7 +38,7 @@ export async function requestMarkerClear(args: {
 }): Promise<number> {
   // AN EMPTY LIST STILL ASKS: the router closes the duel's tasks on the same call (`clearDuelMarkers`), and a duel with
   // no side waiting still has its sides' tasks open.
-  const fn = await resolveRouterArn(args.classification);
+  const fn = await resolveRouterArn(args.classification, 'turns');
   if (!fn) {
     console.warn('[battle-marker-clear] no router wired for this classification; the waiting markers stay', { channelArn: args.channelArn });
     return 0;

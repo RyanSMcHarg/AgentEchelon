@@ -100,6 +100,11 @@ export function cutIndexByEncoded(text: string, budget: number): number {
  * `handleLongResponse`), so a long message reads the same wherever it came from. The first part may take a smaller
  * budget (the answer path appends a marker to it after the split); the parts after it take `restBudget`. Trimming
  * removes only whitespace, so a trimmed part is still within its budget.
+ *
+ * EACH PART READS AS ITS OWN MARKDOWN: a part cut inside a fenced code block closes the block at its end, and the part
+ * after it opens the block again with the same language tag, so every reader that renders one part at a time (a surface
+ * copy a part is added to, the chat app's continuation) shows the code as code. The closing fence's room is kept inside
+ * the budget.
  */
 export function splitIntoChunks(
   response: string,
@@ -111,29 +116,66 @@ export function splitIntoChunks(
   const chunks: string[] = [];
   let pos = 0;
   let budget = firstBudget;
+  // THE FENCE LINE THE NEXT PART OPENS WITH, where the part before it ended inside a code block.
+  let reopen = '';
   while (pos < response.length) {
-    const rest = response.slice(pos);
+    let body = response.slice(pos);
+    if (reopen) {
+      const lead = /^\n*/.exec(body)![0].length;
+      pos += lead;
+      body = body.slice(lead);
+    }
+    const rest = reopen + body;
     if (encodedLen(rest) <= budget) {
       const tail = rest.trim();
-      if (tail.length > 0) chunks.push(tail);
+      if (tail.length > 0 && tail !== reopen.trim()) chunks.push(tail);
       break;
     }
-    const cut = cutIndexByEncoded(rest, budget);
-    const safeCut = cut > 0 ? cut : 1;
-    const piece = rest.slice(0, safeCut).trim();
-    if (piece.length > 0) chunks.push(piece);
-    pos += safeCut;
+    // ALWAYS PAST THE REOPENED FENCE, so every part takes at least one character of the response.
+    const cutWithin = (b: number) => Math.max(cutIndexByEncoded(rest, b), reopen.length + 1);
+    let cut = cutWithin(budget);
+    let piece = rest.slice(0, cut).trim();
+    let open = openFenceOf(piece);
+    if (open !== null) {
+      cut = cutWithin(budget - encodedLen(CLOSING_FENCE));
+      piece = rest.slice(0, cut).trim();
+      open = openFenceOf(piece);
+    }
+    if (piece.length > 0) chunks.push(open !== null ? `${piece}${CLOSING_FENCE}` : piece);
+    pos += cut - reopen.length;
+    reopen = open !== null ? `\`\`\`${open}\n` : '';
     budget = restBudget;
   }
 
   return chunks;
 }
 
+/** The line that closes a fenced code block a part was cut inside. */
+const CLOSING_FENCE = '\n```';
+/** The language tag of the fenced code block a text ends inside (`''` where it names none), or null where it ends outside one. */
+function openFenceOf(text: string): string | null {
+  let open: string | null = null;
+  for (const line of text.split('\n')) {
+    const fence = /^\s*```\s*(\S*)/.exec(line);
+    if (fence) open = open === null ? fence[1] : null;
+  }
+  return open;
+}
+
 /** A prefix length that keeps a UTF-16 surrogate pair whole, so the prefix always encodes. */
-function wholeCodePoints(text: string, n: number): number {
+export function wholeCodePoints(text: string, n: number): number {
   const c = text.charCodeAt(n - 1);
   return n > 0 && c >= 0xd800 && c <= 0xdbff ? n - 1 : n;
 }
+
+/**
+ * THE AMAZON CHIME SDK'S REFUSALS FOR GOOD, the one list every caller that tells a final refusal from a retry reads: an archived
+ * conversation, a message or a member gone, a request of a shape it will never take. Anything else (a throttle, a 5xx) is retried.
+ */
+export const FINAL_CHIME_REFUSALS: readonly string[] = ['AccessDeniedException', 'ForbiddenException', 'NotFoundException', 'BadRequestException'];
+/** Whether an error, or the Amazon Chime SDK error it carries as its `cause`, is a refusal for good (`FINAL_CHIME_REFUSALS`). */
+export const isFinalChimeRefusal = (err: unknown): boolean =>
+  FINAL_CHIME_REFUSALS.includes(String((err as { cause?: { name?: string } })?.cause?.name ?? (err as Error)?.name));
 
 /**
  * Fit `text` to an ENCODED budget as ONE value: the text itself when it fits, else its longest prefix that fits with

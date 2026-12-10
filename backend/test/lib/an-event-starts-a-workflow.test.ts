@@ -32,6 +32,7 @@ import { TURN_KINDS } from '../../lambda/src/lib/turn-declaration';
 import { ANSWERS_NO_MESSAGE_KINDS } from '../../lambda/src/lib/interaction-kinds';
 import { classificationChannelScopedAllow, routerByNameStatements } from '../../lib/stacks/agent-classification-common';
 import { AGENT_STEP_OPS_ROOM } from '../helpers/agent-step-ops-room';
+import { routerSource } from '../helpers/router-source';
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');
 const read = (f: string) => fs.readFileSync(path.join(SRC, f), 'utf8');
@@ -111,7 +112,7 @@ describe('validation (ADR-061 decision 8, slice 1)', () => {
   });
 
   it('holds each event to what it carries and where it runs', () => {
-    refused((wf) => { wf.on = 'assistant-joined'; delete wf.types; wf.states['greet-lead'].send.to = { people: 'event:person' }; }, /event:person, which only conversation-opened, person-joined, invitation-sent, invitation-unredeemed, task-reopened, subject-changed carry/);
+    refused((wf) => { wf.on = 'assistant-joined'; delete wf.types; wf.states['greet-lead'].send.to = { people: 'event:person' }; }, /event:person, which only conversation-opened, person-joined, invitation-sent, invitation-unredeemed, task-reopened, subject-changed, registered, visit-became-person carry/);
     refused((wf) => { delete wf.types; }, /declares the types an event opens/);
     refused((wf) => { wf.types = ['general']; }, /names general, which no event opens/);
     // Meeting-sourced events are NOT BUILT: their sources wait on the meetings code.
@@ -388,7 +389,7 @@ describe('the run record (ADR-061 decision 5)', () => {
 });
 
 describe('where it runs', () => {
-  const router = read('router-agent-handler.ts');
+  const router = routerSource();
 
   it('a room a conversation-opened workflow opens posts nothing at the join, and a welcome that runs posts its own opening', () => {
     const intent = router.slice(router.indexOf("if (lexIntentName === 'WelcomeIntent'"));
@@ -398,7 +399,7 @@ describe('where it runs', () => {
   });
 
   it('conversation-opened is verified before any workflow is read: the classification, then a type an event opens', () => {
-    const fn = router.slice(router.indexOf('export async function handleConversationOpened('), router.indexOf('async function noticeSelection('));
+    const fn = router.slice(router.indexOf('export async function handleConversationOpened('), router.indexOf('\n}\n', router.indexOf('export async function handleConversationOpened(')));
     const order = ['resolveChannelClassificationTag(channelArn)', 'opensWithARun(type)', 'eventWorkflowOwner(', 'servedWelcomeVersion(', 'runWorkflowFor('].map((t) => fn.indexOf(t));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -406,7 +407,7 @@ describe('where it runs', () => {
 
   it('the creator names the event and sends no separate welcome where a run greeted the room', () => {
     const creator = read('typed-conversation-from-event.ts');
-    expect(creator).toMatch(/nameEventThroughRouter\(DEPLOYED_CLASSIFICATION, \{\n\s+event: 'conversation-opened'[\s\S]{0,700}\.catch\(\(\): \{ ran: boolean; people\?: string\[\] \} => \(\{ ran: false \}\)\)/);
+    expect(creator).toMatch(/nameEventThroughRouter\(DEPLOYED_CLASSIFICATION, \{\n\s+event: 'conversation-opened'[\s\S]{0,2400}\.catch\(\(\): \{ ran: boolean; people\?: string\[\] \} => \(\{ ran: false \}\)\)/);
     expect(creator).toMatch(/const welcomed = opened\.ran \? \{ said: 0, notSaid: 0 \} : await welcomeIntoOpenedConversation/);
   });
 
@@ -428,10 +429,13 @@ describe('where it runs', () => {
 describe('IAM (ADR-061 "IAM this adds", the slice-1 rows)', () => {
   it('a source names an event only to its own classification\'s router', () => {
     const stack = new cdk.Stack(new cdk.App(), 'S', { env: { account: '111111111111', region: 'us-east-1' } });
-    const [invoke, readName] = routerByNameStatements(stack, ['premium']).map((s) => stack.resolve(s.toStatementJson()));
+    const [invoke, qualified, readName] = routerByNameStatements(stack, ['premium'], ['workflows']).map((s) => stack.resolve(s.toStatementJson()));
+    // The unqualified workflows function alone: its call-record alias is denied by name, never `:*`, which the service matches
+    // against the plain invoke (authorized as `<function>:$LATEST`) and so refused the function itself.
+    expect([qualified.Effect, JSON.stringify(qualified.Resource)]).toEqual(['Deny', expect.stringMatching(/RouterWorkflows\*:call-record/)]);
     expect(JSON.stringify(invoke.Condition)).toMatch(/premium/);
     expect(JSON.stringify(invoke.Condition)).not.toMatch(/basic|standard/);
-    expect(JSON.stringify(readName.Resource)).toMatch(/assistant\/premium\/router-arn/);
+    expect(JSON.stringify(readName.Resource)).toMatch(/assistant\/premium\/router-workflows-arn/);
     expect(JSON.stringify(readName.Resource)).not.toMatch(/assistant\/(basic|standard)\//);
   });
 });
@@ -534,7 +538,7 @@ describe('steps after an agent step (ADR-061 decision 5)', () => {
     expect(branch).toMatch(/await run\.settled;[\s\S]{0,3600}if \(run\.won && !revising\) await handBack\(run\.outcome\);/);
     expect(branch).toMatch(/const handBack = async \(outcome: string\) => continueEventRunThroughRouter\(/);
     expect(branch).toMatch(/eventRun: \{\s*runKey: req\.runKey, transitions:/);
-    const router = read('router-agent-handler.ts');
+    const router = routerSource();
     const fn = router.slice(router.indexOf('export async function handleEventContinuation('));
     // The natural key is recomputed from the conversation and, at person-joined, the person (`eventNaturalKey`).
     expect(fn).toMatch(/const naturalKey = runNaturalKey\(wf\.on, channelArn, \{\s*eventPerson: person\(req\.eventPerson\), invitationId: str\(req\.invitationId\), alarm, ruleEvent,/);
@@ -582,12 +586,15 @@ describe('no greeting twice (G4)', () => {
 });
 
 describe('IAM deny tests the slice-1 rows call for', () => {
-  it('only Amazon Lex is admitted by the router\'s resource policy; every other caller needs an identity grant naming it', () => {
+  it('the router\'s stack admits no caller by resource policy; Amazon Lex reaches it through each provisioned bot alias alone', () => {
+    // Every other caller needs an identity grant naming the router. Amazon Lex is admitted per bot, by a permission the
+    // provisioner writes for that bot's alias (`allowLexToFulfill`, test/lib/a-bot-may-invoke-only-its-own-fulfillment.test.ts).
     const stack = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'stacks', 'assistant-profile-stack.ts'), 'utf8');
     expect(stack).not.toMatch(/agentHandler\.addPermission\(|agentHandler\.grantInvoke\(new iam\.(ServicePrincipal|AnyPrincipal|AccountPrincipal)/);
     const permissions = stack.match(/new lambda\.CfnPermission\(this, '[^']+', \{\n\s+action: 'lambda:InvokeFunction',\n\s+functionName: agentHandler\.functionName,\n\s+principal: '[^']+'/g) ?? [];
-    expect(permissions).toHaveLength(1);
-    expect(permissions[0]).toMatch(/principal: 'lexv2\.amazonaws\.com'/);
+    expect(permissions).toEqual([]);
+    const provisioner = fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', 'lib', 'assistant-provisioner.ts'), 'utf8');
+    expect(provisioner).toMatch(/await allowLexToFulfill\(clients\.lambda, \{/);
   });
 
   it('the router\'s membership read, which mentions rely on, is refused on a channel at another classification', () => {

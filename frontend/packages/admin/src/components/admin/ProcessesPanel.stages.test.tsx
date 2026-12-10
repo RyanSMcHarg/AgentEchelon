@@ -33,6 +33,8 @@ const room = {
   steps: [{ step: 'review', outcome: 'task:success:acknowledged' }],
   step_costs: [{ step: 'first-look', assistant: 'ops-assistant', usd: 0.02, unpriced: 0 }],
   step_times: [{ step: 'opening', at: at(5) }, { step: 'lead-task', at: at(6) }, { step: 'first-look', at: at(8) }, { step: 'resolved', at: at(60) }, { step: 'review', at: at(100) }],
+  // THE STEPS IT WENT ON BESIDE, each on its own lane: the owner's task settled at the resolve, the first look's findings at 60m.
+  step_ends: [{ step: 'lead-task', last_at: at(6), settled_at: at(60) }, { step: 'first-look', last_at: at(60), settled_at: null }],
 };
 const rows = [
   { dimension: 'process', process: 'incident-response', runs: 1, ended: 1, succeeded: 1, p50_ms: 120 * M, p95_ms: 120 * M },
@@ -65,6 +67,27 @@ const openProcess = async () => { fireEvent.click(await screen.findByTestId('pro
 const labelsOf = (wf: string) => Object.values(TRIAGE_FIRST_WORKFLOWS[wf].states).filter((s) => (s as { label?: string }).label).map((s) => (s as { label: string }).label);
 
 describe('the list comes first', () => {
+  it('waits for the versions listing, so no process is shown without the owner it has', async () => {
+    let answer: (v: unknown) => void = () => undefined;
+    svc.listProfiles.mockReturnValue(new Promise((r) => { answer = r; }));
+    render(<ProcessesPanel dateRange={undefined} onOpenAssistants={() => undefined} />);
+    await waitFor(() => expect(svc.queryAnalytics).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    // The runs have answered and the listing has not: the list says it is still reading rather than showing "—" for the owner.
+    expect(screen.getByTestId('processes-loading')).toBeTruthy();
+    expect(screen.queryByTestId('processes-table')).toBeNull();
+    answer([{ profileName: 'ops-premium', activeProcesses: { 'incident-response': { label: 'Incident response', edition: 'ed1', workflows: ['incident-triage', 'ops-room'] } } }]);
+    const list = await screen.findByTestId('processes-table');
+    expect(list.textContent).toContain('Incident response');
+    expect(list.textContent).toContain('ops-premium');
+  });
+
+  it('still lists the processes the runs name when the listing cannot be read', async () => {
+    svc.listProfiles.mockRejectedValue(new Error('denied'));
+    render(<ProcessesPanel dateRange={undefined} onOpenAssistants={() => undefined} />);
+    expect((await screen.findByTestId('processes-table')).textContent).toContain('incident-response');
+  });
+
   it('lists the process with its owner, opens nothing until it is chosen, and says where a process is created', async () => {
     render(<ProcessesPanel dateRange={undefined} onOpenAssistants={() => undefined} />);
     const list = await screen.findByTestId('processes-table');
@@ -98,6 +121,39 @@ describe('the process\'s stages', () => {
     for (const [wf, internal] of [['incident-triage', 'open'], ['incident-triage', 'hold'], ['incident-triage', 'tell'], ['ops-room', 'opening']]) expect(screen.queryByTestId(`process-stage-${wf}-${internal}`)).toBeNull();
   });
 
+  it('every cost is per process over the same processes, so the stages and other steps add up to the cost per process', async () => {
+    // A second incident: its first look cost $0.04 and a turn that named no step cost $0.01; a third spent nothing priced.
+    const ID2 = 'b1b2c3d4e5f6';
+    const ID3 = 'c1b2c3d4e5f6';
+    const second = { ...room, process_id: ID2, step_costs: [{ step: 'first-look', assistant: 'ops-assistant', usd: 0.04, unpriced: 0 }, { step: '', assistant: 'ops-assistant', usd: 0.01, unpriced: 0 }] };
+    const third = { ...team, process_id: ID3, step_costs: [] };
+    svc.queryAnalytics.mockResolvedValue({ data: [...rows, { ...team, process_id: ID2 }, second, third] });
+    render(<ProcessesPanel dateRange={undefined} />);
+    await openProcess();
+    // Over the two processes with priced spend: ($0.02 + $0.04 + $0.01) / 2.
+    expect((await screen.findByTestId('process-kpi-cost')).textContent).toContain('$0.035');
+    expect(screen.getByTestId('process-stage-cost-ops-room-first-look').textContent).toBe('$0.03');
+    expect(screen.getByTestId('process-stage-other-cost').textContent).toContain('$0.005');
+  });
+
+  it('an open process has spent only part of its cost, so it is never averaged in', async () => {
+    // A second incident, still open: its room run has not ended, and its $1.00 so far is left out of every cost.
+    const ID2 = 'e1b2c3d4e5f6';
+    const open = { ...room, process_id: ID2, ended_at: null, disposition: null, step_costs: [{ step: 'first-look', assistant: 'ops-assistant', usd: 1, unpriced: 0 }] };
+    svc.queryAnalytics.mockResolvedValue({ data: [...rows, { ...team, process_id: ID2 }, open] });
+    render(<ProcessesPanel dateRange={undefined} />);
+    await openProcess();
+    expect((await screen.findByTestId('process-kpi-cost')).textContent).toContain('$0.02');
+    expect(screen.getByTestId('process-stage-cost-ops-room-first-look').textContent).toBe('$0.02');
+  });
+
+  it('success says how many are still open beside how many ended', async () => {
+    svc.queryAnalytics.mockResolvedValue({ data: [...rows, { ...team, process_id: 'd1b2c3d4e5f6', ended_at: null }] });
+    render(<ProcessesPanel dateRange={undefined} />);
+    await openProcess();
+    expect((await screen.findByTestId('process-kpi-succeeded')).textContent).toContain('of 1 ended, 1 open');
+  });
+
   it('each stage says what it is for, who is answerable for it, how many runs reached it, its time and its cost, and its workflow', async () => {
     render(<ProcessesPanel dateRange={undefined} />);
     await openProcess();
@@ -110,7 +166,8 @@ describe('the process\'s stages', () => {
     expect(screen.getByTestId('process-stage-who-ops-room-first-look').textContent).toBe('ops-assistant (assistant)');
     expect(screen.getByTestId('process-stages').textContent).not.toMatch(/customer_impact|incident_first_look|participantRole/);
     expect(screen.getByTestId('process-stage-cost-ops-room-first-look').textContent).toBe('$0.02');
-    expect(screen.getByTestId('process-stage-cost-incident-triage-triage').textContent).toBe('—');
+    // A PERSON'S STAGE RUNS NO MODEL, AND SAYS SO rather than showing a blank cost.
+    expect(screen.getByTestId('process-stage-cost-incident-triage-triage').textContent).toBe('No model spend');
     expect(screen.getByTestId('process-kpi-cost').textContent).toContain('$0.02');
     // TIME WAITING GOES TO WHO IS ANSWERABLE: the on-call's cards to the ops team, the ops assistant's work to the assistants.
     const parties = screen.getAllByTestId('process-party').map((li) => li.textContent);
@@ -136,7 +193,7 @@ describe('the process\'s stages', () => {
     const row = screen.getByTestId(`process-spent-${ID}`);
     // UNDER 10m THE LIGHTEST STEP, 30m TO 1h THE THIRD, in the stages' order; a stage the run did not reach is blank.
     const shades = [...row.querySelectorAll('.admin-process-cell')].filter((c) => c.textContent !== '—').map((c) => [c.textContent, c.className.replace('admin-process-cell admin-process-cell-', '')]);
-    expect(shades).toEqual([['1h 0m', '4'], ['2m', '1'], ['52m', '3'], ['40m', '3'], ['20m', '2']]);
+    expect(shades).toEqual([['1h 0m', '4'], ['54m', '3'], ['52m', '3'], ['40m', '3'], ['20m', '2']]);
   });
 
   it('at a phone\'s width (390px), each run is a stacked list of its stages with their times, not a grid', async () => {
@@ -146,7 +203,7 @@ describe('the process\'s stages', () => {
     const list = await screen.findByTestId('process-spent');
     expect(list.tagName).toBe('UL');
     await waitFor(() => expect(within(screen.getByTestId(`process-spent-${ID}`)).getAllByRole('listitem').map((li) => li.textContent))
-      .toEqual(['Triage1h 0m', 'Incident owner2m', 'First look52m', 'Resolve40m', 'Post-incident review20m']));
+      .toEqual(['Triage1h 0m', 'Incident owner54m', 'First look52m', 'Resolve40m', 'Post-incident review20m']));
   });
 });
 
@@ -182,11 +239,16 @@ describe('each run is read against the version it ran on', () => {
     ...r, origin_config_id: cfg, process_id: id,
     started_at: (r.started_at as number) + shift, ended_at: (r.ended_at as number) + shift, process_started_at: (r.process_started_at as number) + shift,
     step_times: (r.step_times as Array<{ step: string; at: number }>).map((s) => ({ ...s, at: s.at + shift })),
+    step_ends: ((r.step_ends ?? []) as Array<{ step: string; last_at: number | null; settled_at: number | null }>)
+      .map((e) => ({ ...e, last_at: e.last_at === null ? null : e.last_at + shift, settled_at: e.settled_at === null ? null : e.settled_at + shift })),
   });
   const wfs = { 'incident-triage': TRIAGE_FIRST_WORKFLOWS['incident-triage'], 'ops-room': TRIAGE_FIRST_WORKFLOWS['ops-room'] };
   const twoVersions = () => {
     // v2 RAN THE SECOND INCIDENT, whose first look took 30m rather than 52m.
-    const room2 = { ...room, step_times: [{ step: 'opening', at: at(5) }, { step: 'lead-task', at: at(6) }, { step: 'first-look', at: at(8) }, { step: 'resolved', at: at(38) }, { step: 'review', at: at(100) }] };
+    const room2 = {
+      ...room, step_times: [{ step: 'opening', at: at(5) }, { step: 'lead-task', at: at(6) }, { step: 'first-look', at: at(8) }, { step: 'resolved', at: at(38) }, { step: 'review', at: at(100) }],
+      step_ends: [{ step: 'lead-task', last_at: at(6), settled_at: at(38) }, { step: 'first-look', last_at: at(38), settled_at: null }],
+    };
     svc.queryAnalytics.mockResolvedValue({ data: [rows[0], v(team, 'cfgA'), v(room, 'cfgA'), v(team, 'cfgB', ID2, later), v(room2, 'cfgB', ID2, later)] });
     svc.listProfiles.mockResolvedValue([{ profileName: 'ops-premium', activeProcesses: {}, versions: [{ version: 1, configId: 'cfgA' }, { version: 2, configId: 'cfgB' }] }]);
     // NEITHER VERSION DECLARES THE PROCESS NOW (rolled back, or edited since): its runs still name their stages and who answers them.

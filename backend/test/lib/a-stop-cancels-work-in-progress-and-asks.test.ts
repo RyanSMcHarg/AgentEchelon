@@ -28,6 +28,8 @@ import {
   buildStopEvaluationPrompt,
   parseStopEvaluationContext,
 } from '../../lambda/src/lib/stop-evaluation';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 describe('the context that marks the judged turn', () => {
   it('reads a well-formed count', () => {
@@ -106,8 +108,7 @@ describe('what the assistant is asked to work out', () => {
  * thing targeting withheld.
  */
 describe('a cancelled private task is named without being described', () => {
-  const SRC = require('fs').readFileSync(
-    require('path').join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const SRC = routerSource();
 
   it('withholds the excerpt unless the row EXPLICITLY says conversation', () => {
     const labels = /cancelledLabels:[\s\S]{0,900}?\)\),/.exec(SRC)?.[0] || '';
@@ -147,19 +148,18 @@ describe('the judged half is wired end to end', () => {
   });
 
   it('the router forwards the context to the worker', () => {
-    const router = read('lambda/src/router-agent-handler.ts');
+    const router = routerSource();
     expect(router).toMatch(/\.\.\.\(stopEvaluation \? \{ stopEvaluation \} : \{\}\),/);
   });
 
   it('the worker stamps the reply as a question, never final', () => {
-    const core = read('lambda/src/lib/async-processor-core.ts');
+    const core = processorSource();
     expect(core).toMatch(/event\.stopEvaluation \? 'interim' : 'final'/);
   });
 });
 
 describe('the router cancels the work in progress at the stop', () => {
-  const SRC = require('fs').readFileSync(
-    require('path').join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const SRC = routerSource();
   const stopBlock = SRC.slice(
     SRC.indexOf('const parsedStop = parseStopCommand'),
     SRC.indexOf('const lexEnteredRead = '),

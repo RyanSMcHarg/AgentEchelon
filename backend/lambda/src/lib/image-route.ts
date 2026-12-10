@@ -14,7 +14,7 @@
  * Pure, and free of SDK imports, so every reader (the write path, the grant, the experiment comparisons,
  * the worker, the text resolver's filter) decides the kind the same way.
  */
-import { IMAGE_MODEL_KEYS } from '../../../lib/config/model-catalog.js';
+import { IMAGE_MODEL_KEYS } from '../../../lib/config/model-catalog';
 
 /** The intent whose route the legacy `models.image` stands for. */
 export const IMAGE_ROUTE_KEY = 'image_generation';

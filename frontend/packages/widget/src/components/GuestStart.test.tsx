@@ -10,7 +10,6 @@ import { Refusal } from './Refusal';
 import { renderWidget } from '../test/render';
 import { GuestVisit } from '../session/refreshLeader';
 import { WidgetRefusal, type GuestStart, type RefusalCode } from '../session/personApi';
-import type { WidgetSession } from '../session/widgetSession';
 import en from '../locales/en.json';
 
 const memoryStorage = () => {
@@ -30,8 +29,8 @@ const started = (): GuestStart => {
   };
 };
 
-function Conversation({ session }: { session: WidgetSession }) {
-  return <p>conversation {session.channelArn.split('/').pop()}</p>;
+function Conversation({ conversationArn }: { conversationArn: string }) {
+  return <p>conversation {conversationArn.split('/').pop()}</p>;
 }
 
 beforeEach(() => {
@@ -48,11 +47,25 @@ describe('guest start', () => {
     renderWidget(<WidgetApp mode="guest" deps={{ visit: emptyVisit(), captcha, guestStart, Conversation }} />);
     await user.click(screen.getByRole('button', { name: 'Open the assistant' }));
     expect(await screen.findByText('Before you start')).toBeInTheDocument();
-    expect(screen.getByText('Notice sample-1')).toBeInTheDocument();
+    // The version is recorded, not shown: it rides on the notice, and no line of the card reads it out.
+    expect(document.querySelector('[data-notice-version="sample-1"]')).not.toBeNull();
+    expect(screen.queryByText(/sample-1/)).toBeNull();
     expect(screen.queryByText(/conversation c1/)).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Start the conversation' }));
     expect(await screen.findByText('conversation c1')).toBeInTheDocument();
     expect(guestStart).toHaveBeenCalledWith('captcha-token', 'sample-1');
+  });
+
+  it('while the check runs, says to complete it, and renders it directly under the button that started it', async () => {
+    const user = userEvent.setup();
+    let container: HTMLElement | undefined;
+    const captcha = vi.fn((el: HTMLElement) => { container = el; return new Promise<string>(() => undefined); });
+    renderWidget(<WidgetApp mode="guest" deps={{ visit: emptyVisit(), captcha, guestStart: vi.fn(), Conversation }} />);
+    await user.click(screen.getByRole('button', { name: 'Open the assistant' }));
+    await user.click(await screen.findByRole('button', { name: 'Start the conversation' }));
+    expect(await screen.findByText(en.widget.startingCheck)).toBeInTheDocument();
+    // The check's container follows the notice that holds the button, which the stylesheet relies on to place it there.
+    expect(container?.previousElementSibling?.classList.contains('aeaw__notice')).toBe(true);
   });
 
   it('shows the captcha refusal, and never calls guest start, when the challenge fails', async () => {

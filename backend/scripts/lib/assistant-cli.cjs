@@ -8,6 +8,15 @@
  *   npm run assistant -- validate <profile>                                  validate the draft
  *   npm run assistant -- activate <profile> --config <id>                    promote that draft to a new active version
  *   npm run assistant -- rollback <profile> --version <n>                    move `active` onto an existing version
+ *   npm run assistant -- import <profile> --manifest <file> [--export <fn>] [--replace <id>]
+ *                                                                            import a manifest as the draft, validate it, activate it
+ *
+ * IMPORT IS THE PORTABLE-PROFILES ROUTE (`POST /admin/profiles/import`, the console's Profiles tab uses it): the manifest lands
+ * as the profile's draft, is validated, and is activated by the configId the import answered with, each a call to the
+ * existing route. A manifest is a JSON file, or a compiled module whose `--export` function returns one, so a demo's
+ * manifest built from its sources imports with no copy. Nothing is activated when validation refuses the draft; the draft
+ * is left for the console. The profile (and its role) must already be declared and deployed: an import lands a version
+ * on an assistant that exists.
  *
  * A DRAFT IS NAMED BY ITS configId wherever a command would replace or promote it: an edit by the draft it was based on
  * (`--config`), an activation by the draft that was reviewed (`--config`, required), a new version over an existing
@@ -40,6 +49,9 @@ const USAGE = [
   '  validate <profile>                                 validate the draft (prints its configId)',
   '  activate <profile> --config <id>                   promote the draft <id> to a new active version',
   '  rollback <profile> --version <n>                   move active onto an existing version',
+  '  import <profile> --manifest <file> [--export <fn>] [--replace <id>]',
+  '                                                     import a manifest (a JSON file, or a compiled .js whose --export returns one)',
+  '                                                     as the draft (--replace names an open draft it replaces), validate it, activate it',
   '',
   'options:',
   '  --api <url>      the profile API (.../admin/profiles); default AE_MANAGE_PROFILES_API_URL or the AdminApi output',
@@ -60,13 +72,13 @@ function setValue(raw) {
 function parseArgs(argv, { readFile } = {}) {
   const [command, profileName, ...rest] = argv;
   if (!command || command === 'help' || command === '--help') throw new UsageError(USAGE);
-  if (!['draft', 'validate', 'activate', 'rollback'].includes(command)) throw new UsageError(`unknown command '${command}'\n\n${USAGE}`);
+  if (!['draft', 'validate', 'activate', 'rollback', 'import'].includes(command)) throw new UsageError(`unknown command '${command}'\n\n${USAGE}`);
   if (!profileName || profileName.startsWith('--')) throw new UsageError(`${command} needs a profile name\n\n${USAGE}`);
   const out = { command, profileName };
   for (let i = 0; i < rest.length; i += 1) {
     const flag = rest[i];
     const value = rest[i + 1];
-    if (!['--patch', '--set', '--version', '--config', '--replace', '--api', '--region'].includes(flag)) throw new UsageError(`unknown option '${flag}'\n\n${USAGE}`);
+    if (!['--patch', '--set', '--version', '--config', '--replace', '--api', '--region', '--manifest', '--export'].includes(flag)) throw new UsageError(`unknown option '${flag}'\n\n${USAGE}`);
     if (value === undefined) throw new UsageError(`${flag} needs a value`);
     i += 1;
     if (flag === '--patch') {
@@ -87,6 +99,10 @@ function parseArgs(argv, { readFile } = {}) {
       out.configId = value;
     } else if (flag === '--replace') {
       out.replaceConfigId = value;
+    } else if (flag === '--manifest') {
+      out.manifestPath = value;
+    } else if (flag === '--export') {
+      out.exportName = value;
     } else if (flag === '--api') {
       out.api = value;
     } else {
@@ -103,7 +119,10 @@ ${USAGE}`);
 
 ${USAGE}`);
   if (out.configId && !(command === 'activate' || (command === 'draft' && out.patch))) throw new UsageError('--config is for activate and for a draft edit only');
-  if (out.replaceConfigId && !(command === 'draft' && !out.patch)) throw new UsageError('--replace is for a new draft only');
+  if (out.replaceConfigId && !((command === 'draft' && !out.patch) || command === 'import')) throw new UsageError('--replace is for a new draft or an import only');
+  if (command === 'import' && !out.manifestPath) throw new UsageError(`import needs --manifest <file>, a manifest JSON file or a compiled .js module\n\n${USAGE}`);
+  if (command !== 'import' && (out.manifestPath || out.exportName)) throw new UsageError('--manifest and --export are for import only');
+  if (command === 'import' && /\.(c|m)?js$/.test(out.manifestPath) && !out.exportName) throw new UsageError('a .js manifest names the function that returns it: --export <fn>');
   return out;
 }
 
@@ -120,6 +139,9 @@ function requestFor(apiBase, parsed) {
   if (command === 'draft') return { url: `${base}/draft`, body: { profileName, patch: parsed.patch, configId: parsed.configId } };
   if (command === 'rollback') return { url: `${base}/rollback`, body: { profileName, version: parsed.version } };
   if (command === 'activate') return { url: `${base}/activate`, body: { profileName, configId: parsed.configId } };
+  if (command === 'import') {
+    return { url: `${base}/import`, body: { manifest: parsed.manifest, targetProfileName: profileName, ...(parsed.replaceConfigId ? { replaceConfigId: parsed.replaceConfigId } : {}) } };
+  }
   return { url: `${base}/${command}`, body: { profileName } };
 }
 
@@ -156,10 +178,34 @@ async function signedPost({ url, body, credentials, region, SignatureV4, Sha256,
  * handed in: `credentials` (an object or a provider function), `fetchImpl`, `resolveApi` (the stack
  * output lookup, called only when neither `--api` nor `AE_MANAGE_PROFILES_API_URL` names the API).
  */
-async function run({ argv, env = {}, credentials, fetchImpl, resolveApi, readFile, SignatureV4, Sha256, signingDate }) {
+/**
+ * The manifest an import names: a JSON file through `readFile`, or a compiled module through `loadModule` whose named export
+ * returns one. Throws a UsageError naming what could not be read.
+ */
+async function manifestOf(parsed, { readFile, loadModule }) {
+  const path = parsed.manifestPath;
+  let manifest;
+  if (/\.(c|m)?js$/.test(path)) {
+    if (!loadModule) throw new UsageError('a .js manifest cannot be loaded here');
+    const mod = await loadModule(path);
+    const fn = mod && mod[parsed.exportName];
+    if (typeof fn !== 'function') throw new UsageError(`${path} exports no function '${parsed.exportName}'`);
+    manifest = await fn();
+  } else {
+    if (!readFile) throw new UsageError('--manifest cannot be read here');
+    try { manifest = JSON.parse(readFile(path)); } catch (e) { throw new UsageError(`--manifest ${path} is not a JSON file: ${e.message}`); }
+  }
+  if (!manifest || typeof manifest !== 'object' || manifest.kind !== 'assistant-profile' || !manifest.body) {
+    throw new UsageError(`--manifest ${path} is not an assistant-profile manifest (kind "assistant-profile" with a body)`);
+  }
+  return manifest;
+}
+
+async function run({ argv, env = {}, credentials, fetchImpl, resolveApi, readFile, loadModule, SignatureV4, Sha256, signingDate }) {
   let parsed;
   try {
     parsed = parseArgs(argv, { readFile });
+    if (parsed.command === 'import') parsed.manifest = await manifestOf(parsed, { readFile, loadModule });
   } catch (e) {
     if (e instanceof UsageError) return { exitCode: 2, output: e.message };
     throw e;
@@ -175,27 +221,47 @@ async function run({ argv, env = {}, credentials, fetchImpl, resolveApi, readFil
   const region = parsed.region || env.AWS_REGION || regionOfApiUrl(api);
   if (!region) return { exitCode: 2, output: 'no region to sign for: pass --region or set AWS_REGION' };
   const creds = typeof credentials === 'function' ? await credentials() : credentials;
-  const { url, body } = requestFor(api, parsed);
-  const req = await signedPost({ url, body, credentials: creds, region, SignatureV4, Sha256, signingDate });
-  const res = await fetchImpl(req.url, req.init);
-  const text = await res.text();
-  let answer;
-  try { answer = text ? JSON.parse(text) : {}; } catch { answer = { raw: text.slice(0, 500) }; }
-  const pretty = JSON.stringify(answer, null, 2);
-  if (!res.ok) {
-    const refusedByGateway = res.status === 403 && /not authorized to perform|explicit deny|no identity-based policy/i.test(text);
-    return {
-      exitCode: 1,
-      output: refusedByGateway
-        ? `refused by IAM: your credentials do not hold POST ${new URL(url).pathname} on the profile API (${res.status}).\n${pretty}`
-        : `${parsed.command} ${parsed.profileName} failed (${res.status}).\n${pretty}`,
-    };
+  /** One signed call of one parsed command: its answer, or the refusal `run` returns. */
+  const call = async (cmd) => {
+    const { url, body } = requestFor(api, cmd);
+    const req = await signedPost({ url, body, credentials: creds, region, SignatureV4, Sha256, signingDate });
+    const res = await fetchImpl(req.url, req.init);
+    const text = await res.text();
+    let answer;
+    try { answer = text ? JSON.parse(text) : {}; } catch { answer = { raw: text.slice(0, 500) }; }
+    const pretty = JSON.stringify(answer, null, 2);
+    if (!res.ok) {
+      const refusedByGateway = res.status === 403 && /not authorized to perform|explicit deny|no identity-based policy/i.test(text);
+      return {
+        refused: {
+          exitCode: 1,
+          output: refusedByGateway
+            ? `refused by IAM: your credentials do not hold POST ${new URL(url).pathname} on the profile API (${res.status}).\n${pretty}`
+            : `${cmd.command} ${cmd.profileName} failed (${res.status}).\n${pretty}`,
+        },
+      };
+    }
+    // A validation answers 200 with `valid: false`, which is a result the operator acts on, not a success.
+    if (cmd.command === 'validate' && answer.valid === false) {
+      return { refused: { exitCode: 1, output: `${cmd.profileName}'s draft is not valid; nothing was activated.\n${pretty}` } };
+    }
+    return { answer, pretty };
+  };
+
+  if (parsed.command !== 'import') {
+    const one = await call(parsed);
+    return one.refused ?? { exitCode: 0, output: one.pretty };
   }
-  // A validation answers 200 with `valid: false`, which is a result the operator acts on, not a success.
-  if (parsed.command === 'validate' && answer.valid === false) {
-    return { exitCode: 1, output: `${parsed.profileName}'s draft is not valid.\n${pretty}` };
-  }
-  return { exitCode: 0, output: pretty };
+  // IMPORT, THEN VALIDATE, THEN ACTIVATE the draft the import answered with: each the existing route, stopping at the first refusal.
+  const imported = await call(parsed);
+  if (imported.refused) return imported.refused;
+  const configId = imported.answer.configId;
+  if (typeof configId !== 'string' || !configId) return { exitCode: 1, output: `the import answered no configId.\n${imported.pretty}` };
+  const validated = await call({ command: 'validate', profileName: parsed.profileName });
+  if (validated.refused) return validated.refused;
+  const activated = await call({ command: 'activate', profileName: parsed.profileName, configId });
+  if (activated.refused) return activated.refused;
+  return { exitCode: 0, output: `imported as draft ${configId}, validated and activated.\n${activated.pretty}` };
 }
 
 module.exports = { USAGE, UsageError, parseArgs, requestFor, regionOfApiUrl, signedPost, run };

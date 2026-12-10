@@ -41,9 +41,9 @@ import { endConversationMeeting, type MeetingEndAnswer } from './lib/meeting-run
 import { AccessReaderUnidentified, recordAccess, signingPrincipalArn, type AccessAuditLine } from './lib/access-log.js';
 import { classificationAllowed, scopeForRequest, type ClassificationScope } from './lib/caller-scope.js';
 import { conversationChannelArn } from './lib/conversation-access.js';
-import { S3Client, GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
-import { transcriptKey } from './lib/meeting-transcript.js';
-import { conversationIdOf } from './lib/dashboard-keys.js';
+import { archiveReader } from './lib/archive-reader.js';
+import { linesOfMessages, transcriptTextOf } from './lib/transcript-conversation.js';
+import { personIdFromArn } from './lib/person-arn.js';
 import type { ChannelContext } from './lib/channel-context-client.js';
 
 const http = responder({ origin: { allow: originsFrom(process.env.ALLOWED_ORIGIN, DEV_ORIGIN) }, methods: 'GET,POST,OPTIONS' });
@@ -87,7 +87,7 @@ function readerOf(event: APIGatewayProxyEvent, actor: string | null): Pick<Acces
   const principal = signingPrincipalArn(event);
   return principal ? { actorPrincipalArn: principal } : {};
 }
-type ConversationRow = (Pick<ChannelContext, 'conversationType' | 'meetingOf'> & { lastMeeting?: unknown }) | null | undefined;
+type ConversationRow = (Pick<ChannelContext, 'conversationType' | 'meetingOf' | 'transcriptConversation'> & { lastMeeting?: unknown }) | null | undefined;
 
 /**
  * Whether this meeting's transcript was kept: its conversation's record says the meeting was in recording mode at some
@@ -137,28 +137,33 @@ export function summaryOf(row: ConversationRow, meetingId: string): MeetingSumma
   };
 }
 let readConversation = async (channelArn: string): Promise<ConversationRow> => readChannelContext(channelArn);
-let s3: Pick<S3Client, 'send'> | null = null;
-/**
- * THE TRANSCRIPT'S TEXT, or null where none was written. A read of a missing key is answered as missing (`NoSuchKey`) only
- * to a role whose bucket listing reaches it; one denied instead lists the key's own prefix, which the role may list, so a
- * key that is not there is answered as none and any other denial stands.
- */
-export async function readTranscriptFromStore(key: string, client: Pick<S3Client, 'send'>, bucket: string): Promise<string | null> {
-  try {
-    const out = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-    return (await out.Body?.transformToString()) ?? null;
-  } catch (err) {
-    if ((err as Error).name === 'NoSuchKey') return null;
-    if ((err as Error).name !== 'AccessDenied') throw err;
-    const listed = await client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: key, MaxKeys: 1 }));
-    if (!listed.Contents?.some((o) => o.Key === key)) return null;
-    throw err;
-  }
+/** What the console reads a transcript from: the archive's messages and participants of one conversation. */
+export interface TranscriptArchive {
+  messages(channelArn: string): Promise<Array<{ senderArn: string; content: string; metadata?: Record<string, unknown>; redacted?: boolean; deleted?: boolean }>>;
+  participants(channelArn: string): Promise<Array<{ arn?: string | null; name?: string | null }>>;
 }
-let readTranscriptText = async (key: string): Promise<string | null> => {
-  s3 ??= new S3Client({});
-  return readTranscriptFromStore(key, s3, process.env.TRANSCRIPT_BUCKET || '');
-};
+
+/**
+ * A MEETING'S TRANSCRIPT, READ FROM THE ARCHIVE OF ITS TRANSCRIPT CONVERSATION (DESIGN-ASSISTANT-MEETINGS C.9.1): the
+ * archive follows the channel, so it holds every line the transcriber posted. A line is taken only through
+ * `readTranscriptLine` (the transcriber of the meeting's classification, with the platform's marker), only of this
+ * meeting, each under the name the archive holds for its speaker. A removed message is no line. Null where it holds none.
+ */
+export async function readTranscriptFromArchive(
+  archive: TranscriptArchive, where: { transcriptArn: string; classification: string; meetingId: string },
+): Promise<string | null> {
+  const [messages, people] = await Promise.all([archive.messages(where.transcriptArn), archive.participants(where.transcriptArn)]);
+  const names = new Map<string, string>();
+  for (const p of people) {
+    const id = personIdFromArn(p.arn ?? '');
+    if (id && p.name && !names.has(id)) names.set(id, p.name);
+  }
+  const newestFirst = messages.filter((m) => !m.redacted && !m.deleted).reverse()
+    .map((m) => ({ Sender: { Arn: m.senderArn }, Content: m.content, Metadata: JSON.stringify(m.metadata ?? {}) }));
+  return transcriptTextOf(linesOfMessages(newestFirst, where.classification, where.meetingId), (id) => names.get(id) ?? 'a participant');
+}
+let readTranscriptText = async (where: { transcriptArn: string; classification: string; meetingId: string }): Promise<string | null> =>
+  readTranscriptFromArchive(await archiveReader(), where);
 /**
  * Test seam: the read, the clock, the meeting's record, the service's answer, the end, the access log, a conversation's
  * record and the transcript.
@@ -167,7 +172,7 @@ export function __setForTests(d: {
   read?: typeof meetingEventsIn; now?: () => number;
   record?: (channelArn: string) => Promise<MeetingRecord>; runs?: (meetingId: string) => Promise<boolean>;
   end?: typeof endMeeting; log?: (line: AccessAuditLine) => Promise<unknown>;
-  conversation?: (channelArn: string) => Promise<ConversationRow>; transcript?: (key: string) => Promise<string | null>;
+  conversation?: (channelArn: string) => Promise<ConversationRow>; transcript?: typeof readTranscriptText;
 }): void {
   if (d.conversation) readConversation = d.conversation;
   if (d.transcript) readTranscriptText = d.transcript;
@@ -279,10 +284,11 @@ async function transcriptFor(event: APIGatewayProxyEvent, meetingId: string, act
     console.error('[admin-meetings][SecurityEvent] a transcript read could not be recorded; refusing it', { err: (err as Error).name });
     return http.respond(503, { error: 'This read cannot be recorded right now, so the transcript is not read', code: 'ACCESS_LOG_UNAVAILABLE' }, origin);
   }
-  const conversationId = conversationIdOf(held.channel_arn);
+  // THE TRANSCRIPT CONVERSATION the meeting conversation's row names (C.9.1), read from the archive.
+  const transcriptArn = typeof row?.transcriptConversation === 'string' ? row.transcriptConversation : '';
   let text: string | null;
   try {
-    text = conversationId ? await readTranscriptText(transcriptKey(held.classification, conversationId, meetingId)) : null;
+    text = transcriptArn ? await readTranscriptText({ transcriptArn, classification: held.classification, meetingId }) : null;
   } catch (err) {
     console.error('[admin-meetings] the transcript could not be read', { err: (err as Error).name });
     return http.respond(503, { error: 'The transcript could not be read just now', code: 'UNAVAILABLE' }, origin);

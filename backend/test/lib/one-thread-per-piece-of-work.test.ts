@@ -19,6 +19,7 @@ import {
   type TaskTurnRecord,
 } from '../../lambda/src/lib/task-state-machines';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 /** A task the router opened: the opening turn's correlation id is on the row, and that turn works it. */
 const OPENED_BY_A_TURN: TaskTurnRecord = { correlationId: 'turn-1' };
@@ -122,10 +123,7 @@ describe('a task no turn has been given is not owed, whatever state it is in', (
 describe('the router declines only a message that is not the awaited input, on the row\'s own state', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const router: string = fs.readFileSync(
-    path.resolve(__dirname, '../..', 'lambda/src/router-agent-handler.ts'),
-    'utf8',
-  );
+  const router: string = routerSource();
   const block = router.slice(
     router.indexOf('const declineMachines = await taskMachinesOf(activeTask);'),
     router.indexOf("a turn is already owed on this task; declining to start a second"),

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { ReportedEvent } from './meetingEventNames';
-import { READINGS_PER_REPORT, createMeetingEventReporter, reportRingOutcome, reportedAttributes } from './meetingEventReporter';
-import { CONNECTIVITY_SAMPLE_INTERVAL_MS } from './meetingEventNames';
+import type { ReportedEvent } from '@ae/shared/meeting/services/meetingEventNames.ts';
+import { READINGS_PER_REPORT, createMeetingEventReporter, reportRingOutcome, reportedAttributes } from '@ae/shared/meeting/services/meetingEventReporter.ts';
+import { CONNECTIVITY_SAMPLE_INTERVAL_MS } from '@ae/shared/meeting/services/meetingEventNames.ts';
 
 const flushPromises = () => new Promise((r) => setTimeout(r, 0));
 

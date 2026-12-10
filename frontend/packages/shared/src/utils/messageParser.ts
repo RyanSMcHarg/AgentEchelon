@@ -178,6 +178,122 @@ export function declaresFinalAnswer(rawContent: string | undefined | null): bool
 }
 
 /**
+ * Is this message the assistant's stand-in for an answer still being written?
+ *
+ * The async placeholder carries a `<!--corr:-->` marker on its CREATE, and the processor's update
+ * replaces it with the answer and removes the marker. A turn that declares itself finished is not a
+ * placeholder, however it is marked: it posts once and no update follows. Content reaches a client in
+ * either encoding, so both forms are read.
+ */
+export function isAsyncPlaceholder(rawContent: string | undefined): boolean {
+  if (!rawContent) return false;
+  if (declaresFinalAnswer(rawContent)) return false;
+  return rawContent.includes('<!--corr:') || rawContent.includes('%3C!--corr%3A');
+}
+
+/**
+ * The placeholder lifecycle, as one answer for what a client draws: the assistant is still working on
+ * this message. The backend's `respPhase` decides when it stamped one (`placeholder` or `interim`; `final`,
+ * `error` and `notice` are settled), and the `corr` marker decides when it did not.
+ */
+export function isAnswerInFlight(rawContent: string | undefined, responsePhase: string | undefined): boolean {
+  if (responsePhase === 'placeholder' || responsePhase === 'interim') return true;
+  if (responsePhase) return false;
+  return isAsyncPlaceholder(rawContent);
+}
+
+/**
+ * Which contact form an assistant message asks for: `general`, or a kind the deployment declares. `general` is a form
+ * the writer did not name, or named with a kind the deployment does not declare.
+ */
+export type ContactFormKind = string;
+
+/** The contact form every deployment has. */
+export const GENERAL_CONTACT_FORM: ContactFormKind = 'general';
+
+/** An action an operator can take from a message: approving a registration the platform holds for them. */
+export interface ApprovalAction {
+  action: 'approve-registration';
+  registrationId: string;
+}
+
+/** What a message asks the client to draw, beside its text. */
+export interface MessageActions {
+  /** The message without the action markers. */
+  content: string;
+  contactForm: ContactFormKind | null;
+  approval: ApprovalAction | null;
+}
+
+/**
+ * The contact-form marker. Platform-written, and read only on an assistant's message, so a person cannot
+ * put a form in front of another member by typing it. The kind is optional.
+ */
+const CONTACT_FORM_MARKER = /<!--SHOW_CONTACT_FORM(?::([a-z-]{1,32}))?-->/g;
+
+/** The approval marker. What follows it is the action's JSON where it is one, and nobody reads that. */
+const APPROVAL_ACTION_MARKER = '[APPROVAL_ACTION]';
+
+/**
+ * The text without its approval marker. A marker followed by JSON alone is removed with that JSON; any other text after it is kept,
+ * so a person who types the marker hides nothing of their message from the people reading it.
+ */
+function withoutApprovalMarker(content: string): string {
+  const at = content.indexOf(APPROVAL_ACTION_MARKER);
+  if (at < 0) return content;
+  const rest = content.slice(at + APPROVAL_ACTION_MARKER.length);
+  try {
+    JSON.parse(rest);
+    return content.slice(0, at);
+  } catch {
+    return content.split(APPROVAL_ACTION_MARKER).join('');
+  }
+}
+
+/** A form is asked for by `true` or a kind's name; the name is kept only where the deployment declares it. */
+function contactFormKindOf(raw: unknown, declaredKinds: ReadonlySet<string>): ContactFormKind | null {
+  if (raw === true) return GENERAL_CONTACT_FORM;
+  if (typeof raw !== 'string' || !raw) return null;
+  return declaredKinds.has(raw) ? raw : GENERAL_CONTACT_FORM;
+}
+
+function approvalActionOf(raw: unknown): ApprovalAction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const a = raw as Record<string, unknown>;
+  return a.action === 'approve-registration' && typeof a.registrationId === 'string' && a.registrationId
+    ? { action: 'approve-registration', registrationId: a.registrationId }
+    : null;
+}
+
+/** The markers alone, removed: what a person reads whoever sent the message. */
+export function stripActionMarkers(content: string): string {
+  return withoutApprovalMarker(content.replace(CONTACT_FORM_MARKER, '')).trim();
+}
+
+/**
+ * THE ACTIONS A MESSAGE ASKS FOR, read from what the platform wrote and never from the words.
+ *
+ * Two declared names on an assistant's message's Metadata: `contactForm` (`true` or a kind, kept only where it is one
+ * of `declaredKinds`, the kinds the deployment declares, and `general` otherwise) and
+ * `approvalAction` (`{ action, registrationId }`). The contact form may also be the
+ * `<!--SHOW_CONTACT_FORM-->` marker in the content, which an intent can write. An approval is Metadata
+ * only: a model's text can never put an Approve button on the screen. A person's message asks for
+ * nothing, so `fromAssistant` is required, and the markers are removed from every message.
+ */
+export function parseMessageActions(
+  rawContent: string,
+  metadata: Record<string, unknown>,
+  fromAssistant: boolean,
+  declaredKinds: ReadonlySet<string> = new Set(),
+): MessageActions {
+  const content = stripActionMarkers(rawContent);
+  if (!fromAssistant) return { content, contactForm: null, approval: null };
+  const marker = [...rawContent.matchAll(CONTACT_FORM_MARKER)][0];
+  const contactForm = contactFormKindOf(metadata.contactForm, declaredKinds) ?? (marker ? contactFormKindOf(marker[1] ?? true, declaredKinds) : null);
+  return { content, contactForm, approval: approvalActionOf(metadata.approvalAction) };
+}
+
+/**
  * Parse message content to extract active task markers, drift-redirect
  * markers, and clean up internal markers.
  */
@@ -346,6 +462,10 @@ export function parseMessageContent(rawContent: string): ParsedMessage {
   // PII entity masks (`{EMAIL}`, `{PHONE}`) are deliberately NOT stripped: there the mask is the
   // intended output and removing it would hide that a redaction happened.
   content = content.replace(/\{MetadataMarkerFilter\}/g, '');
+
+  // The action markers (`parseMessageActions`) are addressed to a client that draws them, and every
+  // other reader shows the message without them.
+  content = stripActionMarkers(content);
 
   // Clean up leading/trailing whitespace from stripping
   content = content.trim();

@@ -18,7 +18,7 @@ Three properties hold across both APIs:
   - `GET /deployment/state`, which exists only when `sleepMode` is set and answers whether the Aurora cluster is paused. A client renders that before a caller holds a credential; it reads a single deployment flag and exposes nothing about any conversation.
   - `POST /invitations/peek`, which reads an invitation for its landing page and consumes nothing (`identity-stack.ts`).
   - `GET` and `POST /email/preferences`, the preference page and one-click unsubscribe, where the token in the emailed link is the credential (`notification-stack.ts`, with `notifications`).
-  - `POST /guest/start` and `POST /guest/refresh`, with a guest issuer declared (`guest-issuer.ts`), and `POST /invitations/redeem`, with an `invitation-link` issuer declared (`invitation-link-issuer.ts`).
+  - `POST /guest/start`, `POST /guest/refresh` and `POST /guest/warm`, with a guest issuer declared (`guest-issuer.ts`), and `POST /invitations/redeem`, with an `invitation-link` issuer declared (`invitation-link-issuer.ts`).
 - **No route declares a gateway request model or validator.** Request shapes are enforced inside the handler, which is why this guide documents shapes by naming the handler that reads them, and why a request that is wrong in a way the handler does not check reaches the code rather than the gateway.
 - **The deployment decides part of the surface.** Which analytics routes `AdminApi` serves under `/query` depends on `analyticsMode` (the Aurora mode serves the `/query/analytics/...` routes), and the sleep routes exist only when `sleepMode` is set. The reference's `Served in` column carries both.
 
@@ -171,7 +171,7 @@ Read off the handlers under `backend/lambda/src/` and `backend/lambda/`. A clien
 | `INVALID_EXPIRATION_DAYS`, `INVALID_EXPIRATION_CRITERION` | 400 | `create-conversation` | Expiration arguments out of range, or one sent without the other |
 | `CONVERSATION_CREATION_FAILED` | 500 | `create-conversation` | Server fault, including a malformed body |
 | `SERVER_MISCONFIG` | 500 | `create-conversation` | The deployment is missing configuration |
-| `NOT_A_MEMBER` | 403 | every person route that acts on a conversation through its own role (`lib/conversation-access.ts`): presigned URLs, share, battle, battle outcome, feedback, tasks, turn-state, invitations, archive and remove-member, proposals | The caller is not a current member of the conversation, proven by the Amazon Chime SDK with the caller as bearer |
+| `NOT_A_MEMBER` | 403 | every person route that acts on a conversation through its own role (`lib/conversation-access.ts`): presigned URLs, share, battle, battle outcome, feedback, tasks, turn-state, invitations, archive and remove-member, proposals | The caller is not a current member of the conversation, read from the Amazon Chime SDK bearing the service admin, never the caller |
 | `NOT_CLEARED` | 403 | the same routes | The caller is a member, and their clearance does not reach the conversation's classification |
 | `UNAVAILABLE` | 503 | the same routes | The membership or classification could not be read just now (a throttle or a service failure); retry |
 | `NOT_A_PERSON_SESSION` | 403 | the same routes | A console session called a route that acts for a person's own sign-in |
@@ -343,7 +343,7 @@ Handler: `backend/lambda/src/user-tasks-api.ts`. Opens a work item in a conversa
 
 ```json
 {
-  "channelArn": "arn:aws:chime:us-east-1:<account>:app-instance/<instance>/channel/conv-1791086190864-a78ae41c19da",
+  "channelArn": "arn:aws:chime:us-east-1:<account>:app-instance/<instance>/channel/conv-1800000000107-0000000000a7",
   "taskType": "action_item",
   "requestExcerpt": "chase the Northwind renewal before the quarter closes",
   "priority": "high",
@@ -376,32 +376,32 @@ Handler: `backend/lambda/presigned-url/index.js`. `action` is required and is `u
 
 An upload also requires `fileName` (1 to 255 characters, no path separators), `conversationId` and `fileType`, which must be one of an explicit allowlist of text, JSON, PDF, Office and common image types - `application/octet-stream` is deliberately absent. Success returns `{ "uploadUrl", "fields", "fileKey", "expiresIn", "maxBytes" }`. This is a presigned **POST**, not a PUT: post `fields` verbatim as form fields ahead of the file part. The key is composed server-side and is not a client's to choose.
 
-A download requires `fileKey` and `conversationId`, and returns `{ "downloadUrl", "fileKey", "expiresIn" }`. The key must sit under the caller's own upload prefix, or under the conversation's generated-documents or battle-images prefix, or the answer is `403 FILE_KEY_NOT_OWNED`.
+A download requires `fileKey` and `conversationId`, and returns `{ "downloadUrl", "fileKey", "expiresIn" }`. The key must sit under the caller's own upload prefix, or under the conversation's generated-documents or battle-images prefix, each naming the conversation's own classification, or the answer is `403 FILE_KEY_NOT_OWNED`.
 
 ```json
 {
   "action": "upload",
   "fileName": "q2-forecast.pdf",
   "fileType": "application/pdf",
-  "conversationId": "conv-1791071525742-deae3c0a5549"
+  "conversationId": "conv-1800000000106-0000000000a6"
 }
 ```
 
 ```json
 {
   "action": "download",
-  "fileKey": "attachments/conv-1791071525742-deae3c0a5549/<personId>/1791071600000-q2-forecast.pdf",
-  "conversationId": "conv-1791071525742-deae3c0a5549"
+  "fileKey": "attachments/conv-1800000000106-0000000000a6/<personId>/1791071600000-q2-forecast.pdf",
+  "conversationId": "conv-1800000000106-0000000000a6"
 }
 ```
 
-The upload reply is posted as a form, not a PUT - `fields` goes in verbatim ahead of the file part. The key is `attachments/<conversationId>/<personId>/<timestamp>-<fileName>`, where `<personId>` is the uploader's AppInstanceUser id (`callerPersonId`), and the URL lasts an hour (`EXPIRATION_SECONDS`, set in `conversations-stack.ts`):
+The upload reply is posted as a form, not a PUT - `fields` goes in verbatim ahead of the file part. The key is `attachments/<classification>/<conversationId>/<personId>/<timestamp>-<fileName>`, where `<personId>` is the uploader's AppInstanceUser id (`callerPersonId`), and the URL lasts an hour (`EXPIRATION_SECONDS`, set in `conversations-stack.ts`):
 
 ```json
 {
   "uploadUrl": "https://<bucket>.s3.amazonaws.com/",
-  "fields": { "key": "attachments/<conversationId>/<personId>/<timestamp>-q2-forecast.pdf", "policy": "...", "x-amz-signature": "..." },
-  "fileKey": "attachments/<conversationId>/<personId>/<timestamp>-q2-forecast.pdf",
+  "fields": { "key": "attachments/<classification>/<conversationId>/<personId>/<timestamp>-q2-forecast.pdf", "policy": "...", "x-amz-signature": "..." },
+  "fileKey": "attachments/<classification>/<conversationId>/<personId>/<timestamp>-q2-forecast.pdf",
   "expiresIn": 3600,
   "maxBytes": 10485760
 }
@@ -412,7 +412,7 @@ The upload reply is posted as a form, not a PUT - `fields` goes in verbatim ahea
 Handler: `backend/lambda/src/turn-state-api.ts`. Two required query parameters, `channelArn` and `responderId`, and no body. `responderId` is required rather than defaulted because busy is a property of a responder; defaulting it would return an empty state that a client would read as "nothing is queued".
 
 ```
-GET /turn-state?channelArn=arn%3Aaws%3Achime%3Aus-east-1%3A<account>%3Aapp-instance%2F<instance>%2Fchannel%2Fconv-1791071525742-deae3c0a5549&responderId=advisor
+GET /turn-state?channelArn=arn%3Aaws%3Achime%3Aus-east-1%3A<account>%3Aapp-instance%2F<instance>%2Fchannel%2Fconv-1800000000106-0000000000a6&responderId=advisor
 ```
 
 Success is `200`. `queued` carries message **ids only, never content**, already filtered to what this caller may see. `noticeId` and `dispatchFailed` are omitted rather than null when absent, and `dispatchFailed` is a fixed reason code rather than prose:
@@ -436,7 +436,7 @@ Handler: `backend/lambda/src/user-feedback.ts`. `POST` requires `messageId`, `ch
 ```json
 {
   "messageId": "a1b2c3d4-0000-0000-0000-000000000001",
-  "channelArn": "arn:aws:chime:us-east-1:<account>:app-instance/<instance>/channel/conv-1791071525742-deae3c0a5549",
+  "channelArn": "arn:aws:chime:us-east-1:<account>:app-instance/<instance>/channel/conv-1800000000106-0000000000a6",
   "feedback": "down",
   "reason": "inaccurate",
   "note": "cited a figure that is not in the source",

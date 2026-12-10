@@ -23,6 +23,7 @@ import { meetingDeepLink, notifyDirective } from '../../lambda/src/lib/notify-di
 import { parseNotifyDirective } from '../../lambda/src/lib/channel-notify';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 import { DEFAULT_TASK_STATE_MACHINES } from '../../lambda/src/lib/task-state-machines';
+import { routerSource } from '../helpers/router-source';
 
 const CHANNEL = 'arn:aws:chime:us-east-1:111:app-instance/i/channel/c1';
 
@@ -142,7 +143,7 @@ describe('the ring', () => {
   });
 
   it("the router takes the length from the run entry's answer and keeps no ring rule of its own", () => {
-    const router = require('fs').readFileSync(require('path').join(__dirname, '..', '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8') as string;
+    const router = routerSource();
     expect(router).not.toContain('function ringLeftFor(');
     expect(router).not.toContain('ringSecondsFor(');
     expect(router).toContain('ringOnStart(started.created, started.ringSeconds)');
@@ -157,7 +158,7 @@ describe('the ring', () => {
   });
 
   it('is read by the chat app in the same shape', () => {
-    const client = fs.readFileSync(path.join(__dirname, '../../../frontend/packages/chat/src/services/meetingRing.ts'), 'utf8');
+    const client = fs.readFileSync(path.join(__dirname, '../../../frontend/packages/shared/src/meeting/services/meetingRing.ts'), 'utf8');
     expect(client).toContain("RING_PREFIX = 'ae:ring:'");
     expect(client).toContain(`RING_OFF = '${RING_OFF}'`);
     expect(client).toContain(`MIN_RING_SECONDS = ${MIN_RING_SECONDS}`);

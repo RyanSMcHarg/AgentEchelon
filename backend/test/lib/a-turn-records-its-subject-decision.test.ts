@@ -8,6 +8,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { buildAnalyticsMetadata } from '../../lambda/src/lib/analytics-metadata';
+import { routerSource } from '../helpers/router-source';
+import { processorSource } from '../helpers/processor-source';
 
 const read = (rel: string) => fs.readFileSync(path.join(__dirname, '../../lambda/src', rel), 'utf8');
 
@@ -27,11 +29,11 @@ describe('a turn records its subject decision', () => {
   });
 
   it('the router carries it on the dispatch, reset per event so one turn never carries another\'s', () => {
-    const router = read('router-agent-handler.ts');
-    expect(router).toMatch(/onDecision: \(d\) => \{ turnSubjectDecision = d; \}/);
-    expect(router).toMatch(/payload = \{ \.\.\.payload, subjectDecision: turnSubjectDecision \}/);
-    expect(router).toMatch(/turnPreferenceOutcome = undefined;\n {2}turnSubjectDecision = undefined;/);
-    const core = read('lib/async-processor-core.ts');
+    const router = routerSource();
+    expect(router).toMatch(/onDecision: \(d\) => \{ turnMemo\.subjectDecision = d; \}/);
+    expect(router).toMatch(/payload = \{ \.\.\.payload, subjectDecision: turnMemo\.subjectDecision \}/);
+    expect(router).toMatch(/turnMemo\.preferenceOutcome = undefined;\n {2}turnMemo\.subjectDecision = undefined;/);
+    const core = processorSource();
     expect(core).toMatch(/\.\.\.\(event\.subjectDecision && \{ subjectDecision: event\.subjectDecision \}\)/);
   });
 });

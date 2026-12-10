@@ -16,6 +16,7 @@ import {
 } from '../../lambda/src/lib/event-workflow';
 import { OPEN_HAND_BACK_MINUTES, OPEN_WAIT_PREFIX, openBackstopWaitId } from '../../lambda/src/lib/held-run';
 import { runWaitFiringOf } from '../../lambda/src/lib/event-deadlines';
+import { routerSource } from '../helpers/router-source';
 
 const TEAM = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst/channel/team-ops-team-premium';
 const wf = SHIPPED_EVENT_WORKFLOWS['incident-triage'];
@@ -77,12 +78,13 @@ describe('an open step\'s backstop', () => {
   });
 
   it('the router holds the backstop once the creator is asked, and its firing goes on as timed-out', () => {
-    const router = fs.readFileSync(path.join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const open = router.slice(router.indexOf('async function openChildConversation('), router.indexOf('async function scheduleOpenBackstop('));
     expect(open).toMatch(/InvocationType: InvocationType\.Event[\s\S]*await scheduleOpenBackstop\(ctx\.channelArn, args\.runKey, args\.step, continueRun[^)]*\);\n\s*return 'requested';/);
-    const backstop = router.slice(router.indexOf('async function scheduleOpenBackstop('), router.indexOf('async function openWorkflowTaskStep('));
+    const backstop = router.slice(router.indexOf('async function scheduleOpenBackstop('), router.indexOf('\n}\n', router.indexOf('async function scheduleOpenBackstop(')));
     expect(backstop).toMatch(/holdRunWait\(\{ waitId, channelArn, continuation \}\)/);
     expect(backstop).toMatch(/createTaskDeadlineSchedule\(wiring, \{ kind: 'wait', channelArn, taskId: waitId \}, new Date\(Date\.now\(\) \+ OPEN_HAND_BACK_MINUTES \* 60_000\)\)/);
-    expect(router).toMatch(/if \(firing\.taskId\.startsWith\(OPEN_WAIT_PREFIX\)\) return handleEventContinuation\(\{ \.\.\.\(held as unknown as EventContinuation\), outcome: 'timed-out' \}\);/);
+    // An open step's backstop and a fact wait's deadline both go on as timed-out through the same continuation.
+    expect(router).toMatch(/if \(firing\.taskId\.startsWith\(OPEN_WAIT_PREFIX\)(?: \|\| firing\.taskId\.startsWith\(FACT_WAIT_PREFIX\))?\) return handleEventContinuation\(\{ \.\.\.\(held as unknown as EventContinuation\), outcome: 'timed-out' \}\);/);
   });
 });

@@ -16,6 +16,7 @@ import { routeHandover, type HandoverRoutingDeps, type HandoverDispatch } from '
 import {
   handoverContent, handoverMetadata, handoverCarriedText, parseHandover, deliveryClaimKey,
 } from '../../lambda/src/lib/assistant-handover';
+import { routerSource } from '../helpers/router-source';
 
 const APP = 'arn:aws:chime:us-east-1:111:app-instance/i';
 const CH = `${APP}/channel/c1`;
@@ -151,7 +152,7 @@ describe('analytics counts a handover as itself, and the receiver measures from 
   const path = require('path') as typeof import('path');
   const src = (p: string) => fs.readFileSync(path.join(__dirname, '../../lambda/src', p), 'utf8');
   const analytics = src('analytics-aurora/analytics-query.ts');
-  const router = src('router-agent-handler.ts');
+  const router = routerSource();
 
   it('reads a handover from its marker, once, counts it as a message and shows it as its own turn kind', () => {
     expect(analytics).toContain("COALESCE(${alias}.metadata, '{}'::jsonb) ? 'aeHandover'");
@@ -169,8 +170,9 @@ describe('analytics counts a handover as itself, and the receiver measures from 
 
   it('declares the HANDOVER as what the receiving turn answers, and keeps the person\'s message for everything else', () => {
     expect(router).toContain('const declaredAnswerId = (): string => handoverMessageIdForTurn || knownInboundMessageId;');
-    // A join recap adds its own kind beside the entry (`recapKind`); what the turn answers is still the declared id.
-    expect(router).toContain('{ answers: declaredAnswerId(), entry: turnEntry, ...recapKind }');
+    // A relayed turn adds how its message arrived (`viaDeclared`) and a join recap adds its own kind (`recapKind`) beside
+    // the entry; what the turn answers is still the declared id.
+    expect(router).toContain('{ answers: declaredAnswerId(), entry: turnEntry, ...viaDeclared, ...recapKind }');
     expect(router).toContain('...(knownInboundMessageId ? { userMessageId: knownInboundMessageId } : {}),');
   });
 });

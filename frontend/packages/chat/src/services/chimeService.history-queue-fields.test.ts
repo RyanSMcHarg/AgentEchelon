@@ -14,7 +14,7 @@ vi.mock('@ae/shared', async (importOriginal) => ({
 }));
 
 import { chimeService } from './chimeService';
-import { liftTurnStateFields } from './turnStateFields';
+import { liftTurnStateFields } from '@ae/shared/services/turnStateFields.ts';
 
 const USER = 'arn:aws:chime:us-east-1:1:app-instance/i/user/u1';
 const BOT = 'arn:aws:chime:us-east-1:1:app-instance/i/bot/assistant';

@@ -9,6 +9,7 @@
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { projectAdvertisement } from '../../lambda/src/lib/assistant-advertisement';
+import { routerSource } from '../helpers/router-source';
 
 describe('the advertisement says which intents open a task', () => {
   it('marks a multi-step intent, and leaves a single-turn one unmarked', () => {
@@ -27,7 +28,7 @@ describe('the advertisement says which intents open a task', () => {
 });
 
 describe('the step opens the task on the role assistant\'s version', () => {
-  const router = readFileSync(resolve(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+  const router = routerSource();
   const fn = router.slice(router.indexOf('async function openWorkflowTaskStep('), router.indexOf('async function openWorkflowTaskStep(') + 6000);
   const ask = router.slice(router.indexOf('async function askAnother('), router.indexOf('async function openWorkflowTaskStep('));
 

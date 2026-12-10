@@ -16,6 +16,14 @@ import type { ChannelContext } from './channel-context-client.js';
 import { parseHoldings } from './participant-roles.js';
 import { personModeratesChannel, type ModeratorReader } from './channel-moderator.js';
 
+/**
+ * WHO MAY NEVER HOST, at a conversation people from outside the deployment are members of (a shared classification): a host
+ * mutes and removes people, ends the meeting, reads its transcript and recording and adds people to it, so those powers stay
+ * with the deployment's own people. `outside` answers whether a person is from outside it, asked of a starter and of the moderators
+ * a workflow's start would make hosts; absent, nobody is.
+ */
+export interface HostPolicy { outside?: (personId: string) => boolean }
+
 /** How the hosts were decided: the parent conversation's host roles, starting the meeting, or moderating the conversation a workflow started it in. */
 export type HostVia = 'role' | 'starter' | 'moderators';
 
@@ -43,16 +51,24 @@ export function roomHostsOf(roomRow: ChannelContext | null | undefined): Meeting
  */
 export function meetingHostsFor(
   roomRow: ChannelContext | null | undefined, start: { by: string; via: 'person' | 'workflow' }, roomModeratorIds: readonly string[] = [],
+  policy: HostPolicy = {},
 ): { hosts?: MeetingHost[]; hostVia?: HostVia } {
+  const own = (personId: string) => !policy.outside?.(personId);
+  // THE ROOM'S HOST ROLE HOLDERS are read from its server-side holdings, whose sources admitted them (a shared classification's
+  // lead and moderators are its own people, `event-named-people.ts`); the starter and the moderators are asked of the policy.
   const byRole = roomHostsOf(roomRow);
   if (byRole.length) return { hosts: byRole, hostVia: 'role' };
-  if (start.via === 'person') return { hosts: [{ personId: start.by }], hostVia: 'starter' };
-  const moderators = [...new Set(roomModeratorIds.filter(Boolean))];
+  if (start.via === 'person') return own(start.by) ? { hosts: [{ personId: start.by }], hostVia: 'starter' } : {};
+  const moderators = [...new Set(roomModeratorIds.filter(Boolean))].filter(own);
   return moderators.length ? { hosts: moderators.map((personId) => ({ personId })), hostVia: 'moderators' } : {};
 }
 
-/** Whether a person may start the room's meeting, or start it again: a holder of its host roles where one is held, else anyone. */
-export function mayStartMeeting(roomRow: ChannelContext | null | undefined, personId: string): boolean {
+/**
+ * Whether a person may start the room's meeting, or start it again: a holder of its host roles where one is held, else anyone,
+ * and never a person the policy names as from outside the deployment, who would host what they start.
+ */
+export function mayStartMeeting(roomRow: ChannelContext | null | undefined, personId: string, policy: HostPolicy = {}): boolean {
+  if (policy.outside?.(personId)) return false;
   const byRole = roomHostsOf(roomRow);
   return !byRole.length || byRole.some((h) => h.personId === personId);
 }
@@ -62,7 +78,7 @@ export function mayStartMeeting(roomRow: ChannelContext | null | undefined, pers
  * recorded, the person who started it. An assistant that started it is never a host.
  */
 export function isRecordedHost(
-  meeting: { hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' } | undefined, personId: string,
+  meeting: { hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' | 'call' } | undefined, personId: string,
 ): boolean {
   if (!meeting || !personId) return false;
   if (meeting.hosts) return meeting.hosts.some((h) => h.personId === personId);
@@ -75,7 +91,7 @@ export function isRecordedHost(
  * (SPEC-ASSISTANT-MEETINGS FR28, FR70). A meeting the row does not hold hosted nobody.
  */
 export function hostedMeeting(
-  row: { activeMeeting?: { meetingId?: string; hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' }; lastMeeting?: { meetingId?: string; hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' } } | null | undefined,
+  row: { activeMeeting?: { meetingId?: string; hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' | 'call' }; lastMeeting?: { meetingId?: string; hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' | 'call' } } | null | undefined,
   meetingId: string,
   personId: string,
 ): boolean {
@@ -105,7 +121,7 @@ export async function hostedMeetingLive(
 
 /** The person ids a meeting's record names as its hosts, for the room to mark each one. */
 export function recordedHostIds(
-  meeting: { hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' } | undefined,
+  meeting: { hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' | 'call' } | undefined,
 ): string[] {
   if (!meeting) return [];
   if (meeting.hosts) return meeting.hosts.map((h) => h.personId);
@@ -122,7 +138,7 @@ export const moderatesLive = personModeratesChannel;
  * or a moderator of its room or of its own conversation, read live. An unreadable answer denies.
  */
 export async function isHostOrModerator(
-  meeting: { hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' } | undefined,
+  meeting: { hosts?: MeetingHost[]; createdBy?: string; startedVia?: 'person' | 'workflow' | 'call' } | undefined,
   person: { personId: string; personArn: string },
   conversations: { roomArn: string; meetingArn: string },
   messaging: ModeratorReader,

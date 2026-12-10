@@ -21,7 +21,7 @@ import { SSMClient, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { BOUNDED_REQUEST_HANDLER } from './bounded-request-handler.js';
 import { noticeLine, type NoticeCopyKey } from './assistant-notice.js';
 import type { AssistantCopy } from './active-profile.js';
-import { BUDGET_TTL_SECONDS, hourKeyAt, userBudgetKey } from './abuse-control-keys.js';
+import { ABUSE_KEY_FAMILIES, BUDGET_TTL_SECONDS, hourKeyAt, userBudgetKey } from './abuse-control-keys.js';
 
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 const TABLE = process.env.ABUSE_CONTROLS_TABLE || '';
@@ -62,13 +62,34 @@ export async function claimCorrelation(correlationId: string): Promise<boolean> 
   try {
     await ddb.send(new PutCommand({
       TableName: TABLE,
-      Item: { pk: `dedup#${correlationId}`, ttl: nowSec() + DEDUP_TTL_SECONDS },
+      Item: { pk: `${ABUSE_KEY_FAMILIES.dedup}${correlationId}`, ttl: nowSec() + DEDUP_TTL_SECONDS },
       ConditionExpression: 'attribute_not_exists(pk)',
     }));
     return true;
   } catch (err: any) {
     if (err?.name === 'ConditionalCheckFailedException') return false; // already claimed -> duplicate
     console.warn('[abuse-controls] dedup claim failed (fail-open):', err?.message);
+    return true;
+  }
+}
+
+/**
+ * Claim an operator notice ONCE for its key (`notice-once#<key>`), kept `ttlSeconds`, by the same conditional put as a
+ * dedup claim. True on the first claim (tell the operators), false while it stands. Fails OPEN, like every claim here: an
+ * unset table or a failed write answers true, so a notice is said again rather than never.
+ */
+export async function claimNoticeOnce(key: string, ttlSeconds: number): Promise<boolean> {
+  if (!TABLE || !key) return true;
+  try {
+    await ddb.send(new PutCommand({
+      TableName: TABLE,
+      Item: { pk: `${ABUSE_KEY_FAMILIES.noticeOnce}${key}`, ttl: nowSec() + ttlSeconds },
+      ConditionExpression: 'attribute_not_exists(pk)',
+    }));
+    return true;
+  } catch (err: any) {
+    if (err?.name === 'ConditionalCheckFailedException') return false;
+    console.warn('[abuse-controls] notice claim failed (fail-open):', err?.message);
     return true;
   }
 }
@@ -84,7 +105,7 @@ export async function hasCorrelationClaim(correlationId: string): Promise<boolea
   try {
     const res = await ddb.send(new GetCommand({
       TableName: TABLE,
-      Key: { pk: `dedup#${correlationId}` },
+      Key: { pk: `${ABUSE_KEY_FAMILIES.dedup}${correlationId}` },
     }));
     return !!res.Item;
   } catch (err: any) {
@@ -120,7 +141,7 @@ export async function claimPlaceholderMapping(correlationId: string, messageId: 
   try {
     await ddb.send(new PutCommand({
       TableName: TABLE,
-      Item: { pk: `corr#${correlationId}`, messageId, ttl: nowSec() + CORR_MAP_TTL_SECONDS },
+      Item: { pk: `${ABUSE_KEY_FAMILIES.correlation}${correlationId}`, messageId, ttl: nowSec() + CORR_MAP_TTL_SECONDS },
       ConditionExpression: 'attribute_not_exists(pk)',
     }));
     return messageId;
@@ -144,7 +165,7 @@ export async function readPlaceholderMapping(correlationId: string): Promise<str
   try {
     const res = await ddb.send(new GetCommand({
       TableName: TABLE,
-      Key: { pk: `corr#${correlationId}` },
+      Key: { pk: `${ABUSE_KEY_FAMILIES.correlation}${correlationId}` },
     }));
     return (res.Item?.messageId as string) || null;
   } catch (err: any) {
@@ -187,7 +208,7 @@ export async function checkAndConsumeBudget(
     // The GLOBAL limit applies to EVERYONE, admins included - it protects the account, so an exempt
     // admin is never a bypass for unbounded spend (the exemption below is per-user only).
     if (globalApplies) {
-      const globalCount = await bumpCounter(`budget#global#${hour}`, ttl);
+      const globalCount = await bumpCounter(`${ABUSE_KEY_FAMILIES.budget}global#${hour}`, ttl);
       // Circuit trip (CH parity): once the global count crosses the trip threshold, flip the SSM
       // circuit param so an intake can shed load at the edge. Fire-and-forget (no hot-path
       // latency); the threshold defaults to the global budget when unset.
@@ -269,7 +290,7 @@ export async function checkRateLimit(
     return { allowed: false, remaining: 0, resetInMinutes };
   }
   try {
-    const count = await bumpCounter(`ratelimit#${personId}#${hourKey()}`, nowSec() + RATE_LIMIT_TTL_SECONDS);
+    const count = await bumpCounter(`${ABUSE_KEY_FAMILIES.rateLimit}${personId}#${hourKey()}`, nowSec() + RATE_LIMIT_TTL_SECONDS);
     if (count > limit) {
       console.warn(`[abuse-controls] rate limit exceeded for ${personId}: ${count}/${limit}`);
       return { allowed: false, remaining: 0, resetInMinutes };
@@ -278,6 +299,20 @@ export async function checkRateLimit(
   } catch (err: any) {
     console.error('[abuse-controls] rate-limit check failed; refusing:', err?.message);
     return { allowed: false, remaining: 0, resetInMinutes };
+  }
+}
+
+/**
+ * A PERSON'S LINK FETCHES THIS HOUR (DESIGN-URL-FETCH-TOOL section 9): counts one and answers whether it is within `limit`.
+ * FAILS CLOSED like every limit here: no table, or a store error, refuses the fetch.
+ */
+export async function checkLinkFetchLimit(personId: string, limit: number): Promise<boolean> {
+  if (!personId || !TABLE) return false;
+  try {
+    return (await bumpCounter(`${ABUSE_KEY_FAMILIES.linkFetch}${personId}#${hourKey()}`, nowSec() + RATE_LIMIT_TTL_SECONDS)) <= limit;
+  } catch (err: any) {
+    console.error('[abuse-controls] link-fetch limit check failed; refusing:', err?.message);
+    return false;
   }
 }
 

@@ -24,8 +24,8 @@
  * Anything else posts nothing and sends nothing back: a refusal is counted by reason, and no bounce is
  * generated, so a forged reply cannot turn this deployment into a source of backscatter.
  *
- * An accepted reply is posted AS THE PERSON, on the same bearer-pinned session a person's own message
- * takes (`email-reply.ts`): never as a service identity.
+ * An accepted reply is posted by the conversation's classification's relay, attributed to the person in metadata
+ * (`email-reply.ts`, tenet D1): no function holds a credential that can bear the person.
  */
 import type { RedemptionRefusal } from './tokens.js';
 import type { EmailClearanceRefusal } from './email-clearance.js';

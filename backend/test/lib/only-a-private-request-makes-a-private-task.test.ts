@@ -16,7 +16,7 @@
  * `broadcast: false` - the answer is for the asker, not the room - and that made EVERY task opened in
  * a 1:1 private.
  *
- * MEASURED in `conv-1790010890868-807ae3b58087`: a plainly public "List all the tasks in this
+ * MEASURED in `conv-1800000000105-0000000000a5`: a plainly public "List all the tasks in this
  * conversation and their status" opened a task the store still shows as `visibility: private`, and
  * every answer to it was targeted - so a two-person conversation collected four public "I have replied
  * to you privately." receipts, and the person asked why.
@@ -28,10 +28,11 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { routerSource } from '../helpers/router-source';
 
 const src = (rel: string) => fs.readFileSync(path.join(__dirname, '..', '..', 'lambda', 'src', rel), 'utf8');
 const flow = src('channel-flow-processor.ts');
-const router = src('router-agent-handler.ts');
+const router = routerSource();
 
 describe('the request decides the task visibility, not the answer', () => {
   it('declares privacy from the REQUEST, never from where the answer goes', () => {

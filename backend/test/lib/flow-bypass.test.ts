@@ -28,7 +28,22 @@ import {
   stripMentionOf,
   FLOW_BYPASS_TOKENS,
   CHAT_COMMANDS,
+  flowBypassTokens,
 } from '../../lambda/src/lib/flow-bypass';
+import { useDefaultDeployment, useFieldServiceTypes } from '../helpers/field-service-deployment';
+
+describe('a declared manual stage is a command the flow claims, as the whole message', () => {
+  afterAll(() => { useDefaultDeployment(); });
+  it('each stage a declared type names is a whole-message command for the primary, and no phrase is', () => {
+    useFieldServiceTypes();
+    expect([...flowBypassTokens()].sort()).toEqual(['/arrived', '/battle', '/leaving', '/person', '/stop', '@all']);
+    expect(flowBypassToken('/arrived')).toBe('/arrived');
+    expect(flowBypassToken('/leaving')).toBe('/leaving');
+    expect(flowBypassToken('/arrived at the site')).not.toBe('/arrived');
+    useDefaultDeployment();
+    expect(flowBypassToken('/arrived')).not.toBe('/arrived');
+  });
+});
 
 /**
  * THE PREFILTER THAT KEEPS ROUTING EVERY `@` AFFORDABLE (ADR-034).
@@ -302,6 +317,7 @@ describe('ONE definition, imported by both sides', () => {
   it.each([
     ['channel-flow-processor.ts'],
     ['router-agent-handler.ts'],
+    ['lib/router/run-turn.ts'],
   ])('%s declares no bypass-token pattern of its own', (file) => {
     const code = codeOnly(read(file));
     // Any regex literal mentioning either token is a second definition, which is how they drifted.
@@ -314,15 +330,17 @@ describe('ONE definition, imported by both sides', () => {
 
   it.each([
     ['channel-flow-processor.ts'],
-    ['router-agent-handler.ts'],
+    ['lib/router/run-turn.ts'],
   ])('%s imports the shared module', (file) => {
-    expect(codeOnly(read(file))).toMatch(/from '\.\/lib\/flow-bypass\.js'/);
+    expect(codeOnly(read(file))).toMatch(/from '(\.\/lib|\.\.)\/flow-bypass\.js'/);
   });
 
   it('the router stands down for EVERY token the flow can claim', () => {
     // The original bug in one assertion: the flow had two bypasses and the guard knew one. Both sides
     // now read this list, so it is the list itself that has to stay complete.
-    expect([...FLOW_BYPASS_TOKENS].sort()).toEqual(['/battle', '/stop', '@all']);
+    expect([...FLOW_BYPASS_TOKENS].sort()).toEqual(['/battle', '/person', '/stop', '@all']);
+    // A DEFAULT DEPLOYMENT DECLARES NO MANUAL STAGE, so the tokens it reads are the platform's alone.
+    expect([...flowBypassTokens()].sort()).toEqual(['/battle', '/person', '/stop', '@all']);
 
     // EVERY TOKEN IS RECOGNIZED, AND EACH ONE'S MATCH SHAPE IS READ FROM ITS DECLARATION rather than
     // from a list here. A `prefix` command claims a message that carries it and goes on to say

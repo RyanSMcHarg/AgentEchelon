@@ -44,7 +44,7 @@ import {
 import { SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { SecretUnavailable, readCachedSecret } from './secret-cache.js';
 import { sessionClient } from './assistant-session.js';
-import { imageModelsAllowedFor, type ImageGenModelKey } from '../../../lib/config/model-availability.js';
+import { imageModelsAllowedFor, type ImageGenModelKey } from '../../../lib/config/model-availability';
 
 export type { ImageGenModelKey };
 

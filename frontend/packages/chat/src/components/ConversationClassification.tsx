@@ -8,7 +8,8 @@
  *  - the audience label says who the conversation is for. An outside-audience conversation (a guest's,
  *    a customer's) says it is visible to the customer, and the header carries a distinct treatment
  *    (`conversation-header--outside`), so a person holding an inside and an outside conversation open
- *    sees which one they are typing into.
+ *    sees which one they are typing into. A shared-audience conversation (the deployment's own people and people from
+ *    outside it, such as a customer and a technician) says external people can see it, with the same treatment.
  *
  * Display only: what a person may read or post is the channel's immutable classification tag, in IAM.
  */
@@ -35,13 +36,13 @@ export function AudienceLabel({ value }: { value: string }) {
   const { t } = useTranslation();
   const audience = classificationAudience(value);
   return (
-    <span className={audience === 'outside' ? 'conversation-header-audience' : 'conversation-header-audience-members'} data-audience={audience}>
+    <span className={audience === 'members' ? 'conversation-header-audience-members' : 'conversation-header-audience'} data-audience={audience}>
       {t(`conversation.audience.${audience}`)}
     </span>
   );
 }
 
-/** The header's own class for a conversation at this classification: outside ones are marked. */
+/** The header's own class for a conversation at this classification: outside and shared ones are marked. */
 export function headerAudienceClass(value: string | null | undefined): string {
-  return classificationAudience(value) === 'outside' ? ' conversation-header--outside' : '';
+  return classificationAudience(value) === 'members' ? '' : ' conversation-header--outside';
 }

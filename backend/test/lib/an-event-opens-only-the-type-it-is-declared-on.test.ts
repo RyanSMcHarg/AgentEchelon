@@ -12,6 +12,12 @@ import {
   OPS_EVENT_SOURCE, OPS_INCIDENT_OPENED, PLATFORM_EVENT_FIELDS,
   eventOpenersAt, openerById, openerInput, resolveEventOpeners, valueAtPath, type OpenedTypeView,
 } from '../../lib/config/event-openers';
+import { useDefaultDeployment, useFieldServiceTypes } from '../helpers/field-service-deployment';
+import { SERVICE_EVENT_SOURCE, SERVICE_VISIT_ASSIGNED } from '../../../demo/field-service/deployment-config';
+
+// THE DEMO'S DECLARED TYPES, beside the core types, for every test in this file.
+useFieldServiceTypes();
+afterAll(() => { useDefaultDeployment(); });
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const opsEvent = require('../../scripts/lib/ops-event.cjs');
@@ -24,9 +30,11 @@ const alertType = (openedBy: OpenedTypeView['openedBy'], extra: Partial<OpenedTy
 const fields = { forPerson: '$.detail.forPerson', concernedChannelArn: '$.detail.room' };
 
 describe('the shipped registry declares its openers validly', () => {
-  it('ops is opened by the platform ops event, at premium, and nothing else is', () => {
+  it('ops is opened by the platform ops event at premium, a service visit by the platform visit event at shared and its workspace by the same event at field, and nothing else is', () => {
     const all = resolveEventOpeners(CONVERSATION_TYPES);
-    expect(all.map((o) => [o.id, o.typeKey, o.classification])).toEqual([['ops#0', 'ops', 'premium']]);
+    expect(all.map((o) => [o.id, o.typeKey, o.classification])).toEqual([['ops#0', 'ops', 'premium'], ['service-visit#0', 'service-visit', 'shared'], ['visit-workspace#0', 'visit-workspace', 'field']]);
+    expect(all[2].opener).toMatchObject({ eventBus: 'ae:service', source: SERVICE_EVENT_SOURCE, detailType: SERVICE_VISIT_ASSIGNED, matchInstance: true });
+    expect(all[1].opener).toMatchObject({ source: SERVICE_EVENT_SOURCE, detailType: SERVICE_VISIT_ASSIGNED, matchInstance: true });
     expect(all[0].opener).toMatchObject({ source: OPS_EVENT_SOURCE, detailType: OPS_INCIDENT_OPENED, matchInstance: true });
     expect(eventOpenersAt(CONVERSATION_TYPES, 'standard')).toEqual([]);
     expect(openerById(CONVERSATION_TYPES, 'ops#0')?.typeKey).toBe('ops');
@@ -89,6 +97,18 @@ describe('a declaration cannot carry a classification or a type, and is refused 
     expect(() => resolveEventOpeners(alertType([{ source: 's', detailType: 'd', fields: { forPerson: '$.detail.p' } }]))).toThrow(/concernedChannelArn/);
     // A type the platform opens on its own concerns nothing.
     expect(resolveEventOpeners(alertType([{ source: 's', detailType: 'd', fields: { forPerson: '$.detail.p' } }], { initiation: 'system' }))).toHaveLength(1);
+  });
+});
+
+describe('an opener for a role (a form whose requester is no AE person)', () => {
+  const roles = { participants: { participantRoles: { reviewer: { holders: 'one' as const }, team: { holders: 'many' as const } } }, initiation: 'system' };
+  it('opens for the sole holder of a role the type declares, fixed by the declaration and never read from the event', async () => {
+    expect(resolveEventOpeners(alertType([{ source: 's', detailType: 'd', forRole: 'reviewer' }], roles))).toHaveLength(1);
+  });
+  it('DENY: an undeclared role, a role of many holders, or a role beside a person is refused at synth', () => {
+    expect(() => resolveEventOpeners(alertType([{ source: 's', detailType: 'd', forRole: 'nobody' }], roles))).toThrow(/not a participant role the type declares/);
+    expect(() => resolveEventOpeners(alertType([{ source: 's', detailType: 'd', forRole: 'team' }], roles))).toThrow(/more than one holder/);
+    expect(() => resolveEventOpeners(alertType([{ source: 's', detailType: 'd', forRole: 'reviewer', fields: { forPerson: '$.detail.p' } }], roles))).toThrow(/both a person and a role/);
   });
 });
 

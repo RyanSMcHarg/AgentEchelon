@@ -58,8 +58,10 @@ describe('the premium demo account brief requires its lookup', () => {
       expect(research.tools).toContain(tool);
       expect(stored.intents.find((i) => i.key === ACCOUNT_BRIEF_INTENT)?.tools).toContain(tool);
     }
-    // The only step that requires a tool, so the e2e that reads the deployed pack finds this one.
-    const requiring = Object.entries(machines).flatMap(([m, def]) => Object.entries(def.states)
+    // The only step that requires a tool in a workflow one of premium's intents opens as multi-step work, which is where the
+    // e2e that reads the deployed pack searches, so it finds this one.
+    const multiStep = new Set(stored.intents.filter((i) => i.delivery === 'TASK_MULTI_STEP').map((i) => i.key));
+    const requiring = Object.entries(machines).filter(([m]) => multiStep.has(m)).flatMap(([m, def]) => Object.entries(def.states)
       .filter(([, s]) => s.requiresTool?.length).map(([s]) => `${m}.${s}`));
     expect(requiring).toEqual([`${ACCOUNT_BRIEF_INTENT}.researching`]);
   });

@@ -36,6 +36,8 @@ export const TEAM_QUERY_TYPES: ReadonlySet<string> = new Set([
   'task_rework',
   // A process's runs (SPEC-PROCESSES P9), over the same assistant and classification filters.
   'process_runs',
+  // One fan-out's leaves, read only through a reply the team's assistant posted.
+  'fan_out_leaves',
   'latency_exchanges',
   'latency_metrics',
   // Attributed per turn through the exchange that assistant answered.

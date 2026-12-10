@@ -20,7 +20,7 @@ describe('seeing a trigger is apart from changing one', () => {
   it('a team member holds the read, on their team route only; the write is an admin\'s alone', () => {
     expect(view.roles).toEqual(['admins', 'team-members']);
     expect(view.teamScope).toBe('assistant');
-    expect(view.teamResources?.map(key)).toEqual(['GET admin/assistants/{assistant}/event-triggers/{typeKey}/{classification}']);
+    expect(view.teamResources?.map(key)).toEqual(['GET admin/assistants/{assistant}/event-triggers/{typeKey}/{classification}', 'GET admin/assistants/{assistant}/conversation-types']);
     expect(manage.roles).toEqual(['admins']);
   });
 
@@ -28,7 +28,7 @@ describe('seeing a trigger is apart from changing one', () => {
     const reads = new Set([...view.resources, ...(view.teamResources ?? [])].map(key));
     expect(manage.resources.map(key).filter((r) => reads.has(r))).toEqual([]);
     // Its reads are what the form chooses from (event types, the account's rules and alarms), an admin's alone.
-    expect(manage.resources.every((r) => r.method === 'POST' || ['admin/event-types', 'admin/event-rules', 'admin/event-alarms', 'admin/admin-notices'].includes(r.path))).toBe(true);
+    expect(manage.resources.every((r) => r.method === 'POST' || ['admin/event-types', 'admin/conversation-types', 'admin/event-rules', 'admin/event-alarms', 'admin/admin-notices'].includes(r.path))).toBe(true);
   });
 
   it('the team route is the trigger function\'s, with the grants its ownership check reads', () => {

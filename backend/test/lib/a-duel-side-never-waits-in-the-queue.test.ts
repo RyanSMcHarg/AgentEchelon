@@ -11,8 +11,9 @@
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { routerSource } from '../helpers/router-source';
 
-const router = readFileSync(join(__dirname, '../../lambda/src/router-agent-handler.ts'), 'utf8');
+const router = routerSource();
 
 describe('a side of a duel and the turn lock', () => {
   it('is recognized from the battle context the flow declares', () => {

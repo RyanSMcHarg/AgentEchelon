@@ -208,13 +208,32 @@ describe('path B once signed in', () => {
 
   it('redeems the claim with the account\'s token and records its conversation to open', async () => {
     capturePendingUpgrade(fragment(`#claim=${CLAIM}`));
-    const fetchImpl = respond(200, { conversationArn: CONTINUATION, type: 'customer-engagement' });
+    const fetchImpl = respond(200, { conversationArn: CONTINUATION, type: 'customer-main', carriedOver: true });
     await expect(settlePendingUpgrade('id-token', sessionStorage, fetchImpl)).resolves.toEqual({ opened: CONTINUATION, path: 'claim' });
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toMatch(/\/upgrade\/claim$/);
     expect(init.headers).toMatchObject({ Authorization: 'Bearer id-token' });
     expect(JSON.parse(String(init.body))).toEqual({ claimToken: CLAIM });
     expect(peekPendingUpgrade()).toBeNull();
+  });
+
+  it('keeps a claim answered with no conversation, where the classification has none of its own, as signed in with nothing to open', async () => {
+    capturePendingUpgrade(fragment(`#claim=${CLAIM}`));
+    await expect(settlePendingUpgrade('id-token', sessionStorage, respond(200, { carriedOver: false }))).resolves.toEqual({ opened: null, path: 'claim' });
+    expect(peekPendingUpgrade()).toBeNull();
+  });
+
+  it('carries the number waiting to be verified as its visit, last two digits and the ways a code comes, and drops a malformed ending', async () => {
+    const VISIT = 'arn:aws:chime:us-east-1:111122223333:app-instance/i/channel/guest-1';
+    capturePendingUpgrade(fragment(`#claim=${CLAIM}`));
+    await expect(settlePendingUpgrade('id-token', sessionStorage, respond(200, { conversationArn: CONTINUATION, sourceChannelArn: VISIT, phoneEnding: '42' })))
+      .resolves.toEqual({ opened: CONTINUATION, path: 'claim', verifyPhone: { visit: VISIT, ending: '42', by: ['call'] } });
+    capturePendingUpgrade(fragment(`#claim=${CLAIM}`));
+    await expect(settlePendingUpgrade('id-token', sessionStorage, respond(200, { conversationArn: CONTINUATION, sourceChannelArn: VISIT, phoneEnding: '42', phoneBy: ['call', 'text', 'fax'] })))
+      .resolves.toEqual({ opened: CONTINUATION, path: 'claim', verifyPhone: { visit: VISIT, ending: '42', by: ['text', 'call'] } });
+    capturePendingUpgrade(fragment(`#claim=${CLAIM}`));
+    await expect(settlePendingUpgrade('id-token', sessionStorage, respond(200, { conversationArn: CONTINUATION, sourceChannelArn: VISIT, phoneEnding: '+15550100042' })))
+      .resolves.toEqual({ opened: CONTINUATION, path: 'claim' });
   });
 
   it.each([[404, 'CLAIM_UNKNOWN'], [409, 'CLAIM_USED'], [410, 'CLAIM_EXPIRED'], [403, 'NOT_CLEARED_FOR_TARGET']])('records a %i %s and drops the claim', async (status, code) => {
@@ -225,7 +244,7 @@ describe('path B once signed in', () => {
 
   it('keeps the claim through an outage, so the same call can be made again', async () => {
     capturePendingUpgrade(fragment(`#claim=${CLAIM}`));
-    await expect(settlePendingUpgrade('id-token', sessionStorage, respond(503, { code: 'CLAIM_UNAVAILABLE' }))).resolves.toEqual({ pending: 'claim' });
+    await expect(settlePendingUpgrade('id-token', sessionStorage, respond(503, { code: 'UNAVAILABLE' }))).resolves.toEqual({ pending: 'claim' });
     await expect(settlePendingUpgrade('id-token', sessionStorage, vi.fn(async () => { throw new TypeError('offline'); }))).resolves.toEqual({ pending: 'claim' });
     expect(peekPendingUpgrade()).toEqual({ kind: 'claim', token: CLAIM });
   });

@@ -59,6 +59,11 @@ export interface AdminAnalyticsProps extends cdk.NestedStackProps {
   battleOutcomeTableName?: string;
   /** The profile bucket ARN, where profile bodies and intent packs live (the replay starter reads them). */
   profileBucketArn: string;
+  /**
+   * The optional channels the deployment carries (SPEC-ADMIN-CONSOLE FR61): email where it declares `notifications`, SMS
+   * where it declares a `twilio` connector. Each carried channel gets its view's route; one not carried gets none.
+   */
+  channels?: { email: boolean; sms: boolean };
 }
 
 export class AdminAnalytics extends cdk.NestedStack {
@@ -75,6 +80,29 @@ export class AdminAnalytics extends cdk.NestedStack {
     };
     if (props.aurora) this.aurora(route, props.aurora, props, adminAppUrl);
     else this.athena(route, props, adminAppUrl);
+    this.channels(props, adminAppUrl);
+  }
+
+  // ── THE OPTIONAL CHANNELS' VIEWS, OUTSIDE THE VPC (SPEC-ADMIN-CONSOLE FR61) ──────────────────────────────
+  //
+  // In either mode: the numbers are CloudWatch's, not the archive's. One literal route per carried channel, with the
+  // channel as the route's capability, so `VITE_ADMIN_API_CAPABILITIES` names exactly the channels the console shows.
+  private channels(props: AdminAnalyticsProps, adminAppUrl: string): void {
+    const on = (['email', 'sms'] as const).filter((c) => props.channels?.[c]);
+    if (!on.length) return;
+    const fn = new lambdaNodeJs.NodejsFunction(this, 'ChannelHealthFn', {
+      entry: path.join(__dirname, '../../lambda/src/analytics-aurora/channel-health.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(15),
+      memorySize: 256,
+      environment: { ALLOWED_ORIGINS: adminAppUrl, ...adminAuthEnv(this), ADMIN_IAM_ENFORCEMENT: 'true', CHANNELS_ON: on.join(',') },
+      bundling: { minify: false, forceDockerBundling: false },
+    });
+    // READ ONLY, and by name: GetMetricData takes no resource, and each refusal reason's series is named (`channel-health.ts`).
+    fn.addToRolePolicy(new iam.PolicyStatement({ actions: ['cloudwatch:GetMetricData'], resources: ['*'] }));
+    // The channel is the route's capability: `notifications` for email, the deployment's own name for it, and `sms`.
+    for (const c of on) this.routes.push(adminRoute('analytics', 'GET', `/analytics/channels/${c}`, fn, { capability: c === 'email' ? 'notifications' : 'sms' }));
   }
 
   private athena(route: (method: RouteMethod, path: string, handler: lambda.IFunction) => void, props: AdminAnalyticsProps, adminAppUrl: string): void {

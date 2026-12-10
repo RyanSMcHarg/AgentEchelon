@@ -33,6 +33,7 @@ import {
   handoverCorrelationId,
   CORRELATION_ID_MAX_LENGTH,
 } from '../../lambda/src/lib/correlation';
+import { processorSource } from '../helpers/processor-source';
 
 /**
  * The id as the deployment actually produced it, taken verbatim from the live logs.
@@ -130,10 +131,7 @@ describe('the delivery key separates a further pass from a redelivery', () => {
 describe('the processor claims the delivery key, and the re-dispatch keeps the turn id', () => {
   const fs = require('fs') as typeof import('fs');
   const path = require('path') as typeof import('path');
-  const core: string = fs.readFileSync(
-    path.resolve(__dirname, '../..', 'lambda/src/lib/async-processor-core.ts'),
-    'utf8',
-  );
+  const core: string = processorSource();
 
   it('the dedup guard claims the derived delivery key', () => {
     // EVERY RE-ENTRY ON ONE CORRELATION IS PASSED, not just the triage pass. The fold and the two
@@ -169,7 +167,7 @@ describe('the processor claims the delivery key, and the re-dispatch keeps the t
  */
 describe('the arrival triage id fits the marker bound', () => {
   const CHIME_MESSAGE_ID = '6324a20c3bd8624860058b74a34024bae2cd2a8c577aa29d51e13f37596de942';
-  const CHANNEL = 'arn:aws:chime:us-east-1:123456789012:app-instance/fe15ac2c/channel/conv-1788361653540-d4306e9416c1';
+  const CHANNEL = 'arn:aws:chime:us-east-1:123456789012:app-instance/fe15ac2c/channel/conv-1800000000102-0000000000a2';
 
   it('a real 64-character Chime message id yields a READABLE id (the defect)', () => {
     const id = arrivalTriageCorrelationId({ messageId: CHIME_MESSAGE_ID, channelArn: CHANNEL, depth: 1 });

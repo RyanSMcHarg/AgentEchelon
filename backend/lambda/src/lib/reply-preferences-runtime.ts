@@ -9,7 +9,7 @@
  *   the storing (it owns the profile store's writes); the assistant only says what happened, in its own
  *   persona and the conversation's language.
  */
-import { REPLY_PREFERENCES, preferenceInstructions } from '../../../lib/config/reply-preferences.js';
+import { REPLY_PREFERENCES, preferenceInstructions } from '../../../lib/config/reply-preferences';
 
 /**
  * What the router decided about preferences on this turn, attached to the dispatch.

@@ -13,7 +13,9 @@
  */
 import { useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { RegistrationFields, RegistrationOutcome, RegistrationRefusalCode } from '../session/upgrade';
+import type { RegistrationConsent, RegistrationFields, RegistrationOutcome, RegistrationRefusalCode } from '../session/upgrade';
+import { phoneConsent } from '../config';
+import { PhoneConsentChoices, consentOf, type ConsentTicks } from './PhoneConsentChoices';
 
 export function RegisterForm({
   busy,
@@ -25,11 +27,13 @@ export function RegisterForm({
   error?: RegistrationRefusalCode;
   /** What the registration came to, and the address its link goes to. */
   done?: { outcome: RegistrationOutcome; email: string };
-  onSubmit: (fields: RegistrationFields, email: string) => void;
+  onSubmit: (fields: RegistrationFields, email: string, phone?: string, phoneConsent?: RegistrationConsent) => void;
 }) {
   const { t } = useTranslation();
-  const [fields, setFields] = useState<RegistrationFields & { email: string }>({ name: '', email: '', company: '', role: '', note: '' });
+  const [fields, setFields] = useState<RegistrationFields & { email: string; phone: string }>({ name: '', email: '', phone: '', company: '', role: '', note: '' });
   const set = (k: keyof typeof fields) => (e: { target: { value: string } }) => setFields((f) => ({ ...f, [k]: e.target.value }));
+  const [ticks, setTicks] = useState<ConsentTicks>({});
+  const [consent] = useState(() => phoneConsent());
   if (done) {
     return (
       <p className="aeaw__carry-hint" role="status" data-outcome={done.outcome}>
@@ -42,7 +46,7 @@ export function RegisterForm({
     if (busy) return;
     const out: RegistrationFields = { name: fields.name.trim() };
     for (const k of ['company', 'role', 'note'] as const) if (fields[k]?.trim()) out[k] = fields[k]!.trim();
-    onSubmit(out, fields.email.trim());
+    onSubmit(out, fields.email.trim(), fields.phone.trim() || undefined, consentOf(consent, fields.phone, ticks));
   };
   return (
     <details className="aeaw__register" open={error ? true : undefined}>
@@ -57,6 +61,11 @@ export function RegisterForm({
           <span>{t('widget.carry.register.email')}</span>
           <input type="email" value={fields.email} onChange={set('email')} required autoComplete="email" maxLength={254} aria-invalid={error === 'invalid' || undefined} />
         </label>
+        <label className="aeaw__field">
+          <span>{t('widget.carry.register.phone')}</span>
+          <input type="tel" value={fields.phone} onChange={set('phone')} autoComplete="tel" maxLength={40} aria-invalid={error === 'phone' || undefined} />
+        </label>
+        <PhoneConsentChoices declaration={consent} phone={fields.phone} ticks={ticks} onChange={setTicks} disabled={busy} />
         <label className="aeaw__field">
           <span>{t('widget.carry.register.company')}</span>
           <input value={fields.company} onChange={set('company')} autoComplete="organization" maxLength={120} />

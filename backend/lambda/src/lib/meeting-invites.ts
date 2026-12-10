@@ -123,8 +123,14 @@ export async function mayAddPeople(
   meeting: Pick<NonNullable<ChannelContext['activeMeeting']>, 'hosts' | 'createdBy' | 'startedVia'> | undefined,
   personId: string,
   moderates: () => Promise<boolean>,
+  /**
+   * Whether the person is one of the deployment's own people, asked where the meeting's classification is shared: a person
+   * from outside it never adds people, whatever they host or moderate. Absent, everyone is; a failed answer denies.
+   */
+  ownPerson?: () => Promise<boolean>,
 ): Promise<boolean> {
   if (!meeting || !personId) return false;
+  if (ownPerson && !(await ownPerson().catch(() => false))) return false;
   if (isRecordedHost(meeting, personId)) return true;
   return moderates().catch(() => false);
 }

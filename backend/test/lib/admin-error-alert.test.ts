@@ -3,7 +3,7 @@
  *
  * AN ALERT IS AN EVENT. The processor raises an `ae.alert` on the default bus (`lib/admin-notice.ts`) and
  * names no channel; the `AdminServices` stack's one rule hands it to the alert poster, which posts it into
- * the admin notification channel as the admin assistant (`admin-alert-poster.ts`, `lib/admin-channel-post.ts`).
+ * the admin notification channel as the admin assistant (`admin-notice-run.ts`, `lib/admin-channel-post.ts`).
  *
  * Pins: log-only (no event) when the instance is not set; when it is, ONE event carrying the notice and the
  * instance; best-effort (a bus failure never throws out of the handler); the poster posts ONE message
@@ -115,11 +115,11 @@ describe('the AdminServices alert poster', () => {
     return raised()[0];
   }
 
-  it('posts ONE message to the admin channel bearing the admin assistant, with a notify directive and admin analytics', async () => {
+  it('posts ONE message to the admin channel through the admin notice run, bearing the admin assistant, with a notify directive and admin analytics', async () => {
     const event = await anAlert();
     process.env.ADMIN_ALERT_CHANNEL_ARN = CHANNEL;
     process.env.ADMIN_ALERT_BEARER_ARN = BEARER;
-    const { handler } = await import('../../lambda/src/admin-alert-poster');
+    const { deliverAsTheRule: handler } = await import('../helpers/admin-notice-delivery');
     await expect(handler(event as never)).resolves.toEqual({ posted: true });
 
     expect(mockMessagingSend).toHaveBeenCalledTimes(1);
@@ -139,8 +139,8 @@ describe('the AdminServices alert poster', () => {
     process.env.ADMIN_ALERT_CHANNEL_ARN = CHANNEL;
     process.env.ADMIN_ALERT_BEARER_ARN = BEARER;
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    const { handler } = await import('../../lambda/src/admin-alert-poster');
-    await expect(handler({ ...event, detail: { ...event.detail, instance: 'another-instance' } } as never)).resolves.toEqual({ posted: false });
+    const { deliverAsTheRule: handler } = await import('../helpers/admin-notice-delivery');
+    await expect(handler({ ...event, detail: { ...event.detail, instance: 'another-instance' } } as never)).resolves.toMatchObject({ posted: false });
     expect(mockMessagingSend).not.toHaveBeenCalled();
     warn.mockRestore();
   });
@@ -151,7 +151,7 @@ describe('the AdminServices alert poster', () => {
     process.env.ADMIN_ALERT_BEARER_ARN = BEARER;
     mockMessagingSend.mockRejectedValueOnce(new Error('ForbiddenException'));
     const err = jest.spyOn(console, 'error').mockImplementation(() => {});
-    const { handler } = await import('../../lambda/src/admin-alert-poster');
+    const { deliverAsTheRule: handler } = await import('../helpers/admin-notice-delivery');
     await expect(handler(event as never)).rejects.toThrow(/was not posted/);
     err.mockRestore();
   });
@@ -175,7 +175,7 @@ describe('the subject the alert chose is the subject the email carries', () => {
     await sendProcessorErrorAlert(baseEvent, Object.assign(new Error('kaboom'), { name: 'ModelError' }));
     process.env.ADMIN_ALERT_CHANNEL_ARN = CHANNEL;
     process.env.ADMIN_ALERT_BEARER_ARN = BEARER;
-    const { handler } = await import('../../lambda/src/admin-alert-poster');
+    const { deliverAsTheRule: handler } = await import('../helpers/admin-notice-delivery');
     await handler(raised()[0] as never);
 
     const { Metadata } = mockMessagingSend.mock.calls[0][0].input;

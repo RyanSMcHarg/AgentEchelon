@@ -84,7 +84,8 @@ describe('an invoke granted by name pattern reaches only its own instance', () =
     expect(patterns).toContain(`${STACK_PREFIX}*-AgentHandler*`);
     expect(patterns).toContain(`${STACK_PREFIX}*TaskService*`);
     expect(patterns).toContain(`${STACK_PREFIX}Assistants-*-ConversationCreator`);
-    expect(patterns).toContain(`${STACK_PREFIX}Archive*DataPlaneLambda*`);
+    // THE SHARED DATA PLANE IS NAMED BY ITS ALIASES ALONE (`data-plane-aliases.ts`), each still bounded to this instance.
+    expect(patterns).toContain(`${STACK_PREFIX}Archive*DataPlaneLambda*:events`);
   });
 
   it('no pattern grant starts with a wildcard: each names the instance prefix', () => {

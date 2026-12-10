@@ -36,6 +36,8 @@ jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
   })),
   ListTagsForResourceCommand: jest.fn((input: unknown) => ({ __type: 'ListTags', input })),
   CreateChannelCommand: jest.fn((input: unknown) => ({ __type: 'CreateChannel', input })),
+  PutChannelExpirationSettingsCommand: jest.fn((input: unknown) => ({ __type: 'PutChannelExpiration', input })),
+  TagResourceCommand: jest.fn((input: unknown) => ({ __type: 'TagResource', input })),
   CreateChannelMembershipCommand: jest.fn((input: unknown) => ({ __type: 'CreateMembership', input })),
   CreateChannelModeratorCommand: jest.fn((input: unknown) => ({ __type: 'CreateModerator', input })),
   AssociateChannelFlowCommand: jest.fn((input: unknown) => ({ __type: 'AssociateFlow', input })),

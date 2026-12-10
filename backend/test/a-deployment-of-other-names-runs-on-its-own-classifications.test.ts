@@ -37,6 +37,7 @@ import { INTENT_ROUTE_STRATEGY, getModelCatalog } from '../lib/config/model-stra
 import { classificationFromKey, loadCompanyContext, __clearCompanyContextCache } from '../lambda/src/lib/company-context';
 import { resolveModelForIntent } from '../lambda/src/lib/model-resolver';
 import { readChannelClassificationTag } from '../lambda/src/lib/channel-classification';
+import { routerSource } from './helpers/router-source';
 
 const topology = () => ({
   timeoutSeconds: 30, memorySize: 512, reservedConcurrency: 5, maxTokens: 1024,
@@ -179,7 +180,7 @@ describe('a turn\'s classification is a declared value, and its model is read un
   });
 
   it('the router refuses a classification the deployment does not declare before any model work (source)', () => {
-    const router = fs.readFileSync(path.join(__dirname, '..', 'lambda', 'src', 'router-agent-handler.ts'), 'utf8');
+    const router = routerSource();
     const refusal = router.indexOf('if (!profiles.isConversational(channelClassification))');
     expect(refusal).toBeGreaterThan(0);
     expect(router.indexOf('\'channel-classification:undeclared\'')).toBeGreaterThan(refusal);

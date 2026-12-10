@@ -47,6 +47,12 @@ export interface ReconcileArgs {
    */
   undetermined?: Set<string>;
   /**
+   * Humans who stay members though the set does not name them, and whom this pass never adds: people a confirmed connector fact
+   * brought in (a fact-sourced holding, ADR-069 decision 9), each admitted by the classification this pass. Their moderation is
+   * still revoked where the set does not name them.
+   */
+  keep?: Set<string>;
+  /**
    * `all-allowed`: every allowed human is also a moderator (an admin conversation's people administer it).
    * `revoke-only`: moderators are not granted here, only taken from a human who is no longer allowed.
    */
@@ -56,6 +62,7 @@ export interface ReconcileArgs {
 export async function reconcileHumans(args: ReconcileArgs): Promise<ReconcileResult> {
   const { messaging, channelArn, bearer, allowed, moderators } = args;
   const undetermined = args.undetermined ?? new Set<string>();
+  const keep = args.keep ?? new Set<string>();
   const result: ReconcileResult = { added: [], removed: [], moderatorsAdded: [], moderatorsRemoved: [] };
 
   const currentHumans = new Set<string>();
@@ -110,7 +117,7 @@ export async function reconcileHumans(args: ReconcileArgs): Promise<ReconcileRes
     }
   }
   for (const arn of currentHumans) {
-    if (allowed.has(arn) || undetermined.has(arn)) continue;
+    if (allowed.has(arn) || undetermined.has(arn) || keep.has(arn)) continue;
     try {
       await messaging.send(new DeleteChannelMembershipCommand({
         ChannelArn: channelArn, MemberArn: arn, ChimeBearer: bearer,

@@ -138,6 +138,31 @@
 }
 
 /* Send button — amber accent */
+/* "Get a person" in a shared conversation: a quiet text button beside Send. */
+.person-button {
+  flex-shrink: 0;
+  height: 32px;
+  margin: var(--space-1);
+  padding: 0 var(--space-2);
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid var(--surface-300);
+  border-radius: var(--radius-lg);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.person-button:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--accent-400);
+}
+
+.person-button:disabled {
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+
 .send-button {
   display: flex;
   align-items: center;

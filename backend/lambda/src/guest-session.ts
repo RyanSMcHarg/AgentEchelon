@@ -45,8 +45,8 @@ import { SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
 import { AssumeRoleCommand } from '@aws-sdk/client-sts';
 import { PutAppInstanceUserExpirationSettingsCommand } from '@aws-sdk/client-chime-sdk-identity';
-import { GUEST_LIFETIME_HOURS, type ResolvedGuestSettings } from '../../lib/config/issuers.js';
-import { TURNSTILE_TEST_SECRET_PASS } from '../../lib/config/issuers.js';
+import { GUEST_LIFETIME_DAYS, GUEST_LIFETIME_HOURS, type ResolvedGuestSettings } from '../../lib/config/issuers';
+import { TURNSTILE_TEST_SECRET_PASS } from '../../lib/config/issuers';
 import { mintOrResolvePerson, identityStateOf, PersonNotActive } from './lib/person-identity.js';
 import { userArnFor } from './lib/person-arn.js';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
@@ -75,6 +75,8 @@ import {
 import type { HttpResult } from './lib/http-response.js';
 import { recordFunnelStage, type FunnelSink } from './lib/funnel.js';
 import { emitEmfMetric } from './lib/emf-metrics.js';
+import { warmNext } from './lib/warm-up.js';
+import { ensureDataPlaneArn } from './lib/event-archive.js';
 import {
   APP_INSTANCE_ARN,
   CHANNEL_PREFIX,
@@ -121,13 +123,10 @@ export interface GuestConfig {
   /** SSM names of what lives in Conversations, read at runtime: it deploys after this stack. */
   tokensTableParameter: string;
   abuseTableParameter: string;
+  /** The user-profile table a bound visit is recorded on (`lib/guest-bind.ts`). */
+  profileTableParameter?: string;
   /** The visitor classification's creator, under its own key. */
   creatorParameter: string;
-  /**
-   * The root a classification's creator is published under (`<root>/<classification>/conversation-creator-arn`),
-   * which a bind continues a visit through (`lib/guest-bind.ts`).
-   */
-  creatorParameterRoot?: string;
   environment: string;
 }
 
@@ -177,6 +176,7 @@ const lambdaOf = (d: GuestDeps) => d.lambda ?? (defaultLambda ??= new LambdaClie
 const parameterCache = new Map<string, string>();
 export function __resetGuestSessionCachesForTests(): void {
   parameterCache.clear();
+  lastWarmFanOut = Number.NEGATIVE_INFINITY;
 }
 
 /** A parameter a later stack publishes, read once per container. Unreadable is `unavailable`. */
@@ -194,27 +194,22 @@ async function laterStackParameter(name: string, d: GuestDeps): Promise<string> 
   return value;
 }
 
+/** The user-profile table's name, which Conversations publishes, or '' where none is configured. For the bind (`lib/guest-bind.ts`). */
+export function guestProfileTable(c: GuestConfig, d: GuestDeps = {}): Promise<string> {
+  return c.profileTableParameter ? laterStackParameter(c.profileTableParameter, d) : Promise.resolve('');
+}
+
 /** The `Tokens` table's name, which Conversations publishes. For the bind (`lib/guest-bind.ts`). */
 export function guestTokensTable(c: GuestConfig, d: GuestDeps = {}): Promise<string> {
   return laterStackParameter(c.tokensTableParameter, d);
 }
 
 /**
- * The guest classification's creator, which Conversations publishes: it opens a visitor's conversation, and
- * assesses and retires it when the visit carries over (`lib/guest-bind.ts`).
+ * The guest classification's creator, which Conversations publishes: it opens a visitor's conversation, names the visit's events,
+ * and retires it when the visit carries over (`lib/guest-bind.ts`).
  */
 export function guestCreatorOf(c: GuestConfig, d: GuestDeps = {}): Promise<string> {
   return laterStackParameter(c.creatorParameter, d);
-}
-
-/**
- * The conversation creator a bind continues a visit through at `classification`, which that classification's own
- * stack publishes under its key. Undefined when no root is configured or the value is undeclared; unreadable is
- * `unavailable`.
- */
-export async function guestBindCreatorOf(c: GuestConfig, classification: string, d: GuestDeps = {}): Promise<string | undefined> {
-  if (!c.creatorParameterRoot || !profiles.isKnownClassification(classification)) return undefined;
-  return laterStackParameter(`${c.creatorParameterRoot}/${classification}/conversation-creator-arn`, d);
 }
 
 // ── ANSWERS ──────────────────────────────────────────────────────────────────────────────────────
@@ -225,6 +220,40 @@ export function refusal(event: unknown, code: GuestRefusalCode | 'invalid_reques
   const out = reply(event, statusCode, { code, ...(retryAfterSeconds ? { retryAfterSeconds } : {}) });
   if (retryAfterSeconds) out.headers = { ...out.headers, 'Retry-After': String(retryAfterSeconds) };
   return out;
+}
+
+// ── GUEST WARM-UP (`POST /guest/warm`) ──────────────────────────────────────────────────────────────
+
+/** How often one instance passes a warm-up on, however many frames load: an instance stays up for minutes. */
+export const WARM_FAN_OUT_EVERY_MS = 60_000;
+let lastWarmFanOut = Number.NEGATIVE_INFINITY;
+
+/**
+ * The widget frame loaded in guest mode, so a visitor may start: this instance is up by answering, and it passes the warm-up
+ * to the guest classification's conversation creator (`lib/warm-up.ts`), at most once a minute. A paused issuer warms
+ * nothing. The answer is the same whatever happened, and carries nothing.
+ */
+export async function guestWarm(event: unknown, d: GuestDeps = {}): Promise<HttpResult> {
+  const c = d.config === undefined ? guestConfigFromEnv() : d.config;
+  if (!c) return refusal(event, 'unavailable', 404);
+  const nowMs = (d.now ?? Date.now)();
+  if (nowMs - lastWarmFanOut >= WARM_FAN_OUT_EVERY_MS) {
+    lastWarmFanOut = nowMs;
+    try {
+      await requireNotPaused(ssmOf(d), c.killSwitchParameter, nowMs);
+      // The conversation creator, and on from it the assistant's handler; and the data plane the start's funnel stage is
+      // written through, whose first call otherwise opens its database connection while the visitor waits.
+      await ensureDataPlaneArn().catch(() => undefined);
+      await Promise.all([
+        warmNext(await laterStackParameter(c.creatorParameter, d), lambdaOf(d)),
+        // THROUGH THE ALIAS ITS FUNNEL STAGE IS WRITTEN THROUGH, the one this function is granted (`data-plane-aliases.ts`).
+        warmNext(process.env.AURORA_DATA_PLANE_ARN ? `${process.env.AURORA_DATA_PLANE_ARN}:events` : undefined, lambdaOf(d)),
+      ]);
+    } catch (err) {
+      if (!(err instanceof GuestRefused)) console.warn('[GuestSession] the warm-up was not passed on', { err: (err as Error)?.name || 'error' });
+    }
+  }
+  return { statusCode: 204, headers: reply(event, 204, {}).headers, body: '' };
 }
 
 /** A refusal or a throttle, counted as an EMF line CloudWatch extracts from the log, with no call. */
@@ -355,6 +384,11 @@ export async function guestStart(event: any, d: GuestDeps = {}): Promise<HttpRes
   const nowMs = (d.now ?? Date.now)();
   const now = Math.floor(nowMs / 1000);
   const ip = sourceIpOf(event);
+  // How long each stage of the start took, in ms, logged with its total once the visitor's session is vended.
+  const startedAt = Date.now();
+  const steps: Record<string, number> = {};
+  let stepFrom = startedAt;
+  const mark = (stage: string) => { const at = Date.now(); steps[stage] = at - stepFrom; stepFrom = at; };
 
   // ── 1-2. EVERY CONTROL, BEFORE ANYTHING IS MINTED OR SIGNED ──────────────────────────────────────
   try {
@@ -372,6 +406,7 @@ export async function guestStart(event: any, d: GuestDeps = {}): Promise<HttpRes
       ? TURNSTILE_TEST_SECRET_PASS
       : await readSecret({ secretId: c.settings.captcha.secretName, parameter: c.settings.captcha.secretParameter }, { secrets: secretsOf(d), ssm: ssmOf(d), now: nowMs });
     await verifyCaptcha({ secret, response: body.captchaToken as string, remoteIp: ip, idempotencyKey: randomUUID(), fetch: d.fetch });
+    mark('controls');
   } catch (err) {
     if (err instanceof GuestRefused) return refuse(event, err, 'start', d);
     throw err;
@@ -386,29 +421,38 @@ export async function guestStart(event: any, d: GuestDeps = {}): Promise<HttpRes
     const subject = randomUUID();
     const person = await (d.mint ?? mintOrResolvePerson)({ issuer: c.issuerId, subject, name: 'Visitor' });
     const userArn = userArnFor(APP_INSTANCE_ARN, person.personId);
-    try {
-      await (d.chime ?? chimeIdentity).send(new PutAppInstanceUserExpirationSettingsCommand({
-        AppInstanceUserArn: userArn,
-        ExpirationSettings: { ExpirationDays: 1, ExpirationCriterion: 'CREATED_TIMESTAMP' },
-      }));
-    } catch (err) {
-      // A VISITOR WHO NEVER EXPIRES IS NOT A VISITOR: refused rather than left behind forever.
-      throw new GuestRefused('unavailable', `the visitor's expiration could not be set: ${(err as Error)?.name || 'error'}`);
-    }
-    await (d.tag ?? tagIdentity)(person.personId, c.classification);
-
-    try {
-      await (d.audit ?? recordAccess)({
-        _auditEvent: 'guest_notice_shown',
-        timestamp: new Date(nowMs).toISOString(),
-        personId: person.personId,
-        personArn: userArn,
-        issuer: c.issuerId,
-        noticeVersion: c.settings.noticeVersion,
-      });
-    } catch (err) {
-      throw new GuestRefused('unavailable', `the notice shown could not be recorded: ${(err as Error)?.message || 'error'}`);
-    }
+    mark('mint');
+    // THE VISITOR'S EXPIRATION, CLASSIFICATION AND NOTICE do not depend on one another, so they run at once. All three stand
+    // before the conversation is created, which decides from the classification tag.
+    await Promise.all([
+      (async () => {
+        try {
+          await (d.chime ?? chimeIdentity).send(new PutAppInstanceUserExpirationSettingsCommand({
+            AppInstanceUserArn: userArn,
+            ExpirationSettings: { ExpirationDays: GUEST_LIFETIME_DAYS, ExpirationCriterion: 'CREATED_TIMESTAMP' },
+          }));
+        } catch (err) {
+          // A VISITOR WHO NEVER EXPIRES IS NOT A VISITOR: refused rather than left behind forever.
+          throw new GuestRefused('unavailable', `the visitor's expiration could not be set: ${(err as Error)?.name || 'error'}`);
+        }
+      })(),
+      (d.tag ?? tagIdentity)(person.personId, c.classification),
+      (async () => {
+        try {
+          await (d.audit ?? recordAccess)({
+            _auditEvent: 'guest_notice_shown',
+            timestamp: new Date(nowMs).toISOString(),
+            personId: person.personId,
+            personArn: userArn,
+            issuer: c.issuerId,
+            noticeVersion: c.settings.noticeVersion,
+          });
+        } catch (err) {
+          throw new GuestRefused('unavailable', `the notice shown could not be recorded: ${(err as Error)?.message || 'error'}`);
+        }
+      })(),
+    ]);
+    mark('visitor');
 
     const invoked = await lambdaOf(d).send(new InvokeCommand({
       FunctionName: creator,
@@ -419,36 +463,51 @@ export async function guestStart(event: any, d: GuestDeps = {}): Promise<HttpRes
     if (!created?.ok || !created.channelArn || !created.channelId) {
       throw new GuestRefused('unavailable', `the visitor's conversation could not be opened: ${created?.error || invoked?.FunctionError || 'no answer'}`);
     }
+    mark('conversation');
+    const { channelArn, channelId } = created as { channelArn: string; channelId: string };
 
-    let signed;
-    try {
-      signed = await signGuestToken({
-        keyArn: c.signingKeyArn, kid: c.signingKid, iss: c.issuerUri, aud: c.deploymentId,
-        sub: subject, ch: created.channelId, ttlSeconds: c.settings.tokenMinutes * 60,
-      }, { kms: d.kms, now: () => nowMs });
-    } catch (err) {
-      if ((err as { name?: string }).name === 'ThrottlingException') guestMetric('GuestSigningThrottled');
-      throw new GuestRefused('unavailable', `the guest token could not be signed: ${(err as Error)?.name || 'error'}`);
-    }
-
+    // THE VISITOR'S TOKEN AND TOKEN FAMILY need only the conversation, so they are made at once; the family is written before
+    // its first refresh credential, which names it. A visit whose token cannot be signed is refused with no session vended
+    // and no start counted, so those two follow.
     const familyId = randomUUID();
     const sessionEndsAt = now + GUEST_LIFETIME_HOURS * 3600;
-    await docOf(d).send(new PutCommand({
-      TableName: tokensTable,
-      Item: tokenRecordOf('guest-family', familyId, {
-        channelArn: created.channelArn, personArn: userArn, issuer: c.issuerId, expiresAt: sessionEndsAt, status: 'active',
-      }),
-      ConditionExpression: 'attribute_not_exists(pk)',
-    }));
-    const refresh = await issueRefresh(tokensTable, c, {
-      familyId, subject, sessionEndsAt, channelArn: created.channelArn, personArn: userArn,
-    }, now, d);
-    const session = await vendGuestSession({
-      personId: person.personId, channelId: created.channelId, classification: c.classification, roleArn: c.guestRoleArn,
-    }, { sts: d.sts });
-    // THE FUNNEL'S FIRST STAGE (B12), on the visitor and the conversation their journey is named by. The
-    // archive is its one count: no metric beside it.
-    await recordFunnelStage({ stage: 'guest_started', personArn: userArn, journeyChannelArn: created.channelArn }, d.funnel);
+    const [signed, refresh] = await Promise.all([
+      (async () => {
+        try {
+          return await signGuestToken({
+            keyArn: c.signingKeyArn, kid: c.signingKid, iss: c.issuerUri, aud: c.deploymentId,
+            sub: subject, ch: channelId, ttlSeconds: c.settings.tokenMinutes * 60,
+          }, { kms: d.kms, now: () => nowMs });
+        } catch (err) {
+          if ((err as { name?: string }).name === 'ThrottlingException') guestMetric('GuestSigningThrottled');
+          throw new GuestRefused('unavailable', `the guest token could not be signed: ${(err as Error)?.name || 'error'}`);
+        }
+      })(),
+      (async () => {
+        await docOf(d).send(new PutCommand({
+          TableName: tokensTable,
+          Item: tokenRecordOf('guest-family', familyId, {
+            channelArn, personArn: userArn, issuer: c.issuerId, expiresAt: sessionEndsAt, status: 'active',
+          }),
+          ConditionExpression: 'attribute_not_exists(pk)',
+        }));
+        return issueRefresh(tokensTable, c, {
+          familyId, subject, sessionEndsAt, channelArn, personArn: userArn,
+        }, now, d);
+      })(),
+    ]);
+    mark('tokens');
+    const [session] = await Promise.all([
+      vendGuestSession({
+        personId: person.personId, channelId: channelId, classification: c.classification, roleArn: c.guestRoleArn,
+      }, { sts: d.sts }),
+      // THE FUNNEL'S FIRST STAGE (B12), on the visitor and the conversation their journey is named by. The
+      // archive is its one count: no metric beside it.
+      recordFunnelStage({ stage: 'guest_started', personArn: userArn, journeyChannelArn: channelArn }, d.funnel),
+    ]);
+    mark('session');
+    // EVERY GUEST START SAYS WHERE ITS TIME WENT, so a slow start is read from the log rather than guessed at.
+    console.log(JSON.stringify({ _guestStartTiming: steps, totalMs: Date.now() - startedAt }));
     // The classification the session is vended at, under the exchange's one wire field.
     const accessClass = c.classification;
     return reply(event, 200, {

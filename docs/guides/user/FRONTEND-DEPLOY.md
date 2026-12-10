@@ -168,7 +168,7 @@ The managed-rules WAF and the IP allowlist are independent: run either, both, or
 
 - **Private S3 origin** reached only through CloudFront (Origin Access Control, SigV4-signed origin requests; no public bucket).
 - **SPA routing**: `403`/`404` from S3 are served the app shell (`/index.html`, `200`) so client-side routes, refreshes and email deep links resolve.
-- **Security response headers**: HSTS (1 year, preload), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `X-Frame-Options: DENY` (anti-clickjacking). A Content-Security-Policy is left to the deployer: a strict CSP must enumerate your Cognito, Amazon Chime SDK and API Gateway origins.
+- **Security response headers**: HSTS (1 year, preload), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `X-Frame-Options: DENY` (anti-clickjacking). The chat app carries its Content-Security-Policy in its own page (`frontend/packages/chat/index.html`). Its `connect-src` names the AWS service hosts and, written at build from `VITE_ISSUERS`, each sign-in issuer's discovery, issuer and token endpoint origins (`signInOrigins.ts`). The token endpoint's origin is read from the issuer's discovery document when `gen-frontend-env.mjs` runs; for another Cognito pool it is that pool's managed login domain. If that document cannot be read, the script warns, and sign-in through that issuer is refused by the page until the env is written again.
 - **HTTPS only** (HTTP redirects to HTTPS), HTTP/2 and HTTP/3, TLS 1.2_2021 floor.
 
 ## Teardown

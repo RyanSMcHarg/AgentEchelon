@@ -101,8 +101,8 @@ describe('a function given a template read is told the root that read names', ()
     expectEveryReaderKnowsItsRoot(notifications(), ['ProactiveBriefingFunction']);
   });
 
-  it('the admin notification channel and the admin alert poster', () => {
+  it('the admin notification channel and the admin notice run', () => {
     const resources = adminServicesTemplate().toJSON().Resources as Resources;
-    expectEveryReaderKnowsItsRoot(resources, ['ProvisionFn', 'AdminAlertPoster']);
+    expectEveryReaderKnowsItsRoot(resources, ['ProvisionFn', 'AdminNoticeRun']);
   });
 });

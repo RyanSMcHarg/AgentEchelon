@@ -11,7 +11,7 @@
  * revocation left for the retry).
  */
 import { SecretUnavailable, __resetSecretCacheForTests as resetSharedSecretCache, readCachedSecret } from '../secret-cache.js';
-import { connectorSecretNames } from '../../../../lib/config/connectors.js';
+import { connectorSecretNames } from '../../../../lib/config/connectors';
 
 type Sender = { send(command: unknown): Promise<any> };
 

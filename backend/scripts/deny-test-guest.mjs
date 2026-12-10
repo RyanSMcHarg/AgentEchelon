@@ -39,7 +39,7 @@
  * Each run is recorded, dated, in docs/guides/admin/GUEST-ISSUER.md ("Verified by").
  */
 import { createRequire } from 'node:module';
-import { CloudFormationClient, DescribeStacksCommand, DescribeStackResourcesCommand, GetTemplateCommand } from '@aws-sdk/client-cloudformation';
+import { CloudFormationClient, DescribeStacksCommand, GetTemplateCommand } from '@aws-sdk/client-cloudformation';
 import { IAMClient, SimulatePrincipalPolicyCommand } from '@aws-sdk/client-iam';
 import { SSMClient, GetParameterCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
@@ -50,6 +50,7 @@ import {
 } from '@aws-sdk/client-chime-sdk-messaging';
 
 const require = createRequire(import.meta.url);
+const { listStackResources } = require('./lib/stack-resources.cjs');
 const { resolveStackPrefix, resolveInstanceName } = require('./lib/stack-lookup.cjs');
 const { GUEST_ROUTES } = require('../lib/constructs/trusted-issuers.js');
 
@@ -75,7 +76,7 @@ async function outputsOf(stackName) {
 }
 
 async function physicalId(stackName, logicalPrefix, type) {
-  const r = await cfn.send(new DescribeStackResourcesCommand({ StackName: stackName }));
+  const r = ({ StackResources: await listStackResources(cfn, stackName) });
   const hit = (r.StackResources || []).find((x) => x.LogicalResourceId?.startsWith(logicalPrefix) && x.ResourceType === type);
   if (!hit?.PhysicalResourceId) throw new Error(`${stackName} has no ${type} ${logicalPrefix}*`);
   return hit.PhysicalResourceId;
