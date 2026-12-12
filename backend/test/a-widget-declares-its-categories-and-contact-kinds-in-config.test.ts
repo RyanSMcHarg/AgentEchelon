@@ -20,8 +20,8 @@ const EXAMPLE = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deploy.co
 
 describe('a widget declaration', () => {
   it('is empty where the deployment declares none', () => {
-    expect(widgetDeclarations({})).toEqual({ categories: [], contactKinds: [], phoneConsent: null, guestNotice: null });
-    expect(widgetDeclarations({ widgetConversationCategories: '', widgetContactKinds: '', widgetPhoneConsent: '', widgetGuestNotice: '' })).toEqual({ categories: [], contactKinds: [], phoneConsent: null, guestNotice: null });
+    expect(widgetDeclarations({})).toEqual({ categories: [], contactKinds: [], phoneConsent: null, guestNotice: null, guestSignIn: true, guestRegistration: true });
+    expect(widgetDeclarations({ widgetConversationCategories: '', widgetContactKinds: '', widgetPhoneConsent: '', widgetGuestNotice: '' })).toEqual({ categories: [], contactKinds: [], phoneConsent: null, guestNotice: null, guestSignIn: true, guestRegistration: true });
     expect(widgetDeclarationLine('VITE_WIDGET_PHONE_CONSENT', null)).toBe('# VITE_WIDGET_PHONE_CONSENT - not declared');
     expect(widgetDeclarationLine('VITE_WIDGET_CONTACT_KINDS', [])).toBe('# VITE_WIDGET_CONTACT_KINDS - not declared');
   });
@@ -103,5 +103,31 @@ describe('a widget declaration', () => {
     for (const file of [['messaging', 'useConversationList.ts'], ['components', 'ConversationList.tsx'], ['components', 'ContactForm.tsx']]) {
       expect(read(...file)).not.toMatch(/'(?:admin|blog|recruiter|client)'/);
     }
+  });
+});
+
+describe('a host that offers sign-up itself', () => {
+  it('declares the widget shows no registration form of its own, and a declaration that is not a boolean is refused', () => {
+    expect(widgetDeclarations({}).guestRegistration).toBe(true);
+    expect(widgetDeclarations({ widgetGuestRegistration: false }).guestRegistration).toBe(false);
+    expect(() => widgetDeclarations({ widgetGuestRegistration: 'no' })).toThrow(/widgetGuestRegistration is true or false/);
+  });
+
+  it('drops the registration path from the widget\'s upgrade paths, and keeps the sign-in path', () => {
+    const gen = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'gen-frontend-env.mjs'), 'utf8');
+    expect(gen).toMatch(/p === 'claim' && declarations\?\.guestRegistration === false/);
+  });
+});
+
+describe('a host that offers sign-in itself', () => {
+  it('declares the widget offers a visitor no Sign in of its own, and a declaration that is not a boolean is refused', () => {
+    expect(widgetDeclarations({}).guestSignIn).toBe(true);
+    expect(widgetDeclarations({ widgetGuestSignIn: false }).guestSignIn).toBe(false);
+    expect(() => widgetDeclarations({ widgetGuestSignIn: 'no' })).toThrow(/widgetGuestSignIn is true or false/);
+  });
+
+  it('drops the visitor\'s sign-in path from the widget\'s upgrade paths, and keeps its registration', () => {
+    const gen = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'gen-frontend-env.mjs'), 'utf8');
+    expect(gen).toMatch(/p === 'bind' && declarations\?\.guestSignIn === false/);
   });
 });

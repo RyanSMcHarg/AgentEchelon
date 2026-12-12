@@ -41,6 +41,8 @@ export interface RefusalInput {
   channelClassification: string;
   /** The person's clearance; undefined when it could not be resolved. */
   userClearance?: string;
+  /** Every classification the person holds (ADR-073), `userClearance` the default among them; absent means that one alone. */
+  userHeld?: readonly string[];
   copy?: AssistantCopy;
   registry: RefusalRegistry;
 }
@@ -84,11 +86,13 @@ function outputNoun(copy: AssistantCopy | undefined, need: IntentNeed): string {
 
 export function composeRefusal(input: RefusalInput): ComposedRefusal {
   const { need, channelClassification, userClearance, copy, registry } = input;
+  // WHAT THE PERSON REACHES IS WHAT ANY CLASSIFICATION THEY HOLD GRANTS (ADR-073), so a person is never told to ask for access they hold.
+  const reach = (): string[] => [...new Set([userClearance!, ...(input.userHeld ?? [])].flatMap((c) => registry.grantsFor(c)))];
 
   if (!need) {
     const refusal = line(copy, 'capabilityNotOffered');
     if (userClearance === undefined) return { refusal };
-    const reachesAnotherConversation = registry.grantsFor(userClearance)
+    const reachesAnotherConversation = reach()
       .some((c) => c !== channelClassification && registry.isConversational(c));
     return reachesAnotherConversation
       ? { refusal }
@@ -99,7 +103,7 @@ export function composeRefusal(input: RefusalInput): ComposedRefusal {
   const refusal = line(copy, 'capabilityUnavailable', { output });
   if (userClearance === undefined) return { refusal };
 
-  const offering = registry.grantsFor(userClearance).filter((c) => c !== channelClassification
+  const offering = reach().filter((c) => c !== channelClassification
     && registry.isConversational(c)
     && registry.produces(c, need));
   if (!offering.length) {

@@ -51,13 +51,14 @@ const REGION = process.env.AWS_REGION || 'us-east-1';
 // THE SAME INSTANCE validate.mjs resolves (AE_INSTANCE_NAME, E2E_INSTANCE_NAME, INSTANCE_NAME or SSM_ROOT), so a
 // cleanup run by validate addresses the deployment under test and never the default one.
 const { resolveInstanceName } = createRequire(import.meta.url)('./lib/stack-lookup.cjs');
-const { appInstanceArnOf, personIdFromArn } = createRequire(import.meta.url)('./lib/person-arn.cjs');
+const { appInstanceArnOf, personIdFromArn, userArnFor } = createRequire(import.meta.url)('./lib/person-arn.cjs');
 const { teamRoomRunsToClear, deadlineTimersToDelete, peopleAmong, isTeamRoom, teamRoomClearing, seededAccountTeamEmails, ACCOUNT_TEAM_GROUP, recordsNamingDeleted } = createRequire(import.meta.url)('./lib/reset-demo.cjs');
 const INSTANCE = resolveInstanceName(process.env);
 const SECRET_NAME = process.env.TEST_SECRET_NAME || 'agent-interface/test-credentials';
 const APPLY = process.argv.includes('--apply');
 const ARCHIVED = process.argv.includes('--archived');
 const CLEAR_TEAM_ROOMS = process.argv.includes('--clear-team-rooms');
+const CAST_IDS = createRequire(import.meta.url)('./lib/reset-demo.cjs').castIdsOf(process.argv.find((a) => a.startsWith('--cast='))?.slice('--cast='.length));
 const sinceArg = process.argv.find((a) => a.startsWith('--created-since='))?.slice('--created-since='.length);
 
 if (ARCHIVED === Boolean(sinceArg)) {
@@ -179,6 +180,8 @@ async function readTestUserArns() {
     if (appInstanceArnOf(arn) === appInstanceArn) arns.push(arn);
     else console.log(`  skipped test user ${sub}: its AppInstanceUser is in another app instance`);
   }
+  // A FEDERATED CAST IS NAMED (`--cast`): it has no account in the pool for the secret's addresses to find.
+  for (const id of CAST_IDS) arns.push(userArnFor(appInstanceArn, id));
   return [...new Set(arns)];
 }
 

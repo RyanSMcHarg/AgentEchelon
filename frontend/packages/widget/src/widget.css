@@ -85,9 +85,11 @@ html, body, #root {
   flex-direction: column;
   overflow: hidden;
   background: var(--surface-0);
-  border: 1px solid var(--surface-200);
+  /* THE PANEL STANDS OFF THE HOST PAGE. It sits a few pixels inside a transparent frame, so a wide shadow is cut off at the
+     frame edge and reads as no edge at all: a firmer border and a tight, dark shadow that fits inside the frame. */
+  border: 1px solid var(--surface-300);
   border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-xl);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.04), 0 2px 4px rgb(0 0 0 / 0.14), 0 4px 8px rgb(0 0 0 / 0.16);
 }
 
 .aeaw__header {
@@ -584,11 +586,11 @@ body:has(.aeinv) { background: var(--surface-50); }
 
 /* A phone's panel fills the screen, and the launcher gives way to it. The frame's own width is the viewport here, and the
    closed frame is only the launcher's size, so the rule applies while the panel is open: closed, the launcher keeps its inset. */
-@media (max-width: 768px) {
-  .aeaw:has(.aeaw__window:not([hidden])) { padding: 0; }
-  .aeaw__window { border: none; border-radius: 0; }
-  .aeaw__window:not([hidden]) + .aeaw__launcher { display: none; }
-}
+/* A PHONE'S PANEL IS THE WHOLE SCREEN (`aeaw--phone`, from the loader's `phone=1`). Not a width query: inside the frame the
+   viewport is the frame, narrow on a desktop too, and the query would take the panel's border and shadow away there. */
+.aeaw--phone:has(.aeaw__window:not([hidden])) { padding: 0; }
+.aeaw--phone .aeaw__window { border: none; border-radius: 0; }
+.aeaw--phone .aeaw__window:not([hidden]) + .aeaw__launcher { display: none; }
 
 /* A CONVERSATION'S MEETING in the panel (meeting/WidgetMeeting.tsx): the shared room fills the panel's body, not the viewport. */
 .aeaw__meeting-view { display: flex; flex: 1; min-height: 0; }

@@ -1246,7 +1246,7 @@ export const handler = async (event: AsyncProcessorEvent, context?: TurnContext)
         conversationType: typeof event.conversationType === 'string' ? event.conversationType : undefined,
         userLanguage: event.userLanguage,
         ...(personTurn ? {
-          clearance: clearanceSet(event.userClearance, (t) => defaultProfileRegistry.grantsFor(t)),
+          clearance: clearanceSet(event.userClearance, (t) => defaultProfileRegistry.reachOf({ token: t, adminPlane: false, held: event.userHeld })),
           preferences: { ...(event.replyPreferences ?? {}), ...(event.preferredLanguage ? { [PREFERRED_LANGUAGE_KEY]: event.preferredLanguage } : {}) },
           displayName: event.senderDisplayName,
         } : {}),

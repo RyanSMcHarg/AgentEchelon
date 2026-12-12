@@ -53,7 +53,7 @@ import { GuestIssuer } from '../constructs/guest-issuer';
 import { GUEST_VISITOR_TYPE, upgradePathsOf } from '../config/conversation-types';
 import { dataPlaneAliasInvoke, grantServerEventAppend } from '../constructs/server-event-writer';
 import { InvitationLinkIssuer } from '../constructs/invitation-link-issuer';
-import { clearanceGroups } from '../constructs/clearance-groups';
+import { clearanceGroups, listClearanceGroups } from '../constructs/clearance-groups';
 import { MEMBERSHIP_GROUP_PRECEDENCE_BASE, registryPathOf } from '../config/profiles';
 import { registryReadStatements } from '../constructs/profile-registry-readers';
 import {
@@ -638,6 +638,15 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
       sid: 'InviteeExpiration',
       actions: ['chime:PutAppInstanceUserExpirationSettings'],
       resources: [`${props.appInstanceArn}/user/*`],
+    }));
+    // An expired AppInstanceUser is deleted, so the one identity every service path bears can never be given an expiration,
+    // whatever ARN the exchange is handed (tenet D3: the handler names only the invitee or visitor it minted; IAM refuses the
+    // rest). One deny on this role covers this grant and the guest issuer's `GuestExpiration`, which lands on the same role.
+    credentialExchangeRole.addToPolicy(new iam.PolicyStatement({
+      sid: 'NeverExpiresTheServiceAdmin',
+      effect: iam.Effect.DENY,
+      actions: ['chime:PutAppInstanceUserExpirationSettings'],
+      resources: [serviceAdminArnOf(props.appInstanceArn)],
     }));
     // A DASHBOARD READ IS VENDED AFTER THE CONVERSATION CHECK THE PRESIGNER MAKES (DESIGN-CONVERSATION-DASHBOARDS section 4): the
     // caller's membership, looked up bearing the service admin by its exact ARN and never the caller (tenet D1), the
@@ -1257,6 +1266,10 @@ export class IdentityStack extends cdk.Stack implements RouteSource {
       for (const group of clearanceGroups(this, value, userPool.userPoolId)) {
         group.addDependency(userPool.node.defaultChild as cognito.CfnUserPool);
       }
+    }
+    // A GROUP THAT CLEARS A LIST (ADR-073) is built here too: it names no single classification whose stack could own it.
+    for (const group of listClearanceGroups(this, userPool.userPoolId)) {
+      group.addDependency(userPool.node.defaultChild as cognito.CfnUserPool);
     }
 
     // MEMBERSHIP GROUPS (DESIGN-CONVERSATION-TYPES §6): `ops`, which a conversation type adds its people

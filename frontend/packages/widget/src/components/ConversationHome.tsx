@@ -128,6 +128,18 @@ function SignedInHome({ session, visible, onUnreadChange, Conversation = Convers
     return true;
   }, [session, navigate]);
 
+  // A PERSON ALWAYS BEGINS IN THEIR OWN CONVERSATION (DESIGN-EVENT-TARGETS 14.6): one with none yet, once the first full read says
+  // so, has it opened or found for them, with nothing to press. Only an administrator is offered a start by hand.
+  const [opening, setOpening] = useState<'idle' | 'opening' | 'failed'>('idle');
+  const ownAsked = useRef(false);
+  useEffect(() => {
+    if (ownAsked.current || !list.loaded || list.rows.length || open || openRequest) return;
+    if (session.kind !== 'signed-in' || !session.bearer) return;
+    ownAsked.current = true;
+    setOpening('opening');
+    void start().then((opened) => setOpening(opened ? 'idle' : 'failed'));
+  }, [list.loaded, list.rows.length, open, openRequest, session, start]);
+
   useEffect(() => {
     if (openRequest) navigate(openRequest.conversationArn);
     // Only a new request, not a re-render with the same one.
@@ -171,7 +183,7 @@ function SignedInHome({ session, visible, onUnreadChange, Conversation = Convers
       ) : tab === 'all' ? (
         <AllMemberships rows={list.allRows} onOpen={openRow} />
       ) : (
-        <ConversationList rows={list.rows} loading={list.loading} truncated={list.truncated} error={list.error} onOpen={openRow} onStart={session.kind === 'signed-in' && session.bearer ? start : undefined} />
+        <ConversationList rows={list.rows} loading={list.loading} truncated={list.truncated} error={list.error} onOpen={openRow} opening={opening} onStart={isAdmin && session.kind === 'signed-in' && session.bearer ? start : undefined} />
       )}
     </div>
   );

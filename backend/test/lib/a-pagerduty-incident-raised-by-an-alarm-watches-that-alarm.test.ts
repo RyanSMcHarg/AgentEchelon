@@ -41,12 +41,12 @@ const ROOM = `arn:aws:chime:us-east-1:${ACCOUNT}:app-instance/11111111-2222-3333
  * the one PagerDuty generates from the alarm's trigger (it names the metric and threshold, not the alarm), and the key is the alarm.
  */
 const trigger = (incident: Record<string, unknown> = {}) => ({
-  source: 'aws.partner/pagerduty.com/stratum-Checkout', 'detail-type': 'PagerDuty Webhook', time: '2026-12-03T19:31:12Z', id: 'env-1',
+  source: 'aws.partner/pagerduty.com/example-Checkout', 'detail-type': 'PagerDuty Webhook', time: '2026-12-03T19:31:12Z', id: 'env-1',
   detail: {
     id: '00000000-0000-4000-8000-000000000013', event: 'incident.trigger', created_on: '2026-12-03T19:31:12Z',
     incident: {
       id: 'QEXAMPLE0000013', incident_number: 13, title: 'Average SuccessRate LessThanThreshold 90.0',
-      html_url: 'https://stratum.pagerduty.com/incidents/QEXAMPLE0000013', incident_key: ALARM, status: 'triggered',
+      html_url: 'https://example.pagerduty.com/incidents/QEXAMPLE0000013', incident_key: ALARM, status: 'triggered',
       service: { id: 'PSVC001', summary: 'Checkout' }, assignments: [{ assignee: { id: 'PUSER01', summary: 'Jordan Reyes' } }],
       ...incident,
     },
@@ -59,7 +59,7 @@ describe('the receiver keeps the alarm the incident was raised from, on its reco
     expect(read.service).toBe('PSVC001');
     expect(read.keyAlarm).toBe(ALARM);
     expect(read.shown).toEqual({ number: 13, title: 'Average SuccessRate LessThanThreshold 90.0' });
-    expect(read.ref).toEqual({ recordId: 'QEXAMPLE0000013', url: 'https://stratum.pagerduty.com/incidents/QEXAMPLE0000013' });
+    expect(read.ref).toEqual({ recordId: 'QEXAMPLE0000013', url: 'https://example.pagerduty.com/incidents/QEXAMPLE0000013' });
   });
 
   it('DENY: a key of any other shape names no candidate, and a service id of any other shape names no service', () => {

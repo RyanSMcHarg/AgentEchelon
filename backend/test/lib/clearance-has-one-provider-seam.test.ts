@@ -65,6 +65,13 @@ describe('the provider is replaceable without touching what a group means', () =
     expect((await mod.resolveUserClearance(person('u3'))).clearance).toBe('premium');
   });
 
+  it('answers every classification the person holds beside the default, so a turn decides from the whole set (ADR-073)', async () => {
+    mod.__setClearanceSourceForTests(sourceOf(['basic', 'premium']));
+    const answer = await mod.resolveUserClearance(person('u3-held'));
+    expect(answer.clearance).toBe('premium');
+    expect(answer.held).toEqual(expect.arrayContaining(['basic', 'premium']));
+  });
+
   it('resolves to nothing when the provider throws, never to a guess', async () => {
     mod.__setClearanceSourceForTests(sourceOf(new Error('directory unreachable')));
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});

@@ -1,4 +1,5 @@
 import { TARGET_MISMATCH_LOG, receivedTargetMismatch } from '../utils/targetIntegrity';
+import { sendARefusedConversationCallAgain } from '@ae/shared/services/refusedConversationCall.ts';
 import {
   ChimeSDKMessagingClient,
   DeleteChannelMembershipCommand,
@@ -213,9 +214,45 @@ async function renameClientFor(channelArn: string): Promise<ChimeSDKMessagingCli
  * `adminChime.ts`, which vends its own scoped credentials via the same
  * shared `exchangeCredentials` primitive this file uses for the chat plane.
  */
+/** The result type of an Amazon Chime SDK messaging command, read off the command so each call site keeps its typed answer. */
+type OutputOf<C> = C extends { resolveMiddleware: (...args: never[]) => (args: never) => Promise<{ output: infer O }> } ? O : never;
+
 class ChimeService {
   private messagingClient: ChimeSDKMessagingClient | null = null;
   private userArn: string | null = null;
+  private idToken: string | null = null;
+  /**
+   * A SESSION PER CONVERSATION THE DEFAULT SESSION DOES NOT REACH (ADR-073). A person may hold several classifications, and a
+   * session acts in one: the default session is vended at the person's default classification. A conversation of another held
+   * classification is acted in through a session vended for that conversation, which the exchange chooses and narrows to it.
+   */
+  private conversationClients = new Map<string, ChimeSDKMessagingClient>();
+
+  /**
+   * Send a command through the default session; a command naming a conversation that IAM refuses is retried once through a
+   * session vended for that conversation, which is kept for it. The request names the conversation, never a classification, so a
+   * person whose holdings one classification covers never takes the second path, and nobody reaches more than they hold.
+   */
+  private async send<C extends { input: object; resolveMiddleware: unknown }>(command: C): Promise<OutputOf<C>> {
+    const sdkCommand = command as unknown as Parameters<ChimeSDKMessagingClient['send']>[0];
+    const channelArn = (command.input as { ChannelArn?: string }).ChannelArn;
+    const kept = channelArn ? this.conversationClients.get(channelArn) : undefined;
+    if (kept) return await kept.send(sdkCommand) as OutputOf<C>;
+    try {
+      return await (this.messagingClient as ChimeSDKMessagingClient).send(sdkCommand) as OutputOf<C>;
+    } catch (err) {
+      const name = (err as { name?: string })?.name;
+      if (!channelArn || !this.idToken || (name !== 'AccessDeniedException' && name !== 'ForbiddenException')) throw err;
+      // THE CONVERSATION'S OWN SESSION waits out a tag still arriving in a new conversation (`@ae/shared/services/refusedConversationCall.ts`).
+      const client = sendARefusedConversationCallAgain(new ChimeSDKMessagingClient({
+        region: REGION,
+        credentials: exchangeCredentialsProvider(this.idToken, { channelArn }),
+      }));
+      const answer = await client.send(sdkCommand) as OutputOf<C>;
+      this.conversationClients.set(channelArn, client);
+      return answer;
+    }
+  }
 
   /**
    * Initialize the Chime SDK clients with credentials from the credential exchange
@@ -229,6 +266,8 @@ class ChimeService {
         throw new Error('The Amazon Chime SDK needs the credential exchange (VITE_PERSON_API_URL)');
       }
       const credentials = exchangeCredentialsProvider(idToken);
+      this.idToken = idToken;
+      this.conversationClients.clear();
 
       // Initialize Chime SDK clients
       this.messagingClient = new ChimeSDKMessagingClient({
@@ -353,7 +392,7 @@ class ChimeService {
       let pages = 0;
 
       do {
-        const response = await this.messagingClient.send(
+        const response = await this.send(
           new ListChannelMembershipsForAppInstanceUserCommand({
             AppInstanceUserArn: this.userArn,
             ChimeBearer: this.userArn,
@@ -420,7 +459,7 @@ class ChimeService {
       : `${APP_INSTANCE_ARN}/channel/${conversationIdOrArn}`;
 
     try {
-      const response = await this.messagingClient.send(
+      const response = await this.send(
         new DescribeChannelCommand({
           ChannelArn: channelArn,
           ChimeBearer: this.userArn,
@@ -541,7 +580,7 @@ class ChimeService {
         };
       }
 
-      const response = await this.messagingClient.send(
+      const response = await this.send(
         new SendChannelMessageCommand(command as any)
       );
 
@@ -571,7 +610,7 @@ class ChimeService {
     if (!this.messagingClient || !this.userArn) {
       throw new Error('Chime SDK not initialized');
     }
-    const response = await this.messagingClient.send(
+    const response = await this.send(
       new ListChannelMessagesCommand({ ChannelArn: channelArn, ChimeBearer: this.userArn, MaxResults: 50 }),
     );
     return (response.ChannelMessages || []).some((msg) => {
@@ -598,7 +637,7 @@ class ChimeService {
     trackEvent('channel_messages_listed', { channelArn });
 
     try {
-      const response = await this.messagingClient.send(
+      const response = await this.send(
         new ListChannelMessagesCommand({
           ChannelArn: channelArn,
           ChimeBearer: this.userArn,
@@ -727,7 +766,7 @@ class ChimeService {
     }
 
     try {
-      const response = await this.messagingClient.send(
+      const response = await this.send(
         new ListChannelMembershipsCommand({
           ChannelArn: channelArn,
           ChimeBearer: this.userArn,
@@ -757,7 +796,7 @@ class ChimeService {
       throw new Error('Chime SDK not initialized');
     }
     try {
-      const response = await this.messagingClient.send(
+      const response = await this.send(
         new ListChannelModeratorsCommand({
           ChannelArn: channelArn,
           ChimeBearer: this.userArn,
@@ -788,7 +827,7 @@ class ChimeService {
     const trimmed = name.trim();
     if (!trimmed) throw new Error('Title cannot be empty');
     // DescribeChannel (in the default `view` cap) to preserve Mode + Metadata.
-    const described = await this.messagingClient.send(
+    const described = await this.send(
       new DescribeChannelCommand({ ChannelArn: channelArn, ChimeBearer: this.userArn })
     );
     const client = await renameClientFor(channelArn);
@@ -812,7 +851,7 @@ class ChimeService {
   async markConversationRead(channelArn: string): Promise<void> {
     if (!this.messagingClient || !this.userArn) return;
     try {
-      await this.messagingClient.send(
+      await this.send(
         new UpdateChannelReadMarkerCommand({
           ChannelArn: channelArn,
           ChimeBearer: this.userArn,
@@ -835,7 +874,7 @@ class ChimeService {
     if (!this.messagingClient || !this.userArn) {
       throw new Error('Chime SDK not initialized');
     }
-    await this.messagingClient.send(
+    await this.send(
       new DeleteChannelMembershipCommand({
         ChannelArn: channelArn,
         MemberArn: memberArn,

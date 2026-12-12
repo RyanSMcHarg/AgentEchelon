@@ -1069,9 +1069,10 @@ const DASHBOARD: ShippedMessageEntry = {
   name: 'dashboard',
   kind: 'message',
   description: 'The message a conversation dashboard opens from, and the words the dashboard itself shows',
-  fields: { state: 'value:text', time: 'value:text', conversation: 'value:text', started: 'value:text', settled: 'value:text' },
+  fields: { state: 'value:text', from: 'value:text', time: 'value:text', conversation: 'value:text', started: 'value:text', settled: 'value:text' },
   sections: {
     chat: { text: 'The dashboard is updated: {state} at {time} UTC.' },
+    'chat.changed': { text: 'The dashboard is updated: the alarm went from {from} to {state} at {time} UTC.' },
     'label.title': { text: 'Dashboard: {{conversation}}' },
     'label.titleUnnamed': { text: 'Conversation dashboard' },
     'label.about': { text: "The alarm this conversation watches and the metrics published beside it, over the last three hours, then this deployment's own assistant health. It updates whenever the alarm changes or a runbook step moves." },

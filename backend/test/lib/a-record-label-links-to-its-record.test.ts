@@ -15,7 +15,7 @@ import { linkedRecordLabel, renderRunWritten } from '../../lambda/src/lib/router
 import { routerVariables } from '../../lambda/src/lib/router/router-templates';
 import { shippedMessageTemplate } from '../../lambda/src/lib/shipped-message-templates';
 
-const LINK = 'https://stratum.pagerduty.com/incidents/Q1ABC23DEF';
+const LINK = 'https://example.pagerduty.com/incidents/Q1ABC23DEF';
 const ROOM = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst/channel/inc-11';
 /** The shipped owner task where no meetings are declared: its chat line and its email subject both say `label`. */
 const written = shippedMessageTemplate('incident-owner-task-no-call');
@@ -45,7 +45,7 @@ describe('the label the chat line says links to the record', () => {
   });
 
   it.each([
-    ['not https', 'http://stratum.pagerduty.com/incidents/Q1'],
+    ['not https', 'http://example.pagerduty.com/incidents/Q1'],
     ['carrying what closes a link', `${LINK})[x](https://evil.example`],
   ])('DENY: a record link %s links nothing', async (_why, link) => {
     expect(first((await render({ label: 'PagerDuty #11', record_link: link })).content)).toMatch(/^You own the incident for PagerDuty #11. /);

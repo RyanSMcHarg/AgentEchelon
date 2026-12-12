@@ -319,7 +319,7 @@ Notable refusals, by `code`, because a client reads the code rather than the mes
 | `400` | `CLASSIFICATION_NOT_CONVERSATIONAL` | An admin-plane classification. Refused for everyone, including an administrator who reaches it, because its assistant has no conversational runtime |
 | `400` | `INVALID_EXPIRATION_DAYS` | Not an integer from 1 to the deployment limit |
 | `400` | `INVALID_EXPIRATION_CRITERION` | Not one of the two criteria |
-| `403` | `TIER_FORBIDDEN` | The caller's groups do not resolve to a grant set containing `modelTier`. A combination this deployment has not declared reaches nothing rather than falling back |
+| `403` | `TIER_FORBIDDEN` | No classification the caller's groups clear grants `modelTier`. The check is the union of what each held classification grants, and nothing falls back |
 | `500` | `SERVER_MISCONFIG` | No `APP_INSTANCE_ARN`, or no assistant published for that classification |
 | `500` | `CONVERSATION_CREATION_FAILED` | Anything else, including a malformed body |
 

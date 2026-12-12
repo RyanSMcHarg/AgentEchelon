@@ -102,6 +102,20 @@ export function buildGuardrailPolicy(opts: { name: string; description?: string;
   };
 }
 
+/** The longest name Amazon Bedrock accepts for a guardrail. */
+export const GUARDRAIL_NAME_MAX = 50;
+
+/**
+ * A guardrail name Amazon Bedrock accepts, for any classification value. A name that fits is returned
+ * unchanged, so every deployed guardrail keeps its name; a longer one keeps its readable start and ends
+ * in a hash of the whole, so two long classifications never collide.
+ */
+export function guardrailNameOf(name: string): string {
+  if (name.length <= GUARDRAIL_NAME_MAX) return name;
+  const hash = crypto.createHash('sha256').update(name).digest('hex').slice(0, 8);
+  return `${name.slice(0, GUARDRAIL_NAME_MAX - hash.length - 1)}-${hash}`;
+}
+
 export class AgentGuardrails extends Construct {
   public readonly guardrailId: string;
   public readonly guardrailVersion: string;

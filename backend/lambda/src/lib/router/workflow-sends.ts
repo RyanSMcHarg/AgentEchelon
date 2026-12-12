@@ -216,40 +216,9 @@ export async function postReleasedText(args: { channelArn: string; botArn: strin
 }
 
 
-/** How long a refused send waits before it is tried once more. */
-export const DENIED_SEND_RETRY_MS = 3000;
-
 /** The service's own words for an error, bounded, for the log an operator reads when a send did not go out. */
 export function errorMessageOf(err: unknown): string {
   return String((err as Error)?.message ?? '').slice(0, 400);
-}
-
-/**
- * A SEND THE SERVICE REFUSED (`AccessDeniedException`) BEFORE ANY PART OF IT WENT OUT IS TRIED ONCE MORE, after a short wait. The same
- * assistant, posting to the same conversation on the same session, has been refused once and allowed on the next post (dev,
- * 2026-12-09: an approval card refused 21 seconds after the same session posted there), so a refusal is not taken as final on its
- * first answer. The second refusal is final, and the error goes to the caller. A part already posted is never posted again: the
- * work runs on a client that counts what it sent, and a refusal after a part went out is not retried.
- */
-export async function deniedOnceRetried<T, C extends { send: (...a: never[]) => Promise<unknown> }>(
-  post: (client: C) => Promise<T>,
-  opts: { client: C; step?: string; wait?: (ms: number) => Promise<void> },
-): Promise<T> {
-  let posted = 0;
-  const counting = new Proxy(opts.client, {
-    get(target, prop, receiver) {
-      if (prop !== 'send') return Reflect.get(target, prop, receiver);
-      return async (...a: never[]) => { const r = await target.send(...a); posted++; return r; };
-    },
-  });
-  try {
-    return await post(counting);
-  } catch (err) {
-    if ((err as Error)?.name !== 'AccessDeniedException' || posted > 0) throw err;
-    console.warn('[Router][event-workflow] a send was refused; it is tried once more', { step: opts.step, message: errorMessageOf(err) });
-    await (opts.wait ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms))))(DENIED_SEND_RETRY_MS);
-    return post(counting);
-  }
 }
 
 export async function sayWorkflowSend(args: Parameters<typeof sayWorkflowSendOutcome>[0]): Promise<boolean> {
@@ -378,7 +347,8 @@ async function sayWorkflowSendOutcome(args: {
     // ONE RESPONSE, IN AS MANY PARTS AS IT NEEDS (`sendInParts`), every part to the send's audience. The first part
     // carries the directive, so a person is emailed once. The Metadata stays within the service's cap: an email's own
     // words give way first (`withinMetadataCap`), and the email is still sent.
-    const sent = await deniedOnceRetried((client) => speakingAs({ botArn: args.botArn, channelArn: args.channelArn, purpose: 'event' }, () => sendInParts(client, {
+    // A REFUSAL IS RETRIED BY THE CLIENT, part by part, for as long as the conversation's tag may still be arriving (`../chime/refused-once.ts`).
+    const sent = await speakingAs({ botArn: args.botArn, channelArn: args.channelArn, purpose: 'event' }, () => sendInParts(chimeClient, {
       ChannelArn: args.channelArn,
       text: content,
       Type: ChannelMessageType.STANDARD,
@@ -386,7 +356,7 @@ async function sayWorkflowSendOutcome(args: {
       ChimeBearer: args.botArn,
       Metadata: JSON.stringify(withinMetadataCap(metadata, CHIME_METADATA_MAX)),
       ...(onePerson.length && { Target: onePerson.map((MemberArn) => ({ MemberArn })) }),
-    })), { client: chimeClient, step: args.step });
+    }));
     await recordRunMessageProcess(sent, args.channelArn, args.process);
     return 'posted';
   } catch (err) {

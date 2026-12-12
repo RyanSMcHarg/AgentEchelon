@@ -44,7 +44,7 @@ import { dataRemovalPolicy } from '../config/environment';
 import { meetingRequestsTableName } from '../config/meeting-requests';
 import { createHash } from 'node:crypto';
 import * as path from 'path';
-import { AgentGuardrails } from '../constructs/bedrock-guardrails';
+import { AgentGuardrails, guardrailNameOf } from '../constructs/bedrock-guardrails';
 import { guardrailCatalog } from '../config/guardrail-catalog';
 import {
   loadContextSourceCatalog,
@@ -449,7 +449,7 @@ export class AssistantsStack extends cdk.Stack {
 
     // ── Content guardrail (text) ────────────────────────────────────────────
     const guardrail = new AgentGuardrails(this, 'AssistantGuardrail', {
-      name: `${RES_PREFIX}-${classification}-guardrail`,
+      name: guardrailNameOf(`${RES_PREFIX}-${classification}-guardrail`),
     });
     // 4.6b: provision the deployment's SELECTABLE alternate guardrails from the catalog (the default
     // above is what GUARDRAIL_ID env points at). A profile SELECTS one via its guardrailId; the
@@ -459,9 +459,9 @@ export class AssistantsStack extends cdk.Stack {
       .filter((e) => e.key !== 'default')
       .map((e) => ({
         key: e.key,
-        name: `${RES_PREFIX}-${classification}-${e.key}-guardrail`,
+        name: guardrailNameOf(`${RES_PREFIX}-${classification}-${e.key}-guardrail`),
         gr: new AgentGuardrails(this, `AssistantGuardrail-${e.key}`, {
-          policy: { ...e.policy, name: `${RES_PREFIX}-${classification}-${e.key}-guardrail` },
+          policy: { ...e.policy, name: guardrailNameOf(`${RES_PREFIX}-${classification}-${e.key}-guardrail`) },
         }),
       }));
     // Publish the SELECTABLE guardrails (resolved ids + versions) so an operator / the admin console /
@@ -470,7 +470,7 @@ export class AssistantsStack extends cdk.Stack {
     new ssm.StringParameter(this, 'GuardrailsCatalogParam', {
       parameterName: deployOwnedAssistantKey(classification, 'guardrails'),
       stringValue: JSON.stringify([
-        { key: 'default', name: `${RES_PREFIX}-${classification}-guardrail`, guardrailId: guardrail.guardrailId, guardrailVersion: guardrail.guardrailVersion },
+        { key: 'default', name: guardrailNameOf(`${RES_PREFIX}-${classification}-guardrail`), guardrailId: guardrail.guardrailId, guardrailVersion: guardrail.guardrailVersion },
         ...alternateGuardrails.map((a) => ({ key: a.key, name: a.name, guardrailId: a.gr.guardrailId, guardrailVersion: a.gr.guardrailVersion })),
       ]),
       description: 'Selectable guardrails for this classification (SPEC-CONFIGURABLE-ASSISTANTS 4.6b): a profile.guardrailId picks one.',
@@ -486,7 +486,7 @@ export class AssistantsStack extends cdk.Stack {
     const imageGen = imageModelsAllowedFor(classification).length > 0;
     const externalImageGen = imageModelsAllowedFor(classification).some((k) => IMAGE_GEN_MODELS[k].hosting === 'external-http');
     const imageGuardrail = imageGen
-      ? new BattleImageGuardrails(this, 'BattleImageGuardrails', { name: `${RES_PREFIX}-${classification}-battle-image-guardrail` })
+      ? new BattleImageGuardrails(this, 'BattleImageGuardrails', { name: guardrailNameOf(`${RES_PREFIX}-${classification}-battle-image-guardrail`) })
       : undefined;
 
     // ── THE PROCESSOR'S OWN ROLE IS BOOTSTRAP ONLY (DESIGN-SEPARATE-ASSISTANTS-AND-DELEGATION, Phase 1b) ────────────────────────────────────────

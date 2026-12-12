@@ -1575,7 +1575,9 @@ your job now is to record their decision, not to make it again:
   },
 
   // A DASHBOARD THE WORKFLOW REQUIRES (DESIGN-CONVERSATION-DASHBOARDS section 5): one step, whose declared action publishes this
-  // conversation's dashboard on entry, so no model decides whether it is refreshed. Its outcome is the action's.
+  // conversation's dashboard on entry, so no model decides whether it is refreshed. Its outcome is the action's. The step is
+  // quiet (an action and no prompt): the dashboard's own message ("The dashboard is updated: ...") is what the room reads, so
+  // nothing else is said and no placeholder is posted for a reply that would only repeat it.
   dashboard_refresh: {
     initial: 'publishing',
     states: {
@@ -1584,7 +1586,6 @@ your job now is to record their decision, not to make it again:
         action: { tool: 'publish_dashboard' },
         onSuccess: 'published',
         onFailure: 'failed',
-        prompt: 'Say in one line that the dashboard is updated. Do not restate its figures.',
       },
       published: { transitions: [], terminal: 'success' },
       failed: { transitions: [], terminal: 'failure' },

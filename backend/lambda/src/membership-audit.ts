@@ -287,17 +287,17 @@ export async function resolveMemberClearance(memberArn: string): Promise<string 
  * from a token, what the exchange recorded it decided at their last sign-in (`lastSignIn`, C3). The evidence
  * is for a finding; `clearance` is never taken from it.
  */
-export async function memberClearanceOf(memberArn: string): Promise<{ clearance: string | null; adminPlane?: boolean; lastSignIn?: ClearanceEvidence[] }> {
+export async function memberClearanceOf(memberArn: string): Promise<{ clearance: string | null; adminPlane?: boolean; held?: string[]; lastSignIn?: ClearanceEvidence[] }> {
   try {
     // A PERSON DISABLED AT THEIR ISSUER IS EVALUATED TOO: their row stays active (the platform keeps no copy
     // of the issuer's state), so a clearance narrowed while they are disabled is evaluated now.
     const answer = await defaultDirectory().clearanceOf(memberArn);
     if (answer.state === 'none') return { clearance: NO_CLEARANCE };
     if (answer.state === 'undetermined') return { clearance: null, ...(answer.lastSignIn ? { lastSignIn: answer.lastSignIn } : {}) };
-    // `undefined` (no declared token for this combination) is unresolvable, which this function
-    // reports as null: skip rather than act on a clearance nobody declared.
+    // THE DEFAULT CLASSIFICATION AND EVERYTHING HELD (ADR-073): a member is in violation only when nothing they hold reaches the
+    // conversation. A person holding any classification has a default, so a combination nobody declared is audited, not skipped.
     // THE ADMIN PLANE HELD BESIDE THE TOKEN reaches admin conversations (`ProfileRegistry.holderOf`).
-    return { clearance: answer.token ?? null, ...(answer.adminPlane ? { adminPlane: true } : {}) };
+    return { clearance: answer.token ?? null, held: answer.held, ...(answer.adminPlane ? { adminPlane: true } : {}) };
   } catch (err: unknown) {
     const name = (err as { name?: string })?.name;
     if (name === 'UserNotFoundException') return { clearance: null }; // unresolvable — skip, do not act
@@ -622,7 +622,7 @@ async function evaluateMembership(channelArn: string, memberArn: string, adminAr
   try {
     if (kind === 'user' && sub) {
       // A human BELOW the channel's classification is the leak (they would see content above their clearance).
-      const { clearance: memberClearance, adminPlane, lastSignIn } = await memberClearanceOf(memberArn);
+      const { clearance: memberClearance, adminPlane, held, lastSignIn } = await memberClearanceOf(memberArn);
       // RECORDED, NOT SILENTLY SKIPPED. This returned with no log and no metric, which made the
       // control blind in exactly its own scenario: a person removed from their clearance group in the
       // console while still a member of a room resolves to no declared clearance, and the sweep and
@@ -648,7 +648,8 @@ async function evaluateMembership(channelArn: string, memberArn: string, adminAr
       }
       // A member holding the admin plane beside their token reaches an admin conversation.
       const reachesAdminPlane = adminPlane === true && profiles.adminPlaneValues().includes(channelClassification);
-      if (!reachesAdminPlane && isClassificationViolation(memberClearance, channelClassification)) {
+      const reachesThroughHeld = (held ?? []).some((h) => !isClassificationViolation(h, channelClassification));
+      if (!reachesAdminPlane && !reachesThroughHeld && isClassificationViolation(memberClearance, channelClassification)) {
         await handleViolation('member', channelArn, memberArn, sub, memberClearance, channelClassification, opts);
       }
     } else if (kind === 'bot') {

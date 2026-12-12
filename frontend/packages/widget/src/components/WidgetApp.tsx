@@ -42,7 +42,7 @@ import { widgetServesMeetings } from '../meeting/servesMeetings';
 import { useWidgetRing } from '../meeting/useWidgetRing';
 import { ringInOneTab } from '@ae/shared/meeting/services/meetingPresence.ts';
 import { startRingTone } from '@ae/shared/meeting/services/ringTone.ts';
-import {
+import { onAPhone,
   forgetMeeting, forgetPoppedOut, meetingToResume, poppedOutToFind, recordMeeting, RECORD_BEAT_MS, releaseMeeting,
   rememberedPanel, rememberPanel, rememberPoppedOut,
 } from '../meeting/frameMemory';
@@ -92,6 +92,17 @@ type Panel =
   /** `lost`: an earlier page of this tab popped it out, and this frame has not found it yet. */
   | { kind: 'poppedOut'; session: WidgetSession; lost?: boolean }
   | { kind: 'refused'; code: RefusalCode; retryAfterSeconds?: number };
+
+/** The endings of a guest visit that only mean it is over: a fresh one starts in their place. Opened elsewhere is not one of them. */
+const OVER: ReadonlySet<RefusalCode> = new Set(['expired', 'ended']);
+/** Where the frame remembers the notice version this visitor accepted, so a visit that ran out starts again without asking twice. */
+const ACCEPTED_NOTICE_KEY = 'ae-widget-guest-notice';
+function acceptedNotice(): string | null {
+  try { return typeof localStorage !== 'undefined' ? localStorage.getItem(ACCEPTED_NOTICE_KEY) : null; } catch { return null; }
+}
+function rememberNotice(version: string): void {
+  try { if (typeof localStorage !== 'undefined') localStorage.setItem(ACCEPTED_NOTICE_KEY, version); } catch { /* the visit still starts; the next one asks */ }
+}
 
 function refusalOf(err: unknown): Panel {
   if (err instanceof WidgetRefusal) return { kind: 'refused', code: err.code, retryAfterSeconds: err.retryAfterSeconds };
@@ -145,7 +156,23 @@ export function WidgetApp({ mode, deps = {} }: { mode: 'guest' | 'host' | 'signe
   const wasOpen = useRef(false);
   const visitRef = useRef<GuestVisit | null>(deps.visit ?? null);
   const popOutRef = useRef<PopOutHandle | null>(null);
-  const onRefused = useCallback((r: WidgetRefusal) => setPanel({ kind: 'refused', code: r.code, retryAfterSeconds: r.retryAfterSeconds }), []);
+  // A GUEST VISIT THAT RAN OUT STARTS AGAIN BY ITSELF: a visitor who accepted this notice is not shown "ended" and a button. The new
+  // visit starts once the panel is open (its check may need to be seen), at most once per page, so a start the server keeps refusing
+  // settles on its refusal instead of looping. A changed notice is shown again, because accepting it is the visitor's to do.
+  const restartPending = useRef(false);
+  const restartedOnce = useRef(false);
+  const restartsInstead = useCallback((code: RefusalCode): boolean => {
+    if (mode !== 'guest' || !OVER.has(code) || restartedOnce.current || acceptedNotice() !== guestNoticeVersion()) return false;
+    restartedOnce.current = true;
+    restartPending.current = true;
+    visitRef.current?.forget();
+    setPanel({ kind: 'starting' });
+    return true;
+  }, [mode]);
+  const onRefused = useCallback((r: WidgetRefusal) => {
+    if (restartsInstead(r.code)) return;
+    setPanel({ kind: 'refused', code: r.code, retryAfterSeconds: r.retryAfterSeconds });
+  }, [restartsInstead]);
 
   // ── the session ───────────────────────────────────────────────────────────────────────────────
   useEffect(() => {
@@ -200,7 +227,7 @@ export function WidgetApp({ mode, deps = {} }: { mode: 'guest' | 'host' | 'signe
     }
     const visit = visitRef.current ?? new GuestVisit('ae-widget-guest', { refresh: guestRefresh });
     visitRef.current = visit;
-    const offEnded = visit.onEnded((code) => setPanel({ kind: 'refused', code }));
+    const offEnded = visit.onEnded((code) => { if (!restartsInstead(code)) setPanel({ kind: 'refused', code }); });
     visit.join().then((joined) => {
       if (cancelled) return;
       setPanel(joined ? { kind: 'ready', session: guestSession(visit, joined, onRefused) } : { kind: 'notice' });
@@ -209,7 +236,7 @@ export function WidgetApp({ mode, deps = {} }: { mode: 'guest' | 'host' | 'signe
       cancelled = true;
       offEnded();
     };
-  }, [mode, deps.inbox, deps.signIn, onRefused, signInEpoch]);
+  }, [mode, deps.inbox, deps.signIn, onRefused, restartsInstead, signInEpoch]);
 
   useEffect(() => () => {
     if (deps.visit) return;
@@ -231,6 +258,7 @@ export function WidgetApp({ mode, deps = {} }: { mode: 'guest' | 'host' | 'signe
     try {
       const started = await (deps.guestStart ?? defaultGuestStart)(captchaToken, guestNoticeVersion());
       visit.open(started);
+      rememberNotice(guestNoticeVersion());
       setPanel({ kind: 'ready', session: guestSession(visit, started, onRefused) });
     } catch (err) {
       setPanel(refusalOf(err));
@@ -413,6 +441,12 @@ export function WidgetApp({ mode, deps = {} }: { mode: 'guest' | 'host' | 'signe
     });
   }, [hostCommands]);
 
+  useEffect(() => {
+    if (!open || panel.kind !== 'starting' || !restartPending.current) return;
+    restartPending.current = false;
+    void startGuest();
+  }, [open, panel.kind, startGuest]);
+
   const reload = useCallback(() => {
     visitRef.current?.forget();
     setPanel({ kind: 'notice' });
@@ -440,7 +474,9 @@ export function WidgetApp({ mode, deps = {} }: { mode: 'guest' | 'host' | 'signe
   const launcherLabel = open ? t('widget.close') : ring ? t('widget.launcherRinging') : inMeeting ? t('widget.launcherInMeeting') : unread ? t('widget.launcherUnread') : t('widget.launcher');
 
   return (
-    <div className="aeaw" lang={i18n.language}>
+    // ON A PHONE the open panel is the whole screen, edge to edge. The loader says so (`phone=1`): inside the frame a width query
+    // reads the frame's own width, which is narrow on every desktop too, and would strip the panel's edge there.
+    <div className={onAPhone() ? 'aeaw aeaw--phone' : 'aeaw'} lang={i18n.language}>
       <section
           id="aeaw-panel"
           ref={panelRef}

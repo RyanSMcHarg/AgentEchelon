@@ -15,7 +15,7 @@
  *  - the four retired switches are refused with the capability that replaced them.
  */
 import * as path from 'path';
-import { synthesizeApp, type SynthesizedApp } from '../lib/docs/api-contract';
+import { synthesizeApp, withDefaultConnectors, type SynthesizedApp } from '../lib/docs/api-contract';
 import {
   CAPABILITIES, capabilityDefinition, capabilityErrors, parseCapabilities, resolveCapabilities, type CapabilityDefinition,
 } from '../lib/config/capabilities';
@@ -31,6 +31,13 @@ const SYNTH_TIMEOUT_MS = 600_000;
 const CORE = ['Messaging', 'Identity', 'Conversations', 'Archive', 'ChannelFlow', 'PostProcessing', 'PersonApi'];
 // The assistant stacks of a deployment that declares no `profiles`: the shipped catalog minus guest and customer.
 const ASSISTANTS = deployedAssistantClassifications(resolveDeploymentProfiles(undefined)).map(assistantsStackName);
+
+/**
+ * The assistant stacks a variant declaring these capabilities deploys: the shipped selection, or the classifications its sample
+ * declarations deploy beside it (a phone call opens in a person's own conversation, which `customer` declares: `SYNTH_PSTN_AUDIO`).
+ */
+const assistantsFor = (capabilities: string[]): string[] =>
+  deployedAssistantClassifications(resolveDeploymentProfiles(withDefaultConnectors({ capabilities }).profiles)).map(assistantsStackName);
 
 type Template = { Parameters?: Record<string, { Type?: string; Default?: unknown }> };
 
@@ -189,12 +196,13 @@ describe('each built capability adds its own stacks and nothing else (athena)', 
   it.each(built.map((c) => [c.name]))('%s', (name) => {
     const declared = [...new Set(withRequired(name))];
     const app = synth('athena', declared);
-    expect(stacksOf(app)).toEqual([...new Set([...CORE, ...ASSISTANTS, ...stacksWith(name)])].sort());
+    expect(stacksOf(app)).toEqual([...new Set([...CORE, ...assistantsFor(declared), ...stacksWith(name)])].sort());
   }, SYNTH_TIMEOUT_MS);
 
   it('every built capability at once', () => {
-    const app = synth('athena', built.map((c) => c.name));
-    expect(stacksOf(app)).toEqual([...CORE, ...ASSISTANTS, ...built.flatMap((c) => c.stacks)].sort());
+    const all = built.map((c) => c.name);
+    const app = synth('athena', all);
+    expect(stacksOf(app)).toEqual([...CORE, ...assistantsFor(all), ...built.flatMap((c) => c.stacks)].sort());
   }, SYNTH_TIMEOUT_MS);
 });
 

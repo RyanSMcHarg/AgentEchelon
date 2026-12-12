@@ -37,6 +37,7 @@ jest.mock('../../lambda/src/lib/auth', () => ({
   requireAuth: async () => ({ claims: { personId: PERSON, actor: PERSON, email: null } }),
   // A member whose clearance does not reach the premium conversation.
   callerHolderToken: () => 'basic',
+  callerHolder: () => { const t = ('basic') as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 jest.mock('../../lambda/src/lib/chime/clients', () => ({
   ...jest.requireActual('../../lambda/src/lib/chime/clients'),

@@ -69,7 +69,7 @@ import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import { invitationPolicyOf, type RedemptionMode } from '../../lib/config/conversation-types';
 import { PARTICIPANT_ROLE_NAME, invitableRoleOf, participantRoleOf } from '../../lib/config/participant-roles';
 import { isRoleHeldElsewhere, moderationOrigin, parseHoldings, recordHolding, removeHolding } from './lib/participant-roles.js';
-import { callerHolderToken, callerPerson } from './lib/auth.js';
+import { callerHolder, callerPerson } from './lib/auth.js';
 import { callerReachesConversation, conversationChannelArn, refusalAnswer } from './lib/conversation-access.js';
 import { responder, type HttpResult } from './lib/http-response.js';
 import { CLASSIFICATION_TAG, readChannelTags } from './lib/channel-classification.js';
@@ -322,8 +322,7 @@ export async function createInvitation(event: any, d: InvitationsDeps = {}): Pro
   if (mode === 'link' && !(policy.linkClassifications.includes(facts.classification as never) && e.linkReach.includes(facts.classification))) {
     return refuse(403, 'LINK_NOT_AVAILABLE', 'a link invitation cannot be issued for this conversation');
   }
-  const holder = callerHolderToken(event);
-  if (!holder || !profiles.grantsFor(holder).includes(facts.classification)) {
+  if (!profiles.holderReaches(callerHolder(event), facts.classification)) {
     return refuse(403, 'NOT_CLEARED', 'your clearance does not reach this conversation');
   }
   // THE ROLE, BEFORE ANYTHING IS MINTED (DESIGN-CONVERSATION-TYPES section 6.1).

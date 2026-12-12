@@ -18,6 +18,7 @@ const tagged = (t: string) => class { __t = t; constructor(public input: any) {}
 jest.mock('../../lambda/src/lib/auth', () => ({
   ...jest.requireActual('../../lambda/src/lib/auth'),
   callerHolderToken: () => 'premium',
+  callerHolder: () => ({ token: 'premium', adminPlane: false, held: ['premium'] }),
 }));
 jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
   ChimeSDKMessagingClient: jest.fn(() => ({ send: (...a: unknown[]) => mockChime(...a) })),

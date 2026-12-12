@@ -31,6 +31,7 @@ import * as path from 'path';
 jest.mock('../../lambda/src/lib/auth', () => ({
   ...jest.requireActual('../../lambda/src/lib/auth'),
   callerHolderToken: () => 'premium',
+  callerHolder: () => { const t = ('premium') as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 
 const APP = process.env.APP_INSTANCE_ARN || 'arn:aws:chime:us-east-1:111122223333:app-instance/test';

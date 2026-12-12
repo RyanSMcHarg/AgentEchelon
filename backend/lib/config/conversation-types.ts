@@ -1185,6 +1185,20 @@ export function ownConversationTypeOf(classification: string): string | undefine
 }
 
 /**
+ * WHERE A PERSON'S OWN CONVERSATION IS when they name no classification: among the classifications their clearance reaches
+ * (`reach`, their token's grants), the one whose own conversation the deployment declares, by the same preference as
+ * `ownConversationTypeOf`, a deployment's own type ahead of a core one. A visitor cleared for an outside classification that
+ * grants a shared one meets the deployment's people there, so their own conversation is the shared classification's. Undefined
+ * where two classifications at the same preference both declare one: a person's own conversation is never guessed.
+ */
+export function ownClassificationWithin(reach: readonly string[], token: string): string | undefined {
+  const declared = reach.filter((c) => ownConversationTypeOf(c) !== undefined);
+  const deployments = declared.filter((c) => !CORE_CONVERSATION_TYPE_KEYS.includes(ownConversationTypeOf(c)!));
+  const pick = (among: string[]) => (among.includes(token) ? token : among.length === 1 ? among[0] : undefined);
+  return deployments.length ? pick(deployments) : pick(declared);
+}
+
+/**
  * WHETHER A RESOLVED PATTERN IS THE ONE THE TYPE'S PATTERN NAMES FOR THIS PERSON: true for a type whose pattern does not name
  * `{person}`, so only a person's own conversation is held to its person.
  */
@@ -1282,12 +1296,14 @@ export function upgradePathsOf(typeKey: string): ReadonlyArray<'bind' | 'claim'>
  * when the type declares no claim or names no `into`, and when `into` permits other than one classification. A deployment that
  * declares its own person's type there lands the claim's person in it, without changing the core type.
  */
-export function claimTargetOf(typeKey: string): { typeKey: ConversationTypeKey; classification: Classification } | null {
+export function claimTargetOf(typeKey: string, grantsOf?: (classification: string) => readonly string[]): { typeKey: ConversationTypeKey; classification: Classification } | null {
   const upgrade = CONVERSATION_TYPES[typeKey]?.upgrade;
   if (!upgrade?.paths.includes('claim') || !upgrade.into) return null;
   const into = CONVERSATION_TYPES[upgrade.into];
   if (!into?.classifications || into.classifications.length !== 1) return null;
-  const classification = into.classifications[0];
+  // Where the account's clearance reaches a classification the deployment declares the person's own conversation at, the visit
+  // lands there (`ownClassificationWithin`), as the person's own conversation opens there.
+  const classification = (grantsOf ? ownClassificationWithin(grantsOf(into.classifications[0]), into.classifications[0]) : undefined) ?? into.classifications[0];
   return { typeKey: ownConversationTypeOf(classification) ?? upgrade.into, classification };
 }
 
@@ -1300,10 +1316,11 @@ export function claimTargetOf(typeKey: string): { typeKey: ConversationTypeKey; 
  * it off. Null when the type declares no `bind`, and for a classification the visitor's own type permits: a bind never
  * continues at the visitor's classification.
  */
-export function bindTargetOf(typeKey: string, classification: string): { typeKey: ConversationTypeKey | undefined; classification: Classification } | null {
+export function bindTargetOf(typeKey: string, classification: string, grantsOf?: (classification: string) => readonly string[]): { typeKey: ConversationTypeKey | undefined; classification: Classification } | null {
   if (!upgradePathsOf(typeKey).includes('bind')) return null;
   if (classificationAllowedForType(typeKey, classification)) return null;
-  return { typeKey: ownConversationTypeOf(classification), classification: classification as Classification };
+  const landing = (grantsOf ? ownClassificationWithin(grantsOf(classification), classification) : undefined) ?? classification;
+  return { typeKey: ownConversationTypeOf(landing), classification: landing as Classification };
 }
 
 /** A type's invitations with every default applied. */

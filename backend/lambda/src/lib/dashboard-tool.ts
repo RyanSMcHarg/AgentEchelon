@@ -128,7 +128,12 @@ export async function publishDashboard(args: {
   // replaces, else the stored one, so a publish for the alarm keeps the runbook section and an older read never wins.
   const runbook = await currentRunbook(s3, args.bucket, runbookKey(args.classification, conversationId), args.runbook);
   // THE ONE MESSAGE, read from the object's own metadata, so a refresh updates it rather than posting another.
-  const previous = await s3.send(new HeadObjectCommand({ Bucket: args.bucket, Key: key })).then((h) => h.Metadata?.['message-id']).catch(() => undefined);
+  const headed = await s3.send(new HeadObjectCommand({ Bucket: args.bucket, Key: key })).catch(() => undefined);
+  const head: Record<string, string> = headed?.Metadata ?? {};
+  const previous = head['message-id'] || undefined;
+  // THE ALARM STATE THE ROOM WAS LAST TOLD, kept on the object beside its message id, so a change is said once, whichever
+  // refresh reads it first (the alarm's own or a runbook redraw).
+  const told = head['told-state'] || undefined;
   if (args.onlyIfPublished && !previous) return { published: false, reason: 'not-published' };
   const data = await (deps.read ?? readDashboardData)(args.credentials, { ...(args.watchedAlarm ? { watchedAlarm: args.watchedAlarm } : {}), now: () => now });
   if (!data) return { published: false, unavailable: 'The telemetry could not be read as this assistant. Say so plainly.' };
@@ -150,6 +155,13 @@ export async function publishDashboard(args: {
     ...(decideOf(runbook) ? { decide: decideOf(runbook) } : {}),
   };
   const content = encodeURIComponent(templateLine('dashboard', args.words, { values: { state: stateWord, time } }));
+  // A CHANGE THE ROOM HAS NOT BEEN TOLD: the dashboard's message is updated in place, which nobody notices as news, so the
+  // change is said in a line of its own. Only between two readings: a first publish's message says the state itself.
+  let changedFrom = previous && told && state && told !== state ? told : undefined;
+  const tellState = state ?? told;
+  const objectMetadata = (messageId: string | undefined): Record<string, string> => ({
+    ...(messageId ? { 'message-id': messageId } : {}), ...(tellState ? { 'told-state': tellState } : {}),
+  });
   // A NOTIFICATION, NOT AN ANSWER: the client counts no reply from it and the archive no response, as for a workflow's sends.
   const messageMetadata = botMessageMetadata({ agentType: args.assistant, classification: args.classification, turnKind: 'notification' }, { dashboard: metadata });
 
@@ -159,10 +171,22 @@ export async function publishDashboard(args: {
     : renderDashboardPage(data, labels, args.language, runbook ? { runbook } : {});
   const contentType = args.mode === 'snapshot' ? 'application/json' : 'text/html; charset=utf-8';
   // WRITTEN BEFORE THE MESSAGE IS POSTED OR UPDATED, so a member whose client reads on that message finds this dashboard there.
-  await s3.send(new PutObjectCommand({
+  const put = (ifMatch?: string) => s3.send(new PutObjectCommand({
     Bucket: args.bucket, Key: key, Body: body, ContentType: contentType, CacheControl: 'no-store',
-    ...(previous ? { Metadata: { 'message-id': previous } } : {}),
+    Metadata: objectMetadata(previous), ...(ifMatch ? { IfMatch: ifMatch } : {}),
   }));
+  // THE CHANGE IS CLAIMED BY THE WRITE THAT RECORDS IT: written only over the object this publish read, so of two refreshes
+  // reading the same change at once (the alarm's and a runbook redraw), one says it and the other draws without a word.
+  if (changedFrom && headed?.ETag) {
+    const claimed = await put(headed.ETag).then(() => true, (err) => {
+      if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 412) return false;
+      throw err;
+    });
+    if (!claimed) { changedFrom = undefined; await put(); }
+  } else {
+    if (changedFrom) changedFrom = undefined;
+    await put();
+  }
   let messageId = previous;
   if (messageId) {
     const updated = await deps.messaging.send(new UpdateChannelMessageCommand({
@@ -180,8 +204,18 @@ export async function publishDashboard(args: {
     if (messageId) {
       await s3.send(new CopyObjectCommand({
         Bucket: args.bucket, Key: key, CopySource: `${args.bucket}/${key}`, MetadataDirective: 'REPLACE',
-        Metadata: { 'message-id': messageId }, ContentType: contentType, CacheControl: 'no-store',
+        Metadata: objectMetadata(messageId), ContentType: contentType, CacheControl: 'no-store',
       }));
+    }
+  } else if (changedFrom) {
+    const word = (s: string) => labels[s === 'ALARM' ? 'stateAlarm' : s === 'OK' ? 'stateOk' : s === 'INSUFFICIENT_DATA' ? 'stateInsufficient' : 'stateUnread'];
+    const line = templateLine('dashboard', args.words, { section: 'chat', form: 'changed', values: { from: word(changedFrom), state: stateWord, time } });
+    if (line) {
+      // A NOTIFICATION, as the dashboard's own message is, and no second dashboard: the card stays on the one message.
+      await sendChannelMessage(deps.messaging as ChimeSDKMessagingClient, {
+        ChannelArn: args.channelArn, Content: encodeURIComponent(line), ChimeBearer: args.botArn,
+        Metadata: botMessageMetadata({ agentType: args.assistant, classification: args.classification, turnKind: 'notification' }),
+      }).catch((err) => console.warn('[dashboard] the change could not be said', { err: (err as Error)?.name }));
     }
   }
   return { published: true, kind: args.mode, updatedAt: data.readAt, ...(state ? { alarmState: state } : {}), ...(data.metricsUnavailable ? { metricsUnavailable: true } : {}) };
@@ -205,7 +239,8 @@ async function currentRunbook(s3: S3Client, bucket: string, key: string | null, 
 /**
  * A RUN'S STEP MOVED (section 8.1): each of the conversation's dashboards already published is drawn again with the runbook,
  * and its one message updated in place. Run as the declared action of the platform's quiet `dashboard_runbook` step, so no
- * model and no chat line; a conversation with no dashboard yet only has the runbook stored, which its first publish draws.
+ * model, and no chat line but the one an alarm change it reads first gets (`publishDashboard`); a conversation with no
+ * dashboard yet only has the runbook stored, which its first publish draws.
  */
 export async function refreshDashboardRunbook(
   args: Omit<Parameters<typeof publishDashboard>[0], 'mode' | 'onlyIfPublished'> & { runbook: RunbookProgress; modes: DashboardMode[] },

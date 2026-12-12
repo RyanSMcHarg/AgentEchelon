@@ -49,8 +49,10 @@ describe('the field-service profiles set', () => {
     for (const g of [['basic'], ['standard'], ['premium']]) expect(reach(g)).not.toContain('field');
   });
 
-  it('an employee in premium and field is vended nothing: the support group is how an employee reaches field', () => {
-    expect(registry.holderForGroups(['premium', 'field']).token).toBeUndefined();
+  it('an employee in premium and field holds both, and acts in a field conversation through a field session (ADR-073)', () => {
+    const both = registry.holderForGroups(['premium', 'field']);
+    expect(both.token).toBe('premium');
+    expect(registry.vendTokenFor(both, 'field')).toBe('field');
   });
 });
 

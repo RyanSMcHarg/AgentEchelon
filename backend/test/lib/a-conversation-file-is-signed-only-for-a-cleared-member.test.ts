@@ -48,6 +48,7 @@ jest.mock('../../lambda/src/lib/auth', () => ({
   callerPersonId: async () => PERSON,
   callerPerson: async () => ({ personId: PERSON, personArn: `${APP}/user/${PERSON}`, source: state.source, issuer: null }),
   callerHolderToken: () => state.token,
+  callerHolder: () => { const t = (state.token) as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 jest.mock('../../lambda/src/lib/chime/clients', () => ({
   ...jest.requireActual('../../lambda/src/lib/chime/clients'),

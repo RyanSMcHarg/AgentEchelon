@@ -171,6 +171,11 @@ export interface CognitoPoolDirectory {
    * pool cannot be read or more accounts carry the address than one lookup reads.
    */
   byEmail(address: string): Promise<PoolRecord[]>;
+  /**
+   * Every subject whose verified-or-not `phone_number` attribute is exactly `number` (E.164), across every page, bounded as
+   * `byEmail` is. A caller that acts on a number reads `phone_number_verified` from the record.
+   */
+  byPhone(number: string): Promise<PoolRecord[]>;
   /** The subject a username names, or null. */
   byUsername(username: string): Promise<PoolRecord | null>;
   /** One page of the pool's users, for the console that administers it. */
@@ -231,6 +236,19 @@ export function cognitoPoolDirectory(poolId: string, client?: Sender): CognitoPo
         if (isUserNotFound(err)) return null;
         throw err;
       }
+    },
+    async byPhone(number) {
+      if (!SAFE_FILTER_VALUE.test(number)) return [];
+      // THE SAME BOUNDED READ AS AN ADDRESS: every account carrying the number, or a throw, never a partial list.
+      const out: PoolRecord[] = [];
+      let PaginationToken: string | undefined;
+      for (let page = 0; page < ADDRESS_LOOKUP_MAX_PAGES; page++) {
+        const res = await cognito().send(new ListUsersCommand({ UserPoolId: poolId, Filter: `phone_number = "${number}"`, Limit: 60, PaginationToken }));
+        for (const u of res.Users || []) out.push(fromUser(u));
+        PaginationToken = res.PaginationToken;
+        if (!PaginationToken) return out;
+      }
+      throw Object.assign(new Error('the number is carried by more accounts than one lookup reads'), { name: 'AddressLookupBoundExceeded' });
     },
     async byEmail(address) {
       if (!SAFE_FILTER_VALUE.test(address)) return [];

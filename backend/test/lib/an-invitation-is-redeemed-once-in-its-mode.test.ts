@@ -276,6 +276,13 @@ describe('a sign-in redemption', () => {
     await expect(bind(w, 'standard', 'tok', 'another-sub')).rejects.toMatchObject({ code: 'redeemed' });
   });
 
+  it('binds a sign-in whose default does not reach the conversation when another classification it holds does (ADR-073)', async () => {
+    const w = world();
+    w.issue('tok', { mode: 'sign-in' });
+    await expect(bindInvitation({ issuer: 'deployment', subject: 'held-sub', roleKey: 'basic', held: ['basic', 'standard'], token: 'tok' }, w.deps))
+      .resolves.toMatchObject({ personArn: INVITEE });
+  });
+
   it('never binds a sign-in that already has an account', async () => {
     const w = world();
     w.issue('tok', { mode: 'sign-in' });

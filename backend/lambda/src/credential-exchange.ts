@@ -336,13 +336,25 @@ const exchange = async (event: any): Promise<HttpResult> => {
   if (!roleKey) {
     // A host's permission set the mapping does not declare reaches nothing (Q5): no floor.
     if (assertion) countExchangeRefusal(issuer.id, 'unmapped-permission-set');
-    console.error('[CredentialExchange][SecurityEvent] groups name no declared classification combination; vending nothing', { groups });
-    return reply(event, 403, { error: 'no credential is configured for this combination of groups' });
+    console.error('[CredentialExchange][SecurityEvent] the sign-in holds no classification; vending nothing', { groups });
+    return reply(event, 403, { error: 'this sign-in holds no classification', code: 'NO_HELD_CLASSIFICATION' });
+  }
+  // THE CLASSIFICATION THIS SESSION ACTS IN (ADR-073 decision 3). A person holds a set; a session acts in one. With no conversation
+  // named it is the default (`roleKey`). With one named, the exchange reads that conversation's immutable tag itself and vends at
+  // the held classification that reaches it, so the request names a conversation and never a classification. A conversation the
+  // caller is not admitted to keeps the default, exactly as before, and IAM refuses whatever the default does not reach.
+  let vendKey: string = roleKey;
+  if (scopeChannelArn && caller.holder) {
+    const access = await callerReachesConversation(event, scopeChannelArn);
+    if (access.ok && !profiles.grantsFor(roleKey).includes(access.classification)) {
+      const chosen = profiles.vendTokenFor(caller.holder, access.classification);
+      if (chosen) vendKey = chosen;
+    }
   }
   // FOUND BY NAME AT CALL TIME, under the key the classification's own stack publishes (`resolveExchangeRoleArn`).
-  const roleArn = await resolveExchangeRoleArn(roleKey);
+  const roleArn = await resolveExchangeRoleArn(vendKey);
   if (!roleArn) {
-    console.error('[CredentialExchange] No exchange role ARN configured for', roleKey);
+    console.error('[CredentialExchange] No exchange role ARN configured for', vendKey);
     return reply(event, 500, { error: 'Exchange misconfigured' });
   }
   // THE INVARIANT IN EXECUTABLE FORM, deliberately silent: by here `roleKey` is a declared classification
@@ -373,7 +385,7 @@ const exchange = async (event: any): Promise<HttpResult> => {
   }
   try {
     const person = invitation
-      ? await bindInvitation({ issuer: issuer.id, subject, roleKey, token: invitation })
+      ? await bindInvitation({ issuer: issuer.id, subject, roleKey, held: caller.holder?.held, token: invitation })
       : bind && !boundReplay
       ? await bindGuestPerson({ issuer: issuer.id, subject, request: bind }, { doc: docClient(), chime: chimeIdentity })
       : isProvisionedOnly(issuer)
@@ -450,7 +462,7 @@ const exchange = async (event: any): Promise<HttpResult> => {
     // is this person's own id. The vend role allows the same only for its session's person tag, so each layer refuses another id.
     let positionTracker = '';
     if (caps.includes(POSITION_CAPABILITY)) {
-      if (!process.env.POSITION_TRACKER_ARN || process.env.POSITION_CLASSIFICATION !== roleKey) {
+      if (!process.env.POSITION_TRACKER_ARN || process.env.POSITION_CLASSIFICATION !== vendKey) {
         return reply(event, 403, { error: 'this deployment tracks no position for this classification', code: 'NO_POSITION_TRACKING' });
       }
       positionTracker = process.env.POSITION_TRACKER_ARN;
@@ -483,7 +495,7 @@ const exchange = async (event: any): Promise<HttpResult> => {
       // access, which is the admin credential exchange's (SPEC-ADMIN-IDENTITY FR1).
       Tags: [
         { Key: 'person', Value: personId },
-        { Key: 'classification', Value: roleKey },
+        { Key: 'classification', Value: vendKey },
         ...(adminPlane ? [{ Key: ADMIN_PLANE_SESSION_TAG, Value: 'true' }] : []),
       ],
       Policy: sessionPolicy,
@@ -491,7 +503,7 @@ const exchange = async (event: any): Promise<HttpResult> => {
     const result: ExchangeResult = {
       credentials: credentialsOf(assumed),
       userArn: bearerArn,
-      tier: roleKey, // wire field stays `tier` (the frontend reads response.tier); value is the caller's classification
+      tier: vendKey, // wire field stays `tier` (the frontend reads response.tier); value is the caller's classification
       identity: 'chat',
       scopedTo: scopeChannelArn || null,
       consoleRole: consoleRoleFor(issuer, groups),

@@ -906,7 +906,7 @@ const POOL_ID = /^[a-z]{2}-[a-z]+-\d_[A-Za-z0-9]+$/;
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type Profiles = Pick<ProfileRegistry, 'classificationValues' | 'isKnownClassification' | 'isConversational' | 'grantsFor'>
-  & Partial<Pick<ProfileRegistry, 'memberClassificationValues' | 'outsideClassificationValues' | 'sharedClassificationValues' | 'adminPlaneValues' | 'groupClearance' | 'membershipGroups'>>;
+  & Partial<Pick<ProfileRegistry, 'memberClassificationValues' | 'outsideClassificationValues' | 'sharedClassificationValues' | 'adminPlaneValues' | 'groupClearance' | 'groupClearanceLists' | 'membershipGroups'>>;
 
 /** The kinds whose people's groups arrive on their token in the provider's own terms, and are translated. */
 const TRANSLATING_KINDS: readonly IssuerKind[] = ['cognito-federated', 'oidc', 'oidc-entra'];
@@ -925,10 +925,12 @@ export function isTranslation(g: unknown): g is GroupsTranslation {
  * console role groups (`admins`, `team-members`, `ADMIN_ROLE_GROUP` in lib/config/admin-capabilities.ts),
  * and the `team-<name>` groups (`TEAM_NAME_PATTERN`, lib/config/profiles.ts).
  */
-export function isAgentEchelonGroup(profiles: Partial<Pick<ProfileRegistry, 'groupClearance' | 'membershipGroups'>>, group: string): boolean {
+export function isAgentEchelonGroup(profiles: Partial<Pick<ProfileRegistry, 'groupClearance' | 'groupClearanceLists' | 'membershipGroups'>>, group: string): boolean {
   if (group === 'admins' || group === 'team-members') return true;
   if (/^team-[a-z0-9][a-z0-9-]{0,47}$/.test(group)) return true;
   if (profiles.groupClearance && Object.prototype.hasOwnProperty.call(profiles.groupClearance, group)) return true;
+  // A group that clears a list (ADR-073) is as much the deployment's own as one that clears a single classification.
+  if (Object.prototype.hasOwnProperty.call(profiles.groupClearanceLists?.() ?? {}, group)) return true;
   const membership = profiles.membershipGroups?.() ?? {};
   return Object.prototype.hasOwnProperty.call(membership, group);
 }

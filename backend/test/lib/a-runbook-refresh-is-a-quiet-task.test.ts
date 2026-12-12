@@ -99,9 +99,15 @@ describe('the refresh is the platform\'s quiet machine', () => {
     expect(isQuietStep(m.states.drawing)).toBe(true);
   });
 
+  it("the alarm's refresh is quiet too: the dashboard's own message is the only one the room reads", () => {
+    const refresh = DEFAULT_TASK_STATE_MACHINES.dashboard_refresh;
+    expect(isQuietStep(refresh.states[refresh.initial])).toBe(true);
+    expect(refresh.states[refresh.initial].prompt).toBeUndefined();
+  });
+
   it('DENY: a step that speaks, or hands something to a reply, is never quiet', () => {
-    // The alarm's refresh says one line once it publishes.
-    expect(isQuietStep(DEFAULT_TASK_STATE_MACHINES.dashboard_refresh.states.publishing)).toBe(false);
+    // A step with a prompt speaks once its action runs.
+    expect(isQuietStep({ action: { tool: 'publish_dashboard' }, prompt: 'Say that the dashboard is updated.' })).toBe(false);
     // A drawn image rides the turn's reply.
     expect(isQuietStep({ action: { tool: 'generate_image' } })).toBe(false);
     expect(isQuietStep({ action: { tool: 'deliver_document' } })).toBe(false);

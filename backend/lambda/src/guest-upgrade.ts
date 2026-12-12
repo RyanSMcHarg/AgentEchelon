@@ -111,7 +111,7 @@ import { LambdaClient } from '@aws-sdk/client-lambda';
 import { defaultProfileRegistry as profiles } from '../../lib/profile-registry';
 import { claimTargetOf, GUEST_VISITOR_TYPE, typeAdmitsIssuers } from '../../lib/config/conversation-types';
 import { isGuestIssuer, type RegistrationApproval } from '../../lib/config/issuers';
-import { callerHolderToken, callerPerson, edgeCallerOf } from './lib/auth.js';
+import { callerHolder, callerPerson, edgeCallerOf } from './lib/auth.js';
 import { callerStillCleared } from './lib/conversation-access.js';
 import { newPlatformToken, putToken, readTokenRecord, redeemToken, sha256Hex, tokenKey, tokenRecordOf, type TokenRecord } from './lib/tokens.js';
 import {
@@ -356,7 +356,7 @@ function sendClaimFor(reg: RegistrationFacts, address: string, claimToken: strin
 export async function register(event: any, d: UpgradeDeps = {}): Promise<HttpResult> {
   const caller = await callerPerson(event, { guest: true });
   if (!caller || !isGuestIssuer(caller.issuer)) return refuse(403, 'GUEST_ONLY', 'a registration is made from a visitor\'s own conversation');
-  const target = claimTargetOf(GUEST_VISITOR_TYPE);
+  const target = claimTargetOf(GUEST_VISITOR_TYPE, (c) => profiles.grantsFor(c));
   if (!target) return refuse(403, 'CLAIM_NOT_DECLARED', 'this deployment declares no registration for a visitor');
   const table = tableOf(d);
   const appInstanceArn = instanceOf(d);
@@ -496,7 +496,7 @@ export async function claim(event: any, d: UpgradeDeps = {}): Promise<HttpResult
   const body = bodyOf(event);
   const token = typeof body?.claimToken === 'string' ? body.claimToken : '';
   if (!token || token.length > 128) return refuse(400, 'CLAIM_INVALID', 'claimToken is required');
-  const target = claimTargetOf(GUEST_VISITOR_TYPE);
+  const target = claimTargetOf(GUEST_VISITOR_TYPE, (c) => profiles.grantsFor(c));
   if (!target) return refuse(403, 'CLAIM_NOT_DECLARED', 'this deployment declares no registration claim');
 
   const doc = docOf(d);
@@ -515,8 +515,7 @@ export async function claim(event: any, d: UpgradeDeps = {}): Promise<HttpResult
   if (registration.personArn === personArn) return refuse(403, 'CLAIM_BY_THE_VISITOR', 'a visitor\'s own session cannot claim their registration');
 
   // 2. THE ACCOUNT MUST REACH WHAT IT IS ABOUT TO BE GIVEN.
-  const holder = callerHolderToken(event);
-  if (!holder || !profiles.grantsFor(holder).includes(target.classification)) {
+  if (!profiles.holderReaches(callerHolder(event), target.classification)) {
     console.warn('[GuestUpgrade][SecurityEvent] a claim by an account whose clearance does not reach the target; nothing consumed', { target: target.classification });
     return refuse(403, 'NOT_CLEARED_FOR_TARGET', 'this account cannot hold the conversation this claim opens');
   }
@@ -704,7 +703,7 @@ export async function claimAccount(event: any, d: UpgradeDeps = {}): Promise<Htt
   const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (!token || token.length > 128) return refuse(400, 'CLAIM_INVALID', 'claimToken is required');
   if (!EMAIL.test(email) || email.length > 254) return refuse(400, 'EMAIL_INVALID', 'an email address is required');
-  const target = claimTargetOf(GUEST_VISITOR_TYPE);
+  const target = claimTargetOf(GUEST_VISITOR_TYPE, (c) => profiles.grantsFor(c));
   if (!target) return refuse(403, 'CLAIM_NOT_DECLARED', 'this deployment declares no registration claim');
   // EVERY POOL THE CONVERSATION ADMITS, in the order the registry declares them. A new account is made in the first; the person is
   // looked for in all of them, so one who signed up in another, or through any provider of one, is told to sign in rather than

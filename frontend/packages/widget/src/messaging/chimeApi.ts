@@ -20,6 +20,7 @@ import {
   type ChannelMembershipForAppInstanceUserSummary,
 } from '@aws-sdk/client-chime-sdk-messaging';
 import { REGION } from '@ae/shared/platform/config.ts';
+import { sendARefusedConversationCallAgain } from '@ae/shared/services/refusedConversationCall.ts';
 import type { ChannelMember } from '@ae/shared/types';
 import { isAssistantArn, isTranscriberArn } from '@ae/shared/utils/principalArn.ts';
 import type { WidgetSession } from '../session/widgetSession';
@@ -30,8 +31,9 @@ export const HISTORY_PAGE_SIZE = 50;
 /** The longest message Amazon Chime SDK takes after encoding, with room for what travels beside it. */
 export const MAX_MESSAGE_LENGTH = 3500;
 
+/** A visitor's client waits out a tag still arriving in a new conversation, as the chat app's does (`@ae/shared/services/refusedConversationCall.ts`). */
 export function clientFor(session: Pick<WidgetSession, 'credentials'>): ChimeSDKMessagingClient {
-  return new ChimeSDKMessagingClient({ region: REGION, credentials: session.credentials });
+  return sendARefusedConversationCallAgain(new ChimeSDKMessagingClient({ region: REGION, credentials: session.credentials }));
 }
 
 /** The newest page of a conversation, or the page before `nextToken`, newest first as the service answers. */

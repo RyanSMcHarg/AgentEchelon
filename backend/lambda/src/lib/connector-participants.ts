@@ -131,7 +131,7 @@ export async function admitPerson(
     return 'undetermined';
   }
   if (clearance.state === 'undetermined') return 'undetermined';
-  return clearance.state === 'held' && profiles.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true }, classification)
+  return clearance.state === 'held' && profiles.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true, held: clearance.held }, classification)
     ? 'admitted' : 'refused';
 }
 

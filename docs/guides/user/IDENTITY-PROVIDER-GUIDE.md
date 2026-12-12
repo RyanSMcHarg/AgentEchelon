@@ -162,7 +162,7 @@ A person in `AE-Admins` gets a console session in the admin app as an administra
 
 ### What an unmapped group reaches
 
-Nothing. A person whose only group is one the map leaves out, including one named `admins` at the provider, is vended no session and gets no console session. The exchange answers `no credential is configured for this combination of groups`.
+Nothing. A person whose only group is one the map leaves out, including one named `admins` at the provider, is vended no session and gets no console session. The exchange answers `this sign-in holds no classification` (`NO_HELD_CLASSIFICATION`).
 
 ### Removing someone
 
@@ -235,7 +235,7 @@ sequenceDiagram
 Step by step, in `handler` in `backend/lambda/src/credential-exchange.ts`:
 
 1. **Identity from the authorizer.** The `POST /exchange-credentials` route on `PersonApi` is behind the edge authorizer (`backend/lib/constructs/edge-authorizer.ts`), uncached, which verifies the token against the registry entry its `iss` names. The handler reads the issuer, the declared subject and the verified claims from the authorizer's context (`tokenCallerOf` in `backend/lambda/src/lib/vend.ts`). The request body can name capabilities and one `channelArn`, which only narrow the session; it is never read for identity.
-2. **Clearance resolution.** The entry's clearance source names the classifications the person holds, the entry's classifications drop any that reach outside them, and `resolveHolderToken` in `profile-registry.ts` returns the declared classification whose grant set is exactly the union of what they grant. A combination the deployment has not declared resolves to no token, and the exchange returns 403 (`no credential is configured for this combination of groups`) and vends nothing. A person who holds nothing gets the same 403.
+2. **Clearance resolution.** The entry's clearance source names the classifications the person holds, the entry's classifications drop any that reach outside them, and `holderOf` in `profile-registry.ts` returns what they hold: the held set, and a default classification, which is the declared classification whose grant set is exactly the union of what they hold when one is declared, otherwise the held classification covering the most of the held set ([ADR-073](../../design/decisions/073-a-person-holds-the-classifications-their-groups-clear-and-each-session-acts-in-one.md)). A person reaches the union of what each held classification grants, and a session acts in one held classification at a time: the default, or, for a request naming a conversation, the held classification that reaches that conversation's tag. A person who holds nothing gets a 403 (`NO_HELD_CLASSIFICATION`) and nothing is vended.
 3. **The `AppInstanceUser`.** `mintOrResolvePerson` (`backend/lambda/src/lib/person-identity.ts`) resolves the person's id through `Identities`, minting a UUID v7 once per (issuer, subject), and `ensureAppInstanceUser` creates `${appInstanceArn}/user/${personId}` if it is absent (idempotent, see [Step 4](#step-4-the-appinstanceuser)), tags it with the resolved classification as a separate, non-fatal call, and refreshes its display name from the token's `name` claim.
 4. **AssumeRole.** The exchange looks up the role for the token in `EXCHANGE_ROLE_ARNS_JSON` (one `ExchangeRole<Classification>` per declared classification, generated from config) and calls `sts:AssumeRole` with two session tags, `person` (the person id) and `classification`, plus a session policy scoped to the requested capabilities (default `view` + `participate`) on the requested channel or `channel/*`.
 5. **Response.** Short-lived credentials (`EXCHANGE_SESSION_SECONDS`, default 3600) and the caller's own `userArn`.
@@ -576,7 +576,7 @@ Every issuer reaches the exchange through the edge authorizer, the one check eve
 
 ## Common pitfalls
 
-**A 403 from the exchange.** `no credential is configured for this combination of groups` means the caller holds nothing their issuer's clearance source maps, or a combination no declared classification's grant set equals. Assign a group at the provider, add it to the entry's `groups.map`, or declare the combination in `profiles.ts`; nothing falls back to a floor.
+**A 403 from the exchange.** `this sign-in holds no classification` (`NO_HELD_CLASSIFICATION`) means the caller holds nothing their issuer's clearance source maps. Assign a group at the provider or add it to the entry's `groups.map`; nothing falls back to a floor. A person holding several classifications is vended, whether or not any classification's grants equal what they hold ([ADR-073](../../design/decisions/073-a-person-holds-the-classifications-their-groups-clear-and-each-session-acts-in-one.md)).
 
 **A provider group with an AgentEchelon name.** A group named `admins` or `premium` at your provider means nothing until the entry maps it. Map the provider's groups by their exact values, and keep the `classifications` as narrow as the population it serves.
 

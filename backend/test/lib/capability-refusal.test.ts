@@ -177,6 +177,12 @@ describe('what the person is told', () => {
     }
   });
 
+  it('a person whose default reaches none but who also holds one that does is told what they hold, not to ask (ADR-073)', () => {
+    const r = composeRefusal({ ...base, need: 'image', userClearance: 'standard', userHeld: ['standard', 'premium'] });
+    expect(r.access).toContain('- Confidential');
+    expect(r.access).not.toBe('If you need images, ask your administrator for access.');
+  });
+
   it('says nothing about access when clearance did not resolve', () => {
     expect(composeRefusal({ ...base, need: 'document', userClearance: undefined }))
       .toEqual({ refusal: "I don't produce report documents in this conversation." });

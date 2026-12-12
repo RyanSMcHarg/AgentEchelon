@@ -54,7 +54,7 @@ export function __setClearanceSourceForTests(s: ClearanceSource | null | undefin
   cache.clear();
 }
 
-const cache = new Map<string, { clearance: string | undefined; adminPlane?: boolean; isAdmin: boolean; fromIssuer: boolean; lastSignIn?: ClearanceEvidence[]; expires: number }>();
+const cache = new Map<string, { clearance: string | undefined; adminPlane?: boolean; held?: string[]; isAdmin: boolean; fromIssuer: boolean; lastSignIn?: ClearanceEvidence[]; expires: number }>();
 const CACHE_TTL_MS = 5 * 60_000;
 
 // Abuse-control admin exemption: OPT-IN, default off. When enabled, a sender in a trusted admin
@@ -70,6 +70,8 @@ export interface PersonClearance {
   clearance: string | undefined;
   /** True when the admin plane classification is held beside (or as) `clearance`: admin conversations. */
   adminPlane?: boolean;
+  /** Every classification the person holds (ADR-073): `clearance` is the default among them, and reach is their union. */
+  held?: string[];
   isAdmin: boolean;
   /**
    * False when nothing can be read about the person without a token: their issuers decide only from a
@@ -98,7 +100,7 @@ export async function resolveUserClearance(personArn: string): Promise<PersonCle
   if (!personArn) return { clearance: undefined, isAdmin: false, fromIssuer: true };
   const cached = cache.get(personArn);
   if (cached && cached.expires > Date.now()) {
-    return { clearance: cached.clearance, ...(cached.adminPlane ? { adminPlane: true } : {}), isAdmin: cached.isAdmin, fromIssuer: cached.fromIssuer, ...(cached.lastSignIn ? { lastSignIn: cached.lastSignIn } : {}) };
+    return { clearance: cached.clearance, ...(cached.adminPlane ? { adminPlane: true } : {}), ...(cached.held ? { held: cached.held } : {}), isAdmin: cached.isAdmin, fromIssuer: cached.fromIssuer, ...(cached.lastSignIn ? { lastSignIn: cached.lastSignIn } : {}) };
   }
 
   try {
@@ -121,8 +123,9 @@ export async function resolveUserClearance(personArn: string): Promise<PersonCle
     // stable fact about the deployment's config, not a transient read failure - re-asking on every
     // turn would not change the answer.
     const adminPlane = answer.adminPlane === true;
-    cache.set(personArn, { clearance, ...(adminPlane ? { adminPlane } : {}), isAdmin, fromIssuer: true, expires: Date.now() + CACHE_TTL_MS });
-    return { clearance, ...(adminPlane ? { adminPlane } : {}), isAdmin, fromIssuer: true };
+    const held = answer.held ?? (clearance ? [clearance] : []);
+    cache.set(personArn, { clearance, ...(adminPlane ? { adminPlane } : {}), held, isAdmin, fromIssuer: true, expires: Date.now() + CACHE_TTL_MS });
+    return { clearance, ...(adminPlane ? { adminPlane } : {}), held, isAdmin, fromIssuer: true };
   } catch (err) {
     // NAMES THE PROVIDER, so a failure here is attributable rather than just "clearance failed".
     console.warn(`[UserClearance] ${sourceName ?? 'the issuer\'s'} source failed to resolve groups:`, err);

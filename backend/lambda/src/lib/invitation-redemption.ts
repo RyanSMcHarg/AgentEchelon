@@ -427,7 +427,7 @@ export interface BoundInvitee extends MintedPerson {
  * classification the subject's own clearance resolved to. Throws `InvitationRefused`.
  */
 export async function bindInvitation(
-  input: { issuer: string; subject: string; roleKey: string | undefined; token: string },
+  input: { issuer: string; subject: string; roleKey: string | undefined; held?: string[]; token: string },
   d: RedemptionDeps = {},
 ): Promise<BoundInvitee> {
   const identitiesTable = d.identitiesTable ?? process.env.IDENTITIES_TABLE ?? '';
@@ -460,7 +460,8 @@ export async function bindInvitation(
     throw new InvitationRefused('unavailable', `the inviter's issuer could not be asked: ${nameOf(err) || 'error'}`);
   }
   if (!inviterHere) throw new InvitationRefused('revoked', 'the person who issued this invitation is no longer here');
-  if (!input.roleKey || !profiles.grantsFor(input.roleKey).includes(invite.classification)) {
+  // THE WHOLE HELD SET (ADR-073): an invitation to any classification the sign-in holds is redeemed, not only the default's.
+  if (!input.roleKey || !profiles.holderReaches({ token: input.roleKey, adminPlane: false, held: input.held }, invite.classification)) {
     throw new InvitationRefused('wrong_account', 'this sign-in\'s clearance does not reach the conversation');
   }
   // THE TYPE'S ISSUER NARROWING (T1, FR23), after the clearance check: a sign-in through an issuer the type

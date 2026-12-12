@@ -796,7 +796,7 @@ The demo cast (`npm run provision-test-users -- --cast ops-demo`, secret `agent-
 
 ### Test Coverage
 
-**507 e2e tests across 166 spec files**, mapped to the specifications they cover.
+**510 e2e tests across 167 spec files**, mapped to the specifications they cover.
 
 The authoritative, per-spec breakdown is **[docs/reference/e2e-coverage-matrix.md](docs/reference/e2e-coverage-matrix.md)**, which is GENERATED from the specs and the spec files - it reports which documents claim live behavior and which e2e covers each. Read it there rather than here.
 

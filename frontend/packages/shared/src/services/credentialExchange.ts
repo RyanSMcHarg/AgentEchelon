@@ -120,10 +120,12 @@ export async function exchangeCredentials(
  * stale token and failing "Invalid login token. Token expired". The `idToken`
  * arg is a fallback for the first call before any refresh machinery is ready.
  */
-export function exchangeCredentialsProvider(idToken?: string): () => Promise<VendedCredentials> {
+export function exchangeCredentialsProvider(idToken?: string, body: Record<string, unknown> = {}): () => Promise<VendedCredentials> {
+  // `body` names one conversation (`{ channelArn }`) for a session vended for it (ADR-073); empty, the default session.
+  const payload = JSON.stringify(body);
   return async () => {
     const token = await ensureFreshIdToken().catch(() => idToken);
     if (!token) throw new Error('Not authenticated');
-    return (await postExchange('{}', token)).credentials;
+    return (await postExchange(payload, token)).credentials;
   };
 }

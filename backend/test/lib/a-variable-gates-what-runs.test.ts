@@ -298,9 +298,10 @@ describe('clearance decides as the set its holder token grants', () => {
     expect(whenErrors({ 'person:clearance': { op: 'has', value: 'premium' } }, FIXED, { selects: 'room' }).join()).toMatch(/describes a person/);
   });
 
-  it("the processor and the router read it through the deployment's registry, never from sign-in evidence (source)", () => {
-    expect(read('assistant-async-processor.ts')).toMatch(/clearance: clearanceSet\(event\.userClearance, \(t\) => defaultProfileRegistry\.grantsFor\(t\)\)/);
-    expect(routerSource()).toMatch(/clearanceSet\(resolved\?\.clearance, \(t\) => profiles\.grantsFor\(t\)\)/);
+  it("the processor and the router read it through the deployment's registry, as the whole held set, never from sign-in evidence (source)", () => {
+    // ADR-073: what a person reaches is what any classification they hold grants, read from the registry.
+    expect(read('assistant-async-processor.ts')).toMatch(/clearance: clearanceSet\(event\.userClearance, \(t\) => defaultProfileRegistry\.reachOf\(\{ token: t, adminPlane: false, held: event\.userHeld \}\)\)/);
+    expect(routerSource()).toMatch(/clearanceSet\(resolved\?\.clearance, \(t\) => profiles\.reachOf\(\{ token: t, adminPlane: false, held: resolved\?\.held \}\)\)/);
   });
 });
 

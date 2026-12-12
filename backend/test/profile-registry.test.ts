@@ -65,7 +65,7 @@ describe('profile-registry (default config = legacy behavior)', () => {
     // admin plane rides beside it (`holderOf`).
     expect(reg.grantsFor('admin')).toEqual(['admin']);
     expect(reg.clearanceForGroups(['admins', 'basic'])).toBe('basic');
-    expect(reg.holderForGroups(['admins', 'basic'])).toEqual({ token: 'basic', adminPlane: true });
+    expect(reg.holderForGroups(['admins', 'basic'])).toEqual({ token: 'basic', adminPlane: true, held: ['basic'] });
     // AND NOT THE GUEST'S: an outside classification is reached by its own people alone, so no member's
     // clearance, the administrator's included, reaches a visitor's conversation as a standing grant.
     for (const c of reg.classificationValues()) if (c !== 'guest') expect(reg.grantsFor(c)).not.toContain('guest');
@@ -281,9 +281,11 @@ describe('the fail-closed CONTENT stamp is not the widest-reaching classificatio
     // And neither reaches the other, which is the whole point of the model.
     expect(peers.reaches('legal', 'finance')).toBe(false);
     expect(peers.reaches('finance', 'legal')).toBe(false);
-    // A person holding BOTH groups holds a combination this deployment has not named, so there is no
-    // token for them and the exchange vends nothing rather than guessing.
-    expect(peers.clearanceForGroups(['legal', 'finance'])).toBeUndefined();
+    // A person holding BOTH groups holds both (ADR-073): the default is the first declared, and a session acts in one at a time.
+    expect(peers.clearanceForGroups(['legal', 'finance'])).toBe('legal');
+    const both = peers.holderForGroups(['legal', 'finance']);
+    expect(peers.vendTokenFor(both, 'finance')).toBe('finance');
+    expect(peers.reachOf(both)).toEqual(['legal', 'finance']);
   });
 });
 
@@ -401,11 +403,11 @@ describe('a holder token stands for everything the caller holds', () => {
     // premium grants [basic,standard,premium]; the admin plane grants itself alone, so holding both is the
     // premium token with the admin plane beside it, and holding the admin plane alone is the admin token.
     expect(reg.resolveHolderToken(['premium', 'admins'])).toBe('premium');
-    expect(reg.holderForGroups(['premium', 'admins'])).toEqual({ token: 'premium', adminPlane: true });
-    expect(reg.holderForGroups(['admins'])).toEqual({ token: 'admin', adminPlane: true });
+    expect(reg.holderForGroups(['premium', 'admins'])).toEqual({ token: 'premium', adminPlane: true, held: ['premium'] });
+    expect(reg.holderForGroups(['admins'])).toEqual({ token: 'admin', adminPlane: true, held: [] });
     expect(reg.reachOf(reg.holderForGroups(['admins']))).toEqual(['admin']);
     expect(reg.reachOf(reg.holderForGroups(['premium', 'admins']))).toEqual(['basic', 'standard', 'premium', 'admin']);
-    expect(reg.holderForGroups(['premium'])).toEqual({ token: 'premium', adminPlane: false });
+    expect(reg.holderForGroups(['premium'])).toEqual({ token: 'premium', adminPlane: false, held: ['premium'] });
     expect(reg.resolveHolderToken(['basic', 'standard'])).toBe('standard');
     expect(reg.resolveHolderToken(['premium'])).toBe('premium');
   });
@@ -427,10 +429,9 @@ describe('a holder token stands for everything the caller holds', () => {
     expect(withFinance.grantsFor('finance')).not.toContain('standard');
   });
 
-  it('FAILS CLOSED on a combination no declared classification names', () => {
-    // standard grants [basic,standard]; finance grants [basic,finance]. The union is
-    // [basic,standard,finance], which nothing declares - so the answer is the floor, never the
-    // "closest" token. Closest is either more reach than they hold or less, and the first is a breach.
+  it('a person holding a combination nobody declared holds each part, and signs in at a default (ADR-073)', () => {
+    // standard grants [basic,standard]; finance grants [basic,finance]. Nothing declares the union, and that is no longer a
+    // refusal: the person holds both, reaches the union, and a session acts in one held classification at a time.
     const withFinance = new ProfileRegistry({
       ...DEFAULT_PROFILES_CONFIG,
       classifications: [
@@ -439,13 +440,17 @@ describe('a holder token stands for everything the caller holds', () => {
       ],
       groupClearance: { ...DEFAULT_PROFILES_CONFIG.groupClearance, finance: 'finance' },
     });
-    // UNDEFINED, NOT THE FLOOR. An undeclared combination used to land on the floor, which is a
-    // token that grants something - so the person got a working credential for a reach nobody wrote
-    // down. Nothing is vended now.
-    expect(withFinance.resolveHolderToken(['standard', 'finance'])).toBeUndefined();
-    // And it says so, so the vend can log a config defect instead of silently under-serving.
-    expect(withFinance.holderTokenCovers(['standard', 'finance'])).toBe(false);
-    expect(withFinance.holderTokenCovers(['basic', 'finance'])).toBe(true);
+    const holder = withFinance.holderForGroups(['standard', 'finance']);
+    // THE DEFAULT is the held classification covering the most of the held set, ties to declaration order: standard.
+    expect(holder.token).toBe('standard');
+    expect(holder.held).toEqual(['standard', 'finance']);
+    expect(withFinance.reachOf(holder)).toEqual(['basic', 'standard', 'finance']);
+    // A FINANCE CONVERSATION IS ACTED IN THROUGH A FINANCE SESSION, never the default's.
+    expect(withFinance.vendTokenFor(holder, 'finance')).toBe('finance');
+    expect(withFinance.vendTokenFor(holder, 'standard')).toBe('standard');
+    // NOTHING HELD REACHES PREMIUM, so no session is chosen for it.
+    expect(withFinance.vendTokenFor(holder, 'premium')).toBeUndefined();
+    expect(withFinance.holderTokenCovers(['standard', 'finance'])).toBe(true);
   });
 
   it('a caller with no mapped group gets no token, and that is not a config defect', () => {

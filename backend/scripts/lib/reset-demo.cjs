@@ -95,6 +95,18 @@ function teamRoomClearing(messages, tasks, since, { cast = new Set(), onlyCastIn
 }
 
 /** The options a reset runs with. `--since` is required, so a reset always names its window. */
+/**
+ * THE PEOPLE A FEDERATED CAST SIGNS IN AS (`--cast=<id>,<id>`), by AppInstanceUser id. A cast that signs in through another
+ * identity provider (the integrated edition's Okta people) has no account in the deployment's pool, so the secret's addresses
+ * cannot name it; the reset is told its people. An id is the AppInstanceUser id alone, never a pattern.
+ */
+function castIdsOf(raw) {
+  if (!raw) return [];
+  const ids = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  for (const id of ids) if (!/^[A-Za-z0-9-]+$/.test(id)) throw new Error(`--cast takes AppInstanceUser ids separated by commas: ${id}`);
+  return [...new Set(ids)];
+}
+
 function parseResetArgs(argv) {
   const value = (flag) => argv.find((a) => a.startsWith(`--${flag}=`))?.slice(flag.length + 3);
   const sinceArg = value('since');
@@ -108,6 +120,7 @@ function parseResetArgs(argv) {
     conversations: !argv.includes('--skip-conversations'),
     teamRooms: !argv.includes('--skip-team-rooms'),
     secret: value('secret') || 'agent-interface/demo-credentials',
+    cast: castIdsOf(value('cast')),
     reason: value('reason') || `Demo reset: assistants created since ${since.toISOString()}`,
   };
 }
@@ -191,4 +204,4 @@ function deadlineTimersToDelete(timers, { goneChannels = new Set(), goneRecords 
   return timers.filter((t) => t && t.channelArn && t.taskId && (goneChannels.has(t.channelArn) || goneRecords.has(deadlineRecordKey(t))));
 }
 
-module.exports = { teamRoomRunsToClear, deadlineRecordKey, deadlineTimersToDelete, peopleAmong, recordsNamingDeleted, assistantsToRetire, parseResetArgs, isTeamRoom, teamRoomClearing, authorKind, seededAccountTeamEmails, ACCOUNT_TEAM_GROUP, DEMO_DEFAULT_EMAIL_DOMAIN, RETIRABLE_STATUS };
+module.exports = { castIdsOf, teamRoomRunsToClear, deadlineRecordKey, deadlineTimersToDelete, peopleAmong, recordsNamingDeleted, assistantsToRetire, parseResetArgs, isTeamRoom, teamRoomClearing, authorKind, seededAccountTeamEmails, ACCOUNT_TEAM_GROUP, DEMO_DEFAULT_EMAIL_DOMAIN, RETIRABLE_STATUS };

@@ -14,6 +14,8 @@ import { resolveDeploymentProfiles } from '../lib/config/profiles';
 import { parseConnectorsContext } from '../lib/config/connectors';
 import { parseMeetingRequests } from '../lib/config/meeting-requests';
 import { parseContextFeeds } from '../lib/config/context-feeds';
+import { parsePstnAudio } from '../lib/config/pstn-audio';
+import { SYNTH_PSTN_AUDIO } from '../lib/docs/api-contract';
 import { parseWorkflowFunctions } from '../lib/config/workflow-functions';
 import { widgetConsentOf } from '../lib/stacks/conversations-stack';
 import * as fs from 'fs';
@@ -57,6 +59,11 @@ describe('a structured setting reaches the app as declared', () => {
     const declared = { owner: 'person-1', connector: 'google-calendar', timeZone: 'America/Los_Angeles', hours: { start: '09:00', end: '17:00' } };
     expect(forwarded('meetingRequests', declared)).toMatch(/^json64:/);
     expect(parseMeetingRequests(forwarded('meetingRequests', declared))).toEqual(declared);
+  });
+
+  it('pstnAudio', () => {
+    expect(forwarded('pstnAudio', SYNTH_PSTN_AUDIO)).toMatch(/^json64:/);
+    expect(parsePstnAudio(forwarded('pstnAudio', SYNTH_PSTN_AUDIO))).toEqual(SYNTH_PSTN_AUDIO);
   });
 
   it('contextFeeds', () => {
@@ -103,7 +110,7 @@ describe('a structured setting reaches the app as declared', () => {
  */
 describe('every structured setting the example declares has a case here', () => {
   const COVERED = ['capabilities', 'profiles', 'connectors', 'issuers', 'conversationTypes', 'membershipGroups', 'eventBusPublishers',
-    'meetingRequests', 'contextFeeds', 'widgetPhoneConsent', 'workflowFunctions'];
+    'meetingRequests', 'contextFeeds', 'widgetPhoneConsent', 'workflowFunctions', 'pstnAudio'];
   // Read by the widget's build from deploy.config.json itself (scripts/lib/widget-declarations.cjs), never by the CDK app.
   const NOT_READ_BY_THE_APP = ['widgetConversationCategories', 'widgetGuestNotice'];
 

@@ -338,7 +338,7 @@ describe('an assistant identity carries its own classification tag', () => {
  * kind instead of deriving one of them from Cognito on every check.
  */
 describe('a person\'s identity carries their clearance', () => {
-  it('tags the AppInstanceUser with the SAME token the vended role was chosen from', () => {
+  it('tags the AppInstanceUser with the default token, and vends each session at one classification the person holds (ADR-073)', () => {
     const exchange = codeOf('credential-exchange.ts');
     // ONE RESOLVER, ONE VALUE. The tag and the role are two consequences of a single decision, so both
     // read `roleKey` - the one token the caller holds. Two independent lookups could name different
@@ -349,9 +349,14 @@ describe('a person\'s identity carries their clearance', () => {
     // under test is unchanged - the role, the session assertion and the identity tag read one value.
     // The resolver and the identity helpers are the shared vend library's (lib/vend.ts).
     expect(codeOf('lib/vend.ts')).toMatch(/export function resolveRoleKey\(groups: string\[\]\): string \| undefined \{\s*return profiles\.resolveHolderToken\(groups\);/);
-    expect(exchange).toMatch(/const roleArn = await resolveExchangeRoleArn\(roleKey\);/);
+    // A PERSON HOLDS A SET, AND EACH SESSION ACTS IN ONE OF IT (ADR-073). The identity tag reads the default (`roleKey`), which
+    // never changes per request. The role and the session's `classification` tag read `vendKey`, which starts as the default and
+    // becomes another held classification only through `vendTokenFor`, for a conversation the exchange itself read the tag of.
+    expect(exchange).toMatch(/let vendKey: string = roleKey;/);
+    expect(exchange).toMatch(/const chosen = profiles\.vendTokenFor\(caller\.holder, access\.classification\);/);
+    expect(exchange).toMatch(/const roleArn = await resolveExchangeRoleArn\(vendKey\);/);
     expect(exchange).toMatch(/await classifyIdentity\(personId, roleKey, idpName, personCreated\);/);
-    expect(exchange).toMatch(/Key: 'classification', Value: roleKey/);
+    expect(exchange).toMatch(/Key: 'classification', Value: vendKey/);
     // And no single-group lookup is what stamps a principal: one group differs from the token
     // whenever a person holds more than one clearance.
     expect(exchange).not.toMatch(/clearanceForGroups\(parseGroups/);

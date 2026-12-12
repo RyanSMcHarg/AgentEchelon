@@ -142,6 +142,7 @@ jest.mock('../../lambda/src/lib/auth', () => ({
   }),
   requireAuth: async () => ({ claims: { personId: state.person, actor: state.person, email: null } }),
   callerHolderToken: () => state.token,
+  callerHolder: () => { const t = (state.token) as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 jest.mock('../../lambda/src/lib/chime/clients', () => ({
   ...jest.requireActual('../../lambda/src/lib/chime/clients'),

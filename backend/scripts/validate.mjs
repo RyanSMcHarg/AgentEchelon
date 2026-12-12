@@ -427,9 +427,11 @@ const PHASES = [
   // test says every principal carries its classification, and the deny-test says the classification
   // actually refuses a model it does not declare. Neither is worth much alone - a tag nothing evaluates
   // is decoration, and a refusal on an untagged principal proves nothing about the deployment.
-  { id: 'identity-classification', label: 'Identity e2e: every assistant and person carries its classification tag, and a classification is denied a model it does not declare', cwd: TESTS,
+  { id: 'identity-classification', label: 'Identity e2e: every assistant and person carries its classification tag, a classification is denied a model it does not declare, and a person in two groups acts in each through its own session', cwd: TESTS,
     cmd: PW('e2e/identity-classification.spec.ts '
       + 'e2e/a-classification-is-denied-a-model-it-does-not-declare.spec.ts '
+      // ADR-073: a person holds the classifications their groups clear, and each session acts in one of them.
+      + 'e2e/a-person-holds-the-classifications-their-groups-clear.spec.ts '
       // The assistant's channel boundary, bearer pin and archived read-only Deny, simulated on the deployed roles.
       + 'e2e/assistant-classification-boundary.spec.ts'),
     env: { IDENTITY_CLASSIFICATION_E2E: '1' } },

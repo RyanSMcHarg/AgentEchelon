@@ -522,6 +522,43 @@ function refsIn(value: unknown): string[] {
  * reports; a template whose alarms another template publishes would name them across a stack boundary.
  * Nested stacks are their own templates and are held to the same rule.
  */
+/**
+ * The PSTN Audio resources a deployment uses are the ones its account already holds (DESIGN-ASSISTANT-MEETINGS C.2.1, deny test 8).
+ * Amazon Chime SDK PSTN Audio is closed to new customers, so a template that created a SIP media application, a SIP rule, a Voice
+ * Connector or a phone number would need an exception most accounts cannot get, and a redeploy that replaced one would lose it. So
+ * no template carries one, native or through a custom resource, and no policy allows the writes that create or change one.
+ */
+const PSTN_RESOURCE_TYPE = /^AWS::(ChimeSDKVoice|Chime)::/;
+const PSTN_API = /chime-?sdk-?voice|ChimeSDKVoice|SipMediaApplication|SipRule|VoiceConnector|PhoneNumberOrder/i;
+const PSTN_WRITE = /^chime:(Create|Update|Delete|Put|Associate|Disassociate)(SipMediaApplication|SipRule|VoiceConnector|PhoneNumber)|^chime:(CreatePhoneNumberOrder|Associate|\*)$|^chime:\*$|^\*$/;
+
+export function pstnResourceViolations(app: Synthesized): string[] {
+  const out: string[] = [];
+  for (const [stack, t] of Object.entries(app.templates)) {
+    // A permissions boundary is a ceiling, not a grant: a role holds only what its own policies allow inside it.
+    const boundaries = new Set(Object.values(t.Resources ?? {})
+      .map((r) => (r.Properties?.PermissionsBoundary as { Ref?: string } | undefined)?.Ref)
+      .filter((ref): ref is string => typeof ref === 'string'));
+    for (const [id, r] of Object.entries(t.Resources ?? {})) {
+      if (boundaries.has(id)) continue;
+      if (PSTN_RESOURCE_TYPE.test(r.Type)) out.push(`${stack}/${id}: a ${r.Type}`);
+      const custom = r.Type === 'AWS::CloudFormation::CustomResource' || r.Type.startsWith('Custom::');
+      if (custom && (PSTN_API.test(r.Type) || PSTN_API.test(JSON.stringify(r.Properties ?? {})))) out.push(`${stack}/${id}: a custom resource that calls the PSTN Audio API`);
+      if ((r.Type === 'AWS::IAM::Policy' || r.Type === 'AWS::IAM::ManagedPolicy' || r.Type === 'AWS::IAM::Role') && r.Properties) {
+        const docs = [r.Properties.PolicyDocument, ...((r.Properties.Policies ?? []) as Array<{ PolicyDocument?: unknown }>).map((p) => p.PolicyDocument)];
+        for (const doc of docs) {
+          for (const st of ((doc as { Statement?: unknown[] } | undefined)?.Statement ?? []) as Array<{ Effect?: string; Action?: unknown }>) {
+            if (st.Effect !== 'Allow') continue;
+            const actions = (Array.isArray(st.Action) ? st.Action : [st.Action]).filter((a): a is string => typeof a === 'string');
+            for (const a of actions) if (PSTN_WRITE.test(a)) out.push(`${stack}/${id}: allows ${a}`);
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export function alarmPublicationViolations(app: Synthesized): string[] {
   const violations: string[] = [];
   for (const [stack, t] of Object.entries(app.templates)) {
@@ -580,6 +617,14 @@ export function describeConfiguration(id: string): void {
     it('a stack that deploys before an assistant stack resolves none of its router, task service or processor', () => {
       if (failure) throw failureText(failure);
       expect(assistantParameterViolations(app)).toEqual([]);
+    });
+
+    // No template creates or changes a PSTN Audio resource (DESIGN-ASSISTANT-MEETINGS C.2.1, deny test 8).
+    it('creates no Amazon Chime SDK PSTN Audio resource and allows no write to one', () => {
+      if (failure) throw failureText(failure);
+      // Non-vacuity: the check reads policies, and every configuration has some.
+      expect(Object.values(app.templates).some((t) => Object.values(t.Resources ?? {}).some((r) => r.Type === 'AWS::IAM::Policy'))).toBe(true);
+      expect(pstnResourceViolations(app)).toEqual([]);
     });
 
     it('publishes every alarm it creates by name, in the template that owns it', () => {

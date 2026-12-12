@@ -21,6 +21,7 @@ const mockSsmSend = jest.fn();
 jest.mock('../../lambda/src/lib/auth', () => ({
   ...jest.requireActual('../../lambda/src/lib/auth'),
   callerHolderToken: () => 'premium',
+  callerHolder: () => { const t = ('premium') as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
   ChimeSDKMessagingClient: jest.fn().mockImplementation(() => ({ send: mockChimeSend })),

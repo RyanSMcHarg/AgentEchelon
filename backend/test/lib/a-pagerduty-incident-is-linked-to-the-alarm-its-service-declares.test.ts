@@ -33,7 +33,7 @@ const ALARM = `arn:aws:cloudwatch:us-east-1:${ACCOUNT}:alarm:Customer-API-availa
 const LATENCY = `arn:aws:cloudwatch:us-east-1:${ACCOUNT}:alarm:Customer-API-latency`;
 const ROOM = `arn:aws:chime:us-east-1:${ACCOUNT}:app-instance/11111111-2222-3333-4444-555555555555/channel/conv-checkout-incident-1800000000000-0a1b2c3d4e5f`;
 const SERVICE = 'PEXAMPL';
-const SOURCE = 'aws.partner/pagerduty.com/stratum-Checkout';
+const SOURCE = 'aws.partner/pagerduty.com/example-Checkout';
 // THE LIVE TIMES: the alarm entered ALARM at 21:18:10Z and the incident reached the receiver at 21:18:14Z.
 const ALARM_AT = Date.parse('2026-12-03T21:18:10Z');
 const NOW = Date.parse('2026-12-03T21:18:14Z');
@@ -53,8 +53,8 @@ const trigger = (incident: Record<string, unknown> = {}): PartnerEvent => ({
     id: '00000000-0000-4000-8000-000000000014', event: 'incident.trigger', created_on: '2026-12-03T21:18:13Z',
     incident: {
       id: 'QEXAMPLE0000014', incident_number: 14, title: 'Average SuccessRate LessThanThreshold 90.0', status: 'triggered',
-      html_url: 'https://stratum.pagerduty.com/incidents/QEXAMPLE0000014', incident_key: 'fedcba9876543210fedcba9876543210',
-      service: { id: SERVICE, type: 'service_reference', summary: 'Checkout', html_url: `https://stratum.pagerduty.com/service-directory/${SERVICE}` },
+      html_url: 'https://example.pagerduty.com/incidents/QEXAMPLE0000014', incident_key: 'fedcba9876543210fedcba9876543210',
+      service: { id: SERVICE, type: 'service_reference', summary: 'Checkout', html_url: `https://example.pagerduty.com/service-directory/${SERVICE}` },
       assignments: [],
       ...incident,
     },

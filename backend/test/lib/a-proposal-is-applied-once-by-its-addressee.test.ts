@@ -38,6 +38,7 @@ afterAll(() => { useDefaultDeployment(); });
 jest.mock('../../lambda/src/lib/auth', () => ({
   ...jest.requireActual('../../lambda/src/lib/auth'),
   callerHolderToken: () => 'standard',
+  callerHolder: () => { const t = ('standard') as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 
 const SRC = path.join(__dirname, '..', '..', 'lambda', 'src');

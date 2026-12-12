@@ -48,10 +48,19 @@ export const ADMIN_PLANE_SESSION_TAG = 'adminPlane';
  * never read from here: it is the issuer's `admin: true` and its admin groups (SPEC-ADMIN-IDENTITY FR1).
  */
 export interface Holder {
-  /** The declared classification standing for exactly the member classifications held, or undefined. */
+  /**
+   * The person's DEFAULT classification (ADR-073): the declared classification whose grants are exactly the union of what
+   * they hold when one is declared, otherwise the held classification that covers the most of the held set. A session with
+   * no conversation named is vended at it. Undefined only when nothing is held.
+   */
   token: string | undefined;
   /** True when the admin plane is held. */
   adminPlane: boolean;
+  /**
+   * The member classifications held, in declaration order (ADR-073). A person reaches the union of what each grants. Absent on
+   * a holder built from a token alone, which then reaches the token's grants.
+   */
+  held?: string[];
 }
 
 export class ProfileRegistry {
@@ -279,8 +288,7 @@ export class ProfileRegistry {
   clearancesForGroups(groups: string[]): string[] {
     const held = new Set<string>();
     for (const g of groups) {
-      const target = this.config.groupClearance[g];
-      if (target && this.byValue.has(target)) held.add(target);
+      for (const target of this.clearsFor(g)) if (this.byValue.has(target)) held.add(target);
     }
     const declared = this.config.classifications.map((x) => x.value);
     return [...held].sort((a, b) => declared.indexOf(a) - declared.indexOf(b));
@@ -340,8 +348,42 @@ export class ProfileRegistry {
     const plane = new Set(this.adminPlaneValues());
     const heldPlane = held.filter((v) => plane.has(v));
     const members = held.filter((v) => !plane.has(v));
-    if (members.length === 0) return { token: heldPlane[0], adminPlane: heldPlane.length > 0 };
-    return { token: this.tokenForUnion(members), adminPlane: heldPlane.length > 0 };
+    if (members.length === 0) return { token: heldPlane[0], adminPlane: heldPlane.length > 0, held: [] };
+    const ordered = [...new Set(members)].filter((v) => this.byValue.has(v))
+      .sort((a, b) => this.declarationIndex(a) - this.declarationIndex(b));
+    return { token: this.tokenForUnion(ordered) ?? this.widestHeld(ordered), adminPlane: heldPlane.length > 0, held: ordered };
+  }
+
+  /**
+   * THE HELD CLASSIFICATION THAT COVERS THE MOST OF THE HELD SET, ties to declaration order: the default for a person whose
+   * holdings no declared classification's grants equal (ADR-073). A person in `legal` and `finance` signs in at whichever
+   * the deployment declares first, and opens the other's conversations in a session vended at the other.
+   */
+  private widestHeld(held: string[]): string | undefined {
+    let best: string | undefined;
+    let bestCover = -1;
+    for (const v of held) {
+      const g = new Set(this.grantsFor(v));
+      const cover = held.filter((h) => g.has(h)).length;
+      if (cover > bestCover) { best = v; bestCover = cover; }
+    }
+    return best;
+  }
+
+  /**
+   * THE CLASSIFICATION A SESSION FOR A CONVERSATION OF `target` IS VENDED AT (ADR-073 decision 3), or undefined when nothing
+   * the holder holds reaches it. The default when it reaches; otherwise the held classification equal to the target; otherwise
+   * the reaching held classification with the fewest grants, then declaration order: the least reach that does the job.
+   * Every answer is a held classification or the default, each of which has its own vend role, so a wrong choice is refused by
+   * IAM rather than widened.
+   */
+  vendTokenFor(holder: Holder, target: string): string | undefined {
+    if (holder.token && this.grantsFor(holder.token).includes(target)) return holder.token;
+    const held = holder.held ?? [];
+    if (held.includes(target)) return target;
+    const reaching = held.filter((v) => this.grantsFor(v).includes(target))
+      .sort((a, b) => this.grantsFor(a).length - this.grantsFor(b).length || this.declarationIndex(a) - this.declarationIndex(b));
+    return reaching[0];
   }
 
   /** The holder these groups stand for (`holderOf` over `clearancesForGroups`). */
@@ -351,7 +393,12 @@ export class ProfileRegistry {
 
   /** EVERYTHING A HOLDER REACHES: its token's grants, and the admin plane when it is held. */
   reachOf(holder: Holder): string[] {
-    const reach = holder.token ? this.grantsFor(holder.token) : [];
+    // THE UNION OF WHAT EACH HELD CLASSIFICATION GRANTS (ADR-073), and the default's own grants. A holder built from a token
+    // alone carries no `held`, and reaches the token's grants as before.
+    const fromHeld = (holder.held ?? []).flatMap((v) => this.grantsFor(v));
+    const declared = this.config.classifications.map((x) => x.value);
+    const reach = [...new Set([...(holder.token ? this.grantsFor(holder.token) : []), ...fromHeld])]
+      .sort((a, b) => declared.indexOf(a) - declared.indexOf(b));
     if (!holder.adminPlane) return reach;
     return [...new Set([...reach, ...this.adminPlaneValues()])];
   }
@@ -685,8 +732,26 @@ export class ProfileRegistry {
 
   /** The Cognito group -> the-classification-it-clears-for map (a copy). Group names are a
    *  deployment choice; used to create the groups and attach each to its classification's role. */
+  /**
+   * The groups that clear for exactly ONE classification, group to classification. A group mapped to a list (ADR-073) is in
+   * `groupClearanceLists` instead, because it names no single classification for a stack to build it beside.
+   */
   get groupClearance(): Record<string, string> {
-    return { ...this.config.groupClearance };
+    return Object.fromEntries(Object.entries(this.config.groupClearance)
+      .filter(([, v]) => typeof v === 'string' || (Array.isArray(v) && v.length === 1))
+      .map(([g, v]) => [g, Array.isArray(v) ? v[0] : v]));
+  }
+
+  /** The groups mapped to a LIST of two or more classifications (ADR-073), group to list. The `Identity` stack builds these. */
+  groupClearanceLists(): Record<string, string[]> {
+    return Object.fromEntries(Object.entries(this.config.groupClearance)
+      .filter(([, v]) => Array.isArray(v) && v.length > 1) as Array<[string, string[]]>);
+  }
+
+  /** What one group clears for: its classification, or each in its list. Empty for a group that clears for nothing. */
+  clearsFor(group: string): string[] {
+    const v = this.config.groupClearance[group];
+    return v === undefined ? [] : Array.isArray(v) ? [...v] : [v];
   }
 
   /**
@@ -711,13 +776,12 @@ export class ProfileRegistry {
    * them.
    */
   clearanceGroups(): string[] {
-    return Object.entries(this.config.groupClearance)
-      .filter(([, value]) => {
-        const c = this.byValue.get(value);
-        return !!c && !c.adminPlane;
+    return Object.keys(this.config.groupClearance)
+      .filter((group) => {
+        const values = this.clearsFor(group);
+        return values.length > 0 && values.every((v) => { const c = this.byValue.get(v); return !!c && !c.adminPlane; });
       })
-      .sort((a, b) => this.declarationIndex(a[1]) - this.declarationIndex(b[1]))
-      .map(([group]) => group);
+      .sort((a, b) => this.declarationIndex(this.clearsFor(a)[0]) - this.declarationIndex(this.clearsFor(b)[0]));
   }
 
   /** Membership group -> the classification its members must already be cleared for (ProfilesConfig.membershipGroups). */

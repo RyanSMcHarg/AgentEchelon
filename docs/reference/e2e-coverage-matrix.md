@@ -23,8 +23,8 @@ provisioned credentials and skips silently without them. Read this as the floor.
 | ...declaring none, with a reason | 19 |
 | Documents claiming live behavior (Implemented / Partial) | 59 |
 | ...of those, with no e2e spec | 0 |
-| e2e spec files | 166 |
-| e2e tests declared | 507 |
+| e2e spec files | 167 |
+| e2e tests declared | 510 |
 
 ## Specifications
 
@@ -134,6 +134,7 @@ is as visible as the forward one.
 - `e2e/a-nameplate-photo-gets-a-cited-next-step.spec.ts` (4 tests)
 - `e2e/a-non-member-cannot-open-work-in-a-conversation.spec.ts` (1 test)
 - `e2e/a-pagerduty-page-opens-the-incident-with-the-paged-responder.spec.ts` (4 tests)
+- `e2e/a-person-holds-the-classifications-their-groups-clear.spec.ts` (3 tests)
 - `e2e/a-refused-message-stays-out-of-later-turns.spec.ts` (1 test)
 - `e2e/a-replayed-turn-claims-once.spec.ts` (2 tests)
 - `e2e/a-resolve-in-either-place-leaves-both-resolved.spec.ts` (2 tests)

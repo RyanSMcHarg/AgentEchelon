@@ -31,7 +31,7 @@ const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst';
 const ROOM = `${APP}/channel/inc-1`;
 const OPS = `${APP}/bot/ops`;
 const JORDAN = `${APP}/user/person-jordan`;
-const PD = 'https://stratum.pagerduty.com/incidents/Q1ABCDEF';
+const PD = 'https://example.pagerduty.com/incidents/Q1ABCDEF';
 const ZOOM = 'https://us02web.zoom.us/j/81234567890?pwd=abc123';
 
 describe('the status message says its stage and carries its links', () => {
@@ -67,7 +67,7 @@ describe('the status message says its stage and carries its links', () => {
 
   it('DENY: keeps the links recorded and the run\'s own, each of the link shape alone', () => {
     expect(statusLinks({ record_link: PD, meeting_link: ZOOM, label: 'x' })).toEqual({ record_link: PD, meeting_link: ZOOM });
-    for (const bad of ['http://stratum.pagerduty.com/incidents/Q1', 'javascript:alert(1)', `${PD}) [x](https://evil.example`, `${PD}<b>`, 'https://a b']) {
+    for (const bad of ['http://example.pagerduty.com/incidents/Q1', 'javascript:alert(1)', `${PD}) [x](https://evil.example`, `${PD}<b>`, 'https://a b']) {
       expect(statusLinks({ record_link: bad })).toEqual({});
     }
   });

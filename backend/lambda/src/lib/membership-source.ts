@@ -387,8 +387,10 @@ export function createDirectory(config: DirectoryConfig): Directory {
           if (name) break;
         }
         // THE APPINSTANCEUSER'S OWN NAME for a person no directory names: a display name the exchange
-        // keeps current from the verified token's name claim, never an address (C5).
-        if (!name && any) name = await appInstanceUserName(personArn);
+        // keeps current from the verified token's name claim, never an address (C5). Not for a guest: a visitor gave no name, and
+        // the one their AppInstanceUser carries is the placeholder the service requires, which no one should be called by.
+        const onlyAGuest = trusted.length > 0 && trusted.every(({ seam }) => seam.issuer.kind === 'guest');
+        if (!name && any && !onlyAGuest) name = await appInstanceUserName(personArn);
       } catch (err) {
         console.warn('[directory] a display name could not be read; the person goes unnamed', {
           personId: personIdFromArn(personArn), err: (err as Error)?.name,
@@ -555,7 +557,7 @@ export async function resolveAllowedSet(
       continue;
     }
     const reaches = clearance.state === 'held'
-      && profiles.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true }, classification);
+      && profiles.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true, held: clearance.held }, classification);
     // THE TYPE'S ISSUER NARROWING, after the clearance check and never in place of it. An answer that names
     // no issuers admits nobody a narrowing type lists.
     const issuers = clearance.state === 'held' ? clearance.issuers ?? [] : [];

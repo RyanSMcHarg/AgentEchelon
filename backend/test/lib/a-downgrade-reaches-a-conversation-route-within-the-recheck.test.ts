@@ -11,6 +11,7 @@ const mockCaller = { personId: 'person-1', token: 'premium' as string | undefine
 jest.mock('../../lambda/src/lib/auth.js', () => ({
   callerPerson: async () => ({ personId: mockCaller.personId, source: 'edge' }),
   callerHolderToken: () => mockCaller.token,
+  callerHolder: () => { const t = (mockCaller.token) as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 
 import type { APIGatewayProxyEvent } from 'aws-lambda';

@@ -257,7 +257,7 @@ describe('every post of model-written or template text uses the one splitter', (
       'text: composed.access,', // its access lines
     ]) expect(router).toContain(text);
     // The intake offer, the welcome's opening, a workflow send, a notice, and the turn's own reply on a flow entry. A workflow
-    // send posts on the client its refusal retry counts (`deniedOnceRetried`), which is the same client.
+    // send posts on the router's conversation client too.
     expect(router.match(/sendInParts\((chimeClient|client), \{\s*ChannelArn: (args\.)?channelArn,\s*text: content,/g)?.length).toBe(5);
     expect(router).toMatch(/const sent = await sendInParts\(chimeClient, \{\s*ChannelArn: channelArn,\s*text: content,/);
     expect(router).not.toMatch(/^\s*Content: content,$/m);
@@ -300,8 +300,9 @@ describe('every post of model-written or template text uses the one splitter', (
       'connector-person-vend.ts:1',
       // Four "..." carriers a reading writes into, updated in place.
       'lib/async-processor-core.ts:4',
-      // The dashboard's card, the one short message each refresh updates in place.
-      'lib/dashboard-tool.ts:1',
+      // The dashboard's card, the one short message each refresh updates in place, and the one templated line a refresh posts
+      // when the alarm's state changed (`chat.changed`), a single sentence of fixed shape.
+      'lib/dashboard-tool.ts:2',
       // A fan-out leaf's proposal card (`postCard`): one message because its confirm button rides its metadata, worded by its
       // named template around a draft `proposalDraft` already bounds, as the processor's own proposal cards are.
       'lib/fan-out-proposals.ts:1',

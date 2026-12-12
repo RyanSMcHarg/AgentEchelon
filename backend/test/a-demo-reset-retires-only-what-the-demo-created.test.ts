@@ -65,6 +65,13 @@ describe('the options a reset runs with', () => {
     expect(opts).toMatchObject({ apply: false, assistants: true, conversations: true, teamRooms: true, secret: 'agent-interface/demo-credentials' });
   });
 
+  it('names a federated cast by AppInstanceUser id, and refuses anything that is not one', () => {
+    expect(parseResetArgs(['--since=2026-10-27T09:00:00Z']).cast).toEqual([]);
+    expect(parseResetArgs(['--since=2026-10-27T09:00:00Z', '--cast=01a2-aa, 01a2-bb,01a2-aa']).cast).toEqual(['01a2-aa', '01a2-bb']);
+    expect(() => parseResetArgs(['--since=2026-10-27T09:00:00Z', '--cast=*'])).toThrow(/AppInstanceUser ids/);
+    expect(() => parseResetArgs(['--since=2026-10-27T09:00:00Z', '--cast=app-instance/x/user/y'])).toThrow(/AppInstanceUser ids/);
+  });
+
   it('applies only when asked, and can leave either half alone', () => {
     expect(parseResetArgs(['--since=2026-10-27T09:00:00Z', '--apply', '--skip-conversations']))
       .toMatchObject({ apply: true, assistants: true, conversations: false });

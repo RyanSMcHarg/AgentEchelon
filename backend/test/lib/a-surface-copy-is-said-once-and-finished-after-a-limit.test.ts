@@ -256,12 +256,12 @@ describe('the adapter, the press and the lines read each value one way', () => {
   });
 
   it('an assistant\'s markdown link the deployment declares is Slack\'s own link; a person\'s, or another shape, stays as written', () => {
-    const text = 'Join [the call](https://us02web.zoom.us/j/81234567890?pwd=abc123) or [the record](https://stratum.pagerduty.com/incidents/Q1ABCDEF) '
+    const text = 'Join [the call](https://us02web.zoom.us/j/81234567890?pwd=abc123) or [the record](https://example.pagerduty.com/incidents/Q1ABCDEF) '
       + 'or [your settings](https://app.example.com/?settings=accounts) or [x](javascript:alert(1)) or [y](https://a.example/<b>)';
     const declared = { vendors: ['pagerduty', 'zoom'], appUrl: 'https://app.example.com' };
     const said = (markdownLinks?: true, links: typeof declared | undefined = declared) => JSON.parse(slackSurface.request({ op: 'post', channel: 'C0INCIDENT', text, ...(markdownLinks ? { markdownLinks } : {}) }, links)!.form.blocks)[0].text.text as string;
     expect(said(true)).toContain('<https://us02web.zoom.us/j/81234567890?pwd=abc123|the call>');
-    expect(said(true)).toContain('<https://stratum.pagerduty.com/incidents/Q1ABCDEF|the record>');
+    expect(said(true)).toContain('<https://example.pagerduty.com/incidents/Q1ABCDEF|the record>');
     expect(said(true)).toContain('<https://app.example.com/?settings=accounts|your settings>');
     expect(said(true)).toContain('[x](javascript:alert(1))');
     expect(said(true)).not.toContain('|y>');
@@ -274,12 +274,12 @@ describe('the adapter, the press and the lines read each value one way', () => {
     const declared = { vendors: ['pagerduty'], appUrl: 'https://app.example.com' };
     // ANOTHER HOST, a look-alike of a declared one, and the app's host on another scheme's port: each shown whole.
     expect(say('[Open the incident record](https://evil.example/incidents/Q1)', declared)).toBe('Open the incident record (https://evil.example/incidents/Q1)');
-    expect(say('[record](https://stratum.pagerduty.com.evil.example/incidents/Q1)', declared)).toBe('record (https://stratum.pagerduty.com.evil.example/incidents/Q1)');
+    expect(say('[record](https://example.pagerduty.com.evil.example/incidents/Q1)', declared)).toBe('record (https://example.pagerduty.com.evil.example/incidents/Q1)');
     expect(say('[settings](https://app.example.com:8443/x)', declared)).toBe('settings (https://app.example.com:8443/x)');
     // A VENDOR THE DEPLOYMENT DECLARES NO CONNECTOR OF: its own shape is not enough.
     expect(say('[the call](https://us02web.zoom.us/j/81234567890?pwd=abc123)', declared)).toBe('the call (https://us02web.zoom.us/j/81234567890?pwd=abc123)');
     // NO DECLARATION AT ALL: every link is shown whole.
-    expect(say('[the record](https://stratum.pagerduty.com/incidents/Q1ABCDEF)')).toBe('the record (https://stratum.pagerduty.com/incidents/Q1ABCDEF)');
+    expect(say('[the record](https://example.pagerduty.com/incidents/Q1ABCDEF)')).toBe('the record (https://example.pagerduty.com/incidents/Q1ABCDEF)');
   });
 
   it('the mirror marks an assistant\'s message for its links, and never a person\'s', async () => {

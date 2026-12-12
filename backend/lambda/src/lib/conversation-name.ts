@@ -129,9 +129,19 @@ function alarmName(values: ConversationNameValues, words: VersionWords): string 
   return values.alarm ? defaultName('label.alarm', words, values, values.service ? 'service' : undefined) : '';
 }
 
-/** A type's key as a reader sees it: `ops-team` is "Ops Team". The words are the builder's own key, in Title Case. */
+/**
+ * A TYPE AS A READER SEES IT: the `name` the deployment declared for it ("Conversation with Ryan"), and only where it declares
+ * none, its key's words (`ops-team` is "Ops Team"). A key is the builder's identifier, never copy meant for a person.
+ */
 export function typeDisplayName(typeKey: string): string {
-  return identifierWords(typeKey);
+  const declared = getConversationTypeConfig(typeKey)?.name;
+  return typeof declared === 'string' && declared.trim() ? declared.trim() : identifierWords(typeKey);
+}
+
+/** A PERSON'S OWN TYPE: its pattern names `{person}` alone, so it is about the person and carries no topic of its own. */
+function isAboutThePerson(typeKey: string): boolean {
+  const pattern = getConversationTypeConfig(typeKey)?.conversationPattern;
+  return typeof pattern === 'string' && /\{person\}/.test(pattern) && !/\{(?!person\})[^}]+\}/.test(pattern);
 }
 
 /**
@@ -144,6 +154,8 @@ export function identifierWords(id: string): string {
 
 /** A room an event opened, by its type: `label.opened` for its name, `label.openedSubject` for what it is about. '' with no type. */
 function openedByType(section: 'label.opened' | 'label.openedSubject', typeKey: string | undefined, words: VersionWords): string {
+  // A PERSON'S OWN CONVERSATION HAS NO SUBJECT TO SAY: a welcome there names no topic, rather than the type's name as one.
+  if (section === 'label.openedSubject' && typeKey && isAboutThePerson(typeKey)) return '';
   return typeKey ? defaultName(section, words, { type: typeDisplayName(typeKey) }) : '';
 }
 

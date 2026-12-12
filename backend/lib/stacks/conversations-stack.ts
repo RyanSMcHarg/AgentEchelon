@@ -48,7 +48,7 @@ import { STEP_UP_ROW_PREFIXES } from '../../lambda/src/lib/relayed-step-up';
 import { twilioSenderAliasArn } from '../../lambda/src/lib/telephony/twilio-sender-callers';
 import { meetingArchiveAlias } from '../../lambda/src/lib/meeting-archive-callers';
 import { meetingRecordingsSinkStatements } from '../constructs/meeting-recordings';
-import { claimTargetOf, CONVERSATION_TYPES, GUEST_VISITOR_TYPE, isPersonsOwnType, MAX_CONVERSATION_TTL_DAYS, upgradePathsOf } from '../config/conversation-types';
+import { claimTargetOf, CONVERSATION_TYPES, GUEST_VISITOR_TYPE, isPersonsOwnType, ownConversationTypeOf, MAX_CONVERSATION_TTL_DAYS, upgradePathsOf } from '../config/conversation-types';
 import { INVITATIONS_BY_CHANNEL, INVITATION_CHANNEL_ATTRIBUTE } from '../../lambda/src/lib/invitations';
 import { CLASSIFICATION_PACK_PREFIX } from '../../lambda/src/lib/profile-bodies';
 import { SLACK_WATCH_FAMILY } from '../../lambda/src/lib/connectors/slack-keys';
@@ -1561,6 +1561,19 @@ export class ConversationsStack extends cdk.Stack implements RouteSource {
         resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${typedCreatorName('*')}`],
         conditions: ownInstanceMemberConversationFunctions(PEOPLES_OWN_AND_SHARED_AUDIENCES),
       }));
+      // AN OUTSIDE CLASSIFICATION THAT DECLARES A PERSON'S OWN TYPE (a site's customers, DESIGN-EVENT-TARGETS 14.6): its typed creator,
+      // named one by one, so a signed-in outside person opens their own conversation from the widget. Only those classifications; the
+      // handler's reach gate admits the caller to that classification alone, and the creator refuses an id resolved for anyone else.
+      const outsideOwn = [...new Set(Object.values(CONVERSATION_TYPES).flatMap((c) => (c.classifications ?? []) as string[]))]
+        .filter((c) => profiles.classificationValues().includes(c) && profiles.audienceOf(c) === 'outside' && ownConversationTypeOf(c) !== undefined).sort();
+      if (outsideOwn.length) {
+        createConversationFunction.addToRolePolicy(new iam.PolicyStatement({
+          sid: 'OpenAnOutsidePersonsOwnConversation',
+          actions: ['lambda:InvokeFunction'],
+          resources: outsideOwn.map((c) => `arn:${this.partition}:lambda:${this.region}:${this.account}:function:${typedCreatorName(c)}`),
+          conditions: { StringEquals: { ['aws:ResourceTag/Instance']: INSTANCE_NAME } },
+        }));
+      }
       createConversationFunction.addToRolePolicy(new iam.PolicyStatement({
         sid: 'ReadTheEventPolicy', actions: ['ssm:GetParameter'],
         resources: [cdk.Arn.format({ service: 'ssm', resource: 'parameter', resourceName: `${SSM_ROOT}/event-triggers/policy`.replace(/^\//, '') }, this)],

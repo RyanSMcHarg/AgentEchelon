@@ -50,7 +50,7 @@ const APP = 'arn:aws:chime:us-east-1:111122223333:app-instance/inst';
 const ROOM = `${APP}/channel/inc-1`;
 const TEAM = `${APP}/channel/ops-team`;
 const OPS = `${APP}/bot/ops`;
-const PD = 'https://stratum.pagerduty.com/incidents/Q1ABCDEF';
+const PD = 'https://example.pagerduty.com/incidents/Q1ABCDEF';
 /** The conversation's own dashboard, which every status names (`statusDashboardLink`). */
 const DASH = '\nThe dashboard: [open it](?conversation=inc-1&view=dashboard)';
 const ZOOM = 'https://us02web.zoom.us/j/81234567890?pwd=abc123';

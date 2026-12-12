@@ -556,7 +556,7 @@ export async function routerGate(
   }
   if (personArn && named.has('person:clearance')) {
     const resolved = await resolveUserClearance(personArn).catch(() => undefined);
-    values['person:clearance'] = clearanceSet(resolved?.clearance, (t) => profiles.grantsFor(t));
+    values['person:clearance'] = clearanceSet(resolved?.clearance, (t) => profiles.reachOf({ token: t, adminPlane: false, held: resolved?.held }));
   }
   const lookup = withReceivedValues(withReceivedValues(resolver.lookup, wf.receives, ctx.event), workflowAnswers(wf), ctx.event, ACTION_VALUE_PREFIX);
   return { lookup, ...(variables ? { variables } : {}), values, callSite };

@@ -11,6 +11,7 @@ process.env.RELAYED_TRANSPORTS = 'email:turn,sms:turn,call:record';
 jest.mock('../../lambda/src/lib/auth', () => ({
   ...jest.requireActual('../../lambda/src/lib/auth'),
   callerHolderToken: () => 'standard',
+  callerHolder: () => { const t = ('standard') as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 
 import * as fs from 'fs';

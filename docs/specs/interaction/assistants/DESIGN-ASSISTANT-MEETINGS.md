@@ -2,7 +2,7 @@
 
 **Status:** PARTLY BUILT. The Phase 1 WebRTC meeting is built, and [SPEC-ASSISTANT-MEETINGS.md](./SPEC-ASSISTANT-MEETINGS.md), "Phase 1 scope", states what it covers and the status of each requirement; the invitation chase (FR32) is built for any conversation. The assistant as a meeting participant is **BLOCKED** on sub-agent identity, then the moderator role; the chain and its order are in [SPEC-ASSISTANT-MEETINGS.md](./SPEC-ASSISTANT-MEETINGS.md), "What Blocks This, In Order". Every occasion on which this assistant acts unprompted is an event of [ADR-061](../../../design/decisions/061-a-welcome-is-a-workflow-an-event-starts.md), the platform's one event model, and its reasoning steps are that ADR's `agent` steps, which are built (ADR-061); the meeting events in B.6 are **NOT BUILT**.
 
-**The phone leg (C.2) is an optional adapter and the platform ships none**, because Amazon Chime SDK PSTN Audio is in maintenance mode and closed to new accounts from 2026-10-29. An adapter on the PSTN Audio resources an account already holds, which creates none of them, is designed in C.2.1 and is **NOT BUILT**.
+**The phone leg (C.2) is an optional adapter and the platform ships none**, because Amazon Chime SDK PSTN Audio is in maintenance mode and closed to new accounts from 2026-10-29. An adapter on the PSTN Audio resources an account already holds, which creates none of them, is designed in C.2.1 and is **NOT BUILT**. A narrower phone entry on those resources, `pstn-audio`, is built: a call into a person's own conversation's meeting, found by the caller's verified number (C.2.1, "What is built").
 
 **Coverage:** none - a draft design; nothing meeting-specific is built, and the invitation chase (FR32) is verified in SPEC-TASK-STATE-TRANSITIONS, so there is no deployed meeting behavior to drive.
 
@@ -477,6 +477,29 @@ flowchart TB
 **It creates no PSTN resource, and that is the constraint it is built around.** From 2026-10-29 a new SIP media application needs an AWS Support exception, and a new SIP rule or phone number is expected to need one as well. So the adapter reuses an account's existing Voice Connector, SIP rule, SIP media application and phone numbers, names them in the deployment's private configuration, and changes exactly one setting on one of them: the SIP media application's endpoint. Nothing in the deployment holds a grant that creates, updates or deletes any of them.
 
 **A deployment that names no existing resource gets nothing.** The adapter is the `meeting-phone` capability (D10). Not declared, it leaves no function, no route, no grant and no required setting, meetings stay WebRTC-only, and FR13's test proves the rest runs unchanged.
+
+##### What is built: the `pstn-audio` entry
+
+**Status: Implemented** (`backend/lambda/src/pstn-audio-call.ts`, `lib/pstn-audio/call-flow.ts`, `backend/lib/stacks/pstn-audio-stack.ts`). A narrower entry than the adapter below, for one classification, on an account's existing SIP media application, and creating no PSTN resource. Tests: `a-phone-call-joins-the-callers-own-conversations-meeting`, `a-phone-call-passes-the-call-limits-before-anything-rings`, `a-phone-caller-is-taken-as-a-person-only-while-they-reach`.
+
+- **The caller's number finds a person.** The number in the carrier leg's `X-Original-Caller` header is looked up in the callers' pool. An account counts only when the pool marks the number verified and the account is enabled. One person: the call is theirs. Several, at most four: the caller picks one by keypad digit. None, or a withheld number: the call rings the answerer in a conversation of the deployment's phone-call type, so every caller still reaches someone.
+- **A live check before a caller is taken as a person.** Before a person is offered by digit or joined as themselves, they are read now. They must still be a member of their own conversation, read bearing the classification's relay (`relayMembership`), and their current clearance must still reach the classification, read through each issuer they sign in with (`personReaches`). A person who fails either check, or whose reading fails, is never named and never joined as themselves. The call goes the way of an unknown caller. A person chosen by digit is checked again after the choice.
+- **The call joins the person's own conversation's meeting** through the classification's run entry, which rings its members, as an attendee whose `ExternalUserId` is the person's AppInstanceUser id. Nobody answering within the ring time leaves a voicemail, kept under the conversation and published as an event.
+- **The call limits come first.** These are calls per number per hour, calls at once, minutes per hour, and an operator's switch, all failing closed. A number is never logged or stored; the per-number limit counts a keyed hash.
+
+**A verified number is not yet a verified caller.** Caller ID can be spoofed, so today the entry joins a caller as a person on a claim the carrier passes through. The live check limits who such a call can reach to people who are members and cleared now. It does not prove the caller is that person. Verification is planned and **NOT BUILT** (owner decision, 2026-12-11):
+
+| Planned check | When it applies | Status |
+|---|---|---|
+| A one-time code sent by SMS to the number on record, entered on the keypad | The deployment can send SMS | **NOT BUILT** |
+| A one-time code sent by email to the address on record, entered on the keypad | SMS is not available | **NOT BUILT** |
+| A personal PIN the person sets in the app, entered on every call | SMS is not available, as the alternative to an email code | **NOT BUILT** |
+| A call back: the entry ends the call and rings the number on record, so a spoofed number rings its real owner | Proposed, not yet decided | **NOT BUILT** |
+| An approval on a device where the person is signed in | Proposed, not yet decided | **NOT BUILT** |
+
+Until a caller passes one of these, the call should join as an unverified attendee, never as the person. This changes what the entry does today and is part of the same work.
+
+**The attendee grant is account-wide and is planned narrower (NOT BUILT).** The phone entry's `chime:CreateAttendee`, `DeleteAttendee` and `ListAttendees` are granted on `meeting/*`. Today only the handler stops it from using a meeting its own run entry did not start. The planned second layer is a condition on the meeting's `classification` tag. It is added once `iam:SimulatePrincipalPolicy` confirms that `CreateAttendee` honors `aws:ResourceTag` on a meeting (**OPEN**).
 
 ##### The traced path, and what the adapter keeps from it
 

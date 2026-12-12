@@ -24,7 +24,7 @@ export function typeGroupContradictions(registry: ProfileRegistry): string[] {
     const group = membershipSourceFor(key)?.group;
     // A type this deployment does not serve (it names none of its classifications) adds nobody.
     if (!group || !typeIsServed(key, registry)) continue;
-    if (group in clearance) {
+    if (group in clearance || group in registry.groupClearanceLists()) {
       problems.push(`type '${key}' takes its people from '${group}', which is a clearance group: a type's group must be a membership group, which grants nothing`);
       continue;
     }

@@ -19,6 +19,7 @@ import type { AwsCredentialIdentity } from '@aws-sdk/types';
 import { DynamoDBClient, type DynamoDBClientConfig } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, type TranslateConfig } from '@aws-sdk/lib-dynamodb';
 import { SPEAK_ROUTE_PREFIX } from './assistant-grant.js';
+import { sendARefusedConversationCallOnceMore } from './chime/refused-once.js';
 import type { AssistantProfile } from '../../../lib/config/profiles';
 
 const REGION = process.env.AWS_REGION || 'us-east-1';
@@ -223,12 +224,15 @@ export function sessionClient<T extends new (...args: any[]) => { send: (...args
   Ctor: T,
   config: NonNullable<ConstructorParameters<T>[0]>,
 ): InstanceType<T> {
-  return turnAware(
-    new Ctor(config) as InstanceType<T>,
-    (credentials) => new Ctor({ ...config, credentials }) as InstanceType<T>,
-    // The conversation clients: what a messaging-scoped session covers.
-    { conversation: Ctor.name === 'ChimeSDKMessagingClient' },
-  );
+  // The conversation clients: what a messaging-scoped session covers.
+  const conversation = Ctor.name === 'ChimeSDKMessagingClient';
+  // A CONVERSATION CALL THE BOUNDARY REFUSED IS SENT AGAIN (`./chime/refused-once.ts`), on the ambient client and on each
+  // session's: most conversation calls in a turn are made through this factory.
+  const build = (c: NonNullable<ConstructorParameters<T>[0]>): InstanceType<T> => {
+    const client = new Ctor(c) as InstanceType<T>;
+    return conversation ? sendARefusedConversationCallOnceMore(client as never) as InstanceType<T> : client;
+  };
+  return turnAware(build(config), (credentials) => build({ ...config, credentials }), { conversation });
 }
 
 /** The DynamoDB document client form of `sessionClient`. */
@@ -323,7 +327,6 @@ export async function messagingClientAsAssistant(
 ): Promise<import('@aws-sdk/client-chime-sdk-messaging').ChimeSDKMessagingClient> {
   const session = await sessionAsAssistant(input, deps);
   const { ChimeSDKMessagingClient } = await import('@aws-sdk/client-chime-sdk-messaging');
-  const { sendARefusedConversationCallOnceMore } = await import('./chime/refused-once.js');
   return sendARefusedConversationCallOnceMore(new ChimeSDKMessagingClient({ region: REGION, credentials: session.credentials }));
 }
 

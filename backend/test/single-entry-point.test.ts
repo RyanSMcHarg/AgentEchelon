@@ -240,6 +240,10 @@ const CONTROLLED: Record<string, Controlled> = {
         'NOT AN ALERT: the one publisher of a tracked device\'s stage events (the location tracking\'s declared `source`), on '
         + 'the bus that tracking declares, granted `events:PutEvents` on that bus for that source alone '
         + '(`PutTheDeclaredSourceOnItsBus`, LocationTracking stack); no alert rule matches it.',
+      'backend/lambda/src/pstn-audio-call.ts':
+        'NOT AN ALERT: the one publisher of a voicemail left on a phone call (`agentechelon.pstn-audio`, `voicemailLeft`), on the '
+        + 'default bus (**OPEN**: no rule yet posts it into the caller\'s conversation); a source no notice rule matches, granted '
+        + '`events:PutEvents` for that source alone (`TellTheDeploymentOfAVoicemail`, PstnAudio stack).',
       'backend/lambda/src/lib/scim/endpoint.ts':
         'NOT AN ALERT: the one publisher of a directory change (`ae.directory`, `DIRECTORY_GROUPS_CHANGED`) a provider\'s SCIM '
         + 'push reports, on the default bus for the readers that re-evaluate clearance; a source no notice rule matches, '

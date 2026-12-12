@@ -237,6 +237,8 @@ export interface AsyncProcessorEvent {
    * NOT `classification`, which is the conversation's.
    */
   userClearance?: string;
+  /** Every classification the caller holds when the router resolved this turn (ADR-073); `userClearance` is the default among them. */
+  userHeld?: string[];
   /**
    * Attachment-in (image OR document) on the current turn, from the triggering message
    * Metadata's `attachment`. The standard processor fetches it and attaches a Converse

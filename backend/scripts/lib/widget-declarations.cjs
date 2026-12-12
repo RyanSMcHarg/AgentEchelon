@@ -15,6 +15,14 @@
  * reads before a guest start, worded by the deployment. The guest issuer's `noticeVersion` is what a start records as shown,
  * so new words take a new `noticeVersion`. With none declared, the widget shows its own sample notice.
  *
+ * The visitor's sign-in (`widgetGuestSignIn`, default true): `false` where the host page already offers sign-in, so the widget
+ * offers a visitor no Sign in of its own (upgrade path `bind`, dropped from `VITE_GUEST_UPGRADE_PATHS`). The path itself is
+ * unchanged: a visitor who signs in at the host still continues their visit.
+ *
+ * The visitor's registration (`widgetGuestRegistration`, default true): `false` where the host page already offers a way to
+ * request an account or sign up, so the widget shows no "Leave your details" form of its own (upgrade path `claim`, dropped from
+ * `VITE_GUEST_UPGRADE_PATHS`). The guest conversation type still declares the path; only the widget's own form is withdrawn.
+ *
  * Copy is declared by language tag, the shape an issuer's `displayName` takes (`{ "en": "Support" }`), and the widget
  * adds it to its own translations, so a declared label falls back like every other string.
  *
@@ -169,9 +177,13 @@ function widgetDeclarations(config) {
   const contactKinds = config.widgetContactKinds === undefined || config.widgetContactKinds === '' ? [] : config.widgetContactKinds;
   const phoneConsent = config.widgetPhoneConsent === undefined || config.widgetPhoneConsent === '' ? null : config.widgetPhoneConsent;
   const guestNotice = config.widgetGuestNotice === undefined || config.widgetGuestNotice === '' ? null : config.widgetGuestNotice;
-  const errors = [...categoryErrors(categories), ...contactKindErrors(contactKinds), ...phoneConsentErrors(phoneConsent), ...guestNoticeErrors(guestNotice)];
+  const guestSignIn = config.widgetGuestSignIn === undefined ? true : config.widgetGuestSignIn;
+  const guestRegistration = config.widgetGuestRegistration === undefined ? true : config.widgetGuestRegistration;
+  const errors = [...categoryErrors(categories), ...contactKindErrors(contactKinds), ...phoneConsentErrors(phoneConsent), ...guestNoticeErrors(guestNotice),
+    ...(typeof guestSignIn === 'boolean' ? [] : ['widgetGuestSignIn is true or false']),
+    ...(typeof guestRegistration === 'boolean' ? [] : ['widgetGuestRegistration is true or false'])];
   if (errors.length) throw new Error(`deploy.config.json declares the widget wrongly:\n  - ${errors.join('\n  - ')}`);
-  return { categories, contactKinds, phoneConsent, guestNotice };
+  return { categories, contactKinds, phoneConsent, guestNotice, guestSignIn, guestRegistration };
 }
 
 /**

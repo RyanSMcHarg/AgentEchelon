@@ -21,6 +21,7 @@ import { adminAuthEnv } from './admin-auth-mode';
 import { adminOrigin } from '../config/app-origins';
 import { adminRoute } from './admin-role-grants';
 import { grantAssistantScopeCheck } from './assistant-scope-grants';
+import { deploymentPools } from './directory-access';
 import { CLASSIFICATION_PACK_PREFIX } from '../../lambda/src/lib/profile-bodies';
 import { TEMPLATES_PREFIX } from '../../lambda/src/lib/template-store';
 import type { RouteMethod, RouteSpec } from './http-api';
@@ -489,10 +490,11 @@ export class AdminAssistantAdministration extends cdk.NestedStack {
               actions: ['ssm:GetParameter'],
               resources: [`arn:aws:ssm:${region}:${account}:parameter${SSM_ROOT}/assistant-assignments/*/*/assistants/*`],
             }),
-            // The teams are this deployment's own pool's groups, when it has one (L15).
-            ...(props.userPoolId ? [new iam.PolicyStatement({
+            // THE TEAMS ARE EVERY TRUSTED POOL'S TEAM GROUPS: the directory asks each issuer (`membership-source.ts` `listGroups`),
+            // so the group listing reaches each Cognito entry's pool, this deployment's own among them, as the directory's other reads do.
+            ...(deploymentPools(this, props.userPoolId ?? '').length ? [new iam.PolicyStatement({
               actions: ['cognito-idp:ListGroups', 'cognito-idp:GetGroup'],
-              resources: [`arn:aws:cognito-idp:${region}:${account}:userpool/${props.userPoolId}`],
+              resources: deploymentPools(this, props.userPoolId ?? '').map((pool) => `arn:aws:cognito-idp:${region}:${account}:userpool/${pool}`),
             })] : []),
           ],
         }),

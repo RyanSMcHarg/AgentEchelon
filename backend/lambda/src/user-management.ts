@@ -109,8 +109,11 @@ async function syncClearanceGroup(username: string, clearance: Clearance): Promi
     console.warn('[UserManagement] listGroups failed:', (err as Error).name);
   }
 
-  // Remove from other clearance groups so the user holds exactly one clearance.
-  for (const other of clearanceGroupNames()) {
+  // SETTING A SINGLE-CLASSIFICATION GROUP REPLACES THE PERSON'S OTHER SINGLE-CLASSIFICATION GROUP, as a tier change always has.
+  // A group that clears a LIST (ADR-073) is never swept: it is added and removed on its own, so changing someone's tier never takes
+  // away a second classification they hold through a list group, and adding a list group takes nothing away.
+  const single = (g: string) => profiles.clearsFor(g).length === 1;
+  for (const other of single(clearance) ? clearanceGroupNames().filter(single) : []) {
     if (other !== clearance && existing.includes(other)) {
       try {
         await cognitoClient.send(new AdminRemoveUserFromGroupCommand({
@@ -205,8 +208,9 @@ async function syncClearanceGroup(username: string, clearance: Clearance): Promi
   // and `grantsFor` of nothing is nothing - so an undeclared combination reaches nothing and the
   // comparison below correctly reports everything as lost. That is the right direction: a clearance
   // edit that leaves somebody holding an unnamed combination IS a loss of reach.
-  const reachBefore = new Set(profiles.grantsFor(profiles.resolveHolderToken(existing) ?? ''));
-  const reachAfter = new Set(profiles.grantsFor(profiles.resolveHolderToken(groupsAfter) ?? ''));
+  // EVERYTHING HELD BEFORE AND AFTER (ADR-073): the union of what each held classification grants.
+  const reachBefore = new Set(profiles.reachOf(profiles.holderForGroups(existing)));
+  const reachAfter = new Set(profiles.reachOf(profiles.holderForGroups(groupsAfter)));
   const lost = [...reachBefore].filter((c) => !reachAfter.has(c));
   // From-nothing (approval) is not a downgrade: an unapproved user held no clearance group, so
   // `reachBefore` is the fail-closed floor and `lost` is empty for any real grant.
@@ -601,7 +605,7 @@ async function listPeople(withNames: boolean): Promise<{
   users: PersonEntry[];
   membershipGroups: Array<{ name: string; requires: string }>;
   /** The clearance groups an approval or a clearance change may name, each with the classification it clears for. */
-  clearanceGroups: Array<{ name: string; clears: string }>;
+  clearanceGroups: Array<{ name: string; clears: string; clearsAll: string[] }>;
   /** The console teams this deployment has (its `team-<name>` groups), by name. */
   teams: string[];
 }> {
@@ -696,8 +700,9 @@ async function listPeople(withNames: boolean): Promise<{
     membershipGroups: membershipGroupNames().map((name) => ({ name, requires: membershipGroupRequirements()[name] })),
     teams,
     clearanceGroups: clearanceGroupNames().flatMap((name) => {
-      const clears = profiles.resolveHolderToken([name]);
-      return clears ? [{ name, clears }] : [];
+      // A list group (ADR-073) names its default here and every classification it clears in `clearsAll`.
+      const clears = profiles.holderForGroups([name]).token;
+      return clears ? [{ name, clears, clearsAll: profiles.clearsFor(name) }] : [];
     }),
   };
 }

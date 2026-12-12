@@ -26,6 +26,11 @@ describe('the clearance a turn reads', () => {
     expect(check).toContain('return formatLexSilentResponse(event);');
   });
 
+  it('decides from every classification the sender holds, not the default alone (ADR-073)', () => {
+    expect(router).toMatch(/const userHeld = scopedByIssuer \? undefined : resolvedClearance\.held;/);
+    expect(router).toMatch(/const senderReach = profiles\.reachOf\(\{ token: userClearance, adminPlane: [^}]*held: userHeld \}\);/);
+  });
+
   it('is reported to the person and an administrator, never silent', () => {
     expect(check).toContain('reportTurnNotStarted(');
     expect(check).toContain("refusedAt: 'sender-reach'");

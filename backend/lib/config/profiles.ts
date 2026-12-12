@@ -422,12 +422,12 @@ export interface ProfilesConfig {
   classifications: DeploymentClassification[];
   profiles: AssistantProfile[];
   /**
-   * Cognito group name -> the classification it clears for.
+   * Cognito group name -> the classification it clears for, or a LIST of them (ADR-073).
    *
-   * "HIGHEST it clears for" was the old wording and it presumed an ordering. A group clears for ONE
-   * classification, and what that reaches is that classification's `grants`.
+   * A group mapped to a list clears for each listed classification, and a person holds the union of what their groups
+   * clear for. No declared classification has to equal that union: a session acts in one held classification at a time.
    */
-  groupClearance: Record<string, string>;
+  groupClearance: Record<string, string | string[]>;
   /**
    * MEMBERSHIP GROUPS: group name -> the classification its members MUST ALREADY BE CLEARED FOR
    * (DESIGN-CONVERSATION-TYPES §6).
@@ -817,7 +817,10 @@ export function shippedProfilesSelection(values: readonly string[]): ProfilesCon
   const config: ProfilesConfig = {
     classifications,
     profiles: shipped.profiles.filter((p) => serving.has(p.name)),
-    groupClearance: pick(shipped.groupClearance),
+    groupClearance: Object.fromEntries(Object.entries(shipped.groupClearance ?? {}).flatMap(([g, t]) => {
+      const kept = (Array.isArray(t) ? t : [t]).filter((v) => selected.has(v));
+      return kept.length === 0 ? [] : [[g, Array.isArray(t) ? kept : kept[0]]];
+    })),
   };
   const membershipGroups = pick(shipped.membershipGroups);
   if (Object.keys(membershipGroups).length) config.membershipGroups = membershipGroups;
@@ -886,7 +889,7 @@ export function parseProfilesContext(raw: unknown): string[] | ProfilesConfig | 
 }
 
 /** The shipped classifications a deployment that declares no `profiles` runs: every member one (no outside one). */
-function shippedMemberSelection(): string[] {
+export function shippedMemberSelection(): string[] {
   const outside = new Set(shippedOutsideClassifications());
   return DEFAULT_PROFILES_CONFIG.classifications.filter((c) => !c.adminPlane && !outside.has(c.value)).map((c) => c.value);
 }
@@ -932,7 +935,8 @@ export function resolveDeploymentProfiles(raw: unknown): ProfilesConfig {
 export interface ClassificationRegistryRow {
   classification: DeploymentClassification;
   profiles: AssistantProfile[];
-  groupClearance: Record<string, string>;
+  /** The groups that clear for it: a single-valued group, and a list group (ADR-073) carrying its whole list on each listed row. */
+  groupClearance: Record<string, string | string[]>;
   membershipGroups?: Record<string, string>;
   conversationTypes?: Record<string, DeclaredConversationType>;
 }
@@ -1004,7 +1008,8 @@ export function registryRowsOf(config: ProfilesConfig): ClassificationRegistryRo
     return {
       classification: c.adminPlane ? { ...c, grants: [c.value] } : { ...c },
       profiles: config.profiles.filter((p) => names.includes(p.name)),
-      groupClearance: pick(config.groupClearance),
+      groupClearance: Object.fromEntries(Object.entries(config.groupClearance ?? {})
+        .filter(([, t]) => (Array.isArray(t) ? t : [t]).includes(c.value))),
       ...(Object.keys(membershipGroups).length ? { membershipGroups } : {}),
       ...(Object.keys(conversationTypes).length ? { conversationTypes } : {}),
     };
@@ -1075,7 +1080,7 @@ export function profilesConfigFromRows(rows: readonly ClassificationRegistryRow[
       profiles.set(p.name, p);
     }
   }
-  const groupClearance: Record<string, string> = {};
+  const groupClearance: Record<string, string | string[]> = {};
   const membershipGroups: Record<string, string> = {};
   const conversationTypes: Record<string, DeclaredConversationType> = {};
   for (const r of sorted) {
@@ -1191,7 +1196,7 @@ export function profilesConfigFromPublishedRows(values: readonly string[]): { co
  * declared set and the set its rows assemble to are equal in this form (`profilesConfigFromRows`).
  */
 export function canonicalProfilesConfig(config: ProfilesConfig): ProfilesConfig {
-  const byKey = (m: Record<string, string> | undefined) => Object.fromEntries(Object.entries(m ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const byKey = <V>(m: Record<string, V> | undefined) => Object.fromEntries(Object.entries(m ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   const out: ProfilesConfig = {
     classifications: [...config.classifications].sort((a, b) => (a.value < b.value ? -1 : a.value > b.value ? 1 : 0))
       .map((c) => (c.adminPlane ? { ...c, grants: [...c.grants].sort() } : { ...c })),
@@ -1271,6 +1276,16 @@ export function validateProfilesConfig(config: ProfilesConfig): void {
   for (const c of classifications) {
     if (seenValues.has(c.value)) throw new Error(`profiles config: duplicate classification value '${c.value}'`);
     seenValues.add(c.value);
+  }
+  // EACH VALUE NAMES ITS OWN AURORA READER ROLE: a hyphen becomes an underscore there (`sqlIdentifierOf`), so `a-b` and `a_b` would
+  // share one role and one row-level policy. Refused here rather than discovered on the database.
+  const sqlIds = new Map<string, string>();
+  for (const c of classifications) {
+    if (!/^[a-z][a-z0-9_-]{0,40}$/.test(c.value)) throw new Error(`profiles config: classification value '${c.value}' must be lowercase letters, digits, '_' or '-', starting with a letter, at most 41 characters`);
+    const id = c.value.replace(/-/g, '_');
+    const prior = sqlIds.get(id);
+    if (prior) throw new Error(`profiles config: classification values '${prior}' and '${c.value}' name the same database role`);
+    sqlIds.set(id, c.value);
   }
 
   // EVERY CLASSIFICATION DECLARES WHAT IT GRANTS. Optional before, falling back to own-rank-and-below;
@@ -1425,7 +1440,7 @@ export function validateProfilesConfig(config: ProfilesConfig): void {
       }
     }
     for (const [group, target] of Object.entries(groupClearance || {})) {
-      if (target === c.value) throw new Error(`profiles config: groupClearance['${group}'] names the outside classification '${c.value}'; its people come from its own issuer`);
+      if ((Array.isArray(target) ? target : [target]).includes(c.value)) throw new Error(`profiles config: groupClearance['${group}'] names the outside classification '${c.value}'; its people come from its own issuer`);
     }
   }
 
@@ -1483,8 +1498,17 @@ export function validateProfilesConfig(config: ProfilesConfig): void {
 
   // every groupClearance target exists
   for (const [group, target] of Object.entries(groupClearance || {})) {
-    if (!classValues.has(target)) {
-      throw new Error(`profiles config: groupClearance['${group}'] targets unknown classification '${target}'`);
+    const targets = Array.isArray(target) ? target : [target];
+    if (targets.length === 0) throw new Error(`profiles config: groupClearance['${group}'] is an empty list; a group clears for at least one classification`);
+    for (const t of targets) {
+      if (!classValues.has(t)) {
+        throw new Error(`profiles config: groupClearance['${group}'] targets unknown classification '${t}'`);
+      }
+    }
+    // THE ADMIN PLANE IS HELD THROUGH ITS OWN GROUP ALONE: a list naming it would hand administration to everyone in an ordinary group.
+    if (targets.length > 1) {
+      const plane = targets.filter((t) => classifications.find((c) => c.value === t)?.adminPlane);
+      if (plane.length) throw new Error(`profiles config: groupClearance['${group}'] lists the admin plane '${plane[0]}'; the admin plane is held through its own group alone`);
     }
   }
 

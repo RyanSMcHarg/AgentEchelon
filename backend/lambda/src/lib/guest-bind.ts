@@ -58,6 +58,7 @@ import { TransactWriteCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
 import { GUEST_LIFETIME_DAYS } from '../../../lib/config/issuers';
 import { PutAppInstanceUserExpirationSettingsCommand } from '@aws-sdk/client-chime-sdk-identity';
 import { bindTargetOf, upgradePathsOf, GUEST_VISITOR_TYPE } from '../../../lib/config/conversation-types';
+import { defaultProfileRegistry } from '../../../lib/profile-registry';
 import { identityStateOf, issuerSubjectKey, revokedMarkerKey, type IdentityRow, type MintedPerson } from './person-identity.js';
 import { personIdFromArn } from './person-arn.js';
 import { readTokenRecord, tokenKey, type TokenRecord } from './tokens.js';
@@ -385,7 +386,7 @@ export async function continueBoundVisit(
 ): Promise<{ ok: true; conversationArn?: string; handedOff: boolean } | { ok: false; why: string }> {
   const c = deps.config === undefined ? guestConfigFromEnv() : deps.config;
   if (!c) return { ok: false, why: 'this deployment binds no visitor' };
-  const target = bindTargetOf(GUEST_VISITOR_TYPE, input.classification);
+  const target = bindTargetOf(GUEST_VISITOR_TYPE, input.classification, (c) => defaultProfileRegistry.grantsFor(c));
   if (!target) return { ok: false, why: `no visit continues at "${input.classification}"` };
   const personId = personIdFromArn(input.personArn);
   if (!personId) return { ok: false, why: 'the bind names no AppInstanceUser' };

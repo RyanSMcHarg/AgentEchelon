@@ -21,6 +21,7 @@ export function ConversationList({
   error,
   onOpen,
   onStart,
+  opening = 'idle',
 }: {
   rows: ConversationRow[];
   loading: boolean;
@@ -29,6 +30,8 @@ export function ConversationList({
   onOpen: (row: ConversationRow) => void;
   /** The empty state's way to begin. Answers whether a conversation opened. */
   onStart?: () => Promise<boolean>;
+  /** The person's own conversation being opened for them, or that it could not be. */
+  opening?: 'idle' | 'opening' | 'failed';
 }) {
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState<Set<ConversationCategory>>(new Set());
@@ -37,10 +40,11 @@ export function ConversationList({
 
   if (loading) return <p className="aeaw__hint" role="status">{t('widget.list.loading')}</p>;
   if (error && !rows.length) return <p className="aeaw__hint" role="alert">{t('widget.list.error')}</p>;
+  if (!rows.length && opening === 'opening') return <p className="aeaw__hint" role="status">{t('widget.list.opening')}</p>;
   if (!rows.length) {
     return (
       <div className="aeaw__empty">
-        <p>{t('widget.list.empty')}</p>
+        {opening === 'failed' ? <p className="aeaw__field-error" role="alert">{t('widget.list.openFailed')}</p> : <p>{t('widget.list.empty')}</p>}
         {onStart && (
           <button type="button" className="aeaw__action" onClick={() => void onStart().then((opened) => setStartFailed(!opened))}>
             {t('widget.list.start')}

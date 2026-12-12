@@ -58,7 +58,7 @@ describe('the edition declares its own entries alone', () => {
     const set = withDeclaredMembershipGroups(resolveDeploymentProfiles(['basic', 'standard', 'premium', 'ops-premium']), f.membershipGroups);
     expect(() => withDeclaredConversationTypes(set, f.conversationTypes)).not.toThrow();
     expect(issuerErrors([SELF, ...f.issuers] as never, new ProfileRegistry(set), { capabilities: ['admin', 'connectors'] })).toEqual([]);
-    const filled = { ...f.connectors[0], eventSource: 'aws.partner/pagerduty.com/stratum-incidents', link: { redirectUri: 'https://chat.example.com/connectors/link' }, services: EXAMPLE_SERVICES };
+    const filled = { ...f.connectors[0], eventSource: 'aws.partner/pagerduty.com/example-incidents', link: { redirectUri: 'https://chat.example.com/connectors/link' }, services: EXAMPLE_SERVICES };
     expect(connectorErrors([filled] as never, connectorContextOf({ entries: [SELF] } as never, EXAMPLE_DEPLOYMENT), ['connectors'])).toEqual([]);
   });
 });
@@ -66,7 +66,7 @@ describe('the edition declares its own entries alone', () => {
 describe('the operator\'s own slack and zoom entries', () => {
   // THE EXAMPLE'S ENTRIES WITH THE IDS AN OPERATOR FILLS IN: example ids of each vendor's shape, never a real account's.
   const filled = (): Array<Record<string, unknown>> => {
-    const pd = { ...integratedExampleConnector('pagerduty'), eventSource: 'aws.partner/pagerduty.com/stratum-incidents', link: { redirectUri: 'https://chat.example.com/connectors/link' }, services: EXAMPLE_SERVICES };
+    const pd = { ...integratedExampleConnector('pagerduty'), eventSource: 'aws.partner/pagerduty.com/example-incidents', link: { redirectUri: 'https://chat.example.com/connectors/link' }, services: EXAMPLE_SERVICES };
     const sl = integratedExampleConnector('slack') as { slack: Record<string, unknown> };
     const slack = {
       ...sl,

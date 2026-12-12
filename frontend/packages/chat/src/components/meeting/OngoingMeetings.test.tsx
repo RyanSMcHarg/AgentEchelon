@@ -9,6 +9,9 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import '@ae/shared/i18n';
 import en from '@ae/shared/locales/en.json';
 
+// The person API's base, which a deployment's own .env names and CI has none of.
+vi.stubEnv('VITE_PERSON_API_URL', 'https://person.example.com');
+
 const APP = 'arn:aws:chime:us-east-1:1:app-instance/i';
 // The deployment serves meetings at its person API, and the person is signed in.
 vi.mock('@ae/shared/services/ensureFreshToken.ts', async (orig) => ({ ...(await orig<typeof import('@ae/shared/services/ensureFreshToken.ts')>()), ensureFreshIdToken: async () => 'token' }));

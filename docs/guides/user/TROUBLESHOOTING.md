@@ -942,7 +942,7 @@ The retry is on the settle alone. Every other write to the notice is superseded 
 
 ## 23. No credential configured
 
-**Symptom** - A person authenticates, and then every call that needs a messaging credential fails with `403 {"error":"no credential is configured for this combination of groups"}`. The credential exchange returns 403 and the chat UI cannot open a messaging session. Nothing is wrong with the password, the pool or the token.
+**Symptom** - A person authenticates, and then every call that needs a messaging credential fails with `403 {"error":"this sign-in holds no classification","code":"NO_HELD_CLASSIFICATION"}`. The chat UI cannot open a messaging session. Nothing is wrong with the password, the pool or the token.
 
 **Diagnosis** - Read the person's groups, then look for the security event.
 
@@ -958,20 +958,13 @@ aws logs filter-log-events \
   --query "events[].message" --output text
 ```
 
-**Root cause** - The person's Cognito groups name a combination the deployment has not declared, so no role key resolves and nothing is vended (`credential-exchange.ts`, `resolveRoleKey`). The log line is `groups name no declared classification combination; vending nothing`.
+**Root cause** - None of the person's groups clears for a classification their issuer may grant, so nothing is held and nothing is vended (`credential-exchange.ts`). The log line is `the sign-in holds no classification; vending nothing`. There is no floor to fall back to ([ADR-046](../../design/decisions/046-classifications-are-a-set-not-a-ladder.md)).
 
-This is a **deployment config gap, not a user problem**, and the refusal is deliberate. There is no floor to fall back to: between peer classifications there is no least-privileged one to pick ([ADR-046](../../design/decisions/046-classifications-are-a-set-not-a-ladder.md)).
+A person holding several classifications is never refused for the combination: they hold each, reach the union, and each session acts in one of them ([ADR-073](../../design/decisions/073-a-person-holds-the-classifications-their-groups-clear-and-each-session-acts-in-one.md)).
 
-**Two security events.** Reading the wrong one sends you after the wrong fault:
+**Resolution** - Add the person to a clearance group (a key of `groupClearance`), or, for a provider's groups, map the provider group in the issuer's `groups.map`.
 
-| Log line | What happened | Result for the person |
-|---|---|---|
-| `groups name no declared classification combination; vending nothing` | no role key resolved | **403, no session.** This section |
-| `the vended token does not cover this caller's clearances` (`holderTokenCovers`) | **Unreachable by construction.** A resolved key is a declared classification whose grants are the union of what the caller holds, and every classification grants itself, so the shortfall cannot be expressed. The check is kept as the invariant in executable form | Nothing. If it ever logs, `resolveHolderToken` has changed and is under-vending: treat the log as the defect, not the person |
-
-**Resolution** - Either declare a classification whose `grants` equal that combination (`backend/lib/config/profiles.ts`, and see [`HOW-TO-ADD-OR-MANAGE-A-PROFILE.md`](../developer/HOW-TO-ADD-OR-MANAGE-A-PROFILE.md) section 2.2), or remove one of the groups from the person so their remaining groups name a combination that exists. Changing the person's groups is the faster fix; declaring the classification is the right one when the combination is intended.
-
-**Prevention** - Every group combination an administrator can grant needs a declared classification behind it. Adding a Cognito group without adding the classification that names it is what produces this, and `validateProfilesConfig` cannot catch it: it validates the classifications that exist, not the group combinations a directory might hand out.
+**Prevention** - Give every population a clearance group. A team that works in two classifications is one group mapped to a list of both.
 
 ## 24. Notification e2e fails
 

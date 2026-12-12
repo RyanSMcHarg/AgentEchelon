@@ -12,7 +12,7 @@ import * as cognito from 'aws-cdk-lib/aws-cognito';
 import { Construct } from 'constructs';
 import { defaultProfileRegistry as profiles } from '../profile-registry';
 
-/** The `groupClearance` groups that clear for `classification`, in declaration order. */
+/** The `groupClearance` groups that clear for `classification` alone, in declaration order. A group clearing a list is `listClearanceGroups`'s. */
 export function clearanceGroupsFor(classification: string): string[] {
   return Object.entries(profiles.groupClearance).filter(([, c]) => c === classification).map(([g]) => g);
 }
@@ -28,5 +28,18 @@ export function clearanceGroups(scope: Construct, classification: string, userPo
     groupName: group,
     description: `${classification} classification — ${profiles.requireProfileFor(classification).modelKey}`,
     ...(typeof precedence === 'number' ? { precedence } : {}),
+  }));
+}
+
+/**
+ * One `CfnUserPoolGroup` per group that clears a LIST of classifications (ADR-073), built once by `Identity`: it names no single
+ * classification for a stack to build it beside, and no precedence, because precedence orders single classifications and a list
+ * group is held beside them, never instead of one. Returns the groups built.
+ */
+export function listClearanceGroups(scope: Construct, userPoolId: string): cognito.CfnUserPoolGroup[] {
+  return Object.entries(profiles.groupClearanceLists()).map(([group, list]) => new cognito.CfnUserPoolGroup(scope, `${group}Group`, {
+    userPoolId,
+    groupName: group,
+    description: `clears for ${list.join(', ')}`.slice(0, 2048),
   }));
 }

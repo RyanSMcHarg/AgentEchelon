@@ -1,11 +1,11 @@
 /**
- * A DENIED MEMBERSHIP READ IS READ AGAIN BEFORE IT REFUSES, WHERE THE GRANT IS THE CONVERSATION'S CLASSIFICATION TAG
- * (`lib/conversation-access.ts`, the turn-state route's `membershipGrantCoversClassifiedOnly`).
+ * A DENIED MEMBERSHIP READ IS READ AGAIN BEFORE IT REFUSES, BY THE CLIENT (`lib/chime/refused-once.ts`), WHERE THE GRANT IS THE
+ * CONVERSATION'S CLASSIFICATION TAG (`lib/conversation-access.ts`, the turn-state route's `membershipGrantCoversClassifiedOnly`).
  *
- * The turn-state role reads a membership only on a conversation that carries a `classification` tag, so a denial there
- * means the conversation carries none. On dev the service denied that read for a member of a tagged conversation, between
- * reads of the same channel that succeeded, and the chat app was told the person was not a member. One denial is therefore
- * read again; a conversation that truly carries no classification is refused by the second read as by the first.
+ * The turn-state role reads a membership only on a conversation that carries a `classification` tag, so a denial there means
+ * the conversation carries none. The service has denied that read for a member of a tagged conversation between reads that
+ * succeeded, so the read is retried; the retry is the client's, and a denial that reaches `callerReachesConversation` is its
+ * answer, never retried a second time on top.
  */
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 
@@ -17,9 +17,12 @@ jest.mock('../../lambda/src/lib/auth', () => ({
   ...jest.requireActual('../../lambda/src/lib/auth'),
   callerPerson: async () => ({ personId: PERSON, personArn: `${APP}/user/${PERSON}`, source: 'edge', issuer: null }),
   callerHolderToken: () => 'premium',
+  callerHolder: () => { const t = ('premium') as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 
-import { callerReachesConversation, MEMBERSHIP_DENIAL_RECHECK_MS } from '../../lambda/src/lib/conversation-access';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { callerReachesConversation } from '../../lambda/src/lib/conversation-access';
 
 type Cmd = { constructor: { name: string }; input: Record<string, unknown> };
 const denied = () => Object.assign(new Error('no identity-based policy allows'), { name: 'AccessDeniedException' });
@@ -50,18 +53,17 @@ const opts = (client: { send: (c: Cmd) => Promise<unknown> }, classifiedOnly = t
 });
 
 describe('a denied membership read', () => {
-  it('is read again, and a member of a tagged conversation is admitted when the second read answers', async () => {
+  it('DENY: a denial that reaches it is the answer, read once, and the conversation is refused as carrying no classification', async () => {
     const client = clientAnswering(['denied', 'ok']);
     const access = await callerReachesConversation(EVENT, CHANNEL, opts(client));
-    expect(client.reads).toEqual(['denied', 'ok']);
-    expect(access).toMatchObject({ ok: true, channelArn: CHANNEL, classification: 'premium' });
+    expect(client.reads).toEqual(['denied']);
+    expect(access).toMatchObject({ ok: false, status: 403, code: 'NOT_A_MEMBER' });
   });
 
-  it('DENY: a conversation denied twice is refused as carrying no classification the role may read', async () => {
-    const client = clientAnswering(['denied', 'denied']);
+  it('a member of a tagged conversation whose read answers is admitted', async () => {
+    const client = clientAnswering(['ok']);
     const access = await callerReachesConversation(EVENT, CHANNEL, opts(client));
-    expect(client.reads).toEqual(['denied', 'denied']);
-    expect(access).toMatchObject({ ok: false, status: 403, code: 'NOT_A_MEMBER' });
+    expect(access).toMatchObject({ ok: true, channelArn: CHANNEL, classification: 'premium' });
   });
 
   it('is read once where the grant is not the tag: a denial there is a missing grant, an outage', async () => {
@@ -78,8 +80,9 @@ describe('a denied membership read', () => {
     expect(access).toMatchObject({ ok: false, status: 503, code: 'UNAVAILABLE' });
   });
 
-  it('waits a moment, not a request\'s worth, before the second read', () => {
-    expect(MEMBERSHIP_DENIAL_RECHECK_MS).toBeGreaterThan(0);
-    expect(MEMBERSHIP_DENIAL_RECHECK_MS).toBeLessThanOrEqual(1000);
+  it('the retry is the client\'s: the route and the module build theirs where it is installed', () => {
+    const src = (f: string) => readFileSync(join(__dirname, '../../lambda/src', f), 'utf8');
+    expect(src('turn-state-api.ts')).toContain('const chime = chimeMessagingClient(');
+    expect(src('lib/conversation-access.ts')).toContain('(client ??= chimeMessagingClient())');
   });
 });

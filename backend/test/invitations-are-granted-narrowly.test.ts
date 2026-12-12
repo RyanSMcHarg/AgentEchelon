@@ -208,6 +208,15 @@ describe('the credential exchange', () => {
     expect(text(fn.Properties.Environment.Variables.INVITATION_CONFIG)).toContain('tokensTableParameter');
   });
 
+  it('DENY: never expires the service admin, which an expiration would delete', () => {
+    const st = statementsOfRole(idT, /CredentialExchangeRole/);
+    const deny = st.find((s) => s.Sid === 'NeverExpiresTheServiceAdmin');
+    expect(deny?.Effect).toBe('Deny');
+    expect(list(deny.Action)).toEqual(['chime:PutAppInstanceUserExpirationSettings']);
+    expect(text(deny.Resource)).toMatch(/\/user\//);
+    expect(text(deny.Resource)).not.toMatch(/\/user\/\*/);
+  });
+
   it('serves the landing page\'s read and the link redemption, unauthenticated and throttled', () => {
     const routes = identity.routes.filter((r) => r.path.startsWith('/invitations')).map((r) => `${r.method} ${r.path} ${r.auth} ${r.throttle?.rate}`);
     expect(routes.sort()).toEqual(['POST /invitations/peek none 10', 'POST /invitations/redeem none 5']);

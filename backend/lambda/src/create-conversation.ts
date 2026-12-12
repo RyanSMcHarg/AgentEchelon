@@ -57,6 +57,7 @@ import {
   DEFAULT_CONVERSATION_TYPE,
   MAX_CONVERSATION_TTL_DAYS,
   ownConversationTypeOf,
+  ownClassificationWithin,
   resolveConversationPattern,
   typeAdmitsIssuers,
   type ExpirationCriterion,
@@ -67,7 +68,7 @@ import type {
 } from './create-conversation-at-classification.js';
 import { personIdFromArn, userArnFor } from './lib/person-arn.js';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
-import { callerHolderToken, callerPerson, callerPersonId } from './lib/auth.js';
+import { callerHolder, callerHolderToken, callerPerson, callerPersonId } from './lib/auth.js';
 import { callerStillCleared } from './lib/conversation-access.js';
 import { responder } from './lib/http-response.js';
 import { resolveConversationCreatorArn, useConversationCreatorArnSsmClient } from './lib/conversation-creator-arn.js';
@@ -237,8 +238,11 @@ async function openConversation(event: ApiEvent, timer: PhaseTimer) {
     // IT WAS NEVER AN ESCALATION, and saying so is not a reason to keep it: the reach gate below and the
     // IAM classification condition both still bound what the caller gets. What it was is an omitted
     // field silently choosing someone else's classification.
-    // A PERSON'S OWN CONVERSATION IS AT THEIR OWN CLASSIFICATION where they name none: the one declared classification their token holds.
-    const ownDefault = own && (modelTier === undefined || modelTier === null || String(modelTier) === '') ? callerHolderToken(apiEvent) : undefined;
+    // A PERSON'S OWN CONVERSATION, where they name no classification, is at the classification their clearance reaches that the
+    // deployment declares one for (`ownClassificationWithin`): a visitor's is the shared classification where the deployment's people
+    // meet them. Their clearance still passes the reach gate below.
+    const ownToken = own && (modelTier === undefined || modelTier === null || String(modelTier) === '') ? callerHolderToken(apiEvent) : undefined;
+    const ownDefault = ownToken ? (ownClassificationWithin(profiles.grantsFor(ownToken), ownToken) ?? ownToken) : undefined;
     if (!ownDefault && (modelTier === undefined || modelTier === null || String(modelTier) === '')) {
       return reply(400, {
         error: 'modelTier is required; this deployment declares no default classification to fall back to',
@@ -298,8 +302,8 @@ async function openConversation(event: ApiEvent, timer: PhaseTimer) {
     // registry is what stops the two drifting.
     // The caller's token, through their issuer's clearance source and within its declared classifications, which is
     // where their reach comes from, narrowed by what their directory says now, since the creator's role acts for them.
-    const holderToken = callerHolderToken(apiEvent);
-    const userReach = holderToken ? profiles.grantsFor(holderToken) : [];
+    // THE UNION OF WHAT EACH HELD CLASSIFICATION GRANTS (ADR-073), not the default's grants alone.
+    const userReach = profiles.reachOf(callerHolder(apiEvent));
     if (!userReach.includes(requestedClassification)) {
       return reply(403, {
         error: `Your tier (${userReach.length ? userReach.join('+') : 'none'}) does not authorize `

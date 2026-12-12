@@ -171,7 +171,9 @@ export class MembershipAuditConstruct extends Construct {
     this.fn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['chime:ListTagsForResource'],
-        resources: [`${props.appInstanceArn}/channel/*`],
+        // AND AN ASSISTANT IDENTITY'S, which is where an assistant member's classification is read (`resolveBotClassification`):
+        // a tag read of a bot only, never a person's identity, and nothing written.
+        resources: [`${props.appInstanceArn}/channel/*`, `${props.appInstanceArn}/bot/*`],
       }),
     );
     // THE EVICTION: in a channel of any declared classification, because

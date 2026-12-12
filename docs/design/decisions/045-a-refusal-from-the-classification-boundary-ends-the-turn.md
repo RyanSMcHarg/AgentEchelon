@@ -26,6 +26,8 @@ tracking: |
 
 > **Amended 2026-10-23.** `create-bot` and `create-lex-bot`, the deploy-time provisioners this record cites, are removed: no stack owns an assistant identity, and every identity and Amazon Lex bot is built by the provisioner (`backend/lambda/src/lib/assistant-provisioner.ts`, [ADR-048](./048-an-assistant-is-not-a-classification.md), amended 2026-10-23). The line numbers cited for them are of the removed files. The behavior cited is unchanged: every identity is built with `StandardMessages: NONE` and `TargetedMessages: ALL`.
 
+> **Amended 2026-12-11. A refusal is honored once it is a refusal, not while the tag may still be arriving.** A conversation is created untagged and tagged in the next call (`lib/channel-creation.ts`), and Amazon Chime SDK evaluates that tag eventually: on dev, 2026-12-11, eleven refusals of correctly classified callers in one end-to-end run fell 0 to 10 seconds after their channel's tag, and one in the next run at 14 seconds, with calls by the same session on the same channel allowed within the same second; a single refusal minutes later has also been seen (2026-12-09). So every messaging client sends a call refused with `AccessDeniedException` on a channel again before its caller sees the refusal (`lib/chime/refused-once.ts`): with a doubling wait until the conversation is 20 seconds old, read from the creation time its id carries, and otherwise once after 1.5 seconds. A refusal that survives the retry is honored exactly as decisions 1 and 2 require. The boundary is unchanged: a call outside the caller's classification is refused on every attempt, so it still ends the turn, later rather than never, and a call allowed the first time is never delayed.
+
 ## Status
 
 **Accepted (2026-09-17). Decisions 1, 2, 3, 4 and 7 are built; 5 and 6 are not.** The finding is verified against the tree, line by line, and the twelve confirmed defects are listed with their evidence in the review record this grew from. The root of it is also measured live against the deployment; see "The measured before-state" below.
@@ -202,6 +204,8 @@ This decision still had a **rank**, which ordered the classifications so `grants
 A new deployment that adds a classification adds it to the registry, adds a profile beside it, and stamps its stack. `HOW-TO-ADD-OR-MANAGE-A-PROFILE.md` walks the steps. What that guide does not yet say, and this record asks it to, is **which consumers derive from the registry and which were spelled out by hand**, because a hand-spelled list is where a new classification silently fails: the read-boundary SQL in `classification-boundary.test.ts` is deliberately literal so that adding a classification forces a human to re-read which rows each reader can see, and that is a feature only if the guide says so.
 
 ### Overlap: what happens when a person holds more than one group
+
+**Superseded by [ADR-073](./073-a-person-holds-the-classifications-their-groups-clear-and-each-session-acts-in-one.md).** A person holds the classifications their groups clear and reaches the union; a combination nobody declared is no longer refused. The rule below is kept as the record of what this decision required.
 
 A person can hold several Cognito groups. The registry handles the union, not the code that reads it:
 

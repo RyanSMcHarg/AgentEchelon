@@ -16,13 +16,14 @@
  */
 
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
-import { defaultProfileRegistry as profiles, loadProfileRegistry } from '../../../lib/profile-registry';
+import { defaultProfileRegistry as profiles, loadProfileRegistry, type Holder } from '../../../lib/profile-registry';
 import { personIdFromArn, userArnFor } from './person-arn.js';
 import { issuerById } from './trusted-issuers.js';
 import {
   claimValues,
   groupsOf,
   holderTokenOf,
+  holderOfClaims,
   isGuestIssuer,
   type TrustedIssuer,
 } from '../../../lib/config/issuers';
@@ -202,6 +203,16 @@ function edgeGroups(event: APIGatewayProxyEvent): string[] {
 export function callerHolderToken(event: APIGatewayProxyEvent): string | undefined {
   const caller = edgeCallerOf(event);
   return caller ? holderTokenOf(caller.issuer, caller.claims, profiles) : undefined;
+}
+
+/**
+ * EVERYTHING THE CALLER'S TOKEN CLEARS THEM FOR (ADR-073): the held set, the default classification and whether the admin
+ * plane is held, through their issuer's clearance source and within its declared classifications. A reach check asks
+ * `profiles.holderReaches(callerHolder(event), classification)`, which is the union of what each held classification grants.
+ */
+export function callerHolder(event: APIGatewayProxyEvent): Holder {
+  const caller = edgeCallerOf(event);
+  return caller ? holderOfClaims(caller.issuer, caller.claims, profiles) : { token: undefined, adminPlane: false, held: [] };
 }
 
 export type CallerSource = 'console-session' | 'edge';

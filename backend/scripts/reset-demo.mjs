@@ -25,6 +25,8 @@
  *   --skip-conversations     leave conversations as they are
  *   --skip-team-rooms        leave the team rooms' messages and tasks as they are
  *   --secret=<name>          the people whose conversations go (default agent-interface/demo-credentials)
+ *   --cast=<id>,<id>         also these people, by AppInstanceUser id: a cast that signs in through another identity
+ *                            provider (the integrated edition's Okta people) has no account in the pool to find
  *   --reason=<text>          the reason recorded on each retire
  */
 import { spawnSync } from 'node:child_process';
@@ -114,6 +116,7 @@ function resetConversations(poolId) {
   console.log(`\nConversations the demo cast (${opts.secret}) created since ${opts.since.toISOString()}:`);
   const args = [path.join(HERE, 'delete-conversations.mjs'), `--created-since=${opts.since.toISOString()}`, '--only-test-people'];
   if (opts.teamRooms) args.push('--clear-team-rooms');
+  if (opts.cast.length) args.push(`--cast=${opts.cast.join(',')}`);
   if (opts.apply) args.push('--apply');
   const r = spawnSync(process.execPath, args, {
     stdio: 'inherit',

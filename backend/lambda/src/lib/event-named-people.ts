@@ -46,7 +46,7 @@ export interface NamedPeopleAdmission {
 
 /** Whether a clearance reaches `classification` now. */
 function reaches(clearance: PersonClearance, classification: string, registry: NamedPeopleDeps['registry']): boolean {
-  return clearance.state === 'held' && registry.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true }, classification);
+  return clearance.state === 'held' && registry.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true, held: clearance.held }, classification);
 }
 
 /** Whether a clearance is one of the deployment's own people's: its token is a member classification's. */

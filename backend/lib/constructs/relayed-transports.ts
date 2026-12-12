@@ -29,6 +29,7 @@ import { parseCapabilities } from '../config/capabilities';
 import { deploymentRelayTransports } from '../config/connectors';
 import { RELAYED_TRANSPORTS_ENV, formatRelayedTransports, type RelayTransport } from '../../lambda/src/lib/relay-vias';
 import { transcriberArnFor } from '../../lambda/src/lib/meeting-transcriber';
+import { TRANSCRIBER_ID_PREFIX } from '../../lambda/src/lib/person-arn';
 import { connectorsOf } from './connectors';
 
 
@@ -103,10 +104,13 @@ export function attachRelayedTurnReads(scope: Construct, a: { role: iam.IRole; a
         resources: [`${a.appInstanceArn}/channel/*`],
         conditions: anyConversationTagged(),
       }),
+      // BEARING A RELAY OF THIS APP INSTANCE: the relays' one id prefix (`ae-transcriber-<classification>`), never a person's id,
+      // since a person's AppInstanceUser id is minted and never takes it. One resource for every classification, so the flow's role
+      // does not grow by a cross-stack ARN with each classification declared.
       new iam.PolicyStatement({
         sid: 'ARelayedTurnsMembershipAsARelay',
         actions: ['chime:DescribeChannelMembership'],
-        resources: a.classifications.map((c) => transcriberArnFor(a.appInstanceArn, c)),
+        resources: [`${a.appInstanceArn}/user/${TRANSCRIBER_ID_PREFIX}*`],
       }),
     ],
   });

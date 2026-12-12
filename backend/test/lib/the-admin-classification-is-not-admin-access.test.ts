@@ -42,19 +42,19 @@ describe('the admin classification reaches admin conversations and nothing else'
 
   it('vends an admins + premium person the premium token, with the admin plane beside it', () => {
     const holder = holderOfClaims(self(), { 'cognito:groups': ['admins', 'premium'] }, profiles);
-    expect(holder).toEqual({ token: 'premium', adminPlane: true });
+    expect(holder).toEqual({ token: 'premium', adminPlane: true, held: ['premium'] });
     expect(profiles.reachOf(holder)).toEqual(['basic', 'standard', 'premium', 'admin']);
   });
 
   it('vends an admins-only person the admin token, which reaches admin conversations only', () => {
     const holder = holderOfClaims(self(), { 'cognito:groups': ['admins'] }, profiles);
-    expect(holder).toEqual({ token: 'admin', adminPlane: true });
+    expect(holder).toEqual({ token: 'admin', adminPlane: true, held: [] });
     expect(profiles.reachOf(holder)).toEqual(['admin']);
     expect(profiles.holderReaches(holder, 'premium')).toBe(false);
   });
 
   it('vends a premium person no admin plane', () => {
-    expect(holderOfClaims(self(), { 'cognito:groups': ['premium'] }, profiles)).toEqual({ token: 'premium', adminPlane: false });
+    expect(holderOfClaims(self(), { 'cognito:groups': ['premium'] }, profiles)).toEqual({ token: 'premium', adminPlane: false, held: ['premium'] });
   });
 });
 

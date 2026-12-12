@@ -11,7 +11,7 @@
  *  - A bind at a classification that declares no person's own type names none, and a bind at the visitor's names nothing.
  *  - DENY: two declared person's own types at one classification are refused at synth, so where a visit lands is never ambiguous.
  */
-import { bindTargetOf, claimTargetOf, GUEST_VISITOR_TYPE, installDeploymentConversationTypes, type ConversationTypeConfig } from '../lib/config/conversation-types';
+import { bindTargetOf, claimTargetOf, GUEST_VISITOR_TYPE, installDeploymentConversationTypes, ownClassificationWithin, type ConversationTypeConfig } from '../lib/config/conversation-types';
 import { ownTypeDeclarationErrors } from '../lib/config/deployment-conversation-types';
 
 const SITE_MAIN: ConversationTypeConfig = {
@@ -56,5 +56,40 @@ describe('DENY: an ambiguous landing is refused at synth', () => {
 
   it('two declared person\'s own types at one classification', () => {
     expect(ownTypeDeclarationErrors({ a: SITE_MAIN, b: SITE_MAIN }).join('\n')).toMatch(/a, b are each a person's own conversation at "customer"/);
+  });
+});
+
+describe('a person\'s own conversation at the shared classification their clearance reaches', () => {
+  // The site: visitors are cleared for `customer`, which grants the shared `site`, where the deployment declares their own
+  // conversation, so the deployment's own people meet them there. The owner holds a member classification granting `site`.
+  const AT_SITE = { ...SITE_MAIN, classifications: ['site'] } as ConversationTypeConfig;
+  const grants: Record<string, string[]> = { customer: ['customer', 'site'], owner: ['basic', 'standard', 'premium', 'site', 'owner'], premium: ['basic', 'standard', 'premium'] };
+  const grantsOf = (c: string) => grants[c] ?? [c];
+
+  it('a visitor\'s own conversation is the deployment\'s own type at the shared classification, not the core one at their own', () => {
+    installDeploymentConversationTypes({ 'site-main': AT_SITE });
+    expect(ownClassificationWithin(grantsOf('customer'), 'customer')).toBe('site');
+    expect(claimTargetOf(GUEST_VISITOR_TYPE, grantsOf)).toEqual({ typeKey: 'site-main', classification: 'site' });
+    expect(bindTargetOf(GUEST_VISITOR_TYPE, 'customer', grantsOf)).toEqual({ typeKey: 'site-main', classification: 'site' });
+  });
+
+  it('the classification a person holds stands where it declares the deployment\'s own type itself', () => {
+    installDeploymentConversationTypes({ 'site-main': SITE_MAIN });
+    expect(ownClassificationWithin(grantsOf('customer'), 'customer')).toBe('customer');
+  });
+
+  it('a member classification that declares no own conversation finds none, and is never given one by guess', () => {
+    installDeploymentConversationTypes({ 'site-main': AT_SITE });
+    expect(ownClassificationWithin(grantsOf('premium'), 'premium')).toBeUndefined();
+  });
+
+  it('two classifications at the same preference both declaring one is ambiguous, and names none', () => {
+    installDeploymentConversationTypes({ 'site-main': AT_SITE, 'desk-main': { ...SITE_MAIN, classifications: ['premium'], conversationPattern: 'desk:{person}' } as ConversationTypeConfig });
+    expect(ownClassificationWithin(grantsOf('owner'), 'owner')).toBeUndefined();
+  });
+
+  it('without the grants, a claim lands where it always did', () => {
+    installDeploymentConversationTypes({ 'site-main': AT_SITE });
+    expect(claimTargetOf(GUEST_VISITOR_TYPE)).toEqual({ typeKey: 'customer-engagement', classification: 'customer' });
   });
 });

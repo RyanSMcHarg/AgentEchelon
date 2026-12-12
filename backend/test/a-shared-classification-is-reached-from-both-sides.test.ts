@@ -76,10 +76,12 @@ describe('who reaches what', () => {
   it('a desk employee reaches the internal set, a shared conversation and a crew conversation', () => {
     expect(registry.holderForGroups(['premium', 'desk']).token).toBe('desk');
     expect(reach(['premium', 'desk'])).toEqual(expect.arrayContaining(['basic', 'standard', 'premium', 'customer-side', 'crew']));
-    // AN EMPLOYEE IN PREMIUM AND THE CREW holds a union no classification can declare (every classification grants
-    // itself, and that union holds none of the extra values), so they are vended nothing: the desk group is the way an
-    // employee reaches crew conversations.
-    expect(registry.holderForGroups(['premium', 'crew']).token).toBeUndefined();
+    // AN EMPLOYEE IN PREMIUM AND THE CREW holds both (ADR-073): no declared classification has to equal the union. They sign in
+    // at premium, and a crew conversation is acted in through a crew session, never the premium one.
+    const both = registry.holderForGroups(['premium', 'crew']);
+    expect(both.token).toBe('premium');
+    expect(registry.vendTokenFor(both, 'crew')).toBe('crew');
+    expect(registry.reachOf(both)).toEqual(expect.arrayContaining(['premium', 'crew', 'customer-side']));
   });
 
   it('DENY: an employee with neither the desk group nor the crew group reaches no crew conversation and no shared one', () => {

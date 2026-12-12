@@ -1745,7 +1745,7 @@ describe('no shipped file carries a live deployment\'s identifiers', () => {
     for (const pattern of LIVE_PATTERNS) {
       expect([pattern, LIVE_SAMPLES.some((s) => new RegExp(pattern, 'i').test(s))]).toEqual([pattern, true]);
     }
-    for (const ok of ['111122223333', 'https://stratum.pagerduty.com/incidents/QEXAMPLE0000014', 'aws.partner/pagerduty.com/stratum-Checkout',
+    for (const ok of ['111122223333', 'https://example.pagerduty.com/incidents/QEXAMPLE0000014', 'aws.partner/pagerduty.com/example-Checkout',
       'app-instance/11111111-2222-3333-4444-555555555555/channel/', 'mcharg.site']) {
       expect([ok, LIVE_ID.test(ok)]).toEqual([ok, false]);
     }

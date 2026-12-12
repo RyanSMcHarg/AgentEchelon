@@ -5,6 +5,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { completeLink, fetchLinks, GRANT_CALLBACK_PATH, linkReturnOf, startLink, unlinkAccount, VendorLinkError } from './vendorLinkService';
 
+// The person API's base, which a deployment's own .env names and CI has none of.
+vi.stubEnv('VITE_PERSON_API_URL', 'https://person.example.com');
+
 type Call = { url: string; method: string; body?: Record<string, unknown> };
 let calls: Call[] = [];
 let answer: (url: string, method: string, body?: Record<string, unknown>) => { status: number; json?: unknown };

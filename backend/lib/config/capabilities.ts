@@ -592,6 +592,39 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
       return [stack];
     },
   },
+  {
+    name: 'pstn-audio',
+    summary: "Phone calls on the account's EXISTING Amazon Chime SDK PSTN Audio resources, taken into its meetings: a known caller joins a meeting in their own conversation, which rings its members, and a caller nobody answers leaves a voicemail (pstnAudio, DESIGN-ASSISTANT-MEETINGS C.2.1). AWS no longer offers PSTN Audio to new customers, so nothing of it is created here",
+    // A call is a phone attendee in the conversation's meeting, started through the classification's own run entry.
+    requires: ['meetings'],
+    stacks: ['PstnAudio'],
+    attaches: [],
+    stage: 'surface',
+    build: (ctx) => {
+      const { PstnAudioStack } = require('../stacks/pstn-audio-stack') as typeof import('../stacks/pstn-audio-stack');
+      const { pstnAudioErrors, parsePstnAudio, pstnConversationType } = require('./pstn-audio') as typeof import('./pstn-audio');
+      const { CONVERSATION_TYPES } = require('./conversation-types') as typeof import('./conversation-types');
+      const raw = ctx.app.node.tryGetContext('pstnAudio');
+      const errors = raw ? pstnAudioErrors(raw, ctx.classifications) : ['declare pstnAudio: the existing SIP media application, the classification, the callers\' pool, the answerer and the lines'];
+      if (errors.length) throw new Error(`pstn-audio cannot be synthesized:\n  ${errors.join('\n  ')}`);
+      const config = parsePstnAudio(raw)!;
+      const meetings = builtStack<cdk.Stack>(ctx, 'Meetings');
+      // A voicemail lives as long as the conversation it belongs to.
+      const type = pstnConversationType(config.classification);
+      const days = (type ? (CONVERSATION_TYPES[type] as { expiration?: { days?: number } }).expiration?.days : undefined) ?? 270;
+      const stack = new PstnAudioStack(ctx.app, `${ctx.prefix}PstnAudio`, {
+        env: ctx.env,
+        config,
+        appInstanceArn: ctx.core.messaging.appInstanceArn,
+        userPoolId: ctx.core.identity.selfPoolId,
+        voicemailDays: days,
+        description: "Phone calls on the account's existing Amazon Chime SDK PSTN Audio resources, taken into its meetings (creates no PSTN Audio resource)",
+      });
+      stack.addDependency(meetings); // the run entry it starts a meeting through
+      stack.addDependency(ctx.core.identity); // the Identities table a caller resolves through
+      return [stack];
+    },
+  },
 ];
 
 /** The registry entry for a capability name, or undefined for a name it does not know. */

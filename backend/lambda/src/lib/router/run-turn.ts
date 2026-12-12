@@ -1156,7 +1156,9 @@ export const runTurn = async (event: LexEvent, spoke: SpokenAs): Promise<LexResp
     // used to be impossible to get here without a clearance because the floor was always returned;
     // now "we could not establish who this is" is distinguishable from "they are basic", and only the
     // first is worth a person's attention.
-    const senderReach = profiles.reachOf({ token: userClearance, adminPlane: !scopedByIssuer && resolvedClearance.adminPlane === true });
+    // THE WHOLE HELD SET (ADR-073): a person reaches what any classification they hold grants, and their session is one of them.
+    const userHeld = scopedByIssuer ? undefined : resolvedClearance.held;
+    const senderReach = profiles.reachOf({ token: userClearance, adminPlane: !scopedByIssuer && resolvedClearance.adminPlane === true, held: userHeld });
     if (!scopedByIssuer && !senderReach.includes(channelClassification)) {
       console.warn('[Router][SecurityEvent] sender does not reach this channel classification', {
         personId,
@@ -1760,8 +1762,9 @@ export const runTurn = async (event: LexEvent, spoke: SpokenAs): Promise<LexResp
         // answers `basic` for any failure (see its note above), so a transient outage would otherwise
         // tell somebody holding premium that they must request it - a false statement about their own
         // permissions, which is worse than saying nothing about access at all.
+        // THE WHOLE HELD SET (ADR-073): a person reaches beyond this conversation if any classification they hold does.
         const reachesBeyond = userClearance
-          ? profiles.grantsFor(userClearance).some((c) => c !== channelClassification)
+          ? profiles.reachOf({ token: userClearance, adminPlane: false, held: userHeld }).some((c) => c !== channelClassification)
           : undefined;
         const step = advanceIntake({ ...intakeConfig, words: await turnWords() }, stored, userMessage, intakeName, reachesBeyond);
         console.log('[Router][Onboarding]', { phase: step.state.phase, cursor: step.state.cursor, done: step.done });
@@ -4046,6 +4049,7 @@ export const runTurn = async (event: LexEvent, spoke: SpokenAs): Promise<LexResp
         need: refusedDef ? needsOf(refusedDef) : undefined,
         channelClassification: effectiveClassification,
         userClearance,
+        ...(userHeld ? { userHeld } : {}),
         copy,
         registry: profiles,
       });
@@ -5247,6 +5251,7 @@ export const runTurn = async (event: LexEvent, spoke: SpokenAs): Promise<LexResp
             classification: effectiveClassification,
             // Point-in-time clearance; see the note at the main dispatch.
             userClearance,
+            ...(userHeld ? { userHeld } : {}),
             taskId,
             taskType,
             taskCreated,
@@ -5381,6 +5386,7 @@ export const runTurn = async (event: LexEvent, spoke: SpokenAs): Promise<LexResp
         // classification change moves it: read later, the groups and the identity tag both answer what they
         // hold NOW, and an analytics row needs what they held when the turn ran.
         userClearance,
+        ...(userHeld ? { userHeld } : {}),
         botArn,
         senderArn: event.requestAttributes?.['CHIME.sender.arn'],
         senderDisplayName,

@@ -755,7 +755,7 @@ async function refuseUnclearedAdmission(userArn: string, classification: string)
   try {
     const clearance = await defaultDirectory().clearanceOf(userArn);
     if (clearance.state === 'held'
-      && defaultProfileRegistry.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true }, classification)) return null;
+      && defaultProfileRegistry.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true, held: clearance.held }, classification)) return null;
     console.warn('[conversation-membership][SecurityEvent] the person is not cleared for this classification; not admitted', { state: clearance.state, classification });
     return 'The person is not cleared for this conversation';
   } catch (err) {

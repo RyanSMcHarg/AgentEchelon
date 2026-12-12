@@ -33,6 +33,7 @@ jest.mock('@aws-sdk/client-chime-sdk-messaging', () => ({
 jest.mock('../lambda/src/lib/auth', () => ({
   ...jest.requireActual('../lambda/src/lib/auth'),
   callerHolderToken: () => 'premium',
+  callerHolder: () => { const t = ('premium') as string | undefined; return { token: t, adminPlane: false, held: t ? [t] : [] }; },
 }));
 /** The service's answer to anything this file does not refuse: the conversation's classification tag, or nothing. */
 const answerOf = (cmd: any) => (cmd.__t === 'ListTags' ? { Tags: [{ Key: 'classification', Value: 'premium' }] } : cmd.__t === 'GetMessage' ? { ChannelMessage: {} } : {});

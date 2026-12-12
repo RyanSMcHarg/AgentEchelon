@@ -79,7 +79,9 @@ function widgetLines(outputs, registry, declarations) {
     line('VITE_PERSON_API_CAPABILITIES', outputs.PersonApiCapabilities),
     line('VITE_GUEST_CAPTCHA_SITE_KEY', outputs.GuestCaptchaSiteKey),
     line('VITE_GUEST_NOTICE_VERSION', outputs.GuestNoticeVersion),
-    line('VITE_GUEST_UPGRADE_PATHS', outputs.GuestUpgradePaths === 'none' ? '' : outputs.GuestUpgradePaths),
+    // A HOST THAT OFFERS SIGN-IN ITSELF (`widgetGuestSignIn: false`): the widget offers a visitor no Sign in of its own. A HOST THAT
+    // OFFERS SIGN-UP ITSELF (`widgetGuestRegistration: false`): no "Leave your details" form of its own either.
+    line('VITE_GUEST_UPGRADE_PATHS', (outputs.GuestUpgradePaths === 'none' ? '' : String(outputs.GuestUpgradePaths || '')).split(',').filter((p) => p && !(p === 'bind' && declarations?.guestSignIn === false) && !(p === 'claim' && declarations?.guestRegistration === false)).join(',')),
     line('VITE_GUEST_SIGN_IN_URL', outputs.GuestSignInUrl),
     line('VITE_WIDGET_ASSERTION_HOSTS', hosts.join(',')),
     line('VITE_WIDGET_SIGN_IN_HOSTS', widgetSignInHosts(registry).join(',')),

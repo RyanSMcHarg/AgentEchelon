@@ -13,11 +13,14 @@ import { conversationCategories } from '../config';
 import type { SocketEvent, SocketListener } from '../messaging/messagingSession';
 import en from '../locales/en.json';
 
+
 const sendMock = vi.fn();
 vi.mock('@aws-sdk/client-chime-sdk-messaging', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   ChimeSDKMessagingClient: class {
     send = sendMock;
+    // The refused-call retry installs itself on the stack; this client answers from sendMock alone.
+    middlewareStack = { identify: () => [] as string[], add: () => undefined };
   },
 }));
 
@@ -60,6 +63,8 @@ function Fake({ conversationArn, title, onBack }: ConversationProps) {
 }
 
 beforeEach(() => {
+  // The person API's base, which a deployment's own .env names and CI has none of. Stubbed per test: two tests unstub every env.
+  vi.stubEnv('VITE_PERSON_API_URL', 'https://person.example.com');
   sendMock.mockReset();
   listener = null;
 });
@@ -188,15 +193,14 @@ describe('a signed-in person', () => {
     expect(screen.queryByRole('button', { name: en.widget.list.start })).toBeNull();
   });
 
-  it('starts by opening the person\'s own conversation, asked for by their sign-in alone', async () => {
-    const user = userEvent.setup();
+  it('opens the person\'s own conversation by itself when they have none, asked for by their sign-in alone, with nothing to press', async () => {
     memberships([]);
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ success: true, own: true, conversation: { conversationArn: arn('own-1') } }), { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
     try {
       renderWidget(<ConversationHome session={{ ...person(), bearer: async () => 'id-token' }} visible Conversation={Fake} />);
-      await user.click(await screen.findByRole('button', { name: en.widget.list.start }));
       expect(await screen.findByText(/conversation own-1/)).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
       const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
       expect(url).toMatch(/\/create-conversation$/);
       expect(JSON.parse(String(init.body))).toEqual({ own: true });
@@ -206,14 +210,37 @@ describe('a signed-in person', () => {
     }
   });
 
-  it('says so when the person\'s own conversation cannot be opened', async () => {
-    const user = userEvent.setup();
+  it('offers a person no way to start a conversation, and says so when their own cannot be opened', async () => {
     memberships([]);
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ code: 'NO_OWN_CONVERSATION' }), { status: 404 })));
     try {
       renderWidget(<ConversationHome session={{ ...person(), bearer: async () => 'id-token' }} visible Conversation={Fake} />);
-      await user.click(await screen.findByRole('button', { name: en.widget.list.start }));
-      expect(await screen.findByRole('alert')).toHaveTextContent(en.widget.list.startUnavailable);
+      expect(await screen.findByRole('alert')).toHaveTextContent(en.widget.list.openFailed);
+      expect(screen.queryByRole('button', { name: en.widget.list.start })).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('asks nothing for a person who already has a conversation', async () => {
+    memberships([{ id: 'a', name: 'Alpha' }, { id: 'b', name: 'Beta' }]);
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      renderWidget(<ConversationHome session={{ ...person(), bearer: async () => 'id-token' }} visible Conversation={Fake} />);
+      await screen.findByRole('button', { name: /Alpha/ });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps a start by hand for an administrator whose own conversation could not be opened', async () => {
+    memberships([]);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 500 })));
+    try {
+      renderWidget(<ConversationHome session={{ ...person('admins'), bearer: async () => 'id-token' }} visible Conversation={Fake} />);
+      expect(await screen.findByRole('button', { name: en.widget.list.start })).toBeInTheDocument();
     } finally {
       vi.unstubAllGlobals();
     }

@@ -15,6 +15,9 @@ import type { WidgetSession } from '../session/widgetSession';
 import type { LiveMeeting, MeetingHandoff } from '../meeting/handoff';
 import en from '../locales/en.json';
 
+// The person API's base, which a deployment's own .env names and CI has none of.
+vi.stubEnv('VITE_PERSON_API_URL', 'https://person.example.com');
+
 const CHANNEL = 'arn:aws:chime:us-east-1:111122223333:app-instance/i/channel/c1';
 const USER = 'arn:aws:chime:us-east-1:111122223333:app-instance/i/user/u1';
 const handoff: MeetingHandoff = { channelArn: 'arn:aws:chime:us-east-1:111122223333:app-instance/i/channel/meeting-1', title: 'Project', muted: true, cameraOn: false };

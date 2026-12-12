@@ -5,6 +5,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import { guestWarm } from './personApi';
 
+// The person API's base, which a deployment's own .env names and CI has none of.
+vi.stubEnv('VITE_PERSON_API_URL', 'https://person.example.com');
+
 describe('the guest warm-up', () => {
   it('posts to /guest/warm with no body, and does not outlive a navigation', () => {
     const fetchFn = vi.fn(async () => new Response(null, { status: 204 }));

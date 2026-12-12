@@ -29,7 +29,7 @@
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 import { DescribeChannelMembershipCommand, ListChannelMembershipsForAppInstanceUserCommand } from '@aws-sdk/client-chime-sdk-messaging';
 import { chimeMessagingClient, serviceAdminArn } from './chime/clients.js';
-import { callerHolderToken, callerPerson, type CallerAdmission } from './auth.js';
+import { callerHolder, callerPerson, type CallerAdmission } from './auth.js';
 import { userArnFor } from './person-arn.js';
 import { CLASSIFICATION_TAG, readChannelTags } from './channel-classification.js';
 import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
@@ -63,9 +63,6 @@ export const CONVERSATION_REFUSAL_MESSAGES: Readonly<Record<ConversationRefusal,
   UNAVAILABLE: 'The conversation could not be checked just now; try again',
   NOT_A_PERSON_SESSION: 'This request must be made from a person\'s own sign-in',
 };
-
-/** How long a denied membership read waits before it is read again (membershipGrantCoversClassifiedOnly). */
-export const MEMBERSHIP_DENIAL_RECHECK_MS = 300;
 
 /** The Amazon Chime SDK's answers that mean the caller is not a member, as opposed to an outage. */
 const NOT_A_MEMBER_ERRORS = new Set(['ForbiddenException', 'NotFoundException', 'BadRequestException']);
@@ -180,7 +177,7 @@ export async function callerStillCleared(classification: string, personArn: stri
     const cleared = await liveClearanceOf(personArn, directory);
     if (!cleared) return 'cleared';
     const live = profiles.holderOf(cleared).token;
-    if (live && profiles.reaches(live, classification)) return 'cleared';
+    if (profiles.holderReaches(profiles.holderOf(cleared), classification)) return 'cleared';
     console.warn(`${LOG}[SecurityEvent] the caller's current clearance no longer reaches the classification`, { classification, live });
     return 'not-cleared';
   } catch (err) {
@@ -268,8 +265,9 @@ async function clearedFor(
     console.warn(`${LOG}[SecurityEvent] channel missing/invalid classification tag; refusing`, { channelArn, tag });
     return refuse('CLASSIFICATION_UNREADABLE', channelArn);
   }
-  const token = callerHolderToken(event);
-  if (!token || !profiles.reaches(token, classification)) {
+  const holder = callerHolder(event);
+  const token = holder.token;
+  if (!profiles.holderReaches(holder, classification)) {
     console.warn(`${LOG} caller is not cleared for the conversation`, { channelArn, classification, token });
     return refuse('NOT_CLEARED');
   }
@@ -283,7 +281,7 @@ async function clearedFor(
       return refuse('UNAVAILABLE');
     }
     const live = cleared ? profiles.holderOf(cleared).token : undefined;
-    if (cleared && (!live || !profiles.reaches(live, classification))) {
+    if (cleared && !profiles.holderReaches(profiles.holderOf(cleared), classification)) {
       console.warn(`${LOG}[SecurityEvent] the caller's current clearance no longer reaches the conversation`, { channelArn, classification, token, live });
       return refuse('NOT_CLEARED');
     }
@@ -324,18 +322,10 @@ export async function callerReachesConversation(
     ChannelArn: channelArn, MemberArn: caller.personArn, ChimeBearer: bearer,
   }));
   try {
-    try {
-      await readMembership();
-    } catch (first) {
-      // A DENIAL IS READ TWICE where the grant is the conversation's `classification` tag. That grant was refused on a tagged
-      // conversation for a member, between reads of the same channel that succeeded, with no tag, membership or IAM policy change
-      // in CloudTrail (dev, 2026-11-30: about two in a hundred reads, the role's policy unchanged all day and no policy change in
-      // the account within 54 minutes before any denial; cause unknown). A single denial is therefore not proof the conversation
-      // carries no classification, and a conversation that truly carries none is refused by the second read as by the first.
-      if (!(opts.membershipGrantCoversClassifiedOnly && (first as Error).name === 'AccessDeniedException')) throw first;
-      await new Promise((resolve) => setTimeout(resolve, MEMBERSHIP_DENIAL_RECHECK_MS));
-      await readMembership();
-    }
+    // A DENIAL THAT REACHES HERE HAS ALREADY BEEN SENT AGAIN: a refused conversation call is retried by the client itself, for as
+    // long as the conversation's tag may still be arriving (`./chime/refused-once.ts`, ADR-045 amended 2026-12-11), so it is
+    // taken as the answer. A second retry here would only stack on that one.
+    await readMembership();
   } catch (err) {
     const name = (err as Error).name;
     if (isNotAMemberError(err) || (opts.membershipGrantCoversClassifiedOnly && name === 'AccessDeniedException')) {

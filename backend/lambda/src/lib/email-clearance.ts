@@ -49,7 +49,7 @@ export async function personReaches(
   }
   if (clearance.state === 'undetermined') return 'clearance-unresolved';
   return clearance.state === 'held'
-    && profiles.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true }, classification)
+    && profiles.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true, held: clearance.held }, classification)
     ? 'cleared'
     : 'not-cleared';
 }

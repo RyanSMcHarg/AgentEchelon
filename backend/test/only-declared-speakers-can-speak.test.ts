@@ -419,6 +419,16 @@ describe('every membership change is conditioned on the conversation\'s classifi
       }
     }
   });
+  it('the membership audit reads the tags of a conversation and of an assistant identity, and of no person', () => {
+    const reads = stacks.flatMap(({ tpl }) => {
+      const resources = tpl.toJSON().Resources as Record<string, any>;
+      return [...statementsByRole(tpl)].filter(([id]) => /^MembershipAuditFnServiceRole/.test(id)).flatMap(([, statements]) => statements
+        .filter((s) => s.Effect === 'Allow' && asList(s.Action).includes('chime:ListTagsForResource'))
+        .flatMap((s) => asList(s.Resource).map((r) => flatten(r, resources))));
+    });
+    expect(reads).toEqual(expect.arrayContaining([`${APP}/channel/*`, `${APP}/bot/*`]));
+    expect(reads.filter((r) => r.includes('/user/') || r === '*')).toEqual([]);
+  });
   // A role's own values, each one it may act in; or (a shared role) a channel that carries a classification,
   // with the admin plane excluded for a role that is not the admin plane's.
   const conditioned = (s: any, roleId = ''): boolean => {

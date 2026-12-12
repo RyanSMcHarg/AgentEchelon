@@ -59,6 +59,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { BUNDLING_STACKS, OUTDIR_ENV, CONTEXT_ENV } from 'aws-cdk-lib/cx-api';
 import { CAPABILITIES } from '../config/capabilities';
+import { shippedMemberSelection } from '../config/profiles';
 
 /** The generated reference, relative to the repo root. */
 export const API_CONTRACT_PATH = path.join('docs', 'reference', 'api-contract.md');
@@ -180,21 +181,59 @@ export const SYNTH_MEETING_REQUESTS: Record<string, unknown> = {
 };
 
 /**
+ * THE PHONE CALLS a variant declaring `pstn-audio` is given when it names none: the account's existing SIP media application,
+ * taken into the shipped `customer` classification's own conversation, with the lines a caller hears. The ids are shapes only:
+ * synthesis creates nothing of PSTN Audio and reads none of them.
+ */
+export const SYNTH_PSTN_AUDIO: Record<string, unknown> = {
+  sipMediaApplicationId: '00000000-0000-4000-8000-000000000000',
+  classification: 'customer',
+  callers: { issuer: 'primary', pool: 'us-east-1_Example' },
+  answerer: 'example-answerer',
+  lines: {
+    language: 'en-US', voice: 'Joanna',
+    greeting: 'Thanks for calling. Connecting you now.',
+    stillRinging: 'Still trying to reach someone.',
+    connected: 'You are connected.',
+    whichPerson: 'Press {digit} for {name}.',
+    leaveMessage: 'Nobody could answer. Leave a message after the tone.',
+    messageTaken: 'Your message was taken. Goodbye.',
+    unavailable: 'Nobody can take this call right now. Goodbye.',
+  },
+};
+
+/** The `profiles` a variant given `SYNTH_PSTN_AUDIO` deploys: its list with `customer` in it, or nothing to change for a custom set. */
+function withCustomer(profiles: unknown): { profiles?: string[] } {
+  const list = profiles === undefined ? shippedMemberSelection()
+    : Array.isArray(profiles) ? profiles.map(String)
+      : typeof profiles === 'string' && !profiles.trim().startsWith('{') ? profiles.split(',').map((p) => p.trim()).filter(Boolean)
+        : undefined;
+  if (!list) return {};
+  return { profiles: list.includes('customer') ? list : [...list, 'customer'] };
+}
+
+/**
  * A variant's context with `SYNTH_CONNECTORS` filled in when it declares `connectors` and names none, and `SYNTH_CONTEXT_FEEDS`
  * when it declares `context-feeds` and names none, and `SYNTH_MEETING_REQUESTS` (with a google-calendar connector) when it
- * declares `meeting-requests` and names none: each capability refuses an empty declaration.
+ * declares `meeting-requests` and names none, and `SYNTH_PSTN_AUDIO` when it declares `pstn-audio` and names none: each capability refuses an empty declaration.
  */
 export function withDefaultConnectors(context: Record<string, unknown>): Record<string, unknown> {
   const caps = context.capabilities;
   const has = (name: string) => (Array.isArray(caps) ? caps.includes(name) : typeof caps === 'string' && caps.split(',').map((s) => s.trim()).includes(name));
   const connectors = has('connectors') && context.connectors === undefined ? SYNTH_CONNECTORS : (context.connectors as readonly Record<string, unknown>[] | undefined);
   const meetings = has('meeting-requests') && context.meetingRequests === undefined;
+  const phones = has('pstn-audio') && context.pstnAudio === undefined;
   const withCalendar = meetings && connectors && !connectors.some((c) => c.vendor === 'google-calendar') ? [...connectors, SYNTH_CALENDAR_CONNECTOR] : connectors;
   return {
     ...context,
     ...(withCalendar !== undefined ? { connectors: withCalendar } : {}),
     ...(meetings ? { meetingRequests: SYNTH_MEETING_REQUESTS } : {}),
     ...(has('context-feeds') && context.contextFeeds === undefined ? { contextFeeds: SYNTH_CONTEXT_FEEDS } : {}),
+    ...(phones ? { pstnAudio: SYNTH_PSTN_AUDIO } : {}),
+    // A call opens its meeting in a person's own conversation, which the shipped `customer` classification declares: a
+    // variant given the sample declaration deploys it beside the shipped selection, or beside the list it names. A custom set
+    // (an object) is the variant's own, and declares its own classification for calls.
+    ...(phones ? withCustomer(context.profiles) : {}),
   };
 }
 

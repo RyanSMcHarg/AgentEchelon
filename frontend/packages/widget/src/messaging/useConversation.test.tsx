@@ -13,6 +13,8 @@ vi.mock('@aws-sdk/client-chime-sdk-messaging', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   ChimeSDKMessagingClient: class {
     send = sendMock;
+    // The refused-call retry installs itself on the stack; this client answers from sendMock alone.
+    middlewareStack = { identify: () => [] as string[], add: () => undefined };
   },
 }));
 

@@ -119,6 +119,65 @@ describe('guest start', () => {
   });
 });
 
+describe('a guest visit that ran out starts again by itself', () => {
+  const lapsed = (code: RefusalCode) => {
+    const visit = new GuestVisit('test', { refresh: async () => { throw new WidgetRefusal(code, 401); }, channel: null, locks: null, storage: memoryStorage() });
+    const now = Math.floor(Date.now() / 1000);
+    visit.open({ guestToken: 'g', guestTokenExpiresAt: now - 1, refreshToken: 'r', sessionEndsAt: now + 86400, channelArn: started().channelArn, userArn: started().userArn });
+    return visit;
+  };
+  beforeEach(() => localStorage.clear());
+
+  it.each(['expired', 'ended'] as const)('a visit that is %s opens a fresh conversation, with no notice and no button, when this notice was accepted', async (code) => {
+    localStorage.setItem('ae-widget-guest-notice', 'sample-1');
+    const user = userEvent.setup();
+    const visit = lapsed(code);
+    const guestStart = vi.fn(async () => ({ ...started(), channelArn: 'arn:aws:chime:us-east-1:111122223333:app-instance/i/channel/c2' }));
+    renderWidget(<WidgetApp mode="guest" deps={{ visit, captcha: async () => 'captcha-token', guestStart, Conversation }} />);
+    await user.click(screen.getByRole('button', { name: 'Open the assistant' }));
+    await expect(visit.guestToken()).rejects.toMatchObject({ code });
+    expect(await screen.findByText('conversation c2')).toBeInTheDocument();
+    expect(guestStart).toHaveBeenCalledWith('captcha-token', 'sample-1');
+    expect(screen.queryByRole('button', { name: 'Start a new conversation' })).toBeNull();
+  });
+
+  it('DENY: a notice that changed since it was accepted is shown again, and nothing starts until it is accepted', async () => {
+    localStorage.setItem('ae-widget-guest-notice', 'sample-0');
+    const user = userEvent.setup();
+    const visit = lapsed('expired');
+    const guestStart = vi.fn(async () => started());
+    renderWidget(<WidgetApp mode="guest" deps={{ visit, captcha: async () => 'captcha-token', guestStart, Conversation }} />);
+    await user.click(screen.getByRole('button', { name: 'Open the assistant' }));
+    await expect(visit.guestToken()).rejects.toMatchObject({ code: 'expired' });
+    expect(await screen.findByRole('alert')).toHaveAttribute('data-code', 'expired');
+    expect(guestStart).not.toHaveBeenCalled();
+  });
+
+  it('DENY: a visit opened elsewhere is not restarted: the other window keeps it', async () => {
+    localStorage.setItem('ae-widget-guest-notice', 'sample-1');
+    const user = userEvent.setup();
+    const visit = lapsed('replayed');
+    const guestStart = vi.fn(async () => started());
+    renderWidget(<WidgetApp mode="guest" deps={{ visit, captcha: async () => 'captcha-token', guestStart, Conversation }} />);
+    await user.click(screen.getByRole('button', { name: 'Open the assistant' }));
+    await expect(visit.guestToken()).rejects.toMatchObject({ code: 'replayed' });
+    expect(await screen.findByRole('alert')).toHaveTextContent('This conversation was opened elsewhere');
+    expect(guestStart).not.toHaveBeenCalled();
+  });
+
+  it('DENY: a fresh start that is refused settles on its refusal and does not start again in a loop', async () => {
+    localStorage.setItem('ae-widget-guest-notice', 'sample-1');
+    const user = userEvent.setup();
+    const visit = lapsed('expired');
+    const guestStart = vi.fn(async () => { throw new WidgetRefusal('ended', 401); });
+    renderWidget(<WidgetApp mode="guest" deps={{ visit, captcha: async () => 'captcha-token', guestStart, Conversation }} />);
+    await user.click(screen.getByRole('button', { name: 'Open the assistant' }));
+    await expect(visit.guestToken()).rejects.toMatchObject({ code: 'expired' });
+    expect(await screen.findByRole('alert')).toHaveAttribute('data-code', 'ended');
+    expect(guestStart).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('every refusal is localized', () => {
   const CODES: RefusalCode[] = ['paused', 'rate_limited', 'captcha_failed', 'unavailable', 'network', 'invalid_request', 'replayed', 'revoked', 'expired', 'ended', 'not_provisioned', 'refused'];
 

@@ -38,7 +38,7 @@ const SCAN_EXTENSIONS = new Set(['.ts', '.tsx', '.mjs', '.sql']);
  */
 const EXEMPT: Array<{ pattern: RegExp; why: string }> = [
   {
-    pattern: /\bfedEx\.tier\b/,
+    pattern: /\b(fedEx|vended)\.tier\b/,
     why: 'The credential exchange response keeps the wire field `tier`, which the frontend reads; its value is the classification.',
   },
   {
@@ -91,7 +91,7 @@ const EXEMPT: Array<{ pattern: RegExp; why: string }> = [
   },
   {
     // The exchange answer's field only, with the values it carries, so prose around it is still caught.
-    pattern: /\btier\??: (string|'admin'|'team'|'restricted'|accessClass|roleKey)(?!\w)/,
+    pattern: /\btier\??: (string|'admin'|'team'|'restricted'|accessClass|roleKey|vendKey)(?!\w)/,
     why: 'The WIRE field of every credential exchange answer (`tier`), which the chat app and the admin '
       + 'console read; its value is the caller\'s classification. Renaming it is a coordinated API change '
       + 'across both exchanges and both clients, the same class as userTier and modelTier below.',

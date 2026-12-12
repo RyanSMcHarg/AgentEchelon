@@ -253,7 +253,7 @@ describe('the edition\'s PagerDuty connector entry', () => {
     expect(entry.personIssuer).toBeUndefined();
     const ctx = connectorContextOf({ entries: [{ id: 'deployment', clearance: { groups: true, classifications: ['basic', 'standard', 'premium', 'admin'] } }] }, { partition: 'aws', account: '111122223333', region: 'us-east-1' });
     // THE SERVICE THE OPERATOR FILLS IN, with the alarm that pages it in their own account and region (example values).
-    const filled = { ...entry, eventSource: 'aws.partner/pagerduty.com/stratum-incidents', link: { redirectUri: 'https://chat.example.com/connectors/link' }, services: [{ id: 'PEXAMPL', alarms: ['arn:aws:cloudwatch:us-east-1:111122223333:alarm:Customer-API-availability'] }] };
+    const filled = { ...entry, eventSource: 'aws.partner/pagerduty.com/example-incidents', link: { redirectUri: 'https://chat.example.com/connectors/link' }, services: [{ id: 'PEXAMPL', alarms: ['arn:aws:cloudwatch:us-east-1:111122223333:alarm:Customer-API-availability'] }] };
     expect(connectorErrors([filled], ctx, ['connectors'])).toEqual([]);
   });
 });

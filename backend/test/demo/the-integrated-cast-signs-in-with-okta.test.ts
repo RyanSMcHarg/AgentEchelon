@@ -67,7 +67,7 @@ describe('the credential exchange vends each Okta group of the cast', () => {
   const issuer = { ...INTEGRATED_OKTA_ISSUER, groupsClaim: 'groups', admin: false } as unknown as TrustedIssuer;
   for (const group of Object.keys(INTEGRATED_OKTA_ISSUER.clearance.groups.map)) {
     it(`${group} is vended premium`, () => {
-      expect(holderOfClaims(issuer, { groups: [group] }, defaultProfileRegistry)).toEqual({ token: 'premium', adminPlane: false });
+      expect(holderOfClaims(issuer, { groups: [group] }, defaultProfileRegistry)).toEqual({ token: 'premium', adminPlane: false, held: ['premium'] });
     });
   }
 

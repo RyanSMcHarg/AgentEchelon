@@ -739,7 +739,7 @@ function ownPersonHere(personArn: string): Promise<boolean> {
 /** ADMITTED AS ANY MEMBERSHIP IS: whether a person's clearance reaches this classification now. */
 async function clearedHere(personArn: string): Promise<boolean> {
   const clearance = await defaultDirectory().clearanceOf(personArn);
-  return clearance.state === 'held' && defaultProfileRegistry.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true }, DEPLOYED_CLASSIFICATION);
+  return clearance.state === 'held' && defaultProfileRegistry.holderReaches({ token: clearance.token, adminPlane: clearance.adminPlane === true, held: clearance.held }, DEPLOYED_CLASSIFICATION);
 }
 
 /** Whether a person is a member of a conversation, read as the service admin. A read that fails throws. */

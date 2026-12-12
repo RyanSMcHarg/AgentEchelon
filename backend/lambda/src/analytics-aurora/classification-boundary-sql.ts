@@ -149,8 +149,18 @@ export function readerRoleFor(classification: string, registry: ProfileRegistry 
       + 'A missing or misspelled classification is a wiring fault, not a value to build a role name from.',
     );
   }
-  assertSafeIdentifier(classification);
-  return `ae_reader_${classification}`;
+  return `ae_reader_${sqlIdentifierOf(classification)}`;
+}
+
+/**
+ * THE SQL IDENTIFIER A CLASSIFICATION VALUE IS NAMED BY: the value with each hyphen as an underscore, so a value such as
+ * `customer-interaction` has a reader role (`ae_reader_customer_interaction`). Two values that map to the same identifier are
+ * refused at synth (`validateProfilesConfig`), so the mapping never merges two classifications' roles.
+ */
+export function sqlIdentifierOf(classification: string): string {
+  const id = classification.replace(/-/g, '_');
+  assertSafeIdentifier(id);
+  return id;
 }
 
 /**
@@ -406,7 +416,7 @@ END $$;`);
   // unreadable in every user conversation at once - the widest possible blast radius for a value that
   // is only ever chosen because nothing better is known.
   const mostRestrictive = registry.failClosedContentValue;
-  assertSafeIdentifier(mostRestrictive);
+  sqlIdentifierOf(mostRestrictive); // the value is written as a quoted literal; this refuses a malformed one
   statements.push(`SET LOCAL ROLE ${WRITER_ROLE};`);
   for (const table of BOUNDED_TABLES) {
     statements.push(

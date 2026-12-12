@@ -138,7 +138,7 @@ export async function handOffAsync<K extends 'aeTurnWelcome' | 'aeTurnIntent'>(k
     }));
     return true;
   } catch (err) {
-    console.error('[Router][hand-off] the workflow work could not be handed off', { kind, errName: (err as Error)?.name });
+    console.error('[Router][hand-off] the workflow work could not be handed off', { kind, errName: (err as Error)?.name, message: (err as Error)?.message });
     return false;
   }
 }
@@ -162,7 +162,7 @@ export async function handOffSync<K extends keyof TurnHandOffAnswers>(kind: K, p
     const answer = JSON.parse(new TextDecoder().decode(res.Payload)) as TurnHandOffAnswers[K] | null;
     return answer && typeof answer === 'object' ? answer : null;
   } catch (err) {
-    console.error('[Router][hand-off] the workflow work could not be handed off', { kind, errName: (err as Error)?.name });
+    console.error('[Router][hand-off] the workflow work could not be handed off', { kind, errName: (err as Error)?.name, message: (err as Error)?.message });
     return null;
   }
 }

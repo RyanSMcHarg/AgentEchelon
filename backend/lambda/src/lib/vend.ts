@@ -16,7 +16,7 @@ import {
   UpdateAppInstanceUserCommand,
   TagResourceCommand,
 } from '@aws-sdk/client-chime-sdk-identity';
-import { defaultProfileRegistry as profiles } from '../../../lib/profile-registry';
+import { defaultProfileRegistry as profiles, type Holder } from '../../../lib/profile-registry';
 import { ADMIN_ROLE_GROUP, type AdminRole } from '../../../lib/config/admin-capabilities';
 import { ADMIN_TWIN_OWNER_TAG, userArnFor } from './person-arn.js';
 import { recordAccess, recordRefusal, type AccessAuditLine } from './access-log.js';
@@ -194,10 +194,12 @@ export interface TokenCaller {
   subject: string;
   claims: Record<string, unknown>;
   groups: string[];
-  /** The token the caller holds, or undefined for a combination nobody declared. */
+  /** The default classification (ADR-073): the session acts in it when no conversation is named. Undefined only when nothing is held. */
   roleKey: string | undefined;
   /** Whether the caller holds the admin plane classification beside (or as) their token: admin conversations. */
   adminPlane: boolean;
+  /** Everything the caller holds (ADR-073): the set a per-conversation vend chooses from. */
+  holder?: Holder;
 }
 
 /**
@@ -227,6 +229,7 @@ export function tokenCallerOf(event: any): TokenCaller | HttpResult {
     groups: groupsOf(issuer, claims),
     roleKey: holder.token,
     adminPlane: holder.adminPlane,
+    holder,
   };
 }
 
